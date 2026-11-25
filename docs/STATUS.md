@@ -1,8 +1,8 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前版本：v0.2.5（2026-11-25，已发布）**。阶段一/二域名支持 `*`/`?`，托盘隐藏自己的控制台窗口；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.5>。
+> **当前版本：v0.2.6（2026-11-25，已发布）**。托盘彻底脱离控制台宿主；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.6>。
 >
-> 最新状态见文末「二十五、v0.2.5 发布：域名通配符与托盘控制台」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「二十六、v0.2.6 发布：托盘脱离控制台」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-25
 
@@ -919,3 +919,15 @@ target\release\smartvpn.exe repair
 - 测试：两道 gate、普通/通配 suffix、精确域名、`*.openai.com` 反例，共 6 个；全 workspace 全绿。
 - 发布：tag `c4954d7`；zip SHA256 `ee207619…`；引擎 `0.2.5`、`tun:true`，托盘 Session 1。
 - 单工作区已对齐 `origin/master`，标签 `v0.2.1`–`v0.2.5` 已拉回本地。
+
+## 二十六、v0.2.6 发布：托盘脱离控制台（2026-11-25）
+
+- 只 `ShowWindow(SW_HIDE)` 不够：Windows 11 的 Windows Terminal 标签由
+  `WindowsTerminal` 宿主持有，隐藏 `PseudoConsoleWindow` 不会关闭标签。
+- 托盘无参数启动时先隐藏本进程独占的控制台，再 `FreeConsole` 脱离；从已有
+  终端启动只 detach 本进程，不关闭父终端。
+- 启动快捷方式设置 `WindowStyle=7`，减少启动闪烁。
+- 真实验证：`install` 走 Explorer 启动托盘后，窗口枚举中只有另一个
+  Windows Terminal（模型服务），没有 `smartvpn` 的 Console/PseudoConsole。
+- 发布：tag `8161ffc`；zip SHA256 `c9cf40f9…`；引擎 `0.2.6`、`tun:true`，
+  托盘 Session 1。
