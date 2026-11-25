@@ -1545,7 +1545,7 @@ async fn smart_put(
     };
     let domains = profile.domains.len();
     let written = sv_model::config_lock::with_config_lock(
-        || -> Result<(), (StatusCode, Vec<String>)> {
+        || -> Result<Option<sv_smart::Smart>, (StatusCode, Vec<String>)> {
             let mut file = match read_smart_file() {
                 Ok(file) => file,
                 Err(problem) => return Err((StatusCode::INTERNAL_SERVER_ERROR, vec![problem])),
@@ -1555,11 +1555,29 @@ async fn smart_put(
             }
             file.upsert(profile.clone());
             write_smart_file(&file)
-                .map_err(|problem| (StatusCode::INTERNAL_SERVER_ERROR, vec![problem]))
+                .map_err(|problem| (StatusCode::INTERNAL_SERVER_ERROR, vec![problem]))?;
+            if live {
+                // Install the bytes we just wrote, including the engine-owned
+                // state the panel sent back. This bumps the routing epoch and
+                // makes any probe already in flight drop its result instead of
+                // overwriting the user's fresh save.
+                Ok(file.profile_smart(&group).ok())
+            } else {
+                Ok(None)
+            }
         },
     );
-    if let Err((status, problems)) = written {
-        return smart_problems(status, problems);
+    let stored = match written {
+        Ok(stored) => stored,
+        Err((status, problems)) => return smart_problems(status, problems),
+    };
+    if let Some(stored) = stored {
+        if active_group().as_deref() == Some(group.as_str()) {
+            sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+                profile: &group,
+                smart: std::sync::Arc::new(stored),
+            });
+        }
     }
     tracing::info!("smart PUT accepted for profile {group:?} ({domains} domains)");
     (
@@ -3401,6 +3419,26 @@ ANY:  -> tunnel 1
         let b = get_smart(&c, &base, Some("B")).await;
         assert_eq!(b["domains"].as_array().unwrap().len(), 2, "{b}");
         assert_eq!(b["resolvers"], json!(["1.1.1.1"]));
+
+        // A save into the live profile installs the just-written model and
+        // bumps the epoch, so a probe already in flight cannot commit over it.
+        let before = sv_net::routing_snapshot().epoch;
+        let (status, out) = put_smart(
+            &c,
+            &base,
+            None,
+            &json!({
+                "group": "A",
+                "resolvers": [],
+                "domains": [{"domain": "a.example.com", "state": "free", "manual": false}],
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        assert!(
+            sv_net::routing_snapshot().epoch > before,
+            "a live save must invalidate in-flight probes"
+        );
 
         let file = sv_smart::SmartFile::from_json(&std::fs::read_to_string(&path).unwrap())
             .expect("the file stays a v2 store");
