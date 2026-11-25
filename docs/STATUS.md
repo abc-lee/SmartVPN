@@ -829,3 +829,47 @@ target\release\smartvpn.exe repair
 - 保存竞态：live profile 的 PUT 写完后立即用文件状态重装并 bump epoch，在飞探测的结果会被丢弃。
 - 当前源码已含：DNS 候选全部并发跑 TLS/HTTP、用 TCP `tcp_ms` 对比直连基线、`method_ms` 只判服务成功/4 秒超时、失败候选明确标注。
 - v0.2.2 已从远端 `56ff405` 重打包并发布：zip、sha256、`latest.json`、`latest.json.sig` 均远程验签通过。
+
+## 二十二、压缩前快照（2026-11-25 晚，v0.2.2）
+
+### 代码 / 仓库
+
+- 开发树 `E:\tools\smartVPN`：HEAD `5f76a66`，工作区干净；无 remote；历史仍含旧敏感数据，**永不上传**。
+- 分发树 `E:\tools\smartVPN-public`：本地仍停 `92641df`；远端 `abc-lee/SmartVPN` 已是 `51def4e`。GitHub fetch 被网络重置，恢复后先 `git fetch origin && git reset --hard origin/master`。
+- `AGENTS.md` 已改为平台中立（sh、TUN 的 Wintun/utun、通用发布工具）；Windows 专属内容在本机 `.agent-local/AGENTS.md`，该目录已 gitignore，不上传。Mac 分支自建同名目录。
+- 远端 master 的提交多为 GitHub API 提交（git push 被网络阻断时），本地分发树只需对齐远端，不要 force 覆盖。
+
+### 发布
+
+- `v0.2.2`：tag `56ff405`，资产 zip/sha256/`latest.json`/`latest.json.sig`；远端重新下载验签通过。
+- 包内 `VERSION.json`：`0.2.2` / `56ff40576c60`；zip SHA256 `2504d79c…`。
+- `v0.2.1` 及更早资产是旧探测逻辑；`v0.2.2` 才包含本次探测重构。
+- 本机 `dist/SmartVPN-v0.2.2-win-x64.zip` 与 `target/release/smartvpn.exe` 均已是 0.2.2；引擎运行 `version=0.2.2`、`tun:true`、IPv6 up。
+
+### 探测 / 智能路由（v0.2.2）
+
+- 删除 TCP 预排名、旧 `resolve::rank` 智能探测路径；`packet-test` 仍保留 rank 作为只读首包诊断。
+- DNS 每族返回多少唯一地址，就全部并发跑选定 TLS/HTTP（无 4/16 上限）。
+- 一次探测同时采：`tcp_ms`（TCP 建连）与 `method_ms`（TLS/HTTP 完整方法）。
+- 选路只看 `tcp_ms`：`accept_ms = max(150ms, 直连基线×1.5)`；第一个**方法成功**用其 `tcp_ms` 判定，通过就选中并取消其余，超过就失败并取消其余。
+- `method_ms` 只作服务响应参考；4 秒方法超时视为不可用（防火墙内容过滤排队）。
+- 取消的候选 `tested=false`；超时的候选 `tested=true, reason="方法超时"`；面板显示 `TCP xms / 方法 yms`。
+- 真机：GitHub `tcp_ms=89`、`method_ms=357`、`accepted=true`；opencode.ai `tcp_ms=209`、`method_ms=655`、`accepted=true`；失败/取消候选明确列出。
+- 自动挡一次探测失败→tunnel，成功→free/强制族；自动 tunnel 60 秒重探；manual 锁死；Inconclusive 不投票。
+- 基线只来自真实直连流量，探测不回喂。
+
+### 质量 / 测试
+
+- `cargo test --workspace`：29 个目标全绿（最后确认于 v0.2.2 代码）。
+- 保存 live smart profile 后 bump epoch，在飞探测结果丢弃；不替换 smart 快照。
+- HTTP 5xx 判失败；401/403/404 仍算路径可用；HTTP EOF 有返回测试。
+- 图标：托盘已用内置 `smartvpn-tray.ico`（DPI 选帧，有单测）；exe 文件图标未接（本机无 rc.exe/SDK）。
+
+### 已知残留 / 下一步
+
+1. 本地分发树落后远端；网络恢复后 fetch/reset，再决定是否推新提交。
+2. exe 文件图标未嵌入；需要 Windows SDK/resource compiler，或后续单独用 PE 资源工具。
+3. 0.2.2 Release 构建后只有文档提交（AGENTS/STATUS），资产不需要重打；若改代码，下一版 0.2.3。
+4. 多候选并发无上限；异常大的 DNS 应答的并发/线程流控未单独压测。
+5. 私钥在 `%USERPROFILE%\.smartvpn-release\ed25519.secret`；丢失无法发新版，泄露等于更新链被接管。
+6. 原仓库历史敏感数据未重写；公开只推 `smartVPN-public`。
