@@ -101,6 +101,7 @@ smartvpn.exe serve --url ... # 前台调试（默认托盘 + 控制面）
 
 - 面板地址发布在 `%LOCALAPPDATA%\SmartVPN\panel.url`（含 token 的 URL fragment）。
 - 自动更新：引擎每 24 小时检查签名的 `latest.json`，验签并校验 zip 哈希后暂存到程序目录的 `updates/`；**下次启动**自动替换 exe/dll 并健康检查，失败回滚旧版本。`SMARTVPN_UPDATE=0` 可关闭；私有仓库或 feed 不可达时静默休眠。
+- SYSTEM 登录任务：引擎跳过用户 Skill 目录（SYSTEM 没有交互式 profile）；用户双击托盘时由用户态进程同步。升级要求 exe 目录可写，否则保留暂存包不强行替换。
 - 引擎状态：`%ProgramData%\SmartVPN\engine.json`（pid/port/token/url）。
 - 卸载/退出：托盘菜单，或 `POST /api/quit`。
 - 被 `taskkill /F` 或断电杀掉的进程不会跑任何析构：半默认路由（`0.0.0.0/1`、`128.0.0.0/1`、

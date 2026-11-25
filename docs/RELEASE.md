@@ -34,8 +34,8 @@ pwsh -File scripts/package-release.ps1
 Outputs in `dist/`:
 
 ```
-SmartVPN-v0.1.0-win-x64.zip
-SmartVPN-v0.1.0-win-x64.zip.sha256
+SmartVPN-v<version>-win-x64.zip
+SmartVPN-v<version>-win-x64.zip.sha256
 latest.json
 latest.json.sig
 ```
@@ -58,12 +58,12 @@ an attacker can sign updates.
 ## Publish
 
 ```powershell
-gh release create v0.1.0 `
-  dist/SmartVPN-v0.1.0-win-x64.zip `
-  dist/SmartVPN-v0.1.0-win-x64.zip.sha256 `
+gh release create v<version> `
+  dist/SmartVPN-v<version>-win-x64.zip `
+  dist/SmartVPN-v<version>-win-x64.zip.sha256 `
   dist/latest.json `
   dist/latest.json.sig `
-  --repo abc-lee/SmartVPN --title "SmartVPN v0.1.0" --notes-file docs/releases/v0.1.0.md
+  --repo abc-lee/SmartVPN --title "SmartVPN v<version>" --notes-file docs/releases/v<version>.md
 ```
 
 ## Auto-update contract
