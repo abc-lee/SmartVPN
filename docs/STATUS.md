@@ -820,7 +820,7 @@ target\release\smartvpn.exe repair
 - 自动挡一次探测结果即切换：一次失败 → `tunnel`；一次成功 → `free`；不再需要 2 票/60 秒驻留。
 - `Absent/Absent` 计入失败；`Inconclusive` 仍不投票；单族可用时走对应 force 族，不隧道。
 - 自动隧道每 60 秒重探普通路径，成功一次立即切回；手动隧道仍不自动迁移。
-- UI 只保留 TLS/HTTP；`probe.ms` 仍是 TCP 建连时间，method 只决定成功判定。
+- UI 只保留 TLS/HTTP；`probe.ms` 是 TLS/HTTP 完整方法往返时间，不用于直连基线。
 - 新增图标资源 `assets/icons/`（16–1024 PNG、exe/tray ICO、macOS iconset）与 `docs/ICONS.md`，尚未接入 exe/tray。
 - 基线只从真实直连流量学习；`probe.ms` 是 TLS/HTTP 往返时间，不喂基线；HTTP 5xx 视为探测失败。
-- 当前源码 HEAD `13e049c`；运行中的 0.2.0 是本地开发构建，已含 TLS-only/一次探测切换；正式 Release 资产仍是旧的两票/TCP 逻辑，尚未重打包。
+- 当前源码 HEAD `856cfdf`；运行中的 0.2.0 是本地开发构建，已含 TLS-only/一次探测切换；正式 Release 资产仍是旧的两票/TCP 逻辑，尚未重打包。
