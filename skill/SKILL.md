@@ -65,15 +65,13 @@ Facts that explain most user questions:
   the order drops) sends the flow out **directly**. The trace gains
   `选定的组没有可拨节点 → 直连` and the flow is counted as direct, not tunnel
   (`crates/sv-net/src/relay.rs:4098-4141`, `crates/sv-net/src/select.rs:410-423`).
-- **`probe.v4/v6.ms` is always the TCP connect time, not the whole method.**
-  `method` decides what counts as success: `tls` = connect + TLS handshake,
-  `http` = connect + handshake + full request/response. There is no TCP-only
-  probe: a 443 port that accepts SYNs but drops TLS is not reachable. On a
-  **direct** row, `dial_ms` is the relay's TCP connect to the destination — the
-  same quantity as `probe.ms`; on a **node** row it is the node handshake and the
-  two are not comparable. HTTP server processing time never appears in `ms`.
-  A complete HTTP response proves the path only for non-5xx status: 5xx is a
-  failed service and counts as probe failure; 401/403/404 still prove the path.
+- **`probe.v4/v6.ms` covers the whole method, not just TCP connect.** `tls` =
+  connect + TLS handshake; `http` = connect + handshake + full request/response
+  (server processing included). There is no TCP-only probe: a 443 port that
+  accepts SYNs but drops TLS is not reachable. Do not compare this number with a
+  direct row's `dial_ms` (TCP connect) or a node row's handshake. A complete HTTP
+  response proves the path only for non-5xx status: 5xx is a failed service and
+  counts as probe failure; 401/403/404 still prove the path.
 
 - Smart entries match **exact hostnames**. `app.example.com` does not cover
   `api.app.example.com`; matching is exact for the row's `domain` and every
@@ -568,8 +566,9 @@ The baseline is **the measured direct-connect curve for that domain on this
 machine**, not a fixed threshold:
 
 - It starts as a flat 800 ms line; it learns only from direct-flow
-  `connect_ms`/`dial_ms` — probe handshakes never enter the curve, and tunnel
-  handshakes never do.
+  `connect_ms`/`dial_ms`. Probe handshakes and tunnel handshakes never enter the
+  curve: a TLS/HTTP probe is a different quantity from a direct flow's TCP
+  connect.
 - The curve learns from every successful sample with α=0.05, clamped to
   50–4000 ms; the current value = the curve's value at that moment.
 - One bucket every 5 minutes; inside a bucket a short EWMA (α=0.4) is compared

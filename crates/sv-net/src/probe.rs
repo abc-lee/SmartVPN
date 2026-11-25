@@ -1471,7 +1471,7 @@ mod imp {
                     now,
                     entry.next_check_ms,
                     last_probe.get(&entry.domain).copied(),
-                    entry.interval_s,
+                    entry.retry_interval_s(),
                 ) {
                     continue;
                 }
@@ -1595,19 +1595,6 @@ mod imp {
                 v6: v6_probe.clone(),
             },
         );
-        // `probe.ms` is the TCP connect time for every method, so it is the
-        // same quantity as a direct flow's dial_ms; TLS/HTTP only change the
-        // success verdict, not the number fed to the adaptive baseline.
-        if !spec.domain.is_empty() {
-            let minute = crate::local_minute();
-            for probe in [&v4_probe, &v6_probe] {
-                if probe.ok {
-                    if let Some(ms) = probe.ms {
-                        crate::smart::note_probe_latency(&spec.domain, now, minute, ms);
-                    }
-                }
-            }
-        }
         if let Some(updated) = update_live(
             &spec,
             v4_sample,
@@ -2318,12 +2305,13 @@ mod imp {
                 // A server may close right after the head (HEAD, 204, a
                 // zero-length page). A complete head is still an answer, but a
                 // 5xx is the service failing, not a working path.
-                if let Some(head_end) = response_head_len(&buf) {
+                return if let Some(head_end) = response_head_len(&buf) {
                     let code = status_code(&buf[..head_end]).unwrap_or(0);
                     if (500..600).contains(&code) {
-                        return Err(io::Error::other(format!("HTTP {code}")));
+                        Err(io::Error::other(format!("HTTP {code}")))
+                    } else {
+                        Ok(())
                     }
-                    Ok(())
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -2869,6 +2857,14 @@ mod tests {
             "below 90% of a 300 s interval"
         );
         assert!(is_due(280_000, 0, Some(10_000), 300), "at 90%");
+
+        // The scheduler passes retry_interval_s(), not the user's 600 s, so a
+        // tunnel row really is due after 60 s.
+        let mut tunnel = sv_smart::Domain::new("tunnel.example");
+        tunnel.interval_s = 600;
+        tunnel.state = sv_smart::State::Tunnel;
+        assert_eq!(tunnel.retry_interval_s(), 60);
+        assert!(is_due(100_000, 100_000, Some(40_000), tunnel.retry_interval_s()));
         assert_eq!(min_gap_ms(60), 60_000, "the floor wins over 54 s");
         assert_eq!(min_gap_ms(300), 270_000);
     }
@@ -3932,5 +3928,35 @@ mod packet_tests {
             .unwrap();
         let err = super::imp::exchange(&mut client, GET).await.unwrap_err();
         assert!(err.to_string().contains("503"), "{err}");
+    }
+    #[tokio::test]
+    async fn a_200_head_then_eof_is_a_success_not_a_hang() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            super::imp::exchange(&mut client, GET),
+        )
+        .await
+        .expect("EOF after a complete head must return");
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn eof_before_the_response_head_is_an_error() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        server.write_all(b"HTTP/1.1 200").await.unwrap();
+        server.shutdown().await.unwrap();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            super::imp::exchange(&mut client, GET),
+        )
+        .await
+        .expect("EOF before a head must return");
+        assert_eq!(out.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 }

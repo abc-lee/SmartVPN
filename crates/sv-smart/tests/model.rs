@@ -815,9 +815,9 @@ fn write_checks_the_http_request_rules() {
     assert!(problems.iter().any(|p| p.contains("GET or HEAD")), "{problems:?}");
 
     // A URL under a non-HTTP method is dropped instead of being stored inert.
-    let mut tcp = http_entry("example.com", "https://example.com:8443/x");
-    tcp.method = sv_smart::Method::Tls;
-    let saved = smart_with(vec![tcp]).prepare_for_write().unwrap();
+    let mut tls = http_entry("example.com", "https://example.com:8443/x");
+    tls.method = sv_smart::Method::Tls;
+    let saved = smart_with(vec![tls]).prepare_for_write().unwrap();
     assert_eq!(saved.domains[0].request, "");
     assert!(!saved.domains[0].auto_http);
 }
@@ -869,6 +869,240 @@ fn one_measured_fast_family_recovers_when_the_other_is_unmeasured() {
     );
 }
 
+#[test]
+fn a_reload_does_not_require_a_second_vote_to_recover() {
+    let mut live = Domain::new("a.example.com");
+    live.state = State::Tunnel;
+    live.state_since_ms = 0;
+    assert_eq!(live.apply(Sample::Fast, Sample::Fast, 0), Some(State::Free));
+
+    let mut reloaded = live.clone();
+    reloaded.state = State::Tunnel;
+    reloaded.state_since_ms = 0;
+    reloaded.carry_hysteresis_from(&live);
+    assert_eq!(
+        reloaded.apply(Sample::Fast, Sample::Fast, 100_000),
+        Some(State::Free)
+    );
+}
+
+#[test]
+fn legacy_request_shapes_still_load() {
+    for (request, auto_http, method) in [
+        ("", false, Method::Http),
+        ("https://m.example.com/x", false, Method::Http),
+        ("https://example.com:8443/x", true, Method::Http),
+        ("https://example.com/x", false, Method::Tls),
+        ("", true, Method::Http),
+    ] {
+        let mut entry = http_entry("example.com", request);
+        entry.auto_http = auto_http;
+        entry.method = method;
+        let text = serde_json::to_string(&smart_with(vec![entry.clone()])).expect("serialize");
+        assert!(
+            Smart::from_json(&text).is_ok(),
+            "{request:?} ({auto_http}, {method:?}) must keep loading"
+        );
+        assert!(entry.validate().is_ok(), "{request:?} must validate on load");
+    }
+}
+
+/// RFC 3986 §3.1: the scheme is case-insensitive. `HTTPS://` must take the
+/// URL path in the writers and the loader, not fall into the GET/HEAD template
+/// branch (which would reject it and quarantine the file on reload).
+#[test]
+fn an_uppercase_scheme_is_still_a_url() {
+    let mut entry = http_entry("example.com", "HTTPS://example.com/path");
+    entry.auto_http = false;
+    assert!(
+        smart_with(vec![entry.clone()]).prepare_for_write().is_ok(),
+        "the write path must accept a case-insensitive scheme"
+    );
+    let text = serde_json::to_string(&smart_with(vec![entry])).expect("serialize");
+    assert!(
+        Smart::from_json(&text).is_ok(),
+        "the loader must not quarantine an uppercase scheme"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `smart.json` v2: one profile per policy group.
+
+#[test]
+fn v2_file_selects_profiles_by_group() {
+    let text = r#"{"version":2,"profiles":[
+        {"group":"默认","resolvers":[],"domains":[]},
+        {"group":"工作","resolvers":["1.1.1.1"],
+         "domains":[{"domain":"example.com"}]}
+    ]}"#;
+    let file = sv_smart::SmartFile::from_json(text).unwrap();
+    assert_eq!(file.for_group("默认").unwrap().group, "默认");
+    let active = file.profile_smart("默认").unwrap();
+    assert!(active.domains.is_empty(), "an empty profile is valid");
+    let work = file.profile_smart("工作").unwrap();
+    assert_eq!(work.resolvers, vec!["1.1.1.1".to_string()]);
+    assert_eq!(work.domains[0].domain, "example.com");
+    assert!(file.for_group("missing").is_none());
+    assert!(file.profile_smart("missing").is_err());
+}
+
+#[test]
+fn v1_migrates_to_the_named_active_group() {
+    let text = r#"{"version":1,"group_id":"A","resolvers":["8.8.8.8"],
+        "domains":[{"domain":"example.com"}]}"#;
+    let file = sv_smart::SmartFile::migrate_v1(text, "默认").unwrap();
+    assert_eq!(file.version, 2);
+    assert_eq!(file.profiles.len(), 1);
+    let p = file.profile_smart("默认").unwrap();
+    assert_eq!(p.resolvers, vec!["8.8.8.8".to_string()]);
+    assert_eq!(p.domains.len(), 1);
+    // The old flat file's node group is dead schema: the migrated body has no
+    // place for it.
+    assert!(
+        file.for_group("默认").unwrap().body.get("group_id").is_none(),
+        "{}",
+        file.for_group("默认").unwrap().body
+    );
+}
+
+#[test]
+fn an_invalid_inactive_profile_does_not_break_the_file() {
+    let text = r#"{"version":2,"profiles":[
+        {"group":"好组","resolvers":[],"domains":[]},
+        {"group":"坏组","resolvers":[],
+         "domains":[{"domain":"localhost"}]}
+    ]}"#;
+    let file = sv_smart::SmartFile::from_json(text).unwrap();
+    assert!(file.profile_smart("好组").is_ok());
+    assert!(file.profile_smart("坏组").is_err());
+}
+
+#[test]
+fn a_profile_routes_without_any_node_group() {
+    let empty = Smart {
+        version: VERSION,
+        resolvers: Vec::new(),
+        domains: Vec::new(),
+    };
+    assert!(empty.validate().is_ok());
+
+    let mut with_domain = empty;
+    with_domain.domains.push(Domain::new("example.com"));
+    assert!(
+        with_domain.validate().is_ok(),
+        "the model no longer needs a group to be valid"
+    );
+}
+
+#[test]
+fn duplicate_or_empty_group_names_are_rejected() {
+    let dup = r#"{"version":2,"profiles":[
+        {"group":"A","resolvers":[],"domains":[]},
+        {"group":" A ","resolvers":[],"domains":[]}
+    ]}"#;
+    assert!(matches!(
+        sv_smart::SmartFile::from_json(dup),
+        Err(LoadError::Group(g)) if g == "A"
+    ));
+
+    let blank = r#"{"version":2,"profiles":[{"group":"  "}]}"#;
+    assert!(matches!(
+        sv_smart::SmartFile::from_json(blank),
+        Err(LoadError::Group(g)) if g.is_empty()
+    ));
+
+    let old = r#"{"version":1,"group_id":"A","resolvers":[],"domains":[]}"#;
+    assert!(matches!(
+        sv_smart::SmartFile::from_json(old),
+        Err(LoadError::Version {
+            found: 1,
+            expected: 2
+        })
+    ));
+}
+
+#[test]
+fn a_schema_invalid_inactive_profile_does_not_quarantine_the_file() {
+    // `"interval_s":"60"` is a type error, not a cosmetic one: it must poison
+    // only its own profile. The file still loads and the good group still works.
+    let text = r#"{"version":2,"profiles":[
+        {"group":"好组","resolvers":[],"domains":[]},
+        {"group":"坏组","resolvers":[],
+         "domains":[{"domain":"example.com","interval_s":"60"}]}
+    ]}"#;
+    let file = sv_smart::SmartFile::from_json(text).unwrap();
+    assert!(file.for_group("坏组").is_some(), "the slot must still be listed");
+    assert!(file.profile_smart("好组").is_ok());
+    assert!(file.profile_smart("坏组").is_err());
+}
+
+#[test]
+fn upsert_writes_one_profile_without_touching_the_others() {
+    let text = r#"{"version":2,"profiles":[
+        {"group":"A","resolvers":[],"domains":[]},
+        {"group":"B","resolvers":[],
+         "domains":[{"domain":"example.com"}]}
+    ]}"#;
+    let mut file = sv_smart::SmartFile::from_json(text).unwrap();
+    file.upsert(sv_smart::Profile {
+        group: "A".to_string(),
+        resolvers: vec!["1.1.1.1".to_string()],
+        domains: Vec::new(),
+    });
+    let text = serde_json::to_string(&file).unwrap();
+    let back = sv_smart::SmartFile::from_json(&text).unwrap();
+    assert_eq!(
+        back.profile_smart("A").unwrap().resolvers,
+        vec!["1.1.1.1".to_string()]
+    );
+    assert_eq!(back.profile_smart("B").unwrap().domains[0].domain, "example.com");
+
+    let removed = {
+        let mut f = back.clone();
+        f.remove("A");
+        f
+    };
+    assert!(removed.for_group("A").is_none());
+    assert!(removed.for_group("B").is_some());
+}
+
+#[test]
+fn the_write_path_keeps_an_empty_profile_valid() {
+    let empty = Smart {
+        version: VERSION,
+        resolvers: Vec::new(),
+        domains: Vec::new(),
+    };
+    assert!(
+        empty.clone().prepare_for_write().is_ok(),
+        "an empty profile is a valid profile"
+    );
+
+    let mut with_domain = empty;
+    with_domain.domains.push(Domain::new("example.com"));
+    assert!(
+        with_domain.prepare_for_write().is_ok(),
+        "a profile no longer needs a node group to route"
+    );
+}
+
+#[test]
+fn old_group_id_is_ignored_and_dropped_on_write() {
+    let text = r#"{"version":2,"profiles":[
+        {"group":"A","group_id":"legacy","resolvers":[],
+         "domains":[{"domain":"example.com"}]}
+    ]}"#;
+    let file = SmartFile::from_json(text).unwrap();
+    let smart = file.profile_smart("A").unwrap();
+    assert_eq!(smart.domains.len(), 1);
+    let mut file = file;
+    file.upsert(Profile {
+        group: "A".into(),
+        resolvers: vec![],
+        domains: smart.domains,
+    });
+    assert!(!serde_json::to_string(&file).unwrap().contains("group_id"));
+}
 
 #[test]
 fn an_automatic_tunnel_retries_the_direct_path_every_minute() {
