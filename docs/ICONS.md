@@ -30,7 +30,7 @@
 | 文件 | 帧 | 编码 |
 |---|---|---|
 | `smartvpn.ico` | 16 / 24 / 32 / 48 / 64 / 128 / 256 | 16-48 为 32bpp BMP 帧（兼容性最好）；64 / 128 / 256 为 PNG 压缩帧（Vista+ 支持，省约 230 KiB） |
-| `smartvpn-tray.ico` | 16 / 20 / 24 / 32 / 40 / 48 | 全部 32bpp BMP 帧（托盘 API 走 `LoadImage`，保守起见不用 PNG 帧） |
+| `smartvpn-tray.ico` | 16 / 20 / 24 / 32 / 40 / 48 | 全部 32bpp BMP 帧；运行时由 `include_bytes!` + `CreateIconFromResourceEx` 选中当前 DPI 帧 |
 
 - 每帧都由同一张主图（677x684 抠图）按目标边长渲染，再写进 ICO；不是从别的帧二次缩放。
 - BMP 帧带全 0 AND 掩码，透明度走 32bpp 的 alpha 通道。
@@ -123,19 +123,32 @@ ICO：
 - 16 / 32 / 48 / 64 放大 8x：16px 能看出「蓝色圆角方块 + 一条亮线汇入右侧圆形」；
   32px 起「路径汇入地球」的主题可辨。
 
-## 七、接入方式（本轮未改代码，仅记录）
+## 七、接入方式
 
-当前 `crates/sv-cli/src/tray.rs` 用的是 `LoadIconW(NULL, IDI_APPLICATION)`，exe 也没有
-嵌入图标资源。要启用这套资源，需要（不在本次改动范围内）：
+### 已接入：托盘
 
-- **exe 图标**：加 `crates/sv-cli/build.rs` 用 `embed-resource` / `windres` 把
-  `assets/icons/smartvpn.ico` 作为 `RT_GROUP_ICON` 编进 `smartvpn.exe`。
-- **托盘图标**：把 `smartvpn-tray.ico` 也编成资源，`add_icon` 里换成
-  `LoadImageW(hinstance, MAKEINTRESOURCEW(id), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
-  GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR)`，这样高 DPI 下会自动挑 20/24/32/40/48 帧；
-  用完 `DestroyIcon`。
-- **macOS**：`iconutil -c icns assets/icons/smartvpn.iconset`。
-- **README / 文档**：用 `smartvpn-256.png`（小）或 `smartvpn-512.png`（大）。
+`crates/sv-cli/src/tray.rs` 通过 `include_bytes!("../../../assets/icons/smartvpn-tray.ico")`
+把 ICO 编进 exe，启动时按 `SM_CXSMICON/SM_CYSMICON` 选最小偏差帧，用
+`CreateIconFromResourceEx` 创建 `HICON`，退出时 `DestroyIcon`。不需要
+`rc.exe`/`windres`/Windows SDK；单测 `the_embedded_tray_icon_loads` 验证 HICON 非空。
+
+### 未接入：exe 文件图标
+
+exe 资源图标仍未被嵌入：本机没有 `rc.exe`/`windres`/`llvm-rc`，现在加
+`embed-resource`/`winres` 的 build.rs 会让所有 `cargo build` 失败。等有 Windows
+SDK 或资源编译器后再加：
+
+- 加 `crates/sv-cli/build.rs`，把 `assets/icons/smartvpn.ico` 作为 `RT_GROUP_ICON`
+  编进 `smartvpn.exe`。
+- 当前 exe 在资源管理器/任务栏仍是默认图标；托盘已经使用自定义图标。
+
+### macOS
+
+`iconutil -c icns assets/icons/smartvpn.iconset`。
+
+### README / 文档
+
+用 `smartvpn-256.png`（小）或 `smartvpn-512.png`（大）。
 
 ## 八、已知限制
 
