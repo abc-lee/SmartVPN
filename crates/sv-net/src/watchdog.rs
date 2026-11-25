@@ -26,6 +26,20 @@ pub enum Mode { Node, SmartDirect, IpDirect }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger { None, NoResponse, InFlightStall, RttSustained, ResetRequested }
 
+impl Trigger {
+    /// Stable name for the flow record: `FlowStat::reset_reason` is a
+    /// `&'static str`, and the panel needs to say *why* a flow was stopped.
+    pub fn label(self) -> &'static str {
+        match self {
+            Trigger::None => "none",
+            Trigger::NoResponse => "no-response",
+            Trigger::InFlightStall => "in-flight-stall",
+            Trigger::RttSustained => "rtt-sustained",
+            Trigger::ResetRequested => "reset-requested",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Watchdog {
     // Read by the reset path (Task 3) to pick the recovery action per mode.
@@ -41,6 +55,10 @@ pub struct Watchdog {
     last_bytes_out: u64,
     progress_at: Instant,
     rtt_since: Option<Instant>,
+    /// The last TCP_INFO the watchdog was shown. The copy owns the watchdog for
+    /// the whole transfer, so this is how the caller still gets RTT, retransmits
+    /// and in-flight bytes back when the flow closes.
+    last_sample: Option<TcpSample>,
 }
 
 impl Watchdog {
@@ -50,8 +68,15 @@ impl Watchdog {
             last_client_at: None, last_upstream_at: None,
             last_from_client: 0, last_to_client: 0,
             last_in_flight: 0, last_bytes_in: 0, last_bytes_out: 0,
-            progress_at: now, rtt_since: None,
+            progress_at: now, rtt_since: None, last_sample: None,
         }
+    }
+
+    /// The most recent sample, whatever the trigger said about it. `None` until
+    /// a sample has actually been read: a leg that cannot answer TCP_INFO
+    /// reports nothing rather than zeroes.
+    pub fn last_sample(&self) -> Option<TcpSample> {
+        self.last_sample
     }
 
     pub fn note_bytes(&mut self, from_client: u64, to_client: u64, now: Instant) {
@@ -82,6 +107,9 @@ impl Watchdog {
     }
 
     pub fn observe(&mut self, sample: &TcpSample, now: Instant) -> Trigger {
+        // Recorded first: the caller reads these numbers back when the flow
+        // closes, and a breach is exactly when they matter.
+        self.last_sample = Some(*sample);
         // B first: an unanswered request outranks a sample the OS may not have.
         let b = self.check_no_response(now);
         if b != Trigger::None {
@@ -244,8 +272,11 @@ pub fn set_intent_sender(tx: mpsc::Sender<ResetIntent>) {
     let _ = INTENTS.set(tx);
 }
 
-pub fn intents() -> mpsc::Sender<ResetIntent> {
-    INTENTS.get().expect("watchdog intent channel not installed").clone()
+/// The coordinator's channel, or `None` while no coordinator exists. A flow
+/// with no channel still runs its watchdog and still reports itself unhealthy;
+/// it just has nobody to ask for a reset.
+pub fn intents() -> Option<mpsc::Sender<ResetIntent>> {
+    INTENTS.get().cloned()
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, Arc<FlowControl>>> {
@@ -329,19 +360,23 @@ pub enum CopyOutcome {
 /// Copies both directions while sampling TCP_INFO once a second. A stall that
 /// the watchdog confirms becomes a [`ResetIntent`], at most one per
 /// [`NO_PROGRESS`] window, and the copy keeps running until the reset path
-/// cancels it or the transfer ends. A full intent channel defers the intent to
-/// a later tick; it never blocks the copy. B is judged from the byte counters
-/// alone, so it fires even when TCP_INFO cannot be read, and any trigger clears
-/// the flow's healthy flag so it stops counting towards [`active_domain_count`].
+/// cancels it or the transfer ends. `intents` is `None` until the CLI
+/// coordinator installs a channel: the copy then runs with no intent at all,
+/// which is a degraded flow, not a dead one. A full intent channel defers the
+/// intent to a later tick; it never blocks the copy. The watchdog is borrowed so
+/// the caller keeps it — [`Watchdog::last_sample`] carries the RTT/in-flight
+/// numbers into the flow record. B is judged from the byte counters alone, so it
+/// fires even when TCP_INFO cannot be read, and any trigger clears the flow's
+/// healthy flag so it stops counting towards [`active_domain_count`].
 pub async fn copy_with_watchdog<C, U>(
     client: &mut C,
     upstream: &mut U,
     socket: RawSocket,
     source: &dyn crate::tcpinfo::TcpInfoSource,
     live: Arc<LiveBytes>,
-    mut watchdog: Watchdog,
+    watchdog: &mut Watchdog,
     control: Arc<FlowControl>,
-    intents: &mpsc::Sender<ResetIntent>,
+    intents: Option<&mpsc::Sender<ResetIntent>>,
 ) -> CopyOutcome
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -377,10 +412,14 @@ where
                     if intent_sent_at.map_or(true, |at| now.duration_since(at) >= NO_PROGRESS) {
                         // try_send, never send: a coordinator that stopped
                         // reading must not park this loop, which is also what
-                        // notices copy completion and cancel(). The window is
-                        // only stamped once the intent is actually queued, so a
-                        // full channel is retried on a later tick.
-                        if intents.try_send(reset_intent(&control.meta, trigger)).is_ok() {
+                        // notices copy completion and cancel(). With no channel
+                        // installed there is nobody to ask, and that is not a
+                        // reason to stop watching the flow. The window is only
+                        // stamped once the intent is actually queued, so a full
+                        // channel is retried on a later tick.
+                        let queued = intents
+                            .is_some_and(|tx| tx.try_send(reset_intent(&control.meta, trigger)).is_ok());
+                        if queued {
                             intent_sent_at = Some(now);
                         }
                     }
@@ -792,11 +831,12 @@ mod tests {
             client_peer.shutdown().await.unwrap();
         });
 
+        let mut w = Watchdog::new(Mode::Node, 500, Instant::now());
         let outcome = copy_with_watchdog(
             &mut client, &mut upstream, 0 as RawSocket, &healthy,
             Arc::new(LiveBytes::default()),
-            Watchdog::new(Mode::Node, 500, Instant::now()),
-            control.clone(), &tx,
+            &mut w,
+            control.clone(), Some(&tx),
         )
         .await;
 
@@ -828,32 +868,41 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
         let source = FixedSource::new(stuck);
 
-        let copy = copy_with_watchdog(
-            &mut client, &mut upstream, 0 as RawSocket, &source,
-            Arc::new(LiveBytes::default()), w, control.clone(), &tx,
-        );
-        tokio::pin!(copy);
-        tokio::select! {
-            r = &mut copy => panic!("copy must stay open: {r:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(2200)) => {}
-        }
-
-        assert!(source.calls() >= 3, "expected a sample about every second, got {}", source.calls());
-        match rx.try_recv().expect("the stall must emit an intent") {
-            ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }) => {
-                assert_eq!(node, "hk");
-                assert_eq!(endpoint_fp, 9006);
-                assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
+        // The pinned future borrows the watchdog, so it lives in its own block:
+        // the caller must still hold `w` afterwards to fill in the flow record.
+        let outcome = {
+            let copy = copy_with_watchdog(
+                &mut client, &mut upstream, 0 as RawSocket, &source,
+                Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+            );
+            tokio::pin!(copy);
+            tokio::select! {
+                r = &mut copy => panic!("copy must stay open: {r:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(2200)) => {}
             }
-            other => panic!("a node flow must emit a node intent, got {other:?}"),
-        }
-        assert!(rx.try_recv().is_err(), "one intent per 60s window at most");
 
-        control.cancel();
-        match copy.await {
+            assert!(source.calls() >= 3, "expected a sample about every second, got {}", source.calls());
+            match rx.try_recv().expect("the stall must emit an intent") {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }) => {
+                    assert_eq!(node, "hk");
+                    assert_eq!(endpoint_fp, 9006);
+                    assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
+                }
+                other => panic!("a node flow must emit a node intent, got {other:?}"),
+            }
+            assert!(rx.try_recv().is_err(), "one intent per 60s window at most");
+
+            control.cancel();
+            copy.await
+        };
+        match outcome {
             CopyOutcome::Stopped(Trigger::ResetRequested) => {}
             other => panic!("cancel must stop the copy, got {other:?}"),
         }
+        // The copy owns the watchdog for the whole transfer, so the caller can
+        // only get the RTT/in-flight numbers back through `last_sample`.
+        let s = w.last_sample().expect("the copy keeps the last TCP_INFO sample");
+        assert_eq!((s.rtt_us, s.bytes_in_flight), (10_000, 8192));
         unregister_flow(id);
     }
 
@@ -877,7 +926,7 @@ mod tests {
 
         let copy = copy_with_watchdog(
             &mut client, &mut upstream, 0 as RawSocket, &source,
-            Arc::new(LiveBytes::default()), w, control.clone(), &tx,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
         );
         tokio::pin!(copy);
         tokio::select! {
@@ -926,32 +975,139 @@ mod tests {
         live.from_client.store(10, Ordering::Relaxed);
         let source = BrokenSource { calls: AtomicU64::new(0) };
 
-        let copy = copy_with_watchdog(
-            &mut client, &mut upstream, 0 as RawSocket, &source,
-            live, w, control.clone(), &tx,
-        );
-        tokio::pin!(copy);
-        tokio::select! {
-            r = &mut copy => panic!("a failing sample must not end the copy: {r:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
-        }
-        assert!(source.calls() >= 1, "the tick must still try TCP_INFO, got {}", source.calls());
-        match rx.try_recv().expect("B must fire without TCP_INFO") {
-            ResetIntent::Smart(ResetScope::Smart { domain, state, profile, epoch }) => {
-                assert_eq!(
-                    (domain.as_str(), state, profile.as_str(), epoch),
-                    ("b.example", sv_smart::State::Tunnel, "A", 3),
-                );
+        let outcome = {
+            let copy = copy_with_watchdog(
+                &mut client, &mut upstream, 0 as RawSocket, &source,
+                live, &mut w, control.clone(), Some(&tx),
+            );
+            tokio::pin!(copy);
+            tokio::select! {
+                r = &mut copy => panic!("a failing sample must not end the copy: {r:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
             }
-            other => panic!("a smart-managed flow must emit a smart intent, got {other:?}"),
-        }
-        assert!(!control.is_healthy(), "a triggered flow must stop suppressing probes");
+            assert!(source.calls() >= 1, "the tick must still try TCP_INFO, got {}", source.calls());
+            match rx.try_recv().expect("B must fire without TCP_INFO") {
+                ResetIntent::Smart(ResetScope::Smart { domain, state, profile, epoch }) => {
+                    assert_eq!(
+                        (domain.as_str(), state, profile.as_str(), epoch),
+                        ("b.example", sv_smart::State::Tunnel, "A", 3),
+                    );
+                }
+                other => panic!("a smart-managed flow must emit a smart intent, got {other:?}"),
+            }
+            assert!(!control.is_healthy(), "a triggered flow must stop suppressing probes");
 
-        control.cancel();
-        match copy.await {
+            control.cancel();
+            copy.await
+        };
+        match outcome {
             CopyOutcome::Stopped(Trigger::ResetRequested) => {}
             other => panic!("cancel must stop the copy, got {other:?}"),
         }
+        assert!(w.last_sample().is_none(), "a source that cannot sample records nothing");
         unregister_flow(id);
+    }
+
+    // ---- Task 4 fix: the intent channel is optional, the sample survives ----
+
+    #[test]
+    fn intents_is_optional_so_a_flow_can_run_before_the_coordinator_exists() {
+        // The channel belongs to the CLI coordinator (Task 6). A relay that
+        // starts first must get `None`, not a panic: pinning the return type is
+        // what keeps the `expect` out of `intents()`.
+        let got: Option<mpsc::Sender<ResetIntent>> = intents();
+        let _ = got;
+    }
+
+    #[tokio::test]
+    async fn guarded_copy_without_an_intent_channel_still_copies() {
+        // No coordinator, no channel: the direct flow still relays bytes and the
+        // copy still ends normally. This is the shape relay.rs uses whenever
+        // `set_intent_sender` has not run.
+        let (mut client, mut client_peer) = tokio::io::duplex(64);
+        let (mut upstream, mut upstream_peer) = tokio::io::duplex(64);
+        let (id, control) = register_flow(node_meta(9008, "hk"));
+        let healthy = FixedSource::new(sample(10_000, 0, 0, 0));
+
+        let feed = tokio::spawn(async move {
+            upstream_peer.write_all(b"hello").await.unwrap();
+            upstream_peer.shutdown().await.unwrap();
+            let mut got = [0u8; 5];
+            client_peer.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hello");
+            client_peer.shutdown().await.unwrap();
+        });
+
+        let mut w = Watchdog::new(Mode::Node, 500, Instant::now());
+        let outcome = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &healthy,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        )
+        .await;
+
+        feed.await.unwrap();
+        match outcome {
+            CopyOutcome::Done(Ok((to_upstream, to_client))) => {
+                assert_eq!((to_upstream, to_client), (0, 5));
+            }
+            other => panic!("a missing channel must not end the copy early: {other:?}"),
+        }
+        assert!(control.is_healthy(), "a finished copy must not mark the flow unhealthy");
+        unregister_flow(id);
+    }
+
+    #[tokio::test]
+    async fn a_breached_flow_without_an_intent_channel_stays_alive_but_unhealthy() {
+        // With no coordinator to ask for a reset, the copy must keep running
+        // (nothing else would ever end it) and must not panic. The flow still
+        // loses its healthy flag, so the probe gate sees the breach either way.
+        let t0 = Instant::now();
+        let stuck = sample(10_000, 8192, 100, 200);
+        let mut w = Watchdog::new(Mode::Node, 500, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(60));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (id, control) = register_flow(node_meta(9009, "hk"));
+        let source = FixedSource::new(stuck);
+
+        let outcome = {
+            let copy = copy_with_watchdog(
+                &mut client, &mut upstream, 0 as RawSocket, &source,
+                Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+            );
+            tokio::pin!(copy);
+            tokio::select! {
+                r = &mut copy => panic!("a missing channel must not end the copy: {r:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+            }
+            assert!(source.calls() >= 2, "the tick loop must keep running, got {}", source.calls());
+            assert!(!control.is_healthy(), "a breached flow must stop suppressing probes");
+
+            control.cancel();
+            copy.await
+        };
+        match outcome {
+            CopyOutcome::Stopped(Trigger::ResetRequested) => {}
+            other => panic!("cancel must stop the copy, got {other:?}"),
+        }
+        assert!(w.last_sample().is_some(), "the sample the breach was judged on is kept");
+        unregister_flow(id);
+    }
+
+    #[test]
+    fn the_last_sample_survives_a_byte_only_breach() {
+        // The panel wants RTT/in-flight/retransmits when the flow closes, so
+        // `observe` must keep the sample even on a path that returns early.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::Node, 500, t0);
+        assert!(w.last_sample().is_none(), "no sample has been read yet");
+        w.note_bytes(10, 0, t0);
+        let stuck = TcpSample { state: 4, rtt_us: 12_345, bytes_in_flight: 8192,
+            bytes_retrans: 77, timeout_episodes: 1, bytes_in: 100, bytes_out: 200 };
+        assert_eq!(w.observe(&stuck, t0 + Duration::from_secs(60)), Trigger::NoResponse);
+        let s = w.last_sample().expect("the sample is kept for the caller");
+        assert_eq!((s.rtt_us, s.bytes_in_flight, s.bytes_retrans), (12_345, 8192, 77));
     }
 }

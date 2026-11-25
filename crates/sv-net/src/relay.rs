@@ -2448,6 +2448,7 @@ mod imp {
                                         // Publish the dial cost now: a long-lived
                                         // flow must show its latency while it is
                                         // still open, not only after it closes.
+                                        let at = std::time::Instant::now();
                                         crate::flows::note(
                                             target.to_string(),
                                             crate::flows::FlowStat {
@@ -2455,7 +2456,12 @@ mod imp {
                                                 via: "node",
                                                 ttfb_ms: None,
                                                 outcome: "open",
-                                                at: std::time::Instant::now(),
+                                                at,
+                                                // A node tunnel is not our TCP
+                                                // endpoint, so there is no
+                                                // kernel sample to report.
+                                                rtt_ms: None, retrans: 0, in_flight: 0,
+                                                last_activity: at, state: "open", reset_reason: None,
                                             },
                                         );
                                         proxied.fetch_add(1, Ordering::Relaxed);
@@ -2539,6 +2545,7 @@ mod imp {
                                             );
                                             crate::health::bump_trouble_for(&chosen.name);
                                         }
+                                        let at = std::time::Instant::now();
                                         crate::flows::note(
                                             target.to_string(),
                                             crate::flows::FlowStat {
@@ -2546,7 +2553,9 @@ mod imp {
                                                 via: "node",
                                                 ttfb_ms: None,
                                                 outcome: if a > 0 || b > 0 { "ok" } else { "closed" },
-                                                at: std::time::Instant::now(),
+                                                at,
+                                                rtt_ms: None, retrans: 0, in_flight: 0,
+                                                last_activity: at, state: "open", reset_reason: None,
                                             },
                                         );
                                         super::note_passive(
@@ -2614,6 +2623,7 @@ mod imp {
                                     // Capture the dial cost now; everything after
                                     // this is transfer time, not latency.
                                     let dial_ms = t_dial.elapsed().as_millis() as u32;
+                                    let at = std::time::Instant::now();
                                     crate::flows::note(
                                         target.to_string(),
                                         crate::flows::FlowStat {
@@ -2621,7 +2631,11 @@ mod imp {
                                             via: "direct",
                                             ttfb_ms: None,
                                             outcome: "open",
-                                            at: std::time::Instant::now(),
+                                            at,
+                                            // Nothing sampled yet: the flow has
+                                            // only just been dialled.
+                                            rtt_ms: None, retrans: 0, in_flight: 0,
+                                            last_activity: at, state: "open", reset_reason: None,
                                         },
                                     );
                                     direct.fetch_add(1, Ordering::Relaxed);
@@ -2677,19 +2691,29 @@ mod imp {
                                     // sampler can keep querying it while the
                                     // transfer owns both ends.
                                     let raw = upstream.as_raw_socket();
+                                    // The coordinator's channel belongs to
+                                    // Task 6; until it is installed there is
+                                    // nobody to ask for a reset, and a direct
+                                    // flow must still carry bytes.
+                                    let intents = crate::watchdog::intents();
+                                    // Borrowed, not moved: the last TCP_INFO the
+                                    // copy read is the flow's RTT/in-flight
+                                    // record, and the copy owns the watchdog for
+                                    // the whole transfer.
+                                    let mut watchdog = crate::watchdog::Watchdog::new(
+                                        mode,
+                                        super::direct_threshold(passive_domain.as_deref()),
+                                        std::time::Instant::now(),
+                                    );
                                     let outcome = crate::watchdog::copy_with_watchdog(
                                         &mut stream,
                                         &mut upstream,
                                         raw as _,
                                         &crate::tcpinfo::WindowsTcpInfo,
                                         live.clone(),
-                                        crate::watchdog::Watchdog::new(
-                                            mode,
-                                            super::direct_threshold(passive_domain.as_deref()),
-                                            std::time::Instant::now(),
-                                        ),
+                                        &mut watchdog,
                                         control,
-                                        &crate::watchdog::intents(),
+                                        intents.as_ref(),
                                     )
                                     .await;
                                     // One finalize for both endings. The bytes
@@ -2701,10 +2725,19 @@ mod imp {
                                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
                                     piped_in = a;
                                     piped_out = b;
-                                    let stopped = matches!(
-                                        outcome,
-                                        crate::watchdog::CopyOutcome::Stopped(_)
-                                    );
+                                    let (stopped, reset_reason) = match &outcome {
+                                        crate::watchdog::CopyOutcome::Stopped(t) => {
+                                            (true, Some(t.label()))
+                                        }
+                                        crate::watchdog::CopyOutcome::Done(_) => (false, None),
+                                    };
+                                    // The copy kept the last TCP_INFO it was
+                                    // shown; this is the only moment the panel
+                                    // gets the real RTT/in-flight numbers for
+                                    // this flow. A leg that never answered
+                                    // TCP_INFO reports nothing, not zeroes.
+                                    let sample = watchdog.last_sample();
+                                    let at = std::time::Instant::now();
                                     crate::flows::note(
                                         target.to_string(),
                                         crate::flows::FlowStat {
@@ -2718,7 +2751,13 @@ mod imp {
                                             } else {
                                                 "closed"
                                             },
-                                            at: std::time::Instant::now(),
+                                            at,
+                                            rtt_ms: sample.map(|s| s.rtt_us / 1000),
+                                            retrans: sample.map_or(0, |s| s.bytes_retrans),
+                                            in_flight: sample.map_or(0, |s| s.bytes_in_flight),
+                                            last_activity: at,
+                                            state: if stopped { "stopped" } else { "ok" },
+                                            reset_reason,
                                         },
                                     );
                                     super::note_passive(
@@ -2748,6 +2787,7 @@ mod imp {
                                     trace.steps.push(reason.clone());
                                     *last_direct.lock().unwrap() = Some(reason);
                                     let dial_ms = t_dial.elapsed().as_millis() as u32;
+                                    let at = std::time::Instant::now();
                                     crate::flows::note(
                                         target.to_string(),
                                         crate::flows::FlowStat {
@@ -2755,7 +2795,11 @@ mod imp {
                                             via: "direct",
                                             ttfb_ms: None,
                                             outcome: "dial_failed",
-                                            at: std::time::Instant::now(),
+                                            at,
+                                            // The dial never completed, so there
+                                            // is no connection to describe.
+                                            rtt_ms: None, retrans: 0, in_flight: 0,
+                                            last_activity: at, state: "open", reset_reason: None,
                                         },
                                     );
                                     // No relay happened, but the flow still
@@ -2776,6 +2820,7 @@ mod imp {
                         }
                         sv_rules::Action::Reject => {
                             rejected.fetch_add(1, Ordering::Relaxed);
+                            let at = std::time::Instant::now();
                             crate::flows::note(
                                 target.to_string(),
                                 crate::flows::FlowStat {
@@ -2783,7 +2828,9 @@ mod imp {
                                     via: "reject",
                                     ttfb_ms: None,
                                     outcome: "rejected",
-                                    at: std::time::Instant::now(),
+                                    at,
+                                    rtt_ms: None, retrans: 0, in_flight: 0,
+                                    last_activity: at, state: "open", reset_reason: None,
                                 },
                             );
                         }

@@ -2,7 +2,9 @@
 //!
 //! We are the TCP endpoint inside netstack, so the numbers we can honestly
 //! report are: how long the dial took, how long the peer took to say anything,
-//! and how the flow ended. Kernel RTT/retransmits are not visible from here.
+//! and how the flow ended. On a direct flow we are also the TCP endpoint of the
+//! real connection, so the watchdog's TCP_INFO sample adds RTT, retransmits and
+//! in-flight bytes; a node tunnel has no such sample and reports none of them.
 
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
@@ -15,7 +17,21 @@ pub struct FlowStat {
     pub via: &'static str,
     pub ttfb_ms: Option<u32>,
     pub outcome: &'static str,
+    /// When this record was written; what the TTL is measured from.
     pub at: Instant,
+    /// Smoothed RTT of the real connection, from the last TCP_INFO the watchdog
+    /// read. `None` when nothing could be read (a node tunnel, a TLS leg).
+    pub rtt_ms: Option<u32>,
+    pub retrans: u64,
+    pub in_flight: u32,
+    /// Kept apart from `at`: the TTL is not the same thing as the last moment
+    /// the flow did anything.
+    pub last_activity: Instant,
+    /// "open" while the flow runs, "ok" when it ended carrying bytes, "stopped"
+    /// when the reset path closed it.
+    pub state: &'static str,
+    /// Which watchdog trigger asked for the reset that closed this flow.
+    pub reset_reason: Option<&'static str>,
 }
 
 static TABLE: OnceLock<RwLock<HashMap<String, FlowStat>>> = OnceLock::new();
@@ -68,12 +84,20 @@ mod tests {
 
     #[test]
     fn round_trip() {
+        let at = Instant::now();
         note(
             "1.1.1.1:443".into(),
-            FlowStat { dial_ms: 12, via: "direct", ttfb_ms: Some(40), outcome: "ok", at: Instant::now() },
+            FlowStat {
+                dial_ms: 12, via: "direct", ttfb_ms: Some(40), outcome: "ok", at,
+                rtt_ms: Some(37), retrans: 3, in_flight: 8192,
+                last_activity: at, state: "ok", reset_reason: None,
+            },
         );
         let s = get("1.1.1.1:443").expect("stored");
         assert_eq!(s.dial_ms, 12);
         assert_eq!(s.ttfb_ms, Some(40));
+        // The TCP numbers must survive the table, not just the old four fields.
+        assert_eq!((s.rtt_ms, s.retrans, s.in_flight), (Some(37), 3, 8192));
+        assert_eq!((s.state, s.reset_reason), ("ok", None));
     }
 }
