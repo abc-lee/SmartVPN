@@ -6,7 +6,7 @@ use crate::tcpinfo::{established, TcpSample};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::windows::io::RawSocket;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -65,11 +65,10 @@ impl Watchdog {
         self.last_to_client = to_client;
     }
 
-    pub fn observe(&mut self, sample: &TcpSample, now: Instant) -> Trigger {
-        if !established(sample) {
-            return Trigger::None;
-        }
-        // B: a request was sent and the client has stopped sending.
+    /// B: a request was sent, the client has stopped sending, and no upstream
+    /// byte came back. This is byte-only evidence — it needs no TCP_INFO at all,
+    /// so it stays valid when the sample fails or reports `RttUs == 0`.
+    pub fn check_no_response(&self, now: Instant) -> Trigger {
         if let Some(c) = self.last_client_at {
             let outstanding = match self.last_upstream_at {
                 Some(u) => c > u,
@@ -78,6 +77,18 @@ impl Watchdog {
             if outstanding && now.duration_since(c) >= NO_PROGRESS {
                 return Trigger::NoResponse;
             }
+        }
+        Trigger::None
+    }
+
+    pub fn observe(&mut self, sample: &TcpSample, now: Instant) -> Trigger {
+        // B first: an unanswered request outranks a sample the OS may not have.
+        let b = self.check_no_response(now);
+        if b != Trigger::None {
+            return b;
+        }
+        if !established(sample) {
+            return Trigger::None;
         }
         // C: in-flight bytes and cumulative bytes are all frozen.
         if sample.bytes_in_flight > 0
@@ -118,6 +129,11 @@ pub struct FlowMeta {
     pub key: String,
     pub domain: Option<String>,
     pub state: Option<sv_smart::State>,
+    /// The policy group and routing epoch the flow was opened under. A domain
+    /// name alone does not identify a route: the same name can exist in two
+    /// profiles, and the same profile is re-routed over time.
+    pub profile: String,
+    pub epoch: u64,
     pub node: Option<String>,
     pub endpoint_fp: u64,
     pub peer: Option<SocketAddr>,
@@ -127,24 +143,32 @@ pub struct FlowMeta {
 
 /// The set of flows a reset may disturb. A node reset names the exact endpoint
 /// (node + fingerprint + peer), so a second connection to a different node or a
-/// different IP on the same node is untouched.
+/// different IP on the same node is untouched; when the flow is smart-managed it
+/// also carries that flow's domain/state, so a neighbour multiplexed onto the
+/// same endpoint is not taken down by it. A smart reset names the route:
+/// domain, old state, profile and routing epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResetScope {
-    Node { node: String, endpoint_fp: u64, peer: SocketAddr },
-    Smart { domain: String, state: sv_smart::State },
+    Node { node: String, endpoint_fp: u64, peer: SocketAddr,
+           domain: Option<String>, state: Option<sv_smart::State> },
+    Smart { domain: String, state: sv_smart::State, profile: String, epoch: u64 },
     Target(SocketAddr),
 }
 
 impl FlowMeta {
     pub fn matches(&self, scope: &ResetScope) -> bool {
         match scope {
-            ResetScope::Node { node, endpoint_fp, peer } =>
+            ResetScope::Node { node, endpoint_fp, peer, domain, state } =>
                 self.node.as_deref() == Some(node.as_str())
                     && self.endpoint_fp == *endpoint_fp
-                    && self.peer == Some(*peer),
-            ResetScope::Smart { domain, state } =>
+                    && self.peer == Some(*peer)
+                    && domain.as_ref().map_or(true, |d| self.domain.as_deref() == Some(d.as_str()))
+                    && state.map_or(true, |s| self.state == Some(s)),
+            ResetScope::Smart { domain, state, profile, epoch } =>
                 self.domain.as_deref() == Some(domain.as_str())
-                    && self.state == Some(*state),
+                    && self.state == Some(*state)
+                    && self.profile == *profile
+                    && self.epoch == *epoch,
             ResetScope::Target(addr) => self.target == *addr,
         }
     }
@@ -158,9 +182,21 @@ pub struct FlowControl {
     /// `watch` channel with no receivers refuses the send and the flag would
     /// never stick for a flow nobody is watching yet.
     _cancel_rx: watch::Receiver<bool>,
+    /// Cleared the first time the watchdog breaches on this flow. A stalled
+    /// flow is not evidence that the route is fine, so it must stop counting
+    /// towards the probe gate.
+    healthy: AtomicBool,
 }
 
 impl FlowControl {
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_unhealthy(&self) {
+        self.healthy.store(false, Ordering::Relaxed);
+    }
+
     /// Resolves once the flow has been cancelled (also if that already happened).
     pub async fn cancelled(&self) {
         let mut rx = self.cancel_tx.subscribe();
@@ -222,13 +258,26 @@ pub fn register_flow(mut meta: FlowMeta) -> (u64, Arc<FlowControl>) {
     let id = NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed);
     meta.id = id;
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let c = Arc::new(FlowControl { meta, cancel_tx, _cancel_rx: cancel_rx });
+    let c = Arc::new(FlowControl {
+        meta, cancel_tx, _cancel_rx: cancel_rx, healthy: AtomicBool::new(true),
+    });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (id, c)
 }
 
 pub fn unregister_flow(id: u64) {
     registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
+
+/// How many open flows of `domain` are still healthy. The timed probe loop uses
+/// this as its gate: a healthy flow is stronger evidence than a synthetic probe,
+/// a breached one is not.
+pub fn active_domain_count(domain: &str) -> usize {
+    registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| c.is_healthy() && c.meta.domain.as_deref() == Some(domain))
+        .count()
 }
 
 /// Cancels at most `cap` flows in `scope` and reports how many were told.
@@ -253,11 +302,17 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
                 node: meta.node.clone().unwrap_or_default(),
                 endpoint_fp: meta.endpoint_fp,
                 peer: meta.peer.unwrap_or(meta.target),
+                // Node evidence says nothing about the other domains that share
+                // this endpoint, so the scope stays inside this flow's route.
+                domain: meta.domain.clone(),
+                state: meta.state,
             }),
         _ if meta.domain.is_some() && meta.state.is_some() =>
             ResetIntent::Smart(ResetScope::Smart {
                 domain: meta.domain.clone().unwrap(),
                 state: meta.state.unwrap(),
+                profile: meta.profile.clone(),
+                epoch: meta.epoch,
             }),
         _ => ResetIntent::Target(ResetScope::Target(meta.target)),
     }
@@ -275,7 +330,9 @@ pub enum CopyOutcome {
 /// the watchdog confirms becomes a [`ResetIntent`], at most one per
 /// [`NO_PROGRESS`] window, and the copy keeps running until the reset path
 /// cancels it or the transfer ends. A full intent channel defers the intent to
-/// a later tick; it never blocks the copy.
+/// a later tick; it never blocks the copy. B is judged from the byte counters
+/// alone, so it fires even when TCP_INFO cannot be read, and any trigger clears
+/// the flow's healthy flag so it stops counting towards [`active_domain_count`].
 pub async fn copy_with_watchdog<C, U>(
     client: &mut C,
     upstream: &mut U,
@@ -302,11 +359,22 @@ where
                 let now = Instant::now();
                 let (from, to) = live.totals();
                 watchdog.note_bytes(from, to, now);
+                // B is byte-only: it is checked every tick, whatever the sample
+                // says. A socket whose TCP_INFO cannot be read (or whose RttUs
+                // is 0) still owes the client an answer.
+                let b = watchdog.check_no_response(now);
+                let mut trigger = b;
                 if let Ok(sample) = source.sample(socket) {
-                    let trigger = watchdog.observe(&sample, now);
-                    if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained)
-                        && intent_sent_at.map_or(true, |at| now.duration_since(at) >= NO_PROGRESS)
-                    {
+                    let t = watchdog.observe(&sample, now);
+                    if b == Trigger::None {
+                        trigger = t;
+                    }
+                }
+                if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained) {
+                    // A breached flow stops counting towards the probe gate
+                    // straight away, even inside the intent window.
+                    control.mark_unhealthy();
+                    if intent_sent_at.map_or(true, |at| now.duration_since(at) >= NO_PROGRESS) {
                         // try_send, never send: a coordinator that stopped
                         // reading must not park this loop, which is also what
                         // notices copy completion and cancel(). The window is
@@ -358,6 +426,16 @@ mod tests {
     }
 
     #[test]
+    fn b_fires_without_tcp_info() {
+        // B is byte-only: a flow whose TCP_INFO cannot be read (or whose
+        // RttUs is 0) must still be recognised as unanswered.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::Node, 500, t0);
+        w.note_bytes(10, 0, t0);
+        assert_eq!(w.check_no_response(t0 + Duration::from_secs(60)), Trigger::NoResponse);
+    }
+
+    #[test]
     fn idle_flow_does_not_trigger_b() {
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
@@ -399,6 +477,7 @@ mod tests {
         let target: SocketAddr = "203.0.113.7:443".parse().unwrap();
         FlowMeta {
             id: 0, key: "flow".into(), domain: None, state: None,
+            profile: "A".into(), epoch: 1,
             node: Some(node.into()), endpoint_fp: fp, peer: Some(target),
             target, via: "node",
         }
@@ -408,6 +487,7 @@ mod tests {
         ResetScope::Node {
             node: node.into(), endpoint_fp: fp,
             peer: "203.0.113.7:443".parse().unwrap(),
+            domain: None, state: None,
         }
     }
 
@@ -433,31 +513,95 @@ mod tests {
         }
     }
 
+    /// A source that cannot read TCP_INFO at all (a TLS leg, a socket the OS
+    /// will not describe). B must still fire for it.
+    struct BrokenSource {
+        calls: AtomicU64,
+    }
+
+    impl BrokenSource {
+        fn calls(&self) -> u64 {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl TcpInfoSource for BrokenSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no TCP_INFO"))
+        }
+    }
+
     #[test]
     fn reset_scope_matches_only_the_actual_node() {
         let t = "1.1.1.1:443".parse().unwrap();
         let a = FlowMeta { id: 1, key: "a".into(), domain: None, state: None,
+            profile: "A".into(), epoch: 1,
             node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node" };
         let b = FlowMeta { id: 2, ..a.clone() };
-        let scope = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t };
+        let scope = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
+            domain: None, state: None };
         assert!(a.matches(&scope));
         assert!(b.matches(&scope));
-        let other = ResetScope::Node { node: "jp".into(), endpoint_fp: 7, peer: t };
+        let other = ResetScope::Node { node: "jp".into(), endpoint_fp: 7, peer: t,
+            domain: None, state: None };
         assert!(!a.matches(&other));
+    }
+
+    #[test]
+    fn node_scope_intersects_domain_and_state() {
+        // Node evidence is about one endpoint, but a smart-managed flow must not
+        // close another domain's flow that happens to share that endpoint.
+        let t: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let smart = FlowMeta { id: 1, key: "a".into(), domain: Some("example.com".into()),
+            state: Some(sv_smart::State::Free), profile: "A".into(), epoch: 4,
+            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node" };
+        let neighbour = FlowMeta { domain: Some("other.com".into()), ..smart.clone() };
+        let scoped = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
+            domain: Some("example.com".into()), state: Some(sv_smart::State::Free) };
+        assert!(smart.matches(&scoped));
+        assert!(!neighbour.matches(&scoped), "a different domain on the same endpoint survives");
+        let wrong_state = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
+            domain: Some("example.com".into()), state: Some(sv_smart::State::Tunnel) };
+        assert!(!smart.matches(&wrong_state));
+        // Without domain/state the scope still names the endpoint only.
+        let plain = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
+            domain: None, state: None };
+        assert!(smart.matches(&plain) && neighbour.matches(&plain));
+    }
+
+    #[test]
+    fn smart_scope_includes_profile_and_epoch() {
+        let m = FlowMeta { id: 1, key: "d".into(), domain: Some("example.com".into()),
+            state: Some(sv_smart::State::Free), profile: "A".into(), epoch: 7,
+            node: None, endpoint_fp: 0, peer: None,
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+        let same = ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free,
+            profile: "A".into(), epoch: 7 };
+        let other = ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free,
+            profile: "B".into(), epoch: 7 };
+        assert!(m.matches(&same));
+        assert!(!m.matches(&other));
+        let older_epoch = ResetScope::Smart { domain: "example.com".into(),
+            state: sv_smart::State::Free, profile: "A".into(), epoch: 6 };
+        assert!(!m.matches(&older_epoch), "an already-superseded route must not be reset");
     }
 
     #[test]
     fn smart_scope_requires_the_same_old_state() {
         let m = FlowMeta { id: 1, key: "d".into(), domain: Some("example.com".into()),
-            state: Some(sv_smart::State::Free), node: None, endpoint_fp: 0,
+            state: Some(sv_smart::State::Free), profile: "A".into(), epoch: 1, node: None, endpoint_fp: 0,
             peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
-        assert!(m.matches(&ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free }));
-        assert!(!m.matches(&ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Tunnel }));
+        assert!(m.matches(&ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free,
+            profile: "A".into(), epoch: 1 }));
+        assert!(!m.matches(&ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Tunnel,
+            profile: "A".into(), epoch: 1 }));
     }
 
     #[test]
     fn target_scope_matches_the_flow_target_only() {
-        let m = FlowMeta { id: 1, key: "d".into(), domain: None, state: None, node: None,
+        let m = FlowMeta { id: 1, key: "d".into(), domain: None, state: None,
+            profile: "A".into(), epoch: 1, node: None,
             endpoint_fp: 0, peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
         assert!(m.matches(&ResetScope::Target("1.1.1.1:443".parse().unwrap())));
         assert!(!m.matches(&ResetScope::Target("1.1.1.2:443".parse().unwrap())));
@@ -477,6 +621,7 @@ mod tests {
             id: 0, key: "d".into(),
             domain: domain.map(str::to_string),
             state: domain.map(|_| sv_smart::State::Tunnel),
+            profile: "A".into(), epoch: 3,
             node: None, endpoint_fp: 0, peer: None,
             target: "1.1.1.1:443".parse().unwrap(), via: "direct",
         }
@@ -490,6 +635,7 @@ mod tests {
             reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse),
             ResetIntent::Smart(ResetScope::Smart {
                 domain: "example.com".into(), state: sv_smart::State::Free,
+                profile: "A".into(), epoch: 1,
             }),
         );
         assert_eq!(
@@ -502,18 +648,24 @@ mod tests {
     fn stall_and_sustained_rtt_on_a_node_flow_name_the_node() {
         for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
             match reset_intent(&node_meta(9012, "hk"), trigger) {
-                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer }) => {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, domain, state }) => {
                     assert_eq!((node.as_str(), endpoint_fp), ("hk", 9012));
                     assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
+                    assert_eq!((domain, state), (None, None), "an unmanaged flow narrows nothing");
                 }
                 other => panic!("a node flow plus {trigger:?} must emit a node intent, got {other:?}"),
             }
         }
-        // Evidence about the connection outranks the smart bookkeeping.
-        assert!(matches!(
-            reset_intent(&smart_node_meta(9013, "hk"), Trigger::InFlightStall),
-            ResetIntent::Node(_),
-        ));
+        // Evidence about the connection outranks the smart bookkeeping, but a
+        // smart-managed flow still intersects the endpoint with its own
+        // domain/state so a neighbour on the same node survives.
+        match reset_intent(&smart_node_meta(9013, "hk"), Trigger::InFlightStall) {
+            ResetIntent::Node(ResetScope::Node { domain, state, .. }) => {
+                assert_eq!(domain.as_deref(), Some("example.com"));
+                assert_eq!(state, Some(sv_smart::State::Free));
+            }
+            other => panic!("a node flow must emit a node intent, got {other:?}"),
+        }
     }
 
     #[test]
@@ -562,6 +714,20 @@ mod tests {
         unregister_flow(id1);
         unregister_flow(id2);
         assert_eq!(cancel_scope(&node_scope(9001, "hk"), RESET_CAP), 0);
+    }
+
+    #[test]
+    fn active_domain_count_ignores_unhealthy_flows() {
+        // A stalled flow is evidence for a probe, not evidence against one: the
+        // probe gate must not be held shut by a flow that just breached.
+        let (id, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
+            domain: Some("example.com".into()), state: None, profile: "A".into(), epoch: 1,
+            node: None, endpoint_fp: 0, peer: None,
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct" });
+        assert_eq!(active_domain_count("example.com"), 1);
+        c.mark_unhealthy();
+        assert_eq!(active_domain_count("example.com"), 0);
+        unregister_flow(id);
     }
 
     #[tokio::test]
@@ -642,6 +808,7 @@ mod tests {
             other => panic!("expected a finished copy, got {other:?}"),
         }
         assert!(rx.try_recv().is_err(), "a healthy flow must not emit an intent");
+        assert!(control.is_healthy(), "a finished copy must not mark the flow unhealthy");
         unregister_flow(id);
     }
 
@@ -673,7 +840,7 @@ mod tests {
 
         assert!(source.calls() >= 3, "expected a sample about every second, got {}", source.calls());
         match rx.try_recv().expect("the stall must emit an intent") {
-            ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer }) => {
+            ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }) => {
                 assert_eq!(node, "hk");
                 assert_eq!(endpoint_fp, 9006);
                 assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
@@ -738,6 +905,52 @@ mod tests {
             Ok(CopyOutcome::Stopped(Trigger::ResetRequested)) => {}
             Err(_) => panic!("cancel must reach a copy with a full intent channel"),
             Ok(other) => panic!("cancel must stop the copy, got {other:?}"),
+        }
+        unregister_flow(id);
+    }
+
+    #[tokio::test]
+    async fn guarded_copy_fires_b_when_tcp_info_is_unavailable() {
+        // The tick runs the byte-only B check whether or not the sample works:
+        // a flow that sent and got nothing back is unhealthy even when the OS
+        // refuses to describe the socket.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0 - Duration::from_secs(61));
+        w.note_bytes(10, 0, t0 - Duration::from_secs(61));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (id, control) = register_flow(direct_meta(Some("b.example")));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let live = Arc::new(LiveBytes::default());
+        live.from_client.store(10, Ordering::Relaxed);
+        let source = BrokenSource { calls: AtomicU64::new(0) };
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            live, w, control.clone(), &tx,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("a failing sample must not end the copy: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+        }
+        assert!(source.calls() >= 1, "the tick must still try TCP_INFO, got {}", source.calls());
+        match rx.try_recv().expect("B must fire without TCP_INFO") {
+            ResetIntent::Smart(ResetScope::Smart { domain, state, profile, epoch }) => {
+                assert_eq!(
+                    (domain.as_str(), state, profile.as_str(), epoch),
+                    ("b.example", sv_smart::State::Tunnel, "A", 3),
+                );
+            }
+            other => panic!("a smart-managed flow must emit a smart intent, got {other:?}"),
+        }
+        assert!(!control.is_healthy(), "a triggered flow must stop suppressing probes");
+
+        control.cancel();
+        match copy.await {
+            CopyOutcome::Stopped(Trigger::ResetRequested) => {}
+            other => panic!("cancel must stop the copy, got {other:?}"),
         }
         unregister_flow(id);
     }
