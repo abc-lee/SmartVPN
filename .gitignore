@@ -14,3 +14,6 @@ hosts.smartvpn-*.bak
 
 # Release artifacts
 /dist/
+
+# Machine-local Agent notes; never uploaded.
+.agent-local/
