@@ -78,7 +78,10 @@ $versionJson = [ordered]@{
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
 
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$stream = [IO.File]::OpenRead($zip)
+try { $hashBytes = $sha.ComputeHash($stream) } finally { $stream.Dispose(); $sha.Dispose() }
+$hash = ([BitConverter]::ToString($hashBytes)).Replace('-','').ToLowerInvariant()
 $size = (Get-Item $zip).Length
 $zipName = Split-Path -Leaf $zip
 [IO.File]::WriteAllText("$zip.sha256", "$hash  $zipName`n", $utf8)

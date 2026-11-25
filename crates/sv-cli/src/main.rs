@@ -2263,6 +2263,82 @@ fn engine_task_xml(command: &str) -> String {
     )
 }
 
+fn tray_shortcut_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|base| {
+        std::path::PathBuf::from(base)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup")
+            .join("SmartVPN.lnk")
+    })
+}
+
+fn powershell_literal(text: &str) -> String {
+    text.replace('\'', "''")
+}
+
+/// Put the tray in the current user's Startup folder. The engine task runs as
+/// SYSTEM and cannot show a tray in the interactive session; the tray is the
+/// same `smartvpn.exe` with no arguments, and attaches to the published engine.
+fn install_tray_shortcut(exe: &std::path::Path) -> Result<std::path::PathBuf> {
+    let path = tray_shortcut_path().context("APPDATA is not set")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let exe_text = exe.display().to_string();
+    let work = exe
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $s=New-Object -ComObject WScript.Shell; $sc=$s.CreateShortcut('{}'); $sc.TargetPath='{}'; $sc.WorkingDirectory='{}'; $sc.IconLocation='{},0'; $sc.Description='SmartVPN tray'; $sc.Save()",
+        powershell_literal(&path.display().to_string()),
+        powershell_literal(&exe_text),
+        powershell_literal(&work),
+        powershell_literal(&exe_text)
+    );
+    let mut command = std::process::Command::new("powershell");
+    no_window(&mut command);
+    let out = command
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "tray shortcut failed: {}{}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(path)
+}
+
+fn wait_for_published_engine(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if published_engine().is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Launch the tray in the interactive desktop, not inside the elevated install
+/// process. Explorer already runs as the logged-on user, so handing it the exe
+/// avoids an elevated tray and a second UAC prompt.
+fn launch_user_tray(exe: &std::path::Path) {
+    let mut command = std::process::Command::new("explorer.exe");
+    no_window(&mut command);
+    command.arg(exe);
+    if let Err(e) = command.spawn() {
+        println!("tray: launch failed: {e}");
+    }
+}
+
 fn install(uninstall: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
     let task = ENGINE_TASK;
@@ -2280,6 +2356,10 @@ fn install(uninstall: bool) -> Result<()> {
                 eprintln!("uninstall: hosts cleanup: {error}");
             }
         }
+        if let Some(shortcut) = tray_shortcut_path() {
+            let _ = std::fs::remove_file(&shortcut);
+            println!("uninstall: removed {}", shortcut.display());
+        }
         let mut end = std::process::Command::new("schtasks");
         no_window(&mut end);
         let _ = end.args(["/End", "/TN", task]).output();
@@ -2289,6 +2369,11 @@ fn install(uninstall: bool) -> Result<()> {
         let _ = std::fs::remove_file(publish_path());
         println!("uninstall: {}", String::from_utf8_lossy(&out.stdout).trim());
         return Ok(());
+    }
+    // Installing over a live engine must not let the new task's `repair` tear
+    // down the old engine's routes while it is still serving traffic.
+    if let Some(url) = published_engine() {
+        stop_external_engine(&url).map_err(anyhow::Error::msg)?;
     }
     let publish = publish_path();
     let log = publish.with_file_name("engine.log");
@@ -2411,6 +2496,19 @@ fn install(uninstall: bool) -> Result<()> {
     no_window(&mut run);
     let run = run.args(["/Run", "/TN", task]).output()?;
     println!("start: {}", String::from_utf8_lossy(&run.stdout).trim());
+    let ready = wait_for_published_engine(Duration::from_secs(45));
+    println!(
+        "engine: {}",
+        if ready { "ready" } else { "not ready after 45s" }
+    );
+    match install_tray_shortcut(&exe) {
+        Ok(path) => println!("tray: {}", path.display()),
+        Err(e) => println!("tray: shortcut failed: {e}"),
+    }
+    if ready {
+        launch_user_tray(&exe);
+        println!("tray: launch requested");
+    }
     Ok(())
 }
 
