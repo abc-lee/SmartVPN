@@ -74,24 +74,24 @@ node build.mjs
 ## 工作方式
 
 ```mermaid
-flowchart LR
-    App["应用流量"] --> TUN["SmartVPN TUN<br/>Wintun"]
-    TUN --> Smart{"命中智能路由？"}
-    Smart -->|"free / 强制 v4 / v6"| Direct["直连<br/>绑定物理网卡"]
-    Smart -->|"tunnel"| S3["阶段三 分流"]
-    Smart -->|"未命中"| S1["阶段一 白名单"]
+flowchart TD
+    A["应用流量"] --> B["SmartVPN TUN"]
+    B --> C{"智能路由命中？"}
+    C -->|"free / 强制族"| D["直连"]
+    C -->|"tunnel"| E["阶段三 分流"]
+    C -->|"未命中"| F["阶段一 白名单"]
 
-    S1 -->|"未命中"| S2["阶段二 黑名单"]
-    S2 -->|"未命中"| S3
-    S1 -->|"命中"| Route["规则决定去向"]
-    S2 -->|"命中"| Route
-    S3 --> Route
+    F -->|"命中"| R["规则决定去向"]
+    F -->|"未命中"| G["阶段二 黑名单"]
+    G -->|"命中"| R
+    G -->|"未命中"| E
+    E --> R
 
-    Route -->|"direct"| Direct
-    Route -->|"tunnel N"| Node["节点组<br/>当前可用节点"]
-    Route -->|"reject"| Reject["拒绝"]
-    Node --> Net["互联网"]
-    Direct --> Net
+    R -->|"direct"| D
+    R -->|"tunnel N"| H["节点组"]
+    R -->|"reject"| I["拒绝"]
+    H --> J["互联网"]
+    D --> J
 ```
 
 - 没有自建 DNS：系统/应用仍走系统 DNS；智能路由靠「探测拿到的 IP + 托管 hosts 段」修复应用侧解析。
@@ -188,7 +188,7 @@ node ..\scripts\check-page.mjs ..\crates\sv-control\ui-dist\policy.html
 
 发布流程见 [docs/RELEASE.md](docs/RELEASE.md)：打包 → Ed25519 签名 → 上传 zip / sha256 / `latest.json` / `latest.json.sig`。
 
-更多实现记录和逐项验收见 [docs/STATUS.md](docs/STATUS.md)。
+开发历史与逐项验收见 [docs/STATUS.md](docs/STATUS.md)。
 
 ## License
 

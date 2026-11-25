@@ -784,3 +784,28 @@ target\release\smartvpn.exe repair
 - 自动升级未实现；当前只能手动替换 exe。
 - 原仓库历史敏感数据未重写；公开仓库是干净历史。
 - 面板 UI 的创建/删除组仍只有 check-page 与有限真机验证，升级功能落地后需再跑一次完整 UI 验收。
+
+## 二十一、v0.2.0 发布与自动更新（2026-11-25 晚）
+
+### 已交付
+
+- Git 私有仓库 `abc-lee/SmartVPN`；远端 master 通过 GitHub API 更新到 `c7f73b5`（README 主页/许可证/截图）。
+- `v0.2.0` Release：tag `751872c`，资产 zip、sha256、`latest.json`、`latest.json.sig`；远端重新下载验签通过。
+- 自动更新：24h 检查签名 manifest、验签、SHA256、白名单解包、`pending.json`；下次启动自改名 `smartvpn_old.exe`，替换 exe/dll，健康门要求 `pid + version + tun:true`，失败回滚；三次失败清 pending。
+- 真机验收：修复后的 0.2.0 applier 在缺失 `wintun.dll` 的目录完成替换；`wintun.dll` 被安装、pending 清除、旧 exe 下次启动清理。
+- 面板：`/api/state.version` 与顶栏 `v0.2.0`；当前引擎 0.2.0，`tun:true`。
+- Skill：内嵌同步到 `~/.agents/skills/smartvpn`，当前 `0.5.2`，无备份。
+- README：主页化，MIT badge + `LICENSE`、主面板截图、智能路由截图、Mermaid 流程图、快速开始/自动更新/Skill/API/限制。
+
+### hosts 语义修正
+
+- 探测拨号失败不再删除上一轮 pin；只有双栈 `Absent` 才移除。
+- 失败保留上次地址并提示“本轮无法建连，保留上次地址”。
+- `cargo test --workspace` 29 个目标全绿。
+
+### 仍需注意
+
+- 自动更新在私有 Release 阶段静默休眠；仓库转公开后才可匿名拉取 feed。
+- 90s 健康窗口对首次 TUN 适配器创建/杀软扫描的余量未长期验证。
+- SYSTEM 登录任务跳过用户 Skill 目录；由用户态托盘同步。
+- 本地 public 仓库与 API 提交的远端历史不同步；后续推送前先对齐远端 master。
