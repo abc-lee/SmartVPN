@@ -2633,28 +2633,91 @@ mod imp {
                                         std::mem::take(&mut early)
                                     };
                                     let (live_id, live) = crate::live::register();
-                                    let _live = crate::live::LiveGuard::new(live_id);
+                                    let live_guard = crate::live::LiveGuard::new(live_id);
                                     let mut stream = crate::live::Counted::new(
                                         super::Prefixed::new(head, stream),
                                         live.from_client.clone(),
                                         live.to_client.clone(),
                                     );
-                                    let (a, b) = tokio::io::copy_bidirectional(
+                                    // A direct flow is the one path where we are
+                                    // the TCP endpoint *and* there is no node to
+                                    // blame, so it is the flow worth watching:
+                                    // B (the client asked, nothing came back), C
+                                    // (in-flight bytes frozen) and a sustained
+                                    // RTT above this route's own budget.
+                                    let mode = if passive_domain.is_some() {
+                                        crate::watchdog::Mode::SmartDirect
+                                    } else {
+                                        crate::watchdog::Mode::IpDirect
+                                    };
+                                    // The route identity comes from the same
+                                    // snapshot the decision was made on: a name
+                                    // alone does not identify a route (two
+                                    // profiles can hold one, and a profile is
+                                    // re-routed over time), and a reset may only
+                                    // disturb the route this flow is using.
+                                    let meta = crate::watchdog::FlowMeta {
+                                        id: 0,
+                                        key: target.to_string(),
+                                        domain: passive_domain.clone(),
+                                        state: smart_entry.map(|entry| entry.state),
+                                        profile: routing.profile.clone(),
+                                        epoch: routing.epoch,
+                                        node: None,
+                                        endpoint_fp: 0,
+                                        peer: upstream.peer_addr().ok(),
+                                        target,
+                                        via: "direct",
+                                    };
+                                    let (flow_id, control) =
+                                        crate::watchdog::register_flow(meta);
+                                    use std::os::windows::io::AsRawSocket;
+                                    // The handle is read before the copy takes
+                                    // the stream: it is a plain integer, so the
+                                    // sampler can keep querying it while the
+                                    // transfer owns both ends.
+                                    let raw = upstream.as_raw_socket();
+                                    let outcome = crate::watchdog::copy_with_watchdog(
                                         &mut stream,
                                         &mut upstream,
+                                        raw as _,
+                                        &crate::tcpinfo::WindowsTcpInfo,
+                                        live.clone(),
+                                        crate::watchdog::Watchdog::new(
+                                            mode,
+                                            super::direct_threshold(passive_domain.as_deref()),
+                                            std::time::Instant::now(),
+                                        ),
+                                        control,
+                                        &crate::watchdog::intents(),
                                     )
-                                    .await
-                                    .unwrap_or((0, 0));
+                                    .await;
+                                    // One finalize for both endings. The bytes
+                                    // come from `live`, not from the copy: a
+                                    // watchdog stop has no byte tuple of its own,
+                                    // and this is the last moment the streams are
+                                    // still open to be counted.
+                                    let (a, b) = live.totals();
                                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
                                     piped_in = a;
                                     piped_out = b;
+                                    let stopped = matches!(
+                                        outcome,
+                                        crate::watchdog::CopyOutcome::Stopped(_)
+                                    );
                                     crate::flows::note(
                                         target.to_string(),
                                         crate::flows::FlowStat {
                                             dial_ms,
                                             via: "direct",
                                             ttfb_ms: None,
-                                            outcome: if a > 0 || b > 0 { "ok" } else { "closed" },
+                                            outcome: if stopped {
+                                                "stopped"
+                                            } else if a > 0 || b > 0 {
+                                                "ok"
+                                            } else {
+                                                "closed"
+                                            },
                                             at: std::time::Instant::now(),
                                         },
                                     );
@@ -2668,6 +2731,13 @@ mod imp {
                                         false,
                                         true,
                                     );
+                                    // The flow stops counting towards the probe
+                                    // gate the moment it is accounted for, and
+                                    // the live-byte guard goes last so the
+                                    // cumulative counters never see the same
+                                    // bytes twice.
+                                    crate::watchdog::unregister_flow(flow_id);
+                                    drop(live_guard);
                                 }
                                 Err(e) => {
                                     // The policy said direct: no tunnel fallback.
@@ -4357,6 +4427,31 @@ fn direct_dial_budget() -> std::time::Duration {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(4000);
     std::time::Duration::from_millis(ms.max(500))
+}
+
+/// The RTT budget the direct flow's watchdog judges against. A smart domain has
+/// a time-of-day baseline, so it gets its own budget (1.5× the baseline, 150 ms
+/// floor); an IP-only flow has no curve to read, so it gets the flat line the
+/// watchdog documents. The threshold only decides when a flow is *suspect*: the
+/// recovery decision is the coordinator's, not the relay's.
+fn direct_threshold(domain: Option<&str>) -> u32 {
+    match domain {
+        Some(name) => crate::smart::accept_ms_for(name, crate::local_minute() as u16) as u32,
+        None => crate::watchdog::IP_ONLY_RTT_MS,
+    }
+}
+
+#[cfg(test)]
+mod direct_threshold_tests {
+    #[test]
+    fn ip_only_direct_uses_300ms() {
+        assert_eq!(super::direct_threshold(None), 300);
+    }
+
+    #[test]
+    fn smart_direct_uses_the_baseline_floor() {
+        assert!(super::direct_threshold(Some("example.com")) >= 150);
+    }
 }
 
 /// One bounded direct dial. Pinned to `if_index` when non-zero (the ordinary
