@@ -7,6 +7,7 @@ use sv_control::{ControlConfig, ControlHost, Dashboard};
 use sv_model::Subscription;
 use sv_out::{Endpoint, Target};
 use sv_probe::{NodeHealth, ProbeOutcome};
+mod skill;
 mod tray;
 
 use sv_sub::http::{refresh, HttpFetcher, RefreshOutcome};
@@ -174,6 +175,7 @@ async fn main() -> Result<()> {
         Some(c) => c,
         // Double-click with no arguments: the tray is the product.
         None => {
+            skill::sync_current_user();
             // The tray is a thin client when an elevated engine published
             // itself: reuse that panel instead of starting a second, powerless
             // one that would show IPs only.
@@ -252,6 +254,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Install { uninstall } => install(uninstall),
         Cmd::Serve { url, idle, tun, fake_node, tray, port, publish } => {
+            skill::sync_current_user();
             serve(url, idle, tun, fake_node, tray, port, publish).await
         }
         Cmd::TunSmoke {
