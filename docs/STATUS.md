@@ -834,8 +834,9 @@ target\release\smartvpn.exe repair
 
 ### 代码 / 仓库
 
-- 开发树 `E:\tools\smartVPN`：HEAD `5f76a66`，工作区干净；无 remote；历史仍含旧敏感数据，**永不上传**。
-- 分发树 `E:\tools\smartVPN-public`：本地仍停 `92641df`；远端 `abc-lee/SmartVPN` 已是 `51def4e`。GitHub fetch 被网络重置，恢复后先 `git fetch origin && git reset --hard origin/master`。
+- 开发树 `E:\tools\smartVPN`：快照基线 `5f76a66`，随后只有 STATUS/AGENTS 文档提交；工作区干净；无 remote；历史仍含旧敏感数据，**永不上传**。
+- 分发树 `E:\tools\smartVPN-public`：本地仍停 `92641df`；快照写入时远端为 `55119f5`。本次快照文档提交后远端还会再前进一格，但只改文档。GitHub fetch 被 TLS 重置，恢复后先 `git fetch origin && git reset --hard origin/master`。
+- `v0.2.2` 资产来自 `56ff405`；tag 之后只有文档提交，不重打资产。
 - `AGENTS.md` 已改为平台中立（sh、TUN 的 Wintun/utun、通用发布工具）；Windows 专属内容在本机 `.agent-local/AGENTS.md`，该目录已 gitignore，不上传。Mac 分支自建同名目录。
 - 远端 master 的提交多为 GitHub API 提交（git push 被网络阻断时），本地分发树只需对齐远端，不要 force 覆盖。
 
