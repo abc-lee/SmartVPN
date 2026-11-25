@@ -2029,6 +2029,10 @@ function syncFeedFilters(){
   if(FEED_APP&&!apps.includes(FEED_APP)){FEED_APP="";document.getElementById("feedApp").value=""}
   if(FEED_DEST&&!dests.includes(FEED_DEST)&&!keep){FEED_DEST="";document.getElementById("feedDest").value=""}
 }
+/* 看门狗的重置触发（flows.reset_reason）：只把引擎的英文原词翻译成人话。
+   认不出的原词照原样显示，绝不替引擎编一个原因。 */
+const RESET_LABEL={"no-response":"60 秒无回应","in-flight-stall":"在途停滞",
+  "rtt-sustained":"RTT 持续超标","reset-requested":"收到重置请求"};
 async function renderLiveConnections(){
   let rows=[];
   try{ rows=await api("/api/connections"); }catch(e){ return; }
@@ -2058,14 +2062,25 @@ async function renderLiveConnections(){
     const prev=LIVE_MAP.get(key);
     LIVE_MAP.set(key,{proc,remote,name:c.name||"",proto:c.proto||"tcp",state:c.state||"",
       cn:!!c.cn, dialMs:(c.dial_ms==null?null:c.dial_ms), via:c.via||"", outcome:c.outcome||"",
+      // The watchdog's TCP_INFO sample of the leg we terminate. The engine
+      // sends none of these three until a sample exists, so "not measured"
+      // can never render as a reassuring zero.
+      rttMs:(c.rtt_ms==null?null:c.rtt_ms), retrans:(c.retrans==null?null:c.retrans),
+      inFlight:(c.in_flight==null?null:c.in_flight),
+      // The engine's own flow record: what the watchdog concluded, and which
+      // trigger asked for the reset. Not the OS state in `state` above.
+      flowState:c.flow_state||"", resetReason:c.reset_reason||"",
       lport:(c.local||"").replace(/^.*:/,""),
       // A retained row keeps the time it was last actually seen, not the time
       // of the poll that replayed it.
       last:now-(c.age||0)*1000,fresh:!prev,
       pid:c.pid, rate:(rate.get(c.pid)||0), age:c.age||0, closed:(c.age||0)>0});
   }
-  // forget rows that have been gone for 10 seconds
-  // The server keeps closed flows for 30s; keep them here just as long.
+  // A row the server still reports is live: `last` is stamped from the server's
+  // own age, so this window can only ever retire rows the server stopped
+  // reporting. The engine keeps a flow record until five minutes after the flow
+  // last moved anything, which is why a long-lived connection no longer loses
+  // its latency and retransmit numbers half a minute after it was dialled.
   for(const [k,v] of LIVE_MAP) if(now-v.last>35000) LIVE_MAP.delete(k);
 
   // Busiest first; ties fall back to the most recently seen.
@@ -2105,16 +2120,28 @@ async function renderLiveConnections(){
     const verdict =
       c.outcome==="rejected" ? "已拦截"
       : c.outcome==="dial_failed" ? "连接失败"
+      // The engine's flow record outranks the OS table: a flow the watchdog
+      // reset ended for a reason, and that reason is the whole point of the row.
+      : c.flowState==="stopped" ? `已重置 · ${RESET_LABEL[c.resetReason]||esc(c.resetReason||"看门狗")}`
+      : c.flowState==="open" ? "传输中"
+      : c.flowState==="ok" ? (c.closed?`已收尾 · 关闭 ${closedFor}s 前`:"已收尾")
       : c.outcome==="open" ? "传输中"
       : c.outcome==="closed" ? "无响应"
       : c.closed ? `已关闭 ${closedFor}s 前`
       : "未判定";
+    // The RTT chip must say which leg it measured: 40 ms to the node and 40 ms
+    // to the destination are different facts, and a bare "延迟" hid that.
+    const rttChip=c.rttMs==null?"":`<span class="chip ${c.rttMs>300?"direct":""}">${
+      c.via==="node"?"本机↔节点":"本机↔目标"} ${c.rttMs} ms</span>`;
     row.innerHTML=`<span class="t">${hhmmss(new Date(c.last))}</span>
       <span class="c">${esc(c.proc)}${c.proc==="smartvpn.exe"?' <em>本工具</em>':""} <em>→</em> ${esc(host)}<em>${port?":"+port:""}</em>${
         c.name&&d.host?` <em>(${esc(d.host)})</em>`:""}${c.cn?` <em>CN</em>`:""}</span>
       <span class="chips"><span class="chip">${esc(c.proto)} ${esc(c.state)}</span>
         ${path?`<span class="chip ${path==="走节点"?"proxy":path==="拦截"?"reject":"direct"}">${esc(path)}</span>`:""}
         ${c.dialMs!=null?`<span class="chip ${c.dialMs>800?"direct":""}">${c.dialMs} ms</span>`:""}
+        ${rttChip}
+        ${c.retrans!=null?`<span class="chip${c.retrans?" reject":""}">重传 ${c.retrans}</span>`:""}
+        ${c.inFlight!=null?`<span class="chip">在途 ${esc(fs(c.inFlight))}</span>`:""}
         ${c.lport?`<span class="chip">本地 ${esc(c.lport)}</span>`:""}</span>
       <span class="out">${verdict}</span>`;
     list.appendChild(row);

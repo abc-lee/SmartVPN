@@ -527,6 +527,29 @@ fn conn_json(c: &sv_netinfo::Conn) -> Value {
     })
 }
 
+/// The engine's own record of what it measured for this destination. The three
+/// TCP_INFO numbers travel together or not at all: `rtt_ms == None` means no
+/// sample was ever read, and a zero retransmit count from that same absence
+/// would read as "clean link". `flow_state` and `reset_reason` are separate:
+/// they say what the watchdog concluded, sample or no sample.
+fn flow_json(row: &mut Value, f: &sv_net::flows::FlowStat) {
+    row["dial_ms"] = json!(f.dial_ms);
+    row["via"] = json!(f.via);
+    row["outcome"] = json!(f.outcome);
+    if let Some(t) = f.ttfb_ms {
+        row["ttfb_ms"] = json!(t);
+    }
+    if let Some(r) = f.rtt_ms {
+        row["rtt_ms"] = json!(r);
+        row["retrans"] = json!(f.retrans);
+        row["in_flight"] = json!(f.in_flight);
+    }
+    row["flow_state"] = json!(f.state);
+    if let Some(r) = f.reset_reason {
+        row["reset_reason"] = json!(r);
+    }
+}
+
 fn conns(as_json: bool) -> Result<()> {
     let poller = sv_netinfo::Poller::default();
     let list = poller.snapshot();
@@ -614,12 +637,7 @@ impl EngineState {
         }
         // What the forwarding path measured for this destination.
         if let Some(f) = sv_net::flows::get(&remote) {
-            row["dial_ms"] = json!(f.dial_ms);
-            row["via"] = json!(f.via);
-            row["outcome"] = json!(f.outcome);
-            if let Some(t) = f.ttfb_ms {
-                row["ttfb_ms"] = json!(t);
-            }
+            flow_json(row, &f);
         }
     }
 
@@ -5291,6 +5309,47 @@ mod tests {
             env!("CARGO_PKG_VERSION"),
             "the panel shows the running product version from /api/state"
         );
+    }
+
+    /// The panel prints an RTT chip as 本机↔节点 or 本机↔目标, so the row has to
+    /// say which leg it came from and whether it exists at all. A flow with no
+    /// TCP_INFO sample must not arrive with `retrans: 0`: that reads as a clean
+    /// link, not as a link nobody measured.
+    #[test]
+    fn flow_json_carries_the_watchdog_numbers_only_when_they_were_measured() {
+        use std::time::Instant;
+        let at = Instant::now();
+        let mut row = json!({"remote": "203.0.113.9:443"});
+        flow_json(
+            &mut row,
+            &sv_net::flows::FlowStat {
+                dial_ms: 40, via: "node", ttfb_ms: Some(90), outcome: "stopped", at,
+                rtt_ms: Some(183), retrans: 7, in_flight: 4096,
+                last_activity: at, state: "stopped", reset_reason: Some("in-flight-stall"),
+            },
+        );
+        assert_eq!((row["via"].as_str(), row["flow_state"].as_str()), (Some("node"), Some("stopped")));
+        assert_eq!(row["rtt_ms"].as_u64(), Some(183));
+        assert_eq!(row["retrans"].as_u64(), Some(7));
+        assert_eq!(row["in_flight"].as_u64(), Some(4096));
+        assert_eq!(row["reset_reason"].as_str(), Some("in-flight-stall"));
+        assert_eq!(row["ttfb_ms"].as_u64(), Some(90));
+
+        // Just dialled: the copy has not sampled anything yet, so the only
+        // honest answer is the absence of those keys.
+        let mut open = json!({"remote": "203.0.113.9:443"});
+        flow_json(
+            &mut open,
+            &sv_net::flows::FlowStat {
+                dial_ms: 12, via: "direct", ttfb_ms: None, outcome: "open", at,
+                rtt_ms: None, retrans: 0, in_flight: 0,
+                last_activity: at, state: "open", reset_reason: None,
+            },
+        );
+        assert_eq!(open["flow_state"], json!("open"));
+        for k in ["rtt_ms", "retrans", "in_flight", "ttfb_ms", "reset_reason"] {
+            assert!(open.get(k).is_none(), "{k} was never measured, so it must be absent: {open}");
+        }
     }
 
     /// `smartvpn repair` with no engine running: the sweep runs immediately,
