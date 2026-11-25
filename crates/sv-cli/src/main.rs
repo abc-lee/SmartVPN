@@ -176,6 +176,14 @@ async fn main() -> Result<()> {
         Some(c) => c,
         // Double-click with no arguments: the tray is the product.
         None => {
+            // The process that just installed this build started us: go
+            // straight to the engine. A thin-client tray here would watch the
+            // panel of an engine that no longer exists, and asking for elevation
+            // again would hand the machine to a third copy of the same build.
+            if update::applying() {
+                skill::sync_current_user();
+                return serve(None, 0, true, false, true, 0, None).await;
+            }
             skill::sync_current_user();
             // The tray is a thin client when an elevated engine published
             // itself: reuse that panel instead of starting a second, powerless
@@ -429,12 +437,26 @@ async fn sub_cmd(url: &str) -> Result<()> {
     }
 }
 
+/// Console helpers (`powershell`, `fltmc`, `tasklist`, `schtasks`) run from a
+/// GUI process. Without this flag Windows creates a console window for each
+/// one, which the user sees as a periodic flash.
+#[cfg(windows)]
+fn no_window(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+fn no_window(_cmd: &mut std::process::Command) {}
+
 /// IP -> name from the Windows resolver cache. `Get-DnsClientCache` is
 /// structured JSON, unlike parsing `ipconfig /displaydns` whose field names are
 /// localized.
 fn dns_cache() -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    let Ok(o) = std::process::Command::new("powershell")
+    let mut command = std::process::Command::new("powershell");
+    no_window(&mut command);
+    let Ok(o) = command
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1339,7 +1361,9 @@ impl Dashboard for EngineState {
 /// Same test the relay uses: `fltmc` succeeds only for an elevated process and
 /// does not depend on an optional service.
 fn running_as_admin() -> bool {
-    std::process::Command::new("fltmc")
+    let mut command = std::process::Command::new("fltmc");
+    no_window(&mut command);
+    command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -2159,7 +2183,9 @@ fn engine_port_open(port: u16) -> bool {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("tasklist")
+    let mut command = std::process::Command::new("tasklist");
+    no_window(&mut command);
+    command
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
@@ -2221,12 +2247,12 @@ fn install(uninstall: bool) -> Result<()> {
                 eprintln!("uninstall: hosts cleanup: {error}");
             }
         }
-        let _ = std::process::Command::new("schtasks")
-            .args(["/End", "/TN", task])
-            .output();
-        let out = std::process::Command::new("schtasks")
-            .args(["/Delete", "/TN", task, "/F"])
-            .output()?;
+        let mut end = std::process::Command::new("schtasks");
+        no_window(&mut end);
+        let _ = end.args(["/End", "/TN", task]).output();
+        let mut delete = std::process::Command::new("schtasks");
+        no_window(&mut delete);
+        let out = delete.args(["/Delete", "/TN", task, "/F"]).output()?;
         let _ = std::fs::remove_file(publish_path());
         println!("uninstall: {}", String::from_utf8_lossy(&out.stdout).trim());
         return Ok(());
@@ -2323,16 +2349,18 @@ fn install(uninstall: bool) -> Result<()> {
     if !shared_policy.exists() {
         let _ = std::fs::copy(sv_rules::policy::resolve_path(), &shared_policy);
     }
-    let out = std::process::Command::new("schtasks")
+    let mut create = std::process::Command::new("schtasks");
+    no_window(&mut create);
+    let out = create
         .args([
             "/Create", "/TN", task, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/RU",
             "SYSTEM", "/F",
         ])
         .output()?;
     println!("install: {}", String::from_utf8_lossy(&out.stdout).trim());
-    let run = std::process::Command::new("schtasks")
-        .args(["/Run", "/TN", task])
-        .output()?;
+    let mut run = std::process::Command::new("schtasks");
+    no_window(&mut run);
+    let run = run.args(["/Run", "/TN", task]).output()?;
     println!("start: {}", String::from_utf8_lossy(&run.stdout).trim());
     Ok(())
 }
@@ -2379,6 +2407,16 @@ async fn serve(
     port: u16,
     publish: Option<std::path::PathBuf>,
 ) -> Result<()> {
+    // An elevated run is machine-scoped by nature: publish the endpoint and use
+    // the shared profile, whether it was started from a task or a double-click.
+    let publish = publish.or_else(|| running_as_admin().then(publish_path));
+    // A staged update installs itself here — before the single-instance mutex,
+    // before wintun is loaded, before anything of this process's is on the
+    // machine. The new engine has to be able to take all of it while this one
+    // only watches, and a healthy new engine means this start is over.
+    if matches!(update::apply_pending(publish.clone()), update::Applied::Handoff) {
+        return Ok(());
+    }
     // Adopt the user's group file once, so the panel and the relay agree.
     if let Ok(pd) = std::env::var("PROGRAMDATA") {
         let shared = std::path::PathBuf::from(&pd).join("SmartVPN").join("nodegroups.json");
@@ -2469,9 +2507,6 @@ async fn serve(
     // The managed section exists from here on: a clean return and an error
     // return must both clear it, through the one bounded self-exit path.
     let _hosts_exit_guard = HostsExitGuard;
-    // An elevated run is machine-scoped by nature: publish the endpoint and use
-    // the shared profile, whether it was started from a task or a double-click.
-    let publish = publish.or_else(|| running_as_admin().then(publish_path));
     let now = Instant::now();
     // Running elevated: state (cache, profile, token) lives beside engine.json
     // in ProgramData, not in a per-user folder a task cannot see.

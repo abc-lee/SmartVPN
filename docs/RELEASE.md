@@ -75,13 +75,20 @@ The updater will:
 3. compare `version` with the running build and reject downgrades;
 4. download the asset URL and verify SHA256 and size;
 5. extract to `updates/<version>/`, rejecting paths outside it;
-6. on the next start, rename the running `smartvpn.exe` to `smartvpn_old.exe`,
-   keep `wintun_old.dll`, install the staged pair, and start the new process;
-7. let the old process supervise the new one: health check by new PID, version
-   and an authorized `/api/state`, then exit; on failure stop the new process and
-   restore `smartvpn_old.exe` / `wintun_old.dll`;
-8. delete the staged files and old pair after a healthy start; a later start
-   removes leftovers.
+6. on the next start — before the single-instance mutex, the adapter or any
+   control port is this process's — rename the running `smartvpn.exe` to
+   `smartvpn_old.exe` and `wintun.dll` to `wintun_old.dll`, copy the staged pair
+   into place, and start the new exe with this process's own arguments plus
+   `SMARTVPN_UPDATE_APPLYING=1` (that copy goes straight to the engine: no
+   thin-client tray, no second elevation ask, no second install);
+7. let the old process supervise the new one: the publish file must name the PID
+   it started, its control port must answer an authorized `/api/state`, and the
+   version in it must be the staged one; then the old process exits. On failure
+   it stops that PID — after proving its image path is the exe it installed —
+   and restores `smartvpn_old.exe` / `wintun_old.dll`;
+8. delete the staged package after a healthy start; a later start removes the
+   parked pair. Three failed attempts drop `pending.json`, so a swap that cannot
+   work stops being retried on every start.
 
 The zip must stay flat and the asset name must stay stable; the updater must not
 depend on README/Skill files.

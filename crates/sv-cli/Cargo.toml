@@ -31,3 +31,7 @@ getrandom = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
+tempfile = "3.27.0"
