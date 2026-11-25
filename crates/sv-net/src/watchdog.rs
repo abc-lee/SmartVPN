@@ -176,7 +176,7 @@ impl FlowControl {
 /// A flow's request that something upstream be reset. The CLI coordinator
 /// (Task 6) confirms with a probe before acting, and the [`ResetGate`] bounds
 /// how often the same scope may be reset.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ResetIntent {
     Node(ResetScope),
     Smart(ResetScope),
@@ -241,6 +241,28 @@ pub fn cancel_scope(scope: &ResetScope, cap: usize) -> usize {
     n
 }
 
+/// Which reset a trigger asks for. The route alone is not enough: B
+/// (`NoResponse`) means the node leg looked healthy and nothing came back, so
+/// it must never blame the node — a smart-managed flow recovers through a state
+/// change, everything else through its own target. Only C and sustained RTT,
+/// which are evidence about the connection itself, may name the node.
+fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
+    match trigger {
+        Trigger::InFlightStall | Trigger::RttSustained if meta.via == "node" =>
+            ResetIntent::Node(ResetScope::Node {
+                node: meta.node.clone().unwrap_or_default(),
+                endpoint_fp: meta.endpoint_fp,
+                peer: meta.peer.unwrap_or(meta.target),
+            }),
+        _ if meta.domain.is_some() && meta.state.is_some() =>
+            ResetIntent::Smart(ResetScope::Smart {
+                domain: meta.domain.clone().unwrap(),
+                state: meta.state.unwrap(),
+            }),
+        _ => ResetIntent::Target(ResetScope::Target(meta.target)),
+    }
+}
+
 #[derive(Debug)]
 pub enum CopyOutcome {
     /// The copy finished on its own (EOF or error).
@@ -252,7 +274,8 @@ pub enum CopyOutcome {
 /// Copies both directions while sampling TCP_INFO once a second. A stall that
 /// the watchdog confirms becomes a [`ResetIntent`], at most one per
 /// [`NO_PROGRESS`] window, and the copy keeps running until the reset path
-/// cancels it or the transfer ends.
+/// cancels it or the transfer ends. A full intent channel defers the intent to
+/// a later tick; it never blocks the copy.
 pub async fn copy_with_watchdog<C, U>(
     client: &mut C,
     upstream: &mut U,
@@ -280,24 +303,16 @@ where
                 let (from, to) = live.totals();
                 watchdog.note_bytes(from, to, now);
                 if let Ok(sample) = source.sample(socket) {
-                    if let Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained =
-                        watchdog.observe(&sample, now)
+                    let trigger = watchdog.observe(&sample, now);
+                    if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained)
+                        && intent_sent_at.map_or(true, |at| now.duration_since(at) >= NO_PROGRESS)
                     {
-                        let intent = match control.meta.via {
-                            "node" => ResetIntent::Node(ResetScope::Node {
-                                node: control.meta.node.clone().unwrap_or_default(),
-                                endpoint_fp: control.meta.endpoint_fp,
-                                peer: control.meta.peer.unwrap_or(control.meta.target),
-                            }),
-                            _ if control.meta.domain.is_some() && control.meta.state.is_some() =>
-                                ResetIntent::Smart(ResetScope::Smart {
-                                    domain: control.meta.domain.clone().unwrap(),
-                                    state: control.meta.state.unwrap(),
-                                }),
-                            _ => ResetIntent::Target(ResetScope::Target(control.meta.target)),
-                        };
-                        if intent_sent_at.map_or(true, |at| now.duration_since(at) >= NO_PROGRESS) {
-                            let _ = intents.send(intent).await;
+                        // try_send, never send: a coordinator that stopped
+                        // reading must not park this loop, which is also what
+                        // notices copy completion and cancel(). The window is
+                        // only stamped once the intent is actually queued, so a
+                        // full channel is retried on a later tick.
+                        if intents.try_send(reset_intent(&control.meta, trigger)).is_ok() {
                             intent_sent_at = Some(now);
                         }
                     }
@@ -446,6 +461,73 @@ mod tests {
             endpoint_fp: 0, peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
         assert!(m.matches(&ResetScope::Target("1.1.1.1:443".parse().unwrap())));
         assert!(!m.matches(&ResetScope::Target("1.1.1.2:443".parse().unwrap())));
+    }
+
+    /// The same node flow, but smart-managed, so it has a domain and an old state.
+    fn smart_node_meta(fp: u64, node: &str) -> FlowMeta {
+        FlowMeta {
+            domain: Some("example.com".into()),
+            state: Some(sv_smart::State::Free),
+            ..node_meta(fp, node)
+        }
+    }
+
+    fn direct_meta(domain: Option<&str>) -> FlowMeta {
+        FlowMeta {
+            id: 0, key: "d".into(),
+            domain: domain.map(str::to_string),
+            state: domain.map(|_| sv_smart::State::Tunnel),
+            node: None, endpoint_fp: 0, peer: None,
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+        }
+    }
+
+    #[test]
+    fn no_response_never_names_the_node() {
+        // B means the node leg looked healthy and nothing came back: the only
+        // recovery is a smart state change, or the flow's own target.
+        assert_eq!(
+            reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse),
+            ResetIntent::Smart(ResetScope::Smart {
+                domain: "example.com".into(), state: sv_smart::State::Free,
+            }),
+        );
+        assert_eq!(
+            reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse),
+            ResetIntent::Target(ResetScope::Target("203.0.113.7:443".parse().unwrap())),
+        );
+    }
+
+    #[test]
+    fn stall_and_sustained_rtt_on_a_node_flow_name_the_node() {
+        for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
+            match reset_intent(&node_meta(9012, "hk"), trigger) {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer }) => {
+                    assert_eq!((node.as_str(), endpoint_fp), ("hk", 9012));
+                    assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
+                }
+                other => panic!("a node flow plus {trigger:?} must emit a node intent, got {other:?}"),
+            }
+        }
+        // Evidence about the connection outranks the smart bookkeeping.
+        assert!(matches!(
+            reset_intent(&smart_node_meta(9013, "hk"), Trigger::InFlightStall),
+            ResetIntent::Node(_),
+        ));
+    }
+
+    #[test]
+    fn direct_flows_take_the_smart_scope_or_the_target() {
+        for trigger in [Trigger::NoResponse, Trigger::InFlightStall, Trigger::RttSustained] {
+            assert!(matches!(
+                reset_intent(&direct_meta(Some("example.com")), trigger),
+                ResetIntent::Smart(ResetScope::Smart { .. }),
+            ), "direct flow + {trigger:?}");
+            assert!(matches!(
+                reset_intent(&direct_meta(None), trigger),
+                ResetIntent::Target(ResetScope::Target(_)),
+            ), "direct flow + {trigger:?} without domain/state");
+        }
     }
 
     #[test]
@@ -604,6 +686,58 @@ mod tests {
         match copy.await {
             CopyOutcome::Stopped(Trigger::ResetRequested) => {}
             other => panic!("cancel must stop the copy, got {other:?}"),
+        }
+        unregister_flow(id);
+    }
+
+    #[tokio::test]
+    async fn a_full_intent_channel_does_not_stall_the_copy() {
+        // The intent goes out with try_send: a coordinator that stopped reading
+        // must not park the loop that also carries copy completion and cancel.
+        let t0 = Instant::now();
+        let stuck = sample(10_000, 8192, 100, 200);
+        let mut w = Watchdog::new(Mode::Node, 500, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(60));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (id, control) = register_flow(node_meta(9007, "hk"));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(1);
+        let foreign = ResetIntent::Target(ResetScope::Target("198.51.100.9:443".parse().unwrap()));
+        tx.try_send(foreign.clone()).expect("the channel starts empty");
+        let source = FixedSource::new(stuck);
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), w, control.clone(), &tx,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("a full channel must not end the copy: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+        }
+        assert!(source.calls() >= 2, "a full channel must not stop the tick loop, got {}", source.calls());
+
+        // Make room: the copy is still being driven, so a later tick retries the
+        // intent that could not go out.
+        assert_eq!(rx.try_recv(), Ok(foreign));
+        tokio::select! {
+            r = &mut copy => panic!("a full channel must not end the copy: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+        }
+        match rx.try_recv() {
+            Ok(ResetIntent::Node(ResetScope::Node { node, endpoint_fp, .. })) => {
+                assert_eq!((node.as_str(), endpoint_fp), ("hk", 9007));
+            }
+            other => panic!("a full channel must be retried on a later tick, got {other:?}"),
+        }
+
+        control.cancel();
+        match tokio::time::timeout(Duration::from_millis(500), &mut copy).await {
+            Ok(CopyOutcome::Stopped(Trigger::ResetRequested)) => {}
+            Err(_) => panic!("cancel must reach a copy with a full intent channel"),
+            Ok(other) => panic!("cancel must stop the copy, got {other:?}"),
         }
         unregister_flow(id);
     }
