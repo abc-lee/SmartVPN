@@ -874,3 +874,19 @@ target\release\smartvpn.exe repair
 4. 多候选并发无上限；异常大的 DNS 应答的并发/线程流控未单独压测。
 5. 私钥在 `%USERPROFILE%\.smartvpn-release\ed25519.secret`；丢失无法发新版，泄露等于更新链被接管。
 6. 原仓库历史敏感数据未重写；公开只推 `smartVPN-public`。
+
+## 二十三、未发布修复：install 任务注册（2026-11-25）
+
+- 问题：`smartvpn install` 用 `schtasks /TR` 传引擎命令行；命令含嵌套引号和 `&`，
+  且整串超过 `/TR` 的 261 字符上限。`schtasks` 报
+  `Invalid argument/option - 'SMARTVPN_SCOPE=all&&'`，任务未创建。
+- 修复：改为生成 UTF-16 XML（`%ProgramData%\SmartVPN\engine-task.xml`），
+  `schtasks /Create /XML /F` 注册；`<Command>cmd.exe</Command>`、
+  `<Arguments>/c "..."</Arguments>`，XML 转义 `& < > " '`。
+- 任务：`SmartVPN Engine`，`BootTrigger` + 10 秒延迟，`SYSTEM`，
+  `HighestAvailable`，先 `repair` 再 `serve --tun --idle 0 --port 17890`。
+- `install` 现在检查 `schtasks` 退出码，失败直接返回错误，不再只打印空 stdout。
+- 验证：`smartvpn install` 退出 0；任务创建并启动；引擎 `0.2.2`、`tun:true`、
+  Session 0；`cargo test --workspace` 全绿。
+- 仍是绿色应用：没有安装目录/卸载项；`install` 只是注册开机任务和同步
+  ProgramData 数据。此修复尚未发版，版本号仍为 `0.2.2`；下一版随 0.2.3 发布。

@@ -66,7 +66,7 @@ enum Cmd {
     },
     /// Ask a running engine to stop (it removes its routes and adapter).
     Quit,
-    /// Register the elevated engine as a logon task, so the tray never needs UAC.
+    /// Register the elevated engine as a boot task, so the tray never needs UAC.
     Install {
         #[arg(long, default_value_t = false)]
         uninstall: bool,
@@ -2217,16 +2217,49 @@ fn engine_task_command(
     publish: &std::path::Path,
     log: &std::path::Path,
 ) -> String {
-    // Through cmd so the engine's own output survives: without a log, every
-    // failure here is invisible. SMARTVPN_SCOPE=all is what turns the scoped
-    // smoke test into a real machine-wide takeover; schtasks cannot set
-    // environment variables, so the command line sets it.
+    // The task runs this through cmd.exe; the task XML supplies `/c` and the
+    // outer quotes. Keeping `cmd /c` out of this string is what lets the XML
+    // carry a command line that `/TR` cannot: nested quotes and `&` are legal
+    // XML text once escaped, and there is no 261-character `/TR` limit.
     format!(
-        "cmd /c \"set SMARTVPN_SCOPE=all&& \"{}\" repair& \"{}\" serve --tun --idle 0 --port 17890 --publish \"{}\" > \"{}\" 2>&1\"",
+        "set SMARTVPN_SCOPE=all&& \"{}\" repair& \"{}\" serve --tun --idle 0 --port 17890 --publish \"{}\" > \"{}\" 2>&1",
         exe.display(),
         exe.display(),
         publish.display(),
         log.display()
+    )
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The engine task is registered from XML, not `/TR`: the command contains
+/// nested quotes and `&`, and `/TR` also has a 261-character limit. The XML
+/// principal is SYSTEM at the highest level; the boot trigger waits 10s for
+/// the network stack, then runs `repair` and `serve`.
+fn engine_task_xml(command: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<RegistrationInfo><Description>SmartVPN Engine</Description></RegistrationInfo>
+<Triggers><BootTrigger><Enabled>true</Enabled><Delay>PT10S</Delay></BootTrigger></Triggers>
+<Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>
+<Actions Context="Author"><Exec><Command>cmd.exe</Command><Arguments>/c "{}"</Arguments></Exec></Actions>
+</Task>"#,
+        xml_escape(command)
     )
 }
 
@@ -2349,15 +2382,31 @@ fn install(uninstall: bool) -> Result<()> {
     if !shared_policy.exists() {
         let _ = std::fs::copy(sv_rules::policy::resolve_path(), &shared_policy);
     }
+    let task_xml = dir.join("engine-task.xml");
+    let xml = engine_task_xml(&tr);
+    let mut utf16 = Vec::with_capacity(2 + xml.len() * 2);
+    utf16.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&task_xml, utf16)?;
+    let task_xml_arg = task_xml.to_string_lossy().into_owned();
     let mut create = std::process::Command::new("schtasks");
     no_window(&mut create);
     let out = create
-        .args([
-            "/Create", "/TN", task, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/RU",
-            "SYSTEM", "/F",
-        ])
+        .args(["/Create", "/TN", task, "/XML", &task_xml_arg, "/F"])
         .output()?;
-    println!("install: {}", String::from_utf8_lossy(&out.stdout).trim());
+    let _ = std::fs::remove_file(&task_xml);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        anyhow::bail!(
+            "schtasks create failed: {}{}",
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    println!("install: {}", stdout.trim());
     let mut run = std::process::Command::new("schtasks");
     no_window(&mut run);
     let run = run.args(["/Run", "/TN", task]).output()?;
@@ -5039,6 +5088,20 @@ mod tests {
             repair_at < serve_at,
             "repair must come before any TUN start: {tr}"
         );
+        assert!(!tr.starts_with("cmd "), "cmd.exe is supplied by the task XML");
+    }
+
+    #[test]
+    fn the_engine_task_xml_escapes_and_carries_the_whole_command() {
+        let command = r#"set SMARTVPN_SCOPE=all&& "C:\Program Files\SmartVPN\smartvpn.exe" repair& "C:\Program Files\SmartVPN\smartvpn.exe" serve --tun --idle 0 --port 17890 --publish "C:\ProgramData\SmartVPN\engine.json" > "C:\ProgramData\SmartVPN\engine.log" 2>&1"#;
+        let xml = engine_task_xml(command);
+        assert!(xml.contains("<Command>cmd.exe</Command>"));
+        assert!(xml.contains("<Arguments>/c \"set SMARTVPN_SCOPE=all&amp;&amp;"));
+        assert!(xml.contains("&quot;C:\\Program Files\\SmartVPN\\smartvpn.exe&quot;"));
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<BootTrigger>"));
+        assert!(!xml.contains("2>&1"), "raw shell operators must be escaped");
     }
 }
 
