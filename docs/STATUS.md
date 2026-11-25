@@ -1,8 +1,8 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前版本：v0.2.3（2026-11-25，待发布）**。修复 `install` 任务注册：从 `/TR` 改为 XML，避开引号与 261 字符限制。
+> **当前版本：v0.2.3（2026-11-25，已发布）**。修复 `install` 任务注册：从 `/TR` 改为 XML，避开引号与 261 字符限制；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.3>。
 >
-> 最新状态见文末「二十三、install 任务注册」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「二十三、v0.2.3 发布：install 任务注册」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-25
 
@@ -875,7 +875,7 @@ target\release\smartvpn.exe repair
 5. 私钥在 `%USERPROFILE%\.smartvpn-release\ed25519.secret`；丢失无法发新版，泄露等于更新链被接管。
 6. 原仓库历史敏感数据未重写；公开只推 `smartVPN-public`。
 
-## 二十三、未发布修复：install 任务注册（2026-11-25）
+## 二十三、v0.2.3 发布：install 任务注册（2026-11-25）
 
 - 问题：`smartvpn install` 用 `schtasks /TR` 传引擎命令行；命令含嵌套引号和 `&`，
   且整串超过 `/TR` 的 261 字符上限。`schtasks` 报
@@ -889,4 +889,6 @@ target\release\smartvpn.exe repair
 - 验证：`smartvpn install` 退出 0；任务创建并启动；引擎 `0.2.2`、`tun:true`、
   Session 0；`cargo test --workspace` 全绿。
 - 仍是绿色应用：没有安装目录/卸载项；`install` 只是注册开机任务和同步
-  ProgramData 数据。此修复尚未发版，版本号仍为 `0.2.2`；下一版随 0.2.3 发布。
+  ProgramData 数据。
+- 已发布 `v0.2.3`：tag `cc2849d`，zip SHA256 `65f7563f…`；下载的
+  `latest.json` 已用内置公钥验签。
