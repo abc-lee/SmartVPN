@@ -162,22 +162,25 @@ Rules:
 - The seam must be non-blocking for the relay; a failed/timed-out confirmation
   is "no alternate".
 
-## State-change reset (normal switch)
+## Active-flow-first control
 
-The watchdog is not the only trigger. A normal smart-routing state or pinned
-address change must also close old TCP connections:
+A healthy active flow is stronger evidence than a synthetic probe:
 
-1. Capture the old `(state, pin)` before `update_live`.
-2. Commit the new state/pin and run `hosts_sync::sync_now` so new lookups see
-   the new address.
-3. If the state or pin changed, emit `ResetIntent::Smart { domain, old_state }`.
-4. The coordinator applies the same `(domain, old_state)` scope, 60s cooldown,
-   and 32-flow cap.
-5. No reset if the commit was dropped as stale.
+- If an active flow for a domain is healthy and below its threshold, do not run
+  a timed probe for that domain and do not switch state.
+- A probe is allowed only when:
+  - there is no active flow for that domain, or
+  - a real flow breached B/C/RTT, or
+  - the user explicitly requests a test/refresh.
+- A normal smart state/pin change applies to **new** connections. It must not
+  reset a healthy existing flow.
+- When a real flow is degraded, the watchdog emits `ResetIntent::Smart` with
+  the old `(domain, state)`; only after the alternate path is confirmed may
+  unhealthy/old-state flows be closed.
+- A synthetic probe result never justifies interrupting a healthy flow.
 
-This is independent of B/C/RTT. It fixes the case where the 10-minute probe
-switches 172.* to 104.* but an HTTP keep-alive/HTTP2/SDK-pooled connection keeps
-using the old address for minutes.
+This prevents the 172.* → 104.* case from breaking a working HTTP keep-alive,
+HTTP/2, or SDK-pooled connection.
 
 ## Reset scope
 
