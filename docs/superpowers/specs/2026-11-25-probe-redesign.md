@@ -37,7 +37,7 @@ DNS 候选 → 并发执行选定的 TLS/HTTP → 第一个方法成功立即按
 - 只有“方法成功且不超过基线阈值”的地址能成为 `chosen`，也只有它能写 pin/hosts。
 - 手动 `POST /api/smart/test` 只读，不写状态/pin/hosts/LAST_PROBES。
 - 自动挡一次探测失败 → `tunnel`；成功 → `free`/对应强制族；自动隧道 60 秒重探；manual 不动。
-- 每轮方法预算固定 4 秒（`SMARTVPN_DIAL_MS` 可覆盖，最小 500ms），不是 `4s × 候选数`。
+- 每轮方法预算固定 4 秒（`SMARTVPN_DIAL_MS` 可覆盖，最小 500ms），不是 `4s × 候选数`；外层给 250ms 收尾宽限，让超时任务能带回已测到的 `tcp_ms`。
 
 ## 4. 流程
 

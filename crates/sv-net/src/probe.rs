@@ -256,7 +256,7 @@ pub fn precondition_reason(takeover_up: bool, egress_if: u32) -> Option<&'static
     }
 }
 
-/// One TCP-reachable candidate and what the TLS/HTTP method did on it.
+/// One DNS candidate and what the TLS/HTTP method did on it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MethodAttempt {
     pub addr: String,
@@ -2222,7 +2222,10 @@ mod imp {
                 (idx, ok, tcp_ms, total_ms)
             });
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        // The per-candidate method budget is 4 s; give the round a small grace
+        // so a timed-out task can return its already-measured tcp_ms instead of
+        // being aborted with both timings lost.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(4250);
         let mut accepted: Option<(std::net::IpAddr, u64, u64)> = None;
         let mut timed_out = false;
         while !set.is_empty() {
@@ -2273,14 +2276,12 @@ mod imp {
                 .into_iter()
                 .min_by_key(|(_, tcp, _)| *tcp)
                 .unwrap_or((idx, tcp_ms.unwrap_or(u64::MAX), total_ms));
-            if best_tcp <= accept_ms {
+            let (take, reason) = accept_decision(Some(best_tcp), accept_ms);
+            if take {
                 attempts[best_idx].accepted = true;
                 accepted = Some((candidates[best_idx].addr, best_tcp, best_total));
             } else {
-                attempts[best_idx].reason = Some(format!(
-                    "方法成功但 TCP {}ms 超过基线阈值 {}ms",
-                    best_tcp, accept_ms
-                ));
+                attempts[best_idx].reason = reason;
             }
             break;
         }
@@ -2338,6 +2339,17 @@ mod imp {
 
     fn accept_ms_for(domain: &str) -> u64 {
         crate::smart::accept_ms_for(domain, crate::local_minute() as u16)
+    }
+
+    pub(super) fn accept_decision(tcp_ms: Option<u64>, accept_ms: u64) -> (bool, Option<String>) {
+        match tcp_ms {
+            None => (false, Some("TCP 建连失败".to_string())),
+            Some(ms) if ms <= accept_ms => (true, None),
+            Some(ms) => (
+                false,
+                Some(format!("方法成功但 TCP {}ms 超过基线阈值 {}ms", ms, accept_ms)),
+            ),
+        }
     }
 
     pub(super) fn mark_unfinished(attempts: &mut [MethodAttempt], timed_out: bool) {
@@ -3036,7 +3048,16 @@ mod tests {
         assert_eq!(min_gap_ms(300), 270_000);
     }
 
-#[test]
+    #[test]
+    fn a_method_success_over_the_tcp_budget_is_not_accepted() {
+        assert_eq!(super::imp::accept_decision(Some(80), 193), (true, None));
+        let (take, reason) = super::imp::accept_decision(Some(200), 193);
+        assert!(!take);
+        assert!(reason.as_deref().unwrap_or("").contains("超过基线阈值"));
+        assert!(!super::imp::accept_decision(None, 193).0);
+    }
+
+    #[test]
     fn cancellation_is_not_a_failure_but_deadline_is() {
         let make = || MethodAttempt {
             addr: "203.0.113.9".into(),
