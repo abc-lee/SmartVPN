@@ -798,7 +798,7 @@ target\release\smartvpn.exe repair
 - 自动更新：24h 检查签名 manifest、验签、SHA256、白名单解包、`pending.json`；下次启动自改名 `smartvpn_old.exe`，替换 exe/dll，健康门要求 `pid + version + tun:true`，失败回滚；三次失败清 pending。
 - 真机验收：修复后的 0.2.0 applier 在缺失 `wintun.dll` 的目录完成替换；`wintun.dll` 被安装、pending 清除、旧 exe 下次启动清理。
 - 面板：`/api/state.version` 与顶栏 `v0.2.0`；当前引擎 0.2.0，`tun:true`。
-- Skill：内嵌同步到 `~/.agents/skills/smartvpn`，当前 `0.5.2`，无备份。
+- Skill：源码 `0.5.2`；已安装文件仍是 `0.5.0`，下次构建启动时同步，无备份。
 - README：主页化，MIT badge + `LICENSE`、主面板截图、智能路由截图、Mermaid 流程图、快速开始/自动更新/Skill/API/限制。
 
 ### hosts 语义修正
