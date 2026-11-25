@@ -894,6 +894,7 @@ struct EngineState {
 fn tun_state_json(tun_note: &str) -> Value {
     let (v6_up, v6_note) = sv_net::v6_status();
     json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "tun": sv_net::takeover_up(),
         "tun_note": tun_note,
         "rx_dropped": sv_net::relay::rx_dropped(),
@@ -4898,6 +4899,11 @@ mod tests {
             "the drop counter is part of /api/state: {out}"
         );
         assert!(out["ipv6"].is_object());
+        assert_eq!(
+            out["version"],
+            env!("CARGO_PKG_VERSION"),
+            "the panel shows the running product version from /api/state"
+        );
     }
 
     /// `smartvpn repair` with no engine running: the sweep runs immediately,

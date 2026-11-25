@@ -40,4 +40,8 @@ if (!/"sm-choice"/.test(html)) {
   console.error(`check-page: ${file} is missing sm-choice`);
   process.exit(1);
 }
+if (!/id="ver"/.test(html) || !/getElementById\("ver"\)/.test(html)) {
+  console.error(`check-page: ${file} must render the product version from /api/state`);
+  process.exit(1);
+}
 console.log(`check-page: ${scripts.length} inline script(s) parse in ${file}`);

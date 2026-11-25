@@ -31,6 +31,7 @@ header.bar{display:flex;align-items:center;gap:18px;padding:10px 18px 8px;border
 .brand{display:flex;align-items:baseline;gap:10px;white-space:nowrap}
 .brand b{font-size:16px;letter-spacing:.14em;font-weight:600}
 .brand em{font-style:normal;font-size:12px;color:var(--tx3);letter-spacing:.05em}
+.brand .ver{font-size:11px;color:var(--tx3);border:1px solid var(--ln2);border-radius:2px;padding:1px 6px}
 .tun{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--px);
   border:1px solid #1d3a37;background:#0d1b1d;padding:2px 8px;border-radius:2px}
 .tun i{width:6px;height:6px;border-radius:50%;background:var(--px);animation:beat 2.4s infinite}
@@ -444,7 +445,7 @@ html{color-scheme:dark}
 <body>
 
 <header class="bar">
-  <div class="brand"><b>SMARTVPN</b><em>TUN 全量接管 实时生效</em>
+  <div class="brand"><b>SMARTVPN</b><span class="ver mono" id="ver" title="SmartVPN 产品版本">v—</span><em>TUN 全量接管 实时生效</em>
     <span class="tun" id="tunBadge"><i></i><span id="tunText">连接控制面…</span></span>
     <span class="tunwarn" id="v6Warn" hidden></span></div>
   <div class="grpchip"><span>查看中</span><b id="gname">—</b><span class="gdiv">/</span>
@@ -2730,6 +2731,8 @@ async function pollRuntime(){
 async function pollState(){
   try{
     const s=await api("/api/state");
+    const ver=document.getElementById("ver");
+    if(s.version){ver.textContent="v"+s.version;ver.title="SmartVPN "+s.version;}
     const b=document.getElementById("tunBadge");
     b.classList.toggle("off",!s.tun);
     const note=(s.tun_note||"").trim();
