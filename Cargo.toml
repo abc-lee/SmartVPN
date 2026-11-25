@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sv-model", "crates/sv-sub", "crates/sv-out", "crates/sv-probe", "crates/sv-rules", "crates/sv-smart", "crates/sv-cli", "crates/sv-netinfo", "crates/sv-control", "crates/sv-net", "crates/sv-wfp"]
+members = ["crates/sv-model", "crates/sv-sub", "crates/sv-out", "crates/sv-probe", "crates/sv-rules", "crates/sv-smart", "crates/sv-cli", "crates/sv-netinfo", "crates/sv-control", "crates/sv-net", "crates/sv-wfp", "crates/sv-update"]
 
 [workspace.package]
 edition = "2021"

@@ -37,11 +37,23 @@ Outputs in `dist/`:
 SmartVPN-v0.1.0-win-x64.zip
 SmartVPN-v0.1.0-win-x64.zip.sha256
 latest.json
+latest.json.sig
 ```
 
 `latest.json` is the update manifest: version, tag, commit, asset URL, SHA256 and
 size. The URL assumes the GitHub release `v<version>` in `-Repo` (default
-`abc-lee/SmartVPN`).
+`abc-lee/SmartVPN`). `latest.json.sig` is the Ed25519 signature over the exact
+manifest bytes; the public key is compiled into `crates/sv-update/pubkey.b64`.
+
+The signing key defaults to `%USERPROFILE%\.smartvpn-release\ed25519.secret`,
+outside the repository. Generate it once with:
+
+```powershell
+cargo run -p sv-update --bin sv-release -- keygen --dir "$env:USERPROFILE\.smartvpn-release"
+```
+
+Back it up offline. Losing it means no further signed releases; leaking it means
+an attacker can sign updates.
 
 ## Publish
 
@@ -50,6 +62,7 @@ gh release create v0.1.0 `
   dist/SmartVPN-v0.1.0-win-x64.zip `
   dist/SmartVPN-v0.1.0-win-x64.zip.sha256 `
   dist/latest.json `
+  dist/latest.json.sig `
   --repo abc-lee/SmartVPN --title "SmartVPN v0.1.0" --notes-file docs/releases/v0.1.0.md
 ```
 
@@ -57,13 +70,19 @@ gh release create v0.1.0 `
 
 The updater will:
 
-1. fetch `latest.json`;
-2. compare `version` with the running build;
-3. download the asset URL and verify SHA256 and size;
-4. extract to a staging directory, rejecting paths outside it;
-5. stop the engine through `POST /api/quit`, replace `smartvpn.exe` and
-   `wintun.dll`, and restart;
-6. keep the previous pair until the new process reports healthy, then delete it.
+1. fetch `latest.json` and `latest.json.sig`;
+2. verify the signature over the exact bytes before parsing;
+3. compare `version` with the running build and reject downgrades;
+4. download the asset URL and verify SHA256 and size;
+5. extract to `updates/<version>/`, rejecting paths outside it;
+6. on the next start, rename the running `smartvpn.exe` to `smartvpn_old.exe`,
+   keep `wintun_old.dll`, install the staged pair, and start the new process;
+7. let the old process supervise the new one: health check by new PID, version
+   and an authorized `/api/state`, then exit; on failure stop the new process and
+   restore `smartvpn_old.exe` / `wintun_old.dll`;
+8. delete the staged files and old pair after a healthy start; a later start
+   removes leftovers.
 
 The zip must stay flat and the asset name must stay stable; the updater must not
 depend on README/Skill files.
+

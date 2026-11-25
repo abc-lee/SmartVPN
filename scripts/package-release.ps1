@@ -3,6 +3,7 @@ param(
     [string]$Version = "",
     [string]$OutputDir = "dist",
     [string]$Repo = "abc-lee/SmartVPN",
+    [string]$SignKey = "$env:USERPROFILE\.smartvpn-release\ed25519.secret",
     [switch]$SkipBuild
 )
 
@@ -96,9 +97,20 @@ $manifest = [ordered]@{
         }
     }
 } | ConvertTo-Json -Depth 5
-[IO.File]::WriteAllText((Join-Path $root (Join-Path $OutputDir "latest.json")), $manifest + "`n", $utf8)
+$manifestPath = Join-Path $root (Join-Path $OutputDir "latest.json")
+$sigPath = "$manifestPath.sig"
+[IO.File]::WriteAllText($manifestPath, $manifest + "`n", $utf8)
+if (Test-Path $sigPath) { Remove-Item -Force $sigPath }
+if (-not (Test-Path $SignKey)) {
+    throw "signing key not found: $SignKey (generate one with sv-release keygen)"
+}
+& cargo run -q -p sv-update --bin sv-release -- sign --key $SignKey --input $manifestPath --output $sigPath
+if ($LASTEXITCODE -ne 0) { throw "manifest signing failed" }
+& cargo run -q -p sv-update --bin sv-release -- verify --pubkey "crates/sv-update/pubkey.b64" --input $manifestPath --sig $sigPath
+if ($LASTEXITCODE -ne 0) { throw "manifest verification failed" }
 
 Write-Host "package : $zip"
 Write-Host "sha256  : $hash"
 Write-Host "size    : $size"
-Write-Host "manifest: $(Join-Path $root (Join-Path $OutputDir 'latest.json'))"
+Write-Host "manifest: $manifestPath"
+Write-Host "signature: $sigPath"
