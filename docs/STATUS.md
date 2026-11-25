@@ -2,9 +2,11 @@
 
 > **当前版本：v0.2.6（2026-11-25，已发布）**。托盘彻底脱离控制台宿主；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.6>。
 >
-> 最新状态见文末「二十六、v0.2.6 发布：托盘脱离控制台」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> **未发布工作**：流级看门狗与确认式重置（`feat/flow-watchdog` 分支，见文末「二十七」）尚未进入任何 tag，当前发布版本仍是 v0.2.6。
+>
+> 最新状态见文末「二十七、流级看门狗：采样刷新与确认式重置（未发布）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
-最后更新：2026-11-25
+最后更新：2026-11-26
 
 ## 一、现在能做什么（已实测）
 
@@ -931,3 +933,17 @@ target\release\smartvpn.exe repair
   Windows Terminal（模型服务），没有 `smartvpn` 的 Console/PseudoConsole。
 - 发布：tag `8161ffc`；zip SHA256 `c9cf40f9…`；引擎 `0.2.6`、`tun:true`，
   托盘 Session 1。
+
+## 二十七、流级看门狗：采样刷新与确认式重置（2026-11-26，未发布）
+
+> **未发布**：本节全部行为在 `feat/flow-watchdog` 分支，未进任何 tag，也不在
+> v0.2.6 的 zip 里；下面的验收是自动化测试，不是实机发布验收。
+
+- 每条流每秒采一次 TCP_INFO（`sv_net::watchdog::copy_with_watchdog`）：B（客户端发了请求、60 秒没有一个上游字节）、C（在途字节与累计字节同时冻结 60 秒）、RTT 连续 30 秒超过该路由自己的预算。B 只看字节计数，读不到 TCP_INFO 的腿（TLS、节点隧道）照样判，读不到的数字一律不报，绝不写 0。
+- 触发只发 `ResetIntent`，不自己关流：CLI 协调器先用探测确认，`ResetGate` 按 60/120/240/300 秒退避；确认后才 `cancel_unhealthy_scope` —— **只关被看门狗判定异常、且落在确认范围内的流**（节点范围点名到 节点+配置指纹+peer，智能范围点名到 域名+旧状态+profile+epoch），同一端点上的健康流和范围外的停滞流都不动，单次最多 `RESET_CAP=32` 条。
+- 流记录（`sv_net::flows`）现在有三个写者：拨号时写一次（dial/via），看门狗每秒刷新一次（RTT/重传/在途/状态），收尾时写一次（outcome/reset_reason）。
+- 新增 `flows::refresh(key, rtt_ms, retrans, in_flight, state, now)`：只改 `last_activity`、RTT、重传、在途、`state`；`dial_ms`/`via`/`outcome`/`ttfb_ms`/`reset_reason`/`at` 一个都不动。行已经过期但流还活着时被救回（不是替换），行不存在时插一条最小记录（`dial_ms:0`、`via:""`、`outcome:"open"`），不假装测过拨号。`Some(0)` 与 `None` 不合并：测到 0 是测量，读不到是不报。
+- 这条刷新是「活过 5 分钟的流」唯一的续命来源：TTL 从 `last_activity` 起算 300 秒，而中继只在拨号和收尾两处写记录 —— 之前一条长流在第五分钟会从面板上掉下去（延迟芯片先没），socket 却还在传数据。
+- 被判定异常但还没被重置关闭的流，`state` 写 `stalled`；面板目前没有这个标签，会回落到「传输中」，标签归面板任务。
+- 测试：新增 `crates/sv-net/tests/flow_watchdog.rs`（公开 API 级，从 crate 外看）——节点范围只关被判定异常的那条，同端点健康流与范围外停滞流都不动，点名错节点（`jp`）关 0 条；目标范围同理；guarded copy 的每秒刷新把一条 301 秒前的行救回，并带上最后一次真实采样（`rtt_ms=10`、`retrans=3`、`in_flight=8192`）和 `stalled` 判定，且不改写 dial/via/outcome。`flows` 单测新增 3 条：刷新救回过期行、没人刷新的行照旧过期、未知 key 插最小记录。
+- 全绿：`cargo test -p sv-net` 283（lib）+ 3（flow_watchdog）+ 1（hosts_file_public）；`cargo test -p sv-cli` 67；`cargo test --workspace` 全绿 0 失败。

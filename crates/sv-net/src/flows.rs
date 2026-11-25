@@ -49,27 +49,74 @@ fn table() -> &'static RwLock<HashMap<String, FlowStat>> {
     TABLE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Drops the rows nobody has refreshed for [`IDLE_SECS`], then the longest-idle
+/// ones until the table fits again. The window alone does not bound this: on a
+/// busy machine every flow can have been active in the last five minutes.
+fn make_room(m: &mut HashMap<String, FlowStat>) {
+    let now = Instant::now();
+    m.retain(|_, s| now.duration_since(s.last_activity).as_secs() < IDLE_SECS);
+    while m.len() >= MAX_ROWS {
+        let Some(oldest) = m
+            .iter()
+            .min_by_key(|(_, s)| s.last_activity)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        m.remove(&oldest);
+    }
+}
+
 /// `key` is "ip:port" of the destination the client dialled.
 pub fn note(key: String, stat: FlowStat) {
     if let Ok(mut m) = table().write() {
         if m.len() >= MAX_ROWS {
-            let now = Instant::now();
-            m.retain(|_, s| now.duration_since(s.last_activity).as_secs() < IDLE_SECS);
-            // The window alone does not bound this: on a busy machine every
-            // flow can have been active in the last five minutes. Drop the
-            // longest-idle rows until it fits.
-            while m.len() >= MAX_ROWS {
-                let Some(oldest) = m
-                    .iter()
-                    .min_by_key(|(_, s)| s.last_activity)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                m.remove(&oldest);
-            }
+            make_room(&mut m);
         }
         m.insert(key, stat);
+    }
+}
+
+/// The watchdog's per-tick write: this flow is alive, so its row moves back
+/// inside the window and carries the numbers from the newest TCP_INFO.
+///
+/// Nothing here touches `dial_ms`, `via`, `outcome`, `ttfb_ms`, `reset_reason`
+/// or `at`: the dial cost and the verdict belong to the flow, and a flow the
+/// sampler is still ticking has not ended. A row that has already aged out of
+/// the window is revived rather than replaced — it is still in the table, and
+/// the flow it describes never stopped, only the record went quiet. If no row
+/// exists at all the sampler opens a minimal one, which says honestly that no
+/// dial was measured here.
+///
+/// `rtt_ms` keeps `Some(0)` and `None` apart: a measured zero is a measurement,
+/// absence means this leg cannot answer TCP_INFO.
+pub fn refresh(
+    key: &str,
+    rtt_ms: Option<u32>,
+    retrans: u64,
+    in_flight: u32,
+    state: &'static str,
+    now: Instant,
+) {
+    if let Ok(mut m) = table().write() {
+        if let Some(s) = m.get_mut(key) {
+            s.last_activity = now;
+            s.rtt_ms = rtt_ms;
+            s.retrans = retrans;
+            s.in_flight = in_flight;
+            s.state = state;
+            return;
+        }
+        if m.len() >= MAX_ROWS {
+            make_room(&mut m);
+        }
+        m.insert(
+            key.to_string(),
+            FlowStat {
+                dial_ms: 0, via: "", ttfb_ms: None, outcome: "open", at: now,
+                rtt_ms, retrans, in_flight, last_activity: now, state, reset_reason: None,
+            },
+        );
     }
 }
 
@@ -154,5 +201,93 @@ mod tests {
         );
         assert!(get("203.0.113.2:443").is_none(), "a closed row expires after the flow");
         assert!(!snapshot().iter().any(|(k, _)| k == "203.0.113.2:443"));
+    }
+
+    /// The sampler is what keeps a long-lived flow on the panel. The relay writes
+    /// the record twice, at dial and at the end, so a flow older than the window
+    /// had no producer at all and its latency chips vanished while the socket was
+    /// still carrying bytes. A refresh has to reach a row that has already aged
+    /// out of the window — it is still in the table, and the flow never stopped —
+    /// and it must not rewrite what the dial path measured.
+    #[test]
+    fn a_refresh_brings_a_live_flow_back_inside_the_window() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let key = "203.0.113.10:443";
+        note(
+            key.into(),
+            FlowStat {
+                dial_ms: 42, via: "node", ttfb_ms: Some(88), outcome: "open", at: now,
+                rtt_ms: None, retrans: 0, in_flight: 0,
+                last_activity: now - Duration::from_secs(301), state: "open",
+                reset_reason: None,
+            },
+        );
+        assert!(get(key).is_none(), "the row is out of the window before the sampler runs");
+
+        refresh(key, Some(183), 4, 8192, "open", now);
+
+        let s = get(key).expect("a refreshed flow is readable again");
+        assert_eq!(
+            (s.dial_ms, s.via, s.outcome, s.ttfb_ms, s.reset_reason),
+            (42, "node", "open", Some(88), None),
+            "a tick says nothing about the dial cost or the verdict",
+        );
+        assert_eq!(
+            (s.rtt_ms, s.retrans, s.in_flight, s.state),
+            (Some(183), 4, 8192, "open"),
+        );
+        assert!(
+            snapshot().iter().any(|(k, _)| k == key),
+            "the panel reads snapshot(): {:?}",
+            snapshot().iter().map(|(k, _)| k).collect::<Vec<_>>()
+        );
+    }
+
+    /// A refresh of one key must not resurrect any other row: the window still
+    /// expires the flows nobody is sampling. And `now` is the tick's own clock,
+    /// not `Instant::now()` — a row whose last tick is five minutes old stays
+    /// gone, which is what tells a closed flow from a live one.
+    #[test]
+    fn a_row_the_sampler_stopped_refreshing_stays_expired() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let live = "203.0.113.11:443";
+        let quiet = "203.0.113.12:443";
+        refresh(live, Some(20), 0, 0, "open", now);
+        refresh(quiet, Some(20), 0, 0, "open", now - Duration::from_secs(301));
+
+        assert!(get(live).is_some());
+        assert!(
+            get(quiet).is_none(),
+            "a row whose last tick is past the window must not be readable"
+        );
+        let keys: Vec<String> = snapshot().into_iter().map(|(k, _)| k).collect();
+        assert!(keys.iter().any(|k| k == live));
+        assert!(!keys.iter().any(|k| k == quiet), "snapshot(): {keys:?}");
+    }
+
+    /// A flow the relay never noted (a leg opened before the dial-time write, a
+    /// record evicted under table pressure) still gets a row from the sampler.
+    /// The minimal shape says so honestly: no dial cost, no `via`, still open.
+    /// `Some(0)` and `None` must not collapse — a measured zero RTT is a
+    /// measurement, absence means the leg cannot answer TCP_INFO.
+    #[test]
+    fn a_refresh_for_an_unknown_key_inserts_a_minimal_row() {
+        let now = Instant::now();
+        let key = "203.0.113.13:443";
+        assert!(get(key).is_none());
+
+        refresh(key, Some(0), 0, 0, "stalled", now);
+
+        let s = get(key).expect("the sampler can open a row itself");
+        assert_eq!(
+            (s.dial_ms, s.via, s.outcome, s.ttfb_ms, s.reset_reason),
+            (0, "", "open", None, None),
+            "an invented row must not claim a dial it never measured",
+        );
+        assert_eq!(s.rtt_ms, Some(0), "a measured zero is not an absent sample");
+        assert_eq!(s.state, "stalled");
+        assert_eq!(s.at, now, "the row was written by this tick");
     }
 }

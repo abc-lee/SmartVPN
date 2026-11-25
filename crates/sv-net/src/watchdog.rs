@@ -408,7 +408,10 @@ pub enum CopyOutcome {
 /// the caller keeps it — [`Watchdog::last_sample`] carries the RTT/in-flight
 /// numbers into the flow record. B is judged from the byte counters alone, so it
 /// fires even when TCP_INFO cannot be read, and any trigger clears the flow's
-/// healthy flag so it stops counting towards [`active_domain_count`].
+/// healthy flag so it stops counting towards [`active_domain_count`]. Every tick
+/// also refreshes the flow record ([`crate::flows::refresh`]) with the newest
+/// sample and the current verdict: the relay only writes that record at dial and
+/// at the end, so the tick is what keeps a flow alive past the record's window.
 pub async fn copy_with_watchdog<C, U>(
     client: &mut C,
     upstream: &mut U,
@@ -465,6 +468,23 @@ where
                         }
                     }
                 }
+                // The only producer a long-lived flow has. The relay notes the
+                // record at dial and again when the copy ends, so between those
+                // two writes nothing moved `last_activity`: a flow older than
+                // the window dropped off the panel, latency chips and all, while
+                // its socket was still open. It runs whatever the sample said —
+                // a leg that cannot answer TCP_INFO still has a live flow, and
+                // reports no numbers rather than zeroes — and it runs after the
+                // trigger handling, so the row carries this tick's verdict.
+                let sample = watchdog.last_sample();
+                crate::flows::refresh(
+                    &control.meta.key,
+                    sample.map(|s| s.rtt_us / 1000),
+                    sample.map_or(0, |s| s.bytes_retrans),
+                    sample.map_or(0, |s| s.bytes_in_flight),
+                    if control.is_healthy() { "open" } else { "stalled" },
+                    now,
+                );
             }
         }
     }
