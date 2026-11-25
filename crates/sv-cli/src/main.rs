@@ -128,7 +128,7 @@ enum Cmd {
 /// terminal the console belongs to the parent and must stay visible.
 #[cfg(windows)]
 fn hide_own_console() {
-    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetConsoleWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
     unsafe {
         let mut pids = [0u32; 2];
@@ -138,6 +138,10 @@ fn hide_own_console() {
                 ShowWindow(window, SW_HIDE);
             }
         }
+        // ShowWindow only hides the console window; a Windows Terminal tab is
+        // owned by the terminal host and survives. Detaching closes a console
+        // this process owns and leaves a parent shell's tab alone.
+        FreeConsole();
     }
 }
 
@@ -2315,7 +2319,7 @@ fn install_tray_shortcut(exe: &std::path::Path) -> Result<std::path::PathBuf> {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let script = format!(
-        "$ErrorActionPreference='Stop'; $s=New-Object -ComObject WScript.Shell; $sc=$s.CreateShortcut('{}'); $sc.TargetPath='{}'; $sc.WorkingDirectory='{}'; $sc.IconLocation='{},0'; $sc.Description='SmartVPN tray'; $sc.Save()",
+        "$ErrorActionPreference='Stop'; $s=New-Object -ComObject WScript.Shell; $sc=$s.CreateShortcut('{}'); $sc.TargetPath='{}'; $sc.WorkingDirectory='{}'; $sc.IconLocation='{},0'; $sc.Description='SmartVPN tray'; $sc.WindowStyle=7; $sc.Save()",
         powershell_literal(&path.display().to_string()),
         powershell_literal(&exe_text),
         powershell_literal(&work),
