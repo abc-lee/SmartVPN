@@ -10,3 +10,6 @@ sub-cache.yaml
 smart.json
 *.log
 hosts.smartvpn-*.bak
+
+# Release artifacts
+/dist/
