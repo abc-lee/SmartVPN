@@ -480,6 +480,8 @@ impl FlowMeta {
 pub struct FlowControl {
     pub meta: FlowMeta,
     cancel_tx: watch::Sender<bool>,
+    /// Keep one receiver alive so `send(true)` always updates the value.
+    _cancel_rx: watch::Receiver<bool>,
 }
 
 impl FlowControl {
@@ -489,7 +491,7 @@ impl FlowControl {
         let _ = rx.changed().await;
     }
     pub fn cancel(&self) {
-        let _ = self.cancel_tx.send_replace(true);
+        let _ = self.cancel_tx.send(true);
     }
 }
 
@@ -534,8 +536,8 @@ fn registry() -> &'static Mutex<HashMap<u64, Arc<FlowControl>>> {
 pub fn register_flow(mut meta: FlowMeta) -> (u64, Arc<FlowControl>) {
     let id = NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed);
     meta.id = id;
-    let (cancel_tx, _cancel_rx) = watch::channel(false);
-    let c = Arc::new(FlowControl { meta, cancel_tx });
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let c = Arc::new(FlowControl { meta, cancel_tx, _cancel_rx: cancel_rx });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (id, c)
 }
