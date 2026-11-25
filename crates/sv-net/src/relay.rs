@@ -2487,64 +2487,107 @@ mod imp {
                                             live.from_client.clone(),
                                             live.to_client.clone(),
                                         );
-                                        let copied = tokio::io::copy_bidirectional(
+                                        // The node leg is a real TCP connection
+                                        // we own: the TLS stream sits on top of
+                                        // it, and its TCP_INFO is the only kernel
+                                        // evidence there is about the node. The
+                                        // handle is read before the copy takes the
+                                        // stream: it is a plain integer, so the
+                                        // sampler can keep querying it while the
+                                        // transfer owns both ends.
+                                        use std::os::windows::io::AsRawSocket;
+                                        let node_sock = upstream.get_ref().0.as_raw_socket();
+                                        // The endpoint this flow actually dialled,
+                                        // never the group it was routed through: a
+                                        // reset may only disturb this node, this
+                                        // config fingerprint, this peer address.
+                                        // `peer_addr` cannot fail on a socket that
+                                        // is already carrying bytes; the fallback
+                                        // reports the flow's own target rather than
+                                        // inventing a peer.
+                                        let peer =
+                                            upstream.get_ref().0.peer_addr().unwrap_or(target);
+                                        let meta = super::node_meta(
+                                            &chosen.name,
+                                            token,
+                                            peer,
+                                            target,
+                                            passive_domain.as_deref(),
+                                            smart_entry.map(|entry| entry.state),
+                                            &routing.profile,
+                                            routing.epoch,
+                                        );
+                                        let (flow_id, control) =
+                                            crate::watchdog::register_flow(meta);
+                                        // The node's own RTT budget is the group's
+                                        // slowest verified dial: staying above it
+                                        // for 30 s is evidence about this endpoint,
+                                        // not about one slow packet.
+                                        let mut watchdog = crate::watchdog::Watchdog::new(
+                                            crate::watchdog::Mode::Node,
+                                            max_ms,
+                                            std::time::Instant::now(),
+                                        );
+                                        // The coordinator's channel belongs to
+                                        // Task 6; until it is installed there is
+                                        // nobody to ask for a reset, and a node
+                                        // flow must still carry bytes.
+                                        let intents = crate::watchdog::intents();
+                                        let outcome = crate::watchdog::copy_with_watchdog(
                                             &mut stream,
                                             &mut upstream,
+                                            node_sock as _,
+                                            &crate::tcpinfo::WindowsTcpInfo,
+                                            live.clone(),
+                                            &mut watchdog,
+                                            control,
+                                            intents.as_ref(),
                                         )
                                         .await;
-                                        // An upstream reset that happens before
-                                        // anything was relayed is this node's
-                                        // failure: try the next candidate in the
-                                        // same client connection.
-                                        let (a, b) = match copied {
-                                            Ok(v) => v,
-                                            Err(e) => {
-                                                // A client that closes first also
-                                                // produces a broken-pipe error
-                                                // here; only a flow that never
-                                                // sent anything upstream is this
-                                                // node's failure.
-                                                trace.steps.push(format!(
-                                                    "节点 {} 传输中断：{e}",
-                                                    chosen.name
-                                                ));
-                                                // Do not blame the node here: a
-                                                // browser closing the tab also
-                                                // surfaces as a copy error, and
-                                                // parking a healthy node costs
-                                                // far more than missing one bad
-                                                // flow (the zero-byte branch
-                                                // below already covers "the node
-                                                // answered and sent nothing").
-                                                // The flow still ended through
-                                                // this tunnel; the window sees it.
-                                                super::note_passive(
-                                                    passive_domain.as_deref(),
-                                                    crate::probe::now_ms(),
-                                                    dial_ms,
-                                                    super::elapsed_ms(t_flow),
-                                                    0,
-                                                    0,
-                                                    false,
-                                                    false,
-                                                );
-                                                connected = true;
-                                                break;
-                                            }
-                                        };
+                                        // One finalize for both endings. The bytes
+                                        // come from `live`, not from the copy: a
+                                        // watchdog stop has no byte tuple of its
+                                        // own, and this is the last moment the
+                                        // streams are still open to be counted.
+                                        let (a, b) = live.totals();
                                         let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
                                         piped_in = a;
                                         piped_out = b;
                                         connected = true;
-                                        if a == 0 && b == 0 {
+                                        let (stopped, reset_reason) = match &outcome {
+                                            crate::watchdog::CopyOutcome::Stopped(t) => {
+                                                (true, Some(t.label()))
+                                            }
+                                            crate::watchdog::CopyOutcome::Done(_) => (false, None),
+                                        };
+                                        // A copy error is recorded, not blamed: a
+                                        // browser closing the tab also surfaces as
+                                        // a broken pipe, and parking a healthy node
+                                        // costs far more than missing one bad flow.
+                                        // Turning a watchdog stop into a node
+                                        // verdict is the coordinator's job (Task 6)
+                                        // and it confirms with a probe first; the
+                                        // relay only reports what it saw.
+                                        if let crate::watchdog::CopyOutcome::Done(Err(e)) = &outcome
+                                        {
+                                            trace.steps.push(format!(
+                                                "节点 {} 传输中断：{e}",
+                                                chosen.name
+                                            ));
+                                        }
+                                        if a == 0 && b == 0 && !stopped {
                                             // Connected but nothing moved: the
                                             // node answered and then failed.
-                                            crate::health::note_fail(
-                                                &chosen.name,
-                                                crate::health::endpoint_fp(chosen),
-                                            );
+                                            crate::health::note_fail(&chosen.name, token);
                                             crate::health::bump_trouble_for(&chosen.name);
                                         }
+                                        // The copy kept the last TCP_INFO it was
+                                        // shown: this is the only moment the panel
+                                        // gets the node leg's real RTT, retransmits
+                                        // and in-flight bytes. A leg that never
+                                        // answered TCP_INFO reports nothing, not
+                                        // zeroes.
+                                        let sample = watchdog.last_sample();
                                         let at = std::time::Instant::now();
                                         crate::flows::note(
                                             target.to_string(),
@@ -2552,10 +2595,20 @@ mod imp {
                                                 dial_ms,
                                                 via: "node",
                                                 ttfb_ms: None,
-                                                outcome: if a > 0 || b > 0 { "ok" } else { "closed" },
+                                                outcome: if stopped {
+                                                    "stopped"
+                                                } else if a > 0 || b > 0 {
+                                                    "ok"
+                                                } else {
+                                                    "closed"
+                                                },
                                                 at,
-                                                rtt_ms: None, retrans: 0, in_flight: 0,
-                                                last_activity: at, state: "open", reset_reason: None,
+                                                rtt_ms: sample.map(|s| s.rtt_us / 1000),
+                                                retrans: sample.map_or(0, |s| s.bytes_retrans),
+                                                in_flight: sample.map_or(0, |s| s.bytes_in_flight),
+                                                last_activity: at,
+                                                state: if stopped { "stopped" } else { "ok" },
+                                                reset_reason,
                                             },
                                         );
                                         super::note_passive(
@@ -2568,6 +2621,13 @@ mod imp {
                                             false,
                                             false,
                                         );
+                                        // The flow stops counting towards the probe
+                                        // gate the moment it is accounted for, and
+                                        // the live-byte guard goes last so the
+                                        // cumulative counters never see the same
+                                        // bytes twice.
+                                        crate::watchdog::unregister_flow(flow_id);
+                                        drop(_live);
                                         break;
                                     }
                                     Err(_) => {
@@ -4488,6 +4548,39 @@ fn direct_threshold(domain: Option<&str>) -> u32 {
     }
 }
 
+/// The flow identity of a node tunnel. It names the endpoint the flow actually
+/// dialled — the node's name, its config fingerprint and the peer address of
+/// the TCP leg — because that is the smallest thing a reset may disturb: a
+/// second connection to another node, or to another IP of the same node, is
+/// untouched. The group the policy picked is not an identity; it is a list that
+/// changes on every refresh. `profile`/`epoch` come from the routing snapshot
+/// the decision was made on, so a smart-scope reset still cannot reach across a
+/// profile switch. `id` stays 0: `register_flow` assigns it.
+fn node_meta(
+    name: &str,
+    endpoint_fp: u64,
+    peer: std::net::SocketAddr,
+    target: std::net::SocketAddr,
+    domain: Option<&str>,
+    state: Option<sv_smart::State>,
+    profile: &str,
+    epoch: u64,
+) -> crate::watchdog::FlowMeta {
+    crate::watchdog::FlowMeta {
+        id: 0,
+        key: target.to_string(),
+        domain: domain.map(str::to_string),
+        state,
+        profile: profile.to_string(),
+        epoch,
+        node: Some(name.to_string()),
+        endpoint_fp,
+        peer: Some(peer),
+        target,
+        via: "node",
+    }
+}
+
 #[cfg(test)]
 mod direct_threshold_tests {
     #[test]
@@ -4498,6 +4591,41 @@ mod direct_threshold_tests {
     #[test]
     fn smart_direct_uses_the_baseline_floor() {
         assert!(super::direct_threshold(Some("example.com")) >= 150);
+    }
+}
+
+#[cfg(test)]
+mod node_meta_tests {
+    /// A node flow is keyed by the endpoint it actually dialled, never by the
+    /// group it was routed through: a reset scope that names the group would
+    /// disturb every node in it, and the panel would show a name nobody dialed.
+    #[test]
+    fn a_node_flow_records_the_actual_endpoint_not_the_group() {
+        let meta = super::node_meta(
+            "hk-1",
+            42,
+            "2.2.2.2:443".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+            Some("example.com"),
+            Some(sv_smart::State::Tunnel),
+            "A",
+            7,
+        );
+        assert_eq!(meta.node.as_deref(), Some("hk-1"));
+        assert_eq!(meta.endpoint_fp, 42);
+        assert_eq!(meta.peer, Some("2.2.2.2:443".parse().unwrap()));
+        assert_eq!(meta.profile, "A");
+        assert_eq!(meta.epoch, 7);
+        // The rest of the identity the reset scope matches on: the flow's own
+        // target (not the node), the name it was routed by, the smart state it
+        // sat in, and the `node` route it took.
+        assert_eq!(meta.target, "1.1.1.1:443".parse().unwrap());
+        assert_eq!(meta.domain.as_deref(), Some("example.com"));
+        assert_eq!(meta.state, Some(sv_smart::State::Tunnel));
+        assert_eq!(meta.via, "node");
+        assert_eq!(meta.key, "1.1.1.1:443");
+        // `register_flow` owns the id; a caller must never invent one.
+        assert_eq!(meta.id, 0);
     }
 }
 
