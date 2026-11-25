@@ -3089,17 +3089,20 @@ mod tests {
         // The gate belongs to the timed loop only. A state or manual change is
         // a prompt: the flow that is running is exactly what the user changed
         // the route for, so suppressing the probe would hide the answer.
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "timed-gate-c.example";
+        clear_prompt(name);
         let (id, _c) = crate::watchdog::register_flow(gate_meta(name));
         let mut smart = Smart::default();
         smart.domains.push(Domain::new(name));
         let mut slots = CONCURRENCY;
-        prompt().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+        request_prompt(name);
         assert_eq!(
             drain_prompts(&smart, &HashSet::new(), &mut slots),
             vec![name.to_string()],
             "the prompt path never consults the active-flow gate"
         );
+        assert_eq!(prompt_count(name), 0, "the drain consumed the request");
         crate::watchdog::unregister_flow(id);
     }
 
