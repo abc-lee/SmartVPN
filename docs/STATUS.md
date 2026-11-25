@@ -1,8 +1,8 @@
 # SmartVPN 开发历史与验收记录
 
-> **源码版本：v0.2.1（2026-11-25，待发布）**；已发布 Release 仍为 v0.2.0。自动更新、Ed25519 签名 manifest、面板版本号、Skill 同步已交付；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.0>。
+> **当前版本：v0.2.1（2026-11-25，已发布）**。自动更新、Ed25519 签名 manifest、面板版本号、Skill 同步、TLS-only 探测与一次探测切换已交付；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.1>。
 >
-> 最新状态见文末「二十一、v0.2.0 发布与自动更新」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「二十一、v0.2.1 发布与自动更新」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-25
 
@@ -789,15 +789,16 @@ target\release\smartvpn.exe repair
 - 原仓库历史敏感数据未重写；公开仓库是干净历史。
 - 面板 UI 的创建/删除组仍只有 check-page 与有限真机验证，升级功能落地后需再跑一次完整 UI 验收。
 
-## 二十一、v0.2.0 发布与自动更新（2026-11-25 晚）
+## 二十一、v0.2.1 发布与自动更新（2026-11-25 晚）
 
 ### 已交付
 
 - Git 私有仓库 `abc-lee/SmartVPN`；远端 master 通过 GitHub API 持续更新（README 主页、许可证、截图、图标与本次代码）。
 - `v0.2.0` Release：tag `751872c`，资产 zip、sha256、`latest.json`、`latest.json.sig`；远端重新下载验签通过。
+- `v0.2.1` Release：tag 指向远端源码 `4739867`，资产 zip、sha256、`latest.json`、`latest.json.sig`；远端重新下载验签通过，运行版本 0.2.1。
 - 自动更新：24h 检查签名 manifest、验签、SHA256、白名单解包、`pending.json`；下次启动自改名 `smartvpn_old.exe`，替换 exe/dll，健康门要求 `pid + version + tun:true`，失败回滚；三次失败清 pending。
 - 真机验收：修复后的 0.2.0 applier 在缺失 `wintun.dll` 的目录完成替换；`wintun.dll` 被安装、pending 清除、旧 exe 下次启动清理。
-- 面板：`/api/state.version` 与顶栏 `v0.2.0`；当前引擎 0.2.0，`tun:true`。
+- 面板：`/api/state.version` 与顶栏 `v0.2.1`；当前引擎 0.2.1，`tun:true`。
 - Skill：源码与已安装文件均为 `0.6.0`，无备份。
 - README：主页化，MIT badge + `LICENSE`、主面板截图、智能路由截图、Mermaid 流程图、快速开始/自动更新/Skill/API/限制。
 
@@ -814,7 +815,7 @@ target\release\smartvpn.exe repair
 - SYSTEM 登录任务跳过用户 Skill 目录；由用户态托盘同步。
 - 本地 public 仓库与 API 提交的远端历史不同步；后续推送前先对齐远端 master。
 
-### v0.2.0 后的智能路由修正（未发布）
+### v0.2.1 智能路由修正（已发布）
 
 - 探测方式删除 `tcp`：默认 `tls`，保留 `http` 自定义 URL/模板；旧 `tcp` 配置不兼容，当前机器已改为 tls/http。
 - 自动挡一次探测结果即切换：一次失败 → `tunnel`；一次成功 → `free`；不再需要 2 票/60 秒驻留。
@@ -823,5 +824,6 @@ target\release\smartvpn.exe repair
 - UI 只保留 TLS/HTTP；`probe.ms` 是 TLS/HTTP 完整方法往返时间，不用于直连基线。
 - 图标资源 `assets/icons/` 已生成；托盘已按 DPI 加载内置 `smartvpn-tray.ico`（有单测）；exe 文件图标尚未接入（本机无 rc.exe/Windows SDK）。
 - 基线只从真实直连流量学习；`probe.ms` 是 TLS/HTTP 往返时间，不喂基线；HTTP 5xx 视为探测失败。
+- 多候选回退：TCP 排名前 4，逐个做 TLS/HTTP，第一个成功才选中；报告输出 `method_ok/chosen/attempts`，手动测试仍只读。
 - 保存竞态：live profile 的 PUT 写完后立即用文件状态重装并 bump epoch，在飞探测的结果会被丢弃。
-- 当前源码 HEAD `856cfdf`；运行中的 0.2.0 是本地开发构建，已含 TLS-only/一次探测切换；正式 Release 资产仍是旧的两票/TCP 逻辑，尚未重打包。
+- 当前源码 HEAD `7a7659c`；运行中的 0.2.1 dev 构建已含 TLS-only/一次探测切换/多候选回退；已发布的 v0.2.1 资产早于多候选回退，需下一版重打包。
