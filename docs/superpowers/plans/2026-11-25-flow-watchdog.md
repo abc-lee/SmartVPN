@@ -790,6 +790,8 @@ let meta = crate::watchdog::FlowMeta {
     key: target.to_string(),
     domain: passive_domain.clone(),
     state: smart_entry.map(|e| e.state),
+    profile: routing.profile.clone(),
+    epoch: routing.epoch,
     node: None,
     endpoint_fp: 0,
     peer,
@@ -840,11 +842,13 @@ git commit -m "feat(net): monitor direct flows with TCP_INFO"
 fn a_node_flow_records_the_actual_endpoint_not_the_group() {
     let meta = super::node_meta(
         "hk-1", 42, "2.2.2.2:443".parse().unwrap(), "1.1.1.1:443".parse().unwrap(),
-        Some("example.com"), Some(sv_smart::State::Tunnel),
+        Some("example.com"), Some(sv_smart::State::Tunnel), "A", 7,
     );
     assert_eq!(meta.node.as_deref(), Some("hk-1"));
     assert_eq!(meta.endpoint_fp, 42);
     assert_eq!(meta.peer, Some("2.2.2.2:443".parse().unwrap()));
+    assert_eq!(meta.profile, "A");
+    assert_eq!(meta.epoch, 7);
 }
 ```
 
@@ -863,12 +867,16 @@ fn node_meta(
     target: SocketAddr,
     domain: Option<&str>,
     state: Option<sv_smart::State>,
+    profile: &str,
+    epoch: u64,
 ) -> crate::watchdog::FlowMeta {
     crate::watchdog::FlowMeta {
         id: 0,
         key: target.to_string(),
         domain: domain.map(str::to_string),
         state,
+        profile: profile.to_string(),
+        epoch,
         node: Some(name.to_string()),
         endpoint_fp,
         peer: Some(peer),
@@ -889,6 +897,8 @@ let meta = node_meta(
     target,
     passive_domain.as_deref(),
     smart_entry.map(|e| e.state),
+    &routing.profile,
+    routing.epoch,
 );
 let (flow_id, control) = crate::watchdog::register_flow(meta);
 let mode = crate::watchdog::Mode::Node;
