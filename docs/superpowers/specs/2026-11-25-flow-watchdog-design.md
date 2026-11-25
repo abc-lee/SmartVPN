@@ -57,7 +57,8 @@ Windows API:
 Rules:
 
 - Ignore samples where `State != TCPSTATE_ESTABLISHED` or `RttUs == 0`.
-- Do not claim an exact "last ACK timestamp"; `TCP_INFO_v0` does not expose one.
+- Do not claim an exact "last ACK timestamp"; `TCP_INFO_v0` does not expose one. B is byte-only: it must fire even when
+`TCP_INFO` is unavailable or `RttUs == 0`.
 - Direct path: sample the upstream `TcpStream`.
 - Node path: sample `TlsStream<TcpStream>` through `get_ref().0`.
 - Sampling runs in the same flow task via `tokio::select!`; no detached sampler
@@ -159,6 +160,8 @@ injected into the relay:
 Rules:
 
 - No confirmation -> no reset.
+- Confirm first; only then check cooldown; only advance the cooldown when flows
+  were actually cancelled.
 - Confirmation must commit/persist the new route before any flow is closed.
 - The seam must be non-blocking for the relay; a failed/timed-out confirmation
   is "no alternate".
@@ -167,8 +170,9 @@ Rules:
 
 A healthy active flow is stronger evidence than a synthetic probe:
 
-- If an active flow for a domain is healthy and below its threshold, do not run
-  a timed probe for that domain and do not switch state.
+- If a **healthy** active flow for a domain is below its threshold, do not run
+  a timed probe for that domain and do not switch state. An unhealthy/stalled
+  flow does not suppress probes.
 - A probe is allowed only when:
   - there is no active flow for that domain, or
   - a real flow breached B/C/RTT, or
@@ -196,8 +200,8 @@ HTTP/2, or SDK-pooled connection.
 
 ### Smart
 
-- Reset only flows with the same domain **and** the same old state
-  (`free`/`force_v4`/`force_v6`/`tunnel`).
+- Reset only flows with the same domain, old state, profile and routing epoch.
+  A same-named domain/state in another policy group must not match.
 - A domain shared by direct and tunnel flows must not reset both.
 - Cap 32 flows per wave; 60s cooldown per `(domain, old_state)`, doubling on
   repeated waves to a 300s cap.
