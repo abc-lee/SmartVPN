@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前版本：v0.2.0（2026-11-25）**。自动更新、Ed25519 签名 manifest、面板版本号、Skill 同步已交付；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.0>。
+> **源码版本：v0.2.1（2026-11-25，待发布）**；已发布 Release 仍为 v0.2.0。自动更新、Ed25519 签名 manifest、面板版本号、Skill 同步已交付；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.0>。
 >
 > 最新状态见文末「二十一、v0.2.0 发布与自动更新」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
@@ -821,7 +821,7 @@ target\release\smartvpn.exe repair
 - `Absent/Absent` 计入失败；`Inconclusive` 仍不投票；单族可用时走对应 force 族，不隧道。
 - 自动隧道每 60 秒重探普通路径，成功一次立即切回；手动隧道仍不自动迁移。
 - UI 只保留 TLS/HTTP；`probe.ms` 是 TLS/HTTP 完整方法往返时间，不用于直连基线。
-- 新增图标资源 `assets/icons/`（16–1024 PNG、exe/tray ICO、macOS iconset）与 `docs/ICONS.md`，尚未接入 exe/tray。
+- 图标资源 `assets/icons/` 已生成；托盘已按 DPI 加载内置 `smartvpn-tray.ico`（有单测）；exe 文件图标尚未接入（本机无 rc.exe/Windows SDK）。
 - 基线只从真实直连流量学习；`probe.ms` 是 TLS/HTTP 往返时间，不喂基线；HTTP 5xx 视为探测失败。
 - 保存竞态：live profile 的 PUT 写完后立即用文件状态重装并 bump epoch，在飞探测的结果会被丢弃。
 - 当前源码 HEAD `856cfdf`；运行中的 0.2.0 是本地开发构建，已含 TLS-only/一次探测切换；正式 Release 资产仍是旧的两票/TCP 逻辑，尚未重打包。
