@@ -642,6 +642,100 @@ git commit -m "feat(net): add guarded flow copy and reset scope"
 
 ---
 
+### Task 3.5: Design-review contract fixes
+
+**Files:**
+- Modify: `crates/sv-net/src/watchdog.rs`
+- Test: inline `watchdog::tests`
+
+**Interfaces:**
+- Produces: `FlowMeta { profile: String, epoch: u64 }`; `ResetScope::Smart { domain, state, profile, epoch }`; `ResetScope::Node { node, endpoint_fp, peer, domain: Option<String>, state: Option<State> }`; `Watchdog::check_no_response(now) -> Trigger`; `FlowControl::mark_unhealthy()`; `active_domain_count(domain)` counts only healthy flows.
+
+- [ ] **Step 1: Write failing tests**
+
+```rust
+#[test]
+fn b_fires_without_tcp_info() {
+    let t0 = Instant::now();
+    let mut w = Watchdog::new(Mode::Node, 500, t0);
+    w.note_bytes(10, 0, t0);
+    assert_eq!(w.check_no_response(t0 + Duration::from_secs(60)), Trigger::NoResponse);
+}
+
+#[test]
+fn smart_scope_includes_profile_and_epoch() {
+    let m = FlowMeta { id: 1, key: "d".into(), domain: Some("example.com".into()),
+        state: Some(sv_smart::State::Free), profile: "A".into(), epoch: 7,
+        node: None, endpoint_fp: 0, peer: None,
+        target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+    let same = ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free,
+        profile: "A".into(), epoch: 7 };
+    let other = ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free,
+        profile: "B".into(), epoch: 7 };
+    assert!(m.matches(&same));
+    assert!(!m.matches(&other));
+}
+
+#[test]
+fn active_domain_count_ignores_unhealthy_flows() {
+    let (id, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
+        domain: Some("example.com".into()), state: None, profile: "A".into(), epoch: 1,
+        node: None, endpoint_fp: 0, peer: None,
+        target: "1.1.1.1:443".parse().unwrap(), via: "direct" });
+    assert_eq!(active_domain_count("example.com"), 1);
+    c.mark_unhealthy();
+    assert_eq!(active_domain_count("example.com"), 0);
+    unregister_flow(id);
+}
+```
+
+- [ ] **Step 2: Run tests to see them fail**
+
+Run: `cargo test -p sv-net watchdog::tests -- --nocapture`
+Expected: FAIL for missing fields/method.
+
+- [ ] **Step 3: Implement the contracts**
+
+```rust
+pub struct FlowMeta {
+    // existing fields...
+    pub profile: String,
+    pub epoch: u64,
+}
+
+pub enum ResetScope {
+    Node { node: String, endpoint_fp: u64, peer: SocketAddr,
+           domain: Option<String>, state: Option<sv_smart::State> },
+    Smart { domain: String, state: sv_smart::State, profile: String, epoch: u64 },
+    Target(SocketAddr),
+}
+```
+
+`FlowControl` gains `healthy: AtomicBool` (start true), `mark_unhealthy()` and
+`is_healthy()`. `active_domain_count` filters `c.is_healthy() && domain match`.
+
+`Watchdog::check_no_response(now)` contains the current B block, and `observe`
+calls it **before** the `established()` check. The copy tick calls
+`check_no_response` every tick even when `source.sample` returns `Err` or
+`rtt_us == 0`.
+
+`reset_intent` fills profile/epoch for Smart and domain/state for Node; Node
+matching requires the endpoint and, when present, the same domain/state.
+
+- [ ] **Step 4: Run tests**
+
+Run: `cargo test -p sv-net watchdog::tests -- --nocapture`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add crates/sv-net/src/watchdog.rs
+git commit -m "fix(net): make watchdog B and reset scopes design-review safe"
+```
+
+---
+
 ### Task 4: Relay direct integration
 
 **Files:**
