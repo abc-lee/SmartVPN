@@ -625,6 +625,11 @@ where
 
 - [ ] **Step 4: Run tests**
 
+Scope mapping is trigger-aware: `NoResponse` never becomes a node intent
+(node + domain/state → Smart, otherwise Target); only `InFlightStall`/`RttSustained`
+may use the node scope. Use `try_send`, not awaited `send`, so a full channel
+cannot stop the copy/cancel branches.
+
 Run: `cargo test -p sv-net watchdog::tests -- --nocapture`
 Expected: PASS.
 

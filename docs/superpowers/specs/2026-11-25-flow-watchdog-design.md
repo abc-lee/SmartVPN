@@ -119,7 +119,8 @@ Three cases:
 2. **Node leg healthy, no upstream data**
    - Node `TCP_INFO` is normal, but B fired.
    - This may be the target or the node's forwarding path.
-   - Do **not** blame or reset the node.
+   - `Trigger::NoResponse` must never produce a node reset intent.
+   - If the flow has a domain/old state, emit a Smart intent; otherwise Target.
    - If the flow is smart-managed, request a domain probe and reset only after
      a new state is confirmed. Otherwise mark the flow stalled and leave the
      node alone.
