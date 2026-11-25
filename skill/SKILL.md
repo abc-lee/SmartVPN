@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
   draft: true
 ---
 
@@ -120,6 +120,14 @@ Invoke-RestMethod "http://127.0.0.1:$($e.port)/api/state" -Headers $H
 Scripts do not need `Origin`; the `Host` header must be `127.0.0.1:<port>`.
 401 → re-read `engine.json` (restart rotates nothing now, but a stale file is
 common). 403 → wrong `Host`/`Origin`.
+
+`GET /api/state.version` is the running build. Auto-update is staged only: the
+engine checks every 24 hours, verifies the signed manifest and zip, writes
+`updates/<version>/` plus `pending.json` next to the executable, and the **next
+start** swaps the files. There is no API to trigger or cancel an install; do not
+delete `pending.json` or `updates/` while diagnosing. `SMARTVPN_UPDATE=0` turns
+the updater off. `v0.2.0+` installs `SKILL.md` into `~/.agents/skills/smartvpn`
+from the embedded copy when its `metadata.version` is newer.
 
 ## Data shapes (don't guess these)
 

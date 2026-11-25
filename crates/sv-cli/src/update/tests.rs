@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -86,16 +87,93 @@ fn the_plan_parks_every_file_before_it_installs_any() {
     );
     assert_eq!(list[0].backup.file_name().unwrap(), "smartvpn_old.exe");
     assert_eq!(list[1].backup.file_name().unwrap(), "wintun_old.dll");
+    assert!(list[0].live_existed && list[1].live_existed, "the fixture has both");
 }
 
-/// A package without a dll next to the exe has one file to move, not two.
+/// The exe directory may never have had a `wintun.dll` of its own — a build can
+/// find the machine's copy in ProgramData. The staged dll is installed anyway,
+/// and when the swap fails it has to be deleted again: there is no parked copy
+/// of a file that was never there to put back.
 #[test]
-fn a_run_without_a_local_wintun_dll_only_moves_the_exe() {
+fn a_missing_wintun_dll_is_installed_and_removed_again_when_the_swap_fails() {
     let root = staged_root();
     fs::remove_file(root.path().join("wintun.dll")).unwrap();
-    let (list, _) = slots_of(root.path());
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].live.file_name().unwrap(), "smartvpn.exe");
+    let (list, p) = slots_of(root.path());
+    assert_eq!(list.len(), 2, "the dll is a slot even with no live file");
+    assert!(!list[1].live_existed);
+    assert_eq!(list[1].backup.file_name().unwrap(), "wintun_old.dll");
+    // No Backup for a name that was never occupied, so its only undo is the
+    // removal of what was copied in.
+    assert_eq!(
+        plan(&list),
+        vec![(0, Step::Backup), (0, Step::Install), (1, Step::Install)]
+    );
+    let calls = Cell::new(0usize);
+    let step = |slot: &Slot, s: Step| -> Result<(), String> {
+        let n = calls.get();
+        calls.set(n + 1);
+        if n == 2 {
+            // A copy that dies halfway leaves half a file under the live name.
+            fs::write(&slot.live, b"half a dll").unwrap();
+            return Err("simulated failure at step 2".to_string());
+        }
+        fs_step(slot, s)
+    };
+    let fx = Effects {
+        step: &step,
+        spawn: &|_exe, _args| Ok(4321),
+        health: &|_publish, _pid, _want, _tun| Ok(()),
+        kill: &|_exe, _pid| Ok(()),
+    };
+    let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
+        .expect_err("a failed dll copy is a failed install");
+    assert!(why.contains("simulated failure"), "{why}");
+    let root = root.path();
+    assert!(!root.join("wintun.dll").exists(), "the half-copied dll went back out");
+    assert!(!root.join("wintun_old.dll").exists(), "there was never anything to park");
+    assert_eq!(live(root, "smartvpn.exe"), OLD_EXE, "the exe is back");
+}
+
+/// And when the swap works, the missing dll is simply there afterwards — with
+/// no parked copy of a file that never existed.
+#[test]
+fn a_missing_wintun_dll_is_installed_from_the_package() {
+    let root = staged_root();
+    fs::remove_file(root.path().join("wintun.dll")).unwrap();
+    let (list, p) = slots_of(root.path());
+    let fx = Effects {
+        step: &fs_step,
+        spawn: &|_exe, _args| Ok(4321),
+        health: &|_publish, _pid, _want, _tun| Ok(()),
+        kill: &|_exe, _pid| Ok(()),
+    };
+    install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
+        .expect("a healthy install");
+    let root = root.path();
+    assert_eq!(live(root, "wintun.dll"), NEW_DLL, "the staged dll is the live one now");
+    assert!(!root.join("wintun_old.dll").exists());
+    assert_eq!(live(root, "smartvpn.exe"), NEW_EXE);
+}
+
+/// A healthy swap that then fails its health gate rolls the missing-dll case
+/// back the same way: the installed dll is removed, not renamed.
+#[test]
+fn an_unhealthy_swap_that_installed_a_missing_dll_removes_it() {
+    let root = staged_root();
+    fs::remove_file(root.path().join("wintun.dll")).unwrap();
+    let (list, p) = slots_of(root.path());
+    let fx = Effects {
+        step: &fs_step,
+        spawn: &|_exe, _args| Ok(std::process::id()),
+        health: &|_publish, _pid, _want, _tun| Err("the new engine never took over traffic".to_string()),
+        kill: &|_exe, _pid| Ok(()),
+    };
+    install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), true, &fx)
+        .expect_err("an unhealthy engine is a failed install");
+    let root = root.path();
+    assert!(!root.join("wintun.dll").exists());
+    assert!(!root.join("wintun_old.dll").exists());
+    assert_eq!(live(root, "smartvpn.exe"), OLD_EXE);
 }
 
 /// The happy path: the new pair is in place, the old one is parked beside it,
@@ -108,9 +186,10 @@ fn a_healthy_new_engine_leaves_the_new_pair_installed() {
     let fx = Effects {
         step: &fs_step,
         spawn: &|_exe, _args| Ok(4321),
-        health: &|_publish, pid, want| {
+        health: &|_publish, pid, want, want_tun| {
             assert_eq!(pid, 4321);
             assert_eq!(want, VERSION);
+            assert!(!want_tun, "this start did not ask for takeover");
             Ok(())
         },
         kill: &|_exe, pid| {
@@ -118,7 +197,8 @@ fn a_healthy_new_engine_leaves_the_new_pair_installed() {
             Ok(())
         },
     };
-    install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), &fx).expect("a healthy install");
+    install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
+        .expect("a healthy install");
     let root = root.path();
     assert_eq!(live(root, "smartvpn.exe"), NEW_EXE);
     assert_eq!(live(root, "wintun.dll"), NEW_DLL);
@@ -146,10 +226,10 @@ fn a_failed_copy_puts_the_old_pair_back() {
         let fx = Effects {
             step: &step,
             spawn: &|_exe, _args| Ok(4321),
-            health: &|_publish, _pid, _want| Ok(()),
+            health: &|_publish, _pid, _want, _tun| Ok(()),
             kill: &|_exe, _pid| Ok(()),
         };
-        let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), &fx)
+        let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
             .expect_err("a failed copy is a failed install");
         assert!(why.contains("simulated failure"), "{why}");
         let root = root.path();
@@ -176,7 +256,9 @@ fn an_unhealthy_new_engine_is_stopped_and_the_old_pair_returns() {
     let fx = Effects {
         step: &fs_step,
         spawn: &|_exe, _args| Ok(me),
-        health: &|_publish, _pid, _want| {
+        health: &|_publish, _pid, _want, want_tun| {
+            // A `serve --tun` start must reach the gate asking for takeover.
+            assert!(want_tun, "the install must pass serve's own tun flag on");
             Err("the new engine reports version 0.1.0, not version 0.2.0".to_string())
         },
         kill: &|_exe, pid| {
@@ -184,7 +266,7 @@ fn an_unhealthy_new_engine_is_stopped_and_the_old_pair_returns() {
             Ok(())
         },
     };
-    let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), &fx)
+    let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), true, &fx)
         .expect_err("an unhealthy engine is a failed install");
     assert!(why.contains("the new process was stopped"), "{why}");
     assert_eq!(*killed.borrow(), vec![me], "the pid we started is the pid we stop");
@@ -203,10 +285,11 @@ fn a_new_process_that_will_not_start_leaves_the_old_one_in_place() {
     let fx = Effects {
         step: &fs_step,
         spawn: &|exe, _args| Err(format!("cannot start {}", exe.display())),
-        health: &|_publish, _pid, _want| Ok(()),
+        health: &|_publish, _pid, _want, _tun| Ok(()),
         kill: &|_exe, _pid| Ok(()),
     };
-    let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), &fx).expect_err("no process, no update");
+    let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
+        .expect_err("no process, no update");
     assert!(why.contains("the previous build was restored"), "{why}");
     let root = root.path();
     assert_eq!(live(root, "smartvpn.exe"), OLD_EXE);
@@ -286,28 +369,47 @@ fn only_the_process_we_started_can_answer_for_the_new_engine() {
     assert_eq!(published_child(&path.join("missing"), me), None);
 }
 
-/// `/api/state` answers with a chunked body; the version in it is what decides
-/// whether the new engine is the one we installed.
+/// `/api/state` answers with a chunked body; the version and the takeover flag
+/// in it are what decide whether the new engine is the one we installed.
 #[test]
 fn the_state_document_is_read_whether_the_body_is_chunked_or_not() {
-    let plain = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 24\r\n\r\n{\"version\":\"0.2.0\"}\n";
-    assert_eq!(parse_state_version(plain).as_deref(), Some("0.2.0"));
-    // `14` hex is the 20-byte body: the framing, not just the text, has to work.
+    let plain = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 30\r\n\r\n{\"version\":\"0.2.0\",\"tun\":true}";
+    assert_eq!(
+        parse_report(plain),
+        Some(Report { version: "0.2.0".into(), tun: true })
+    );
+    // `1e` hex is the 30-byte body: the framing, not just the text, has to work.
     let chunked =
-        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n14\r\n{\"version\":\"0.2.0\"}\n\r\n0\r\n\r\n";
-    assert_eq!(parse_state_version(chunked).as_deref(), Some("0.2.0"));
-    assert_eq!(parse_state_version(b"HTTP/1.1 401 Unauthorized\r\n\r\n"), None);
-    assert_eq!(parse_state_version(b""), None);
-    assert_eq!(parse_state_version(b"HTTP/1.1 200 OK\r\n\r\nno json here"), None);
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n1e\r\n{\"version\":\"0.2.0\",\"tun\":true}\r\n0\r\n\r\n";
+    assert_eq!(
+        parse_report(chunked),
+        Some(Report { version: "0.2.0".into(), tun: true })
+    );
+    // A document that never says it took over has not taken over.
+    let no_tun = b"HTTP/1.1 200 OK\r\n\r\n{\"version\":\"0.2.0\",\"tun\":false}";
+    assert_eq!(
+        parse_report(no_tun),
+        Some(Report { version: "0.2.0".into(), tun: false })
+    );
+    let no_field = b"HTTP/1.1 200 OK\r\n\r\n{\"version\":\"0.2.0\"}";
+    assert_eq!(
+        parse_report(no_field),
+        Some(Report { version: "0.2.0".into(), tun: false })
+    );
+    assert_eq!(parse_report(b"HTTP/1.1 401 Unauthorized\r\n\r\n"), None);
+    assert_eq!(parse_report(b""), None);
+    assert_eq!(parse_report(b"HTTP/1.1 200 OK\r\n\r\nno json here"), None);
 }
 
 /// A stand-in control plane on loopback: it answers `/api/state` with a state
-/// document naming `version`, and only for a request that carries the published
-/// token and the right `Host` header.
-fn fake_engine(token: String, version: &str) -> u16 {
+/// document naming `version` and the `tun` answers in `tuns`, in order, the last
+/// one repeating. It answers at all only for a request that carries the
+/// published token and the right `Host` header.
+fn fake_engine(token: String, version: &str, tuns: Vec<bool>) -> u16 {
     let server = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
     let port = server.local_addr().unwrap().port();
     let version = version.to_string();
+    let asks = AtomicUsize::new(0);
     std::thread::spawn(move || {
         for mut stream in server.incoming().filter_map(|s| s.ok()) {
             let mut head = Vec::new();
@@ -322,7 +424,9 @@ fn fake_engine(token: String, version: &str) -> u16 {
             let authorized = asked.starts_with("GET /api/state")
                 && asked.contains(&format!("Host: 127.0.0.1:{port}"))
                 && asked.contains(&format!("Authorization: Bearer {token}"));
-            let body = format!("{{\"version\":\"{version}\"}}");
+            let n = asks.fetch_add(1, Ordering::Relaxed);
+            let tun = tuns[n.min(tuns.len() - 1)];
+            let body = format!("{{\"version\":\"{version}\",\"tun\":{tun}}}");
             let reply = if authorized {
                 format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())
             } else {
@@ -351,11 +455,39 @@ fn published(port: u16, token: &str) -> (TempDir, std::path::PathBuf) {
 #[test]
 fn an_engine_that_reports_another_version_fails_the_health_check() {
     let token = "t".repeat(20);
-    let port = fake_engine(token.clone(), "0.1.0");
+    let port = fake_engine(token.clone(), "0.1.0", vec![true]);
     let (_root, path) = published(port, &token);
-    let why = wait_healthy(&path, std::process::id(), "0.2.0", Duration::from_secs(30))
+    let why = wait_healthy(&path, std::process::id(), "0.2.0", true, Duration::from_secs(30))
         .expect_err("a 0.1.0 engine is not a 0.2.0 engine");
     assert!(why.contains("reports version 0.1.0, not version 0.2.0"), "{why}");
+}
+
+/// A start that was asked to capture traffic is not healthy while the new
+/// engine answers `tun:false`: the wait runs out and the install rolls back,
+/// instead of leaving the machine uncaptured on a build that is no longer on
+/// disk under it.
+#[test]
+fn an_engine_that_never_takes_over_traffic_fails_the_health_check() {
+    let token = "t".repeat(20);
+    let port = fake_engine(token.clone(), "0.2.0", vec![false]);
+    let (_root, path) = published(port, &token);
+    let why = wait_healthy(&path, std::process::id(), "0.2.0", true, Duration::from_millis(1200))
+        .expect_err("tun:false is not a captured machine");
+    assert!(why.contains("has not taken over traffic"), "{why}");
+    // The very same engine is healthy for a start that never asked for TUN.
+    wait_healthy(&path, std::process::id(), "0.2.0", false, Duration::from_secs(30))
+        .expect("a panel-only start needs no takeover");
+}
+
+/// The control port opens before the adapter does, so a takeover that lands a
+/// second late is a healthy handoff, not a rollback.
+#[test]
+fn a_takeover_that_arrives_late_still_passes_the_health_check() {
+    let token = "t".repeat(20);
+    let port = fake_engine(token.clone(), "0.2.0", vec![false, false, true]);
+    let (_root, path) = published(port, &token);
+    wait_healthy(&path, std::process::id(), "0.2.0", true, Duration::from_secs(30))
+        .expect("the adapter came up inside the wait");
 }
 
 /// And the ask is authorized: the published token and `Host` go out, or the
@@ -363,15 +495,15 @@ fn an_engine_that_reports_another_version_fails_the_health_check() {
 #[test]
 fn the_health_check_asks_the_published_port_with_the_published_token() {
     let token = "t".repeat(20);
-    let port = fake_engine(token.clone(), "0.2.0");
+    let port = fake_engine(token.clone(), "0.2.0", vec![true]);
     let (_root, path) = published(port, &token);
-    wait_healthy(&path, std::process::id(), "0.2.0", Duration::from_secs(30))
-        .expect("the new engine answers as v0.2.0");
+    wait_healthy(&path, std::process::id(), "0.2.0", true, Duration::from_secs(30))
+        .expect("the new engine answers as v0.2.0 with the takeover up");
     // A token that is not the published one gets a 401, and a 401 is not health:
     // the wait runs out with that as the last reason.
     let (_other, wrong) = published(port, &"x".repeat(20));
-    let why = wait_healthy(&wrong, std::process::id(), "0.2.0", Duration::from_millis(300))
-            .expect_err("an unauthorized ask is not health");
+    let why = wait_healthy(&wrong, std::process::id(), "0.2.0", true, Duration::from_millis(300))
+        .expect_err("an unauthorized ask is not health");
     assert!(why.contains("did not answer with a state document"), "{why}");
 }
 
@@ -406,11 +538,11 @@ fn the_new_process_is_started_with_this_process_s_own_arguments() {
             *seen.borrow_mut() = called;
             Ok(1)
         },
-        health: &|_publish, _pid, _want| Ok(()),
+        health: &|_publish, _pid, _want, _tun| Ok(()),
         kill: &|_exe, _pid| Ok(()),
     };
     let args = vec![OsString::from("--tun"), OsString::from("--port")];
-    install(&list[0].live, &p, &list, &args, &root.path().join("engine.json"), &fx).unwrap();
+    install(&list[0].live, &p, &list, &args, &root.path().join("engine.json"), false, &fx).unwrap();
     let seen = seen.borrow();
     assert_eq!(seen[0], list[0].live);
     assert_eq!(&seen[1..], &[Path::new("--tun"), Path::new("--port")]);

@@ -80,10 +80,14 @@ The updater will:
    `smartvpn_old.exe` and `wintun.dll` to `wintun_old.dll`, copy the staged pair
    into place, and start the new exe with this process's own arguments plus
    `SMARTVPN_UPDATE_APPLYING=1` (that copy goes straight to the engine: no
-   thin-client tray, no second elevation ask, no second install);
+   thin-client tray, no second elevation ask, no second install). The staged
+   `wintun.dll` is installed even in a directory that never had one, so a new
+   exe never runs against the machine's old copy; a swap that fails removes such
+   a file again instead of restoring one;
 7. let the old process supervise the new one: the publish file must name the PID
-   it started, its control port must answer an authorized `/api/state`, and the
-   version in it must be the staged one; then the old process exits. On failure
+   it started, its control port must answer an authorized `/api/state`, the
+   version in it must be the staged one, and — when this start was asked to
+   capture traffic — `tun` must be `true`; then the old process exits. On failure
    it stops that PID — after proving its image path is the exe it installed —
    and restores `smartvpn_old.exe` / `wintun_old.dll`;
 8. delete the staged package after a healthy start; a later start removes the

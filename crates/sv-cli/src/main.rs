@@ -2414,7 +2414,7 @@ async fn serve(
     // before wintun is loaded, before anything of this process's is on the
     // machine. The new engine has to be able to take all of it while this one
     // only watches, and a healthy new engine means this start is over.
-    if matches!(update::apply_pending(publish.clone()), update::Applied::Handoff) {
+    if matches!(update::apply_pending(publish.clone(), tun), update::Applied::Handoff) {
         return Ok(());
     }
     // Adopt the user's group file once, so the panel and the relay agree.

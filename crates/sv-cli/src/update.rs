@@ -101,7 +101,10 @@ pub fn spawn() {
 /// `publish` is where the engine announces itself (`serve`'s own target): the
 /// health check reads the new process's url, port and pid from that file. With
 /// no publish target there is nothing to verify, so nothing is installed.
-pub fn apply_pending(publish: Option<PathBuf>) -> Applied {
+/// `tun` is `serve`'s own takeover flag: a start that was asked to capture
+/// traffic is only healthy once the new engine reports it really has, or the
+/// handoff would leave the machine on the old routes with the old build gone.
+pub fn apply_pending(publish: Option<PathBuf>, tun: bool) -> Applied {
     if applying() {
         info!("update: the process that started us is already applying this update; not applying again");
         return Applied::Continue;
@@ -171,10 +174,10 @@ pub fn apply_pending(publish: Option<PathBuf>) -> Applied {
     let fx = Effects {
         step: &fs_step,
         spawn: &spawn_new,
-        health: &|publish, child, want| wait_healthy(publish, child, want, HEALTH_WAIT),
+        health: &|publish, child, want, want_tun| wait_healthy(publish, child, want, want_tun, HEALTH_WAIT),
         kill: &stop_child,
     };
-    match install(&slots[0].live, &pending, &slots, &args, publish, &fx) {
+    match install(&slots[0].live, &pending, &slots, &args, publish, tun, &fx) {
         Ok(()) => {
             // The new engine is answering as v{pending.version}: the marker and
             // the package it pointed at are spent. The parked pair goes on the
@@ -215,12 +218,16 @@ fn give_up(root: &Path, pending: &Pending, because: &str) {
     clear_attempts(root);
 }
 
-/// One file the swap moves: `live` is parked as `backup`, `staged` takes its place.
+/// One file the swap moves: `live` is parked as `backup`, `staged` takes its
+/// place. `live_existed` is whether the name was occupied when the plan was
+/// built: a file that was never there has nothing to park and nothing to put
+/// back, so a failed install of it means deleting it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Slot {
     staged: PathBuf,
     live: PathBuf,
     backup: PathBuf,
+    live_existed: bool,
 }
 
 /// The four file operations a swap and its undo are made of.
@@ -289,34 +296,47 @@ fn slots(root: &Path, exe: &Path, pending: &Pending) -> Result<Vec<Slot>, String
         ));
     }
     let package = root.join(rel);
-    let mut out = vec![Slot {
-        staged: package.join(EXE_NAME),
-        live: exe.to_path_buf(),
-        backup: root.join(OLD_EXE),
-    }];
-    let dll = root.join(DLL_NAME);
-    if dll.exists() {
-        out.push(Slot { staged: package.join(DLL_NAME), live: dll, backup: root.join(OLD_DLL) });
-    }
-    Ok(out)
+    let slot = |name: &str, live: PathBuf, parked: &str| Slot {
+        staged: package.join(name),
+        backup: root.join(parked),
+        live_existed: live.exists(),
+        live,
+    };
+    // The dll is always a slot, even when this install directory never had one:
+    // a build that found its `wintun.dll` in ProgramData would otherwise keep
+    // running the machine's old copy next to the new exe.
+    Ok(vec![
+        slot(EXE_NAME, exe.to_path_buf(), OLD_EXE),
+        slot(DLL_NAME, root.join(DLL_NAME), OLD_DLL),
+    ])
 }
 
-/// The ordered plan: park every live file, then install every staged one.
+/// The ordered plan: park every live file, then install every staged one. A
+/// name that was never occupied has no Backup step — and so no Restore either,
+/// which is why its undo is the plain `Uninstall` of what was copied in.
 fn plan(slots: &[Slot]) -> Vec<(usize, Step)> {
     slots
         .iter()
         .enumerate()
+        .filter(|(_, slot)| slot.live_existed)
         .map(|(i, _)| (i, Step::Backup))
         .chain(slots.iter().enumerate().map(|(i, _)| (i, Step::Install)))
         .collect()
 }
 
-/// Run the plan; on failure undo every step that completed, in reverse.
+/// Run the plan; on failure undo every step that completed, in reverse. A copy
+/// can die halfway and leave half a file under the live name, so the step that
+/// failed is undone as well — which is the only way a dll that was never there
+/// before is guaranteed not to be there afterwards.
 fn swap(slots: &[Slot], run: &dyn Fn(&Slot, Step) -> Result<(), String>) -> Result<(), String> {
     let steps = plan(slots);
     for (n, &(i, step)) in steps.iter().enumerate() {
         if let Err(e) = run(&slots[i], step) {
-            let problems = undo(&steps[..n], slots, run);
+            let mut done = steps[..n].to_vec();
+            if step == Step::Install {
+                done.push((i, step));
+            }
+            let problems = undo(&done, slots, run);
             if problems.is_empty() {
                 return Err(format!("{e}; nothing was left changed"));
             }
@@ -353,7 +373,12 @@ fn fs_step(slot: &Slot, step: Step) -> Result<(), String> {
     match step {
         Step::Backup => fs::rename(&slot.live, &slot.backup).map_err(failed),
         Step::Install => fs::copy(&slot.staged, &slot.live).map(|_| ()).map_err(failed),
-        Step::Uninstall => fs::remove_file(&slot.live).map_err(failed),
+        // Removing a name that is not there is the state the undo wanted.
+        Step::Uninstall => match fs::remove_file(&slot.live) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(failed(e)),
+        },
         Step::Restore => fs::rename(&slot.backup, &slot.live).map_err(failed),
     }
 }
@@ -363,7 +388,7 @@ fn fs_step(slot: &Slot, step: Step) -> Result<(), String> {
 struct Effects<'a> {
     step: &'a dyn Fn(&Slot, Step) -> Result<(), String>,
     spawn: &'a dyn Fn(&Path, &[OsString]) -> Result<u32, String>,
-    health: &'a dyn Fn(&Path, u32, &str) -> Result<(), String>,
+    health: &'a dyn Fn(&Path, u32, &str, bool) -> Result<(), String>,
     kill: &'a dyn Fn(&Path, u32) -> Result<(), String>,
 }
 
@@ -375,6 +400,7 @@ fn install(
     slots: &[Slot],
     args: &[OsString],
     publish: &Path,
+    tun: bool,
     fx: &Effects,
 ) -> Result<(), String> {
     swap(slots, fx.step)?;
@@ -386,7 +412,7 @@ fn install(
             return Err(format!("{e}; the previous build was restored{how}"));
         }
     };
-    if let Err(why) = (fx.health)(publish, child, &pending.version) {
+    if let Err(why) = (fx.health)(publish, child, &pending.version, tun) {
         let stopped = match (fx.kill)(live_exe, child) {
             Ok(()) => "the new process was stopped".to_string(),
             Err(e) => format!("the new process could NOT be stopped: {e}"),
@@ -418,20 +444,38 @@ fn spawn_new(exe: &Path, args: &[OsString]) -> Result<u32, String> {
 }
 
 /// Wait for the new process to publish an engine and answer `/api/state` as the
-/// version we installed. Identity is the published pid, and it must be the pid
-/// we started: a stale `engine.json` from an earlier boot never passes.
-fn wait_healthy(publish: &Path, child: u32, want: &str, wait: Duration) -> Result<(), String> {
+/// version we installed — and, when this start was asked to capture traffic,
+/// with the capture actually up. Identity is the published pid, and it must be
+/// the pid we started: a stale `engine.json` from an earlier boot never passes.
+fn wait_healthy(
+    publish: &Path,
+    child: u32,
+    want: &str,
+    want_tun: bool,
+    wait: Duration,
+) -> Result<(), String> {
     let deadline = Instant::now() + wait;
     let mut last = "the new process has not published an engine yet".to_string();
     let mut polls = 0u32;
     loop {
         if let Some((port, token)) = published_child(publish, child) {
-            match state_version(port, &token) {
+            match engine_report(port, &token) {
                 Ok(got) => {
-                    if got == want {
+                    if got.version != want {
+                        return Err(format!(
+                            "the new engine reports version {}, not version {want}",
+                            got.version
+                        ));
+                    }
+                    if !want_tun || got.tun {
                         return Ok(());
                     }
-                    return Err(format!("the new engine reports version {got}, not version {want}"));
+                    // The right build is answering but has not taken the
+                    // adapter yet: the control port opens before the takeover
+                    // finishes, so this waits instead of handing off a machine
+                    // that is not actually captured — and rolls back if the
+                    // takeover never comes.
+                    last = format!("v{want} is answering but has not taken over traffic");
                 }
                 Err(e) => last = e,
             }
@@ -468,9 +512,17 @@ fn published_child(path: &Path, child: u32) -> Option<(u16, String)> {
     Some((port, token))
 }
 
-/// One authorized `GET /api/state` over loopback, answered with the `version`
-/// field. The token is used and never logged; the url is never logged either.
-fn state_version(port: u16, token: &str) -> Result<String, String> {
+/// What `/api/state` says about the engine we started: which build it is, and
+/// whether it has taken over traffic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Report {
+    version: String,
+    tun: bool,
+}
+
+/// One authorized `GET /api/state` over loopback. The token is used and never
+/// logged; the url is never logged either.
+fn engine_report(port: u16, token: &str) -> Result<Report, String> {
     use std::net::TcpStream;
     let hostport = format!("127.0.0.1:{port}");
     let mut sock = TcpStream::connect(("127.0.0.1", port))
@@ -500,12 +552,14 @@ fn state_version(port: u16, token: &str) -> Result<String, String> {
             Err(_) => break,
         }
     }
-    parse_state_version(&body).ok_or_else(|| "the control port did not answer with a state document".to_string())
+    parse_report(&body).ok_or_else(|| "the control port did not answer with a state document".to_string())
 }
 
-/// Pull `version` out of a raw HTTP/1.1 response, chunked or not. `None` for a
-/// status line we cannot use, a body that will not parse, or no version field.
-fn parse_state_version(response: &[u8]) -> Option<String> {
+/// Pull `version` and `tun` out of a raw HTTP/1.1 response, chunked or not.
+/// `None` for a status line we cannot use or a body that will not parse; a
+/// document that does not say it has taken over traffic is reported as not
+/// having taken over, never as unknown.
+fn parse_report(response: &[u8]) -> Option<Report> {
     let split = find(response, b"\r\n\r\n")
         .map(|i| i + 4)
         .or_else(|| find(response, b"\n\n").map(|i| i + 2))?;
@@ -520,7 +574,10 @@ fn parse_state_version(response: &[u8]) -> Option<String> {
     let body = &response[split..];
     let body = if chunked { dechunk(body)? } else { body.to_vec() };
     let doc: Value = serde_json::from_slice(&body).ok()?;
-    Some(doc["version"].as_str()?.to_string())
+    Some(Report {
+        version: doc["version"].as_str()?.to_string(),
+        tun: doc["tun"].as_bool().unwrap_or(false),
+    })
 }
 
 /// The chunk framing hyper puts on a body of unknown length.

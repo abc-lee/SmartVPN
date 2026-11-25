@@ -1,4 +1,5 @@
 /target
+/target-*/
 .superpowers/
 
 # Runtime state the engine and panel write at run time; never commit.
