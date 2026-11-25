@@ -162,6 +162,23 @@ Rules:
 - The seam must be non-blocking for the relay; a failed/timed-out confirmation
   is "no alternate".
 
+## State-change reset (normal switch)
+
+The watchdog is not the only trigger. A normal smart-routing state or pinned
+address change must also close old TCP connections:
+
+1. Capture the old `(state, pin)` before `update_live`.
+2. Commit the new state/pin and run `hosts_sync::sync_now` so new lookups see
+   the new address.
+3. If the state or pin changed, emit `ResetIntent::Smart { domain, old_state }`.
+4. The coordinator applies the same `(domain, old_state)` scope, 60s cooldown,
+   and 32-flow cap.
+5. No reset if the commit was dropped as stale.
+
+This is independent of B/C/RTT. It fixes the case where the 10-minute probe
+switches 172.* to 104.* but an HTTP keep-alive/HTTP2/SDK-pooled connection keeps
+using the old address for minutes.
+
 ## Reset scope
 
 ### Node

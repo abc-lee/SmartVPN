@@ -913,6 +913,84 @@ git commit -m "feat(cli): confirm watchdog resets before closing flows"
 
 ---
 
+### Task 6A: Reset on normal smart state/address change
+
+**Files:**
+- Modify: `crates/sv-net/src/probe.rs` (`evaluate` around `update_live`)
+- Test: inline `probe` test with a fake state transition
+
+**Interfaces:**
+- Consumes: `watchdog::ResetIntent`, `watchdog::intents`, `sv_smart::Domain::{state,pin}`.
+- Produces: a normal smart switch closes old-state flows even without a stall.
+
+- [ ] **Step 1: Write the failing test**
+
+```rust
+#[test]
+fn a_normal_state_change_requests_the_old_state_scope() {
+    let old = sv_smart::State::Free;
+    let new = sv_smart::State::Tunnel;
+    assert_eq!(super::changed_scope("example.com", old, new), Some(
+        crate::watchdog::ResetScope::Smart { domain: "example.com".into(), state: old }));
+    assert_eq!(super::changed_scope("example.com", old, old), None);
+}
+```
+
+- [ ] **Step 2: Run it**
+
+Run: `cargo test -p sv-net changed_scope -- --nocapture`
+Expected: FAIL.
+
+- [ ] **Step 3: Implement the hook**
+
+```rust
+fn changed_scope(
+    domain: &str,
+    old: sv_smart::State,
+    new: sv_smart::State,
+) -> Option<crate::watchdog::ResetScope> {
+    (old != new).then(|| crate::watchdog::ResetScope::Smart {
+        domain: domain.to_string(),
+        state: old,
+    })
+}
+```
+
+In `evaluate`, read the old state/pin before `update_live`:
+
+```rust
+let old = crate::routing::routing_snapshot()
+    .smart
+    .matches(&spec.domain)
+    .and_then(|i| crate::routing::routing_snapshot().smart.domains.get(i).cloned());
+```
+
+After `persist_transition(...).await` and `hosts_sync::sync_now().await`, if
+`old.state != updated.state || old.pin != updated.pin`, send:
+
+```rust
+let _ = crate::watchdog::intents().try_send(
+    crate::watchdog::ResetIntent::Smart(crate::watchdog::ResetScope::Smart {
+        domain: spec.domain.clone(),
+        state: old.state,
+    }),
+);
+```
+
+Do not send when the transition was dropped as stale or when state and pin are
+unchanged.
+
+- [ ] **Step 4: Run the test and commit**
+
+Run: `cargo test -p sv-net changed_scope -- --nocapture`
+
+```bash
+git add crates/sv-net/src/probe.rs
+git commit -m "feat(net): reset old flows on normal smart switch"
+```
+
+---
+
 ### Task 7: Flow stats and panel
 
 **Files:**
