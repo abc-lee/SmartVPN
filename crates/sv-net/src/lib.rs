@@ -11,6 +11,7 @@ pub mod hosts_file;
 pub mod hosts_sync;
 pub mod smart;
 pub mod tcpinfo;
+pub mod watchdog;
 pub use routing::{install_routing, routing_snapshot, RoutingSnapshot, RoutingUpdate};
 pub use smart::{smart_active, smart_snapshot};
 use serde::Serialize;
