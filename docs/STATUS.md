@@ -1,8 +1,8 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前版本：v0.2.4（2026-11-25，已发布）**。`install` 现在同时注册引擎开机任务和当前用户托盘启动项；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.4>。
+> **当前版本：v0.2.5（2026-11-25，已发布）**。阶段一/二域名支持 `*`/`?`，托盘隐藏自己的控制台窗口；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.5>。
 >
-> 最新状态见文末「二十四、v0.2.4 发布：托盘随开机启动」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「二十五、v0.2.5 发布：域名通配符与托盘控制台」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-25
 
@@ -909,3 +909,13 @@ target\release\smartvpn.exe repair
 - 验证：`smartvpn install` 输出 `engine: ready` / `tray: ...`，任务与启动项均存在；
   引擎 `0.2.4`、`tun:true`，托盘 PID 在 Session 1。
 - 发布：tag `6660380`，zip SHA256 `2054076b…`，下载 manifest 已验签。
+
+## 二十五、v0.2.5 发布：域名通配符与托盘控制台（2026-11-25）
+
+- 阶段一/二此前只把 `DOMAIN-SUFFIX` 映射为精确后缀；`DomainMatch::Glob` 已存在但解析器从不生成。
+- `DOMAIN` 和 `DOMAIN-SUFFIX` 的值含 `*` 或 `?` 时改为 glob；普通 `DOMAIN` 精确、普通 suffix 仍匹配 apex + 子域。
+- 两道 gate 与 decide 共用 `merge_conditions`，所以三处行为一致。
+- 托盘无参数启动时，`GetConsoleProcessList` 为 1（控制台由本进程独占）才隐藏窗口；从已有终端启动不动父终端。
+- 测试：两道 gate、普通/通配 suffix、精确域名、`*.openai.com` 反例，共 6 个；全 workspace 全绿。
+- 发布：tag `c4954d7`；zip SHA256 `ee207619…`；引擎 `0.2.5`、`tun:true`，托盘 Session 1。
+- 单工作区已对齐 `origin/master`，标签 `v0.2.1`–`v0.2.5` 已拉回本地。
