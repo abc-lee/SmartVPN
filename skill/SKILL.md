@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
 metadata:
-  version: "0.5.0"
+  version: "0.5.2"
   draft: true
 ---
 
@@ -128,6 +128,15 @@ start** swaps the files. There is no API to trigger or cancel an install; do not
 delete `pending.json` or `updates/` while diagnosing. `SMARTVPN_UPDATE=0` turns
 the updater off. `v0.2.0+` installs `SKILL.md` into `~/.agents/skills/smartvpn`
 from the embedded copy when its `metadata.version` is newer.
+
+Before relying on auto-update in a network where GitHub is unstable, check the
+exact host chain: the feed is `github.com`, and the asset download follows an
+HTTPS redirect to `release-assets.githubusercontent.com` (sometimes
+`objects.githubusercontent.com`). Add those exact hosts to smart routing in `free` (automatic)
+mode; GitHub does not need a tunnel. Otherwise the check or download errors and
+no `pending.json` is written. Each smart-routing row matches exact host names,
+so add separate rows (or deliberate aliases) rather than assuming a
+`github.com` row covers the asset host.
 
 ## Data shapes (don't guess these)
 
