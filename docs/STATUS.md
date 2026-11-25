@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前版本：v0.2.1（2026-11-25，已发布）**。自动更新、Ed25519 签名 manifest、面板版本号、Skill 同步、TLS/HTTP 探测、候选并发与一次探测切换已交付；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.1>。
+> **当前版本：v0.2.2（2026-11-25，待发布）**。自动更新、Ed25519 签名 manifest、面板版本号、Skill 同步、TLS/HTTP 探测、候选并发与一次探测切换已交付；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.2>。
 >
 > 最新状态见文末「二十一、v0.2.1 发布与自动更新」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
