@@ -91,6 +91,22 @@ pub enum Error {
     PendingPath { version: String, staged_dir: String },
     #[error("staged file {path} no longer matches the pending marker")]
     PendingHash { path: PathBuf },
+    #[error("not a valid URL")]
+    BadUrl,
+    #[error("feed and package URLs must be https")]
+    InsecureUrl,
+    #[error("the server answered http status {status}")]
+    HttpStatus { status: u16 },
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("response is larger than the {limit}-byte limit")]
+    ResponseTooLarge { limit: usize },
+    #[error("the signature is not valid UTF-8")]
+    NotUtf8,
+    #[error("manifest has no asset for target {target:?}")]
+    NoTarget { target: String },
+    #[error("the redirect policy refused the server's redirect; the final URL is required")]
+    Redirect,
     #[error("io error while {context} {path}: {source}")]
     Io {
         context: &'static str,
@@ -213,6 +229,7 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
     Ok(())
 }
 
+pub mod net;
 pub mod staging;
 
 #[cfg(test)]

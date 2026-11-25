@@ -1889,6 +1889,10 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "rand_core 0.6.4",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "semver",
  "serde",
  "serde_json",
@@ -1896,6 +1900,8 @@ dependencies = [
  "sv-model",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
  "zip",
 ]
 
