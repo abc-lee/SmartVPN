@@ -1,0 +1,786 @@
+# SmartVPN 当前状态（供压缩后恢复上下文）
+
+最后更新：2026-11-21
+
+## 一、现在能做什么（已实测）
+
+| 能力 | 状态 | 证据 |
+|---|---|---|
+| 解析快柠檬订阅（trojan 节点、组、规则、账号元数据） | ✅ | 全部真节点解析成功，伪节点→元数据 |
+| 抓取/刷新调度（5min、120s 地板、退避、last-known-good） | ✅ | 12 个单测 |
+| trojan 客户端（SHA224 + TLS + CONNECT） | ✅ | 真节点 350ms 取 204 |
+| 本机连接表（进程名、5 元组、状态，含 IPv4+IPv6 TCP/UDP） | ✅ | 真机 165 条连接；IPv6 表已接入 |
+| 按需控制面（token、Origin/Host、空闲自毁、端口释放） | ✅ | 401/403/200 + 空闲后 ConnectionRefused |
+| 单页控制台 `/policy.html`（原型直连真实接口，无标签页） | ✅ | 真浏览器验收：增删改条目落盘 |
+| 有序规则引擎（first-match、遮蔽检测） | ✅ | 9 个单测 |
+| TUN → netstack → 规则 → {代理/直连/拒绝} | ✅ | 真机 204 / 301 / 空回复 |
+
+
+## 二、绝不能做的事（血的教训）
+
+1. **自动化流程一律不得请求订阅 URL**（脚本、测试、采样器都禁止）。实测：短时间反复抓取后服务商会返回空配置 `No nodes were found!`，继续刷有封号风险。需要刷新只能由用户手动在 Clash Verge 里点。
+2. **测试脚本只读本地克隆**：`%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\profiles\<local-profile>.yaml`（Clash 现有配置副本），不要用真实 URL。
+3. **不提权测试时不要留后台进程**。单实例互斥（`Local\SmartVPN-Relay`）+ `--suicide-after` + `--max-mb` 是强制手段。
+4. 每次跑完必须输出后置条件：`0 进程 / 0 网卡 / 0 路由`。
+5. 不要在用户的紧张环境里"大概试一下"——每次真机测试前确认它不会切断用户自己的网络。
+
+## 二点一、路由策略模型（2026-11-21 定稿）
+
+订阅里的 `rules:` 是**服务商自己的策略**：目标是他们的组、默认成员也是他们选的。
+本产品不使用这份列表，改用自己的策略文件 `%LOCALAPPDATA%\SmartVPN\policy.cfg`
+（测试可用 `SMARTVPN_POLICY` 覆盖）。真实格式（`sv_rules::policy`）：
+
+```
+active: 默认
+miss: direct
+
+group: 默认
+[gate] 准入
+mode: blacklist
+[gate] 拦截
+mode: blacklist
+[decide] 分流
+GEOIP: CN -> direct
+ANY:  -> tunnel 0
+```
+
+- **三段流水线**：`[gate] 准入` → `[gate] 拦截` → `[decide] 分流`，每段 `mode: blacklist|whitelist`；
+  条目动作 `-> direct | tunnel N | reject | continue`，最后未被任何条目处置的走 `miss:`。
+- **条目的条件写在冒号后、动作写在 `->` 之前**，多条件用 ` + ` 连接（AND）：
+  `PROCESS: chrome.exe + DST-PORT: 443 -> tunnel 0`。
+- 支持的条件名：`PROCESS`、`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、`GEOIP`（目前只有 `CN`）、`ANY`。
+  GEOIP 写作 `GEOIP: CN`，不是 Clash 的 `GEOIP,CN,DIRECT`。
+- 首次运行自动生成上面这份 seeded 内容（国内直连、其余走 tunnel 0）。
+- **改完文件 1 秒内热重载，不用重启**（服务端轮询 mtime）。
+- 组内 `active:` 指向生效组；节点组（`nodegroups.txt`）决定 tunnel N 用哪个节点。
+
+## 二点二、订阅拉取策略（2026-11-20 定稿）
+
+- **每 10 分钟最多拉一次**：`RefreshPolicy` 的 interval / floor / empty_retry 全部 600 s，
+  退避 600/1200/1800/3600 s。手动刷新同样受 600 s 地板限制。
+- **落盘缓存**：`%LOCALAPPDATA%\SmartVPN\sub-cache.yaml`（测试可用 `SV_CACHE_DIR` 覆盖）。
+  以文件 mtime 作为拉取时间，重启不会提前拉取；写入走临时文件 + rename，崩了也不会留半截。
+- **只有解析成功的响应才写缓存**：限流返回的 `订阅过于频繁` / `No nodes were found!`
+  一律不覆盖上一份可用副本（Clash Verge 的副本就是这样被毁的）。
+- 启动时用缓存播种：缓存新鲜时 `is_due=false`，不会立刻发请求。
+- **失败也算一次拉取**：每次请求前写 `sub-attempt.ts`，门闸取"缓存年龄"和"上次尝试年龄"中较新的那个，
+  所以被限流的失败不会让下一次调用立刻再打一次。
+- 所有入口都过这道闸：`serve` 与 `sub` 共用同一逻辑。
+- **门闸在 `refresh()` 内部**（`RefreshOutcome::Skipped { next_in }`），任何调用点都绕不过去。
+- 两条路径都已用本地 mock 服务器验证（`SV_CACHE_DIR` 指到临时目录，绝不碰真实缓存）：
+  * 正常订阅：连续两次 `smartvpn sub`，服务端命中 **1** 次；第二次输出 `(no request: ... )`。
+  * 限流响应（`No nodes were found!`）：第一次报解析错误且**不创建** `sub-cache.yaml`，
+    第二次输出 `no fetch allowed for another 599s`，服务端命中仍为 **1**。
+
+## 二点五、验收命令与期望结果（压缩后照这个核对，别重复造）
+
+```powershell
+cargo test --workspace          # 期望 total_passed = 59，0 failed
+cargo build --workspace         # 期望无 error（少量 unused-mut 警告不影响）
+cargo run -q -p sv-cli -- probe --sub "%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\profiles\<local-profile>.yaml"
+                                # 期望：节点数、组数、基础规则数、账号/套餐/剩余/重置日
+```
+
+**端到端测试不需要服务商**：`scripts\m1-tun-relay.cmd fake [guard]` 会用进程内的假 trojan
+节点（`crates/sv-net/src/fake.rs`，127.0.0.1 + 自签证书）代替真实节点，并临时写一份单节点
+profile 给它，因此不碰订阅 URL、不消耗套餐、也不依赖本地 profile 是否还有效。
+注意本地 `profiles\<local-profile>.yaml` 已被服务商的限流响应覆盖（第一条节点叫“订阅过于频繁”），
+真节点路线在用户手动刷新订阅前不可用。
+
+真机 `scripts\m1-tun-relay.cmd [fake] [guard]`（需管理员，脚本自带提权）期望报告：
+
+```json
+{ "ok": true, "accepted": 3,
+  "proxied_ok": 1, "direct_ok": 1, "rejected": 1,
+  "last_response_head": "HTTP/1.1 204 No Content",
+  "last_direct_head": "HTTP/1.1 301 Moved Permanently",
+  "bytes_from_client": 75, "bytes_to_client": 824,
+  "cleanup_ok": true }
+```
+
+三条自检（每次真机测试后必须全 0）：`smartvpn` 进程 0、`SmartVPN-Smoke` 网卡 0、`203.*` 路由 0。
+
+`scripts\m1-tun-smoke.cmd` 期望：`captured_to_dest > 0`、`external_ok = true`、`cleanup_ok = true`、`ok = true`。
+
+## 三、怎么跑（命令）
+
+```powershell
+# 只看订阅（不发网络请求，读本地副本）
+cargo run -q -p sv-cli -- probe --sub "%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\profiles\<local-profile>.yaml"
+
+# 本机连接
+cargo run -q -p sv-cli -- conns
+
+# 控制台（浏览器打开打印的 URL）
+cargo run -q -p sv-cli -- serve --idle 300
+
+# 真机转发测试（需要管理员；脚本自带 UAC 提权与自清理）
+scripts\m1-tun-relay.cmd
+```
+
+真机测试的判据：`203.0.113.9:80 → 204`、`:8080 → 301`、`:22 → 空回复`，报告里 `ok=true`、`cleanup_ok=true`。
+
+## 四、已知缺陷 / 下一步
+
+1. "断网保护"已从代码、界面、脚本中删除（2026-11-20）。转发语义见 §七。
+   与之相关的"启动后第一个连接失败"现象：guard 存在时 12 次运行里出现 9 次；
+   删除后连续 3 次运行未出现。样本量不足以证明因果，仅记录观察。
+2. 单实例互斥已补自动化测试（`crates/sv-net/src/relay.rs` 的 `single_instance_tests`）：子进程占锁→嵌套进程必须被拒；子进程退出→下一轮必须能再拿到锁。已用"禁用互斥"的变异验证会变红。
+3. **relay 尚未接成常驻引擎**：现在是一个测试命令；下一步把它变成"启动即接管 + 控制面驱动"。
+5. `crates/sv-net/src/relay.rs` 被早期 python 补丁反复改过，已于压缩前复核：删除了重复的 suicide 线程、重复的计数器声明和未使用的克隆；`cargo build --workspace` 无 error、53 个测试通过。若后续再改该文件，优先整段 `write` 而不是叠加补丁。
+6. `Cargo.lock` 与 `ui-dist/` 未进仓库（提交工具有归属限制）；M5 打包时用 `cargo generate-lockfile` + `npm run build` 解决。
+
+## 五、关键文件
+
+```
+crates/sv-model     节点/组/元数据类型与名称解析
+crates/sv-sub       订阅解析 + 抓取 + 刷新状态机
+crates/sv-out       trojan 请求头与 TLS 往返
+crates/sv-probe     探测状态机（EWMA、软/硬切换判据）
+crates/sv-rules     有序规则引擎 + 遮蔽检测
+crates/sv-netinfo   Windows IP Helper 连接表
+crates/sv-control   按需控制面 + 内嵌 SPA
+crates/sv-net       TUN 冒烟、TUN→netstack→trojan 转发
+crates/sv-wfp       WFP 探针（K1/K2/K3 结论在此）
+crates/sv-cli       smartvpn 可执行（probe/sub/conns/serve/tun-smoke/tun-relay）
+ui/                 单页控制台原型（npm run build 输出到 crates/sv-control/ui-dist，再被 include_bytes! 嵌入）
+scripts/            真机测试脚本（均已改为读本地配置副本）
+docs/superpowers/   spec 与实施计划
+```
+
+## 六、WFP 实验结论（省去重复试错）
+
+- 接口条件 `IP_LOCAL_INTERFACE` 在 `ALE_AUTH_CONNECT_V4` 精确可用；
+- 我方 app-id blob 与内核一致（用同 blob 的 BLOCK 能拦住引擎）；
+- 同子层无条件 PERMIT 可覆盖 BLOCK；**带条件的 PERMIT 不可**；独立高权重子层也不可；
+- `FWP_MATCH_NOT_EQUAL` 对 app-id 实际表现为"全匹配"；
+- 结论：用户态无法表达"只放行自己"；要流量级放行/阻断只能走内核驱动，本项目不做。
+
+## 七、转发语义（定稿）
+
+- 只有真路由：把流量导到我们的虚拟网卡，由引擎处理。
+- 引擎退出或崩溃 → 该路由消失 → Windows 自动回到默认路由 → 直连上网。
+- 不实现 fail-closed：不写假路由，也不做策略路由。
+
+## 八、全量接管与恢复（2026-11-21）
+
+- `serve --tun` 默认只接管 `203.0.113.0/24`；`SMARTVPN_SCOPE=all` 才装 `0.0.0.0/1` + `128.0.0.0/1`。
+- 安装前先钉 `127.0.0.0/8 → 127.0.0.1`；DNS 里若出现 `127.x`，**绝不**为它加出口路由（否则回环会被送到网关）。
+- 装完立刻用**自己进程内的监听器**自检回环：连不上就整组撤销并记录 `rolled back`。
+  （不要用"连接被拒绝"判断，坏掉的回环也会表现为拒绝。）
+- 退出（含面板空闲关停）时先退路由、删网卡再退出。
+- 万能恢复：`smartvpn repair` —— 删除遗留在 `0.0.0.0/1`、`128.0.0.0/1`、`203.0.0.0/16` 的路由，
+  删掉残留的 `SmartVPN-Smoke` 网卡，若回环不通则重新注册 `127.0.0.1/8`（无需重启）。
+- 重启安全性（已核对）：无持久路由、无残留网卡、无自建 WFP 过滤器、防火墙三个配置均启用、回环配置为默认值。
+
+## 九、压缩前状态（2026-11-21 22:40）
+
+### 现在怎么跑
+
+```
+cargo build --release -p sv-cli
+target\release\smartvpn.exe          # 双击 = 托盘；右键 打开设置 / 退出
+```
+
+- 托盘常驻，控制面 `idle=0`（永不空闲关闭），端口随机、token 在 URL 的 `#t=` 里。
+- 页面 = `ui/public/policy.html`（原型设计，已接真实接口）→ `npm run build` 拷进 `ui-dist` → `cargo build` 嵌进二进制。
+- 改了页面必须走：`npm run build` → `cargo build --release -p sv-cli` → 重启托盘，否则看到的是旧页面。
+
+### 已验证可用
+
+- 策略文件读写（`/api/policy` GET/PUT/activate）、seeded 首次生成、坏文本 400 且不落盘。
+- 弹窗新增/编辑/删除条目；多字段合成一条 `PROCESS: x + DST-PORT: 443 -> direct`；新条目插在 `ANY` 之前。
+- 编辑回填：值不在候选里也保留（`fillModalDatalists(f)`）。
+- 保存队列：`chain.catch` + 8 秒超时，一次失败不会卡死后续写入。
+- 底栏：引擎未接管时显示本机连接，按进程聚合并按进程 IO 增量每秒重排；接管后切换为逐阶段判定。
+- 验收：`scripts\accept.cmd`（单元测试 77 + 三路转发 + 收尾检查，返回 0/1）。
+
+### 未解决（压缩后先看这里）
+
+1. **端口下拉已改为纯观测值**（2026-11-21 修正）：删掉了手写的"常用端口" 22/53/80/8080，
+   现在按出现频次排序、只保留 1–49151 的服务端口。根因还有一条：`sv-netinfo` 之前**只读 IPv4 表**，
+   而这台机器的浏览几乎全走 IPv6，所以 80 端口事件根本进不来——已补 `MIB_TCP6TABLE/UDP6TABLE`，
+   `is_visible()` 也放行 TimeWait/CloseWait 等短命状态（一次 HTTP 请求只活几毫秒）。
+2. **连接列表改为"打开页面才开始采样"**（2026-11-21）：系统表是瞬间快照，一次 100ms 的 HTTP 请求
+   两次轮询之间就消失了，看起来像"只有 443"。现在服务端在最近 15 秒内有人请求过 `/api/connections`
+   时以 100ms 频率采样，并把消失的流保留 10 秒（带 `age` 字段，>0 表示已关闭）；没人看页面时采样停摆，
+   空闲零开销。
+3. **目的下拉只有 IP、没有域名**：`/api/connections` 来自系统连接表，只有 IP。域名要等引擎接管后从判定轨迹（traces 里的 `dst`）里拿，或在 TUN 层记录 SNI/HTTP Host。IPv6 字面量现在也作为候选（`2001:...`），回环与 `::1` 仍排除。
+4. **计数与轨迹需要引擎接管**：`serve --tun` 未接管时 `kinds/stages/entries` 全是 0。
+5. **全量接管真机验证未做**：`SMARTVPN_SCOPE=all` 有护栏（回环钉住、进程内自检、失败回滚、dry-run），但没有在用户机器上再验证；此前的测试曾弄坏回环，恢复方法是重注册 `127.0.0.1/8`（`smartvpn repair` 已实现）。
+
+### 给 Agent 的启用指令（一次 curl）
+
+改完 `%LOCALAPPDATA%\SmartVPN\policy.cfg` 之后，一条命令让核心重新加载：
+
+```
+curl -X POST "http://127.0.0.1:<端口>/api/reload" \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d "{}"
+```
+
+- 端口与 token 在 `%LOCALAPPDATA%\SmartVPN\panel.url` 里（每次启动写一次）。
+- 不带 `text` 时只重读磁盘文件；带 `{"text":"..."}` 则先校验、写盘，再装载（一步到位，坏文本 400 且不落盘）。
+- 返回 `{ok, group, entries, generation, tun, path}`；`generation` 每次装载 +1，可用来确认生效。
+- 页面右上角的 **保存**（写文件）/ **启动**（写文件并装载）走的就是这两个接口。
+
+### 真机接管实测（2026-11-22，管理员 TUN + 假节点）
+
+```
+ok=true proxied_ok=16 direct_ok=16285 rejected=0 cleanup_ok=true
+captured 48542 / accepted 16303
+分流: 命中 GEOIP: CN -> direct（百度 101.73.110.175:443）
+清理: adapters=0 routes=0
+```
+
+- **`cn-cidr.txt` 现在随二进制内嵌**（`include_bytes!`），首次启动写入 `%LOCALAPPDATA%\SmartVPN\cn-cidr.txt`；
+  文件存在时仍然以磁盘为准，可随时替换。没有这张表时 `GEOIP: CN -> direct` 永远不命中，国内流量会被静默塞进隧道。
+- **IPv6 按原路直出，不接管**（2026-11-22 决定）：接管期间 `curl -6 https://www.baidu.com` 两次都是 200，
+  而 v4 只有刚装好路由那一瞬间会失败（旧 socket 保留原下一跳），随后正常。WFP 过滤层是 `ALE_AUTH_CONNECT_V4`，
+  路由也只加 IPv4 半默认，所以 v6 既不进隧道也不被拦。界面徽章在接管时显示「引擎运行中 · IPv6 直通」。
+  （注意 `ipv6.google.com` 在无接管时也返回 000，不能用来判断接管行为，要用百度这类可达站点。）
+- 直连测法有讲究：接管生效前发起的 curl 不会被抓到（旧 socket 保留原下一跳），
+  要在接管装上之后再发请求。
+
+- IPv4 数据面走通：28 条流判定 `Tunnel(0)`，假节点回复正常。
+- 清理干净：`cleanup_ok=true`，事后 0 路由 / 0 网卡。
+- **`direct_ok=0` 的原因是 IPv6**：接管只装了 IPv4 半默认路由（`0.0.0.0/1`、`128.0.0.0/1`），
+  而 baidu 走 ``[2408:...]:80/443``，根本不经隧道。要真正做到"全量"，需要同时接管 IPv6
+  （`::/1`、`8000::/1` 并把 `::1` 钉在回环），或者明确声明只接管 IPv4。
+- `routes` 删除现在按接口索引（`route delete … if <idx>`），并只清 `SmartVPN*` 适配器上的路由，
+  不会误删 Clash/mihomo 的同类前缀。
+
+### 域名从哪来（2026-11-22）
+
+连接表只有 IP。域名只有两个真实来源，都已接上：
+
+1. **TLS SNI**（接管后）：转发时读取客户端首个报文里的 ClientHello，解析 SNI，
+   存进 `sv_net::note_name`，`/api/connections` 的 `name` 字段直接用它。实现在
+   `crates/sv-net/src/relay.rs`（`sni_of` + `Prefixed` 读回应答流），有单测。
+2. **Windows 解析缓存**（需要管理员）：`Get-DnsClientCache → Entry,Data`，
+   在采样循环里每 15 秒刷一次。非提权时该命令返回空（`ipconfig /displaydns` 更是直接要提权），
+   所以普通权限下这条拄不上。
+
+实测（提权 `serve --tun --fake-node`）：`/api/connections` 出现
+`203.0.113.30:443 → api.example.com`、`203.0.113.31:80 → cdn.example.com`。
+反向 DNS 不可用（`221.204.73.160 → ...adsl-pool.sx.cn`，且每次 4 秒），没有采用。
+
+### 为什么其他 VPN 不用管理员（2026-11-22）
+
+Clash Verge 装的是一个**常驻的提权服务**（安装时一次 UAC，之后以 SYSTEM 运行），
+GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更简单：它们本身就是代理端点，
+应用把域名直接发给它们，所以看得到域名。
+
+本项目的对应实现（已落地）：
+
+- `smartvpn install` → `schtasks /Create /SC ONLOGON /RL HIGHEST /RU SYSTEM` 注册任务
+  `SmartVPN Engine`，运行 `serve --tun --idle 0 --port 17890 --publish %PROGRAMDATA%\SmartVPN\engine.json`；
+- 引擎以 SYSTEM 常驻，数据文件（`wintun.dll`、`cn-cidr.txt`、`policy.cfg`、`sub-cache.yaml`）统一放
+  `%PROGRAMDATA%\SmartVPN`，普通权限可读；
+- 托盘无参数启动时先读 `engine.json`，能连上就把面板指向引擎（`http://127.0.0.1:17890/#t=…`），
+  自己不再起一个废权控制面；
+- `smartvpn install --uninstall` 删除任务与发布文件。
+
+**不做隐式订阅拉取**：安装时只从本机已有的 Clash 配置副本里挑一个含 `proxies:` 的文件复制为
+`sub-cache.yaml`，绝不请求订阅 URL。若那份配置是服务商的限流占位（`订阅过于频繁`），
+`tun_note` 会直接显示"请在 Clash Verge 里手动刷新订阅后再启动"。
+
+### 进程纪律（用户明确要求）
+
+- 每次测试后必须输出：`0 进程 / 0 网卡 / 0 路由`（托盘在运行时允许 1 个，脚本用 `-AllowTray`）。
+- 提权进程杀不掉时用 `Start-Process taskkill -Verb RunAs`。
+- 测试前先确认服务端进程还活着（端口 000 说明实例已死，别在死实例上判断写入）。
+
+## 十、压缩前快照（2026-11-22）
+
+### 当前进程与地址
+
+- 引擎：`target/release/smartvpn.exe`，SYSTEM 权限，单实例（`Local\SmartVPN-Serve` 互斥）。
+  双击 = 自动 UAC 提权后运行（`ShellExecuteW runas`，隐藏控制台），不需要安装。
+- 面板 URL：`%LOCALAPPDATA%\SmartVPN\panel.url`（同时写 `%PROGRAMDATA%\SmartVPN\panel.url`）。
+- 最新实测：`tun:true`、`nodes:58`、`active_node` 会随真实流量更新。
+- 停止：`taskkill /IM smartvpn.exe /F`（管理员）后 `smartvpn.exe repair`。
+
+### 数据文件（注意：只有一个真相）
+
+| 文件 | 位置 | 谁写 |
+|---|---|---|
+| `policy.cfg` | `%PROGRAMDATA%\SmartVPN`（存在时优先）否则 `%LOCALAPPDATA%\SmartVPN` | 面板 PUT / `/api/reload` |
+| `nodegroups.json` | 同上（`ProgramData` 优先，启动时从用户目录复制一次） | 面板 PUT |
+| `sub-cache.yaml` | `%PROGRAMDATA%\SmartVPN`（引擎以 SYSTEM 跑时） | 手动放入或 `install` 复制 |
+| `engine.json` | `%PROGRAMDATA%\SmartVPN` | 引擎启动时 |
+| `panel.url` | 两处都写 | 引擎启动时 |
+
+**不要**再让两处各写一份：之前 API 写用户目录、relay 读 ProgramData（或反之），导致“面板改了没生效”。
+
+### 已验证可用
+
+- IPv4 全量接管 / 恢复：`0.0.0.0/1`+`128.0.0.0/1`、回环钉住、canary（节点+国内地址各探一次，失败自动回滚）。
+- 规则：`PROCESS`（文件名或全路径）、`DOMAIN-SUFFIX`（TLS SNI + 明文 HTTP Host）、`IP-CIDR`、`DST-PORT`、`GEOIP: CN`、`ANY`；条件用 ` + ` 表示 AND。
+- 三段流水线：`[gate] 准入`（whitelist 命中→继续，miss→`miss:`）→ `[gate] 拦截`（blacklist 命中→`miss:`）→ `[decide] 分流`（first-match，`default:` 可写 direct/block/tunnel N）。
+- 分流的 `default:` 缺省是 **direct**（未设计的分流=bypass，不是 block）。
+- 连接表：进程/域名/IP/端口/协议/状态/拨号耗时（`N ms`，标注 直连/节点）/结果（传输中/已转发/无响应/连接失败/已拦截）。
+- 域名学习：name↔IP 表，30 分钟 TTL；命中规则时跳过等首包（trace 写“域名来自已学地址表”）。
+- 节点选路：`组内顺序` / `计费优先`（倍率升序、档内按延时）/ `延时优先`（全组按延时）；`max_ms` 阈值（默认 500，最低 50）。
+- 探测：真实 trojan 握手 + 204 往返（不是裸 TCP connect——中间设备会 0ms 应答）。只探测列表里（符合“限定名称含”）的节点。
+- 被动→主动（实测闭环）：真实流失败（拨号失败/零字节）或连续 3 次超过 `max_ms` → `park` 该节点；
+  冷却（默认 600 秒，`SMARTVPN_PARK_SECS` 可覆盖）→ 只做 TCP 连通性检查 → 通就 `note_probe(true)+unpark`。
+  实测：`max_ms=50` 三次访问 → `parked:[hk-example-1]`；冷却 5 秒后 → `parked:[]`，日志
+  `cooldown: … answered again, back in rotation`。
+- 前端：2 秒轮询 `/api/state`（无专门推送；`/api/events` WS 只用于事件），出口“生效”显示 `active_node`。
+- 节点列表顺序：**不通（`alive:false`，即 parked / 探测失败 / 连续失败）永远排在最后**，与
+  `组内顺序 / 计费优先 / 延时优先` 无关；活节点内部才按所选模式排。`未探测` 不等于 `不通`。
+  `/api/nodes` 带 `alive`、`parked`、`latency_ms`（探测值或 EWMA），页面每 20 秒或节点数变化时重取。
+- 所有 API 响应带 `Cache-Control: no-store`（之前浏览器启发式缓存会让面板的节点顺序和计数“冻结”）。
+- 节点组文件**热加载**：relay 每 2 秒看 `nodegroups.json` 的 mtime，变了就换内存里的配置，
+  所以面板改 `order` / `max_ms` / `限定名称含` 不用重启引擎。
+- 一次失败的探测不会把节点永久拉黑：真实流量走通（`note_ok`）会清掉 `probe_ok=false` 和 `fails`。
+- 拨号有上限：`SMARTVPN_DIAL_MS`（默认 4000）包住 `open_tunnel`，黑洞节点不会拖到系统 SYN 超时；
+  超时算一次失败并**在同一条连接里**换下一个候选。实测（`SMARTVPN_DIAL_MS=1500`，组内顺序 =
+  [死节点, 活节点]）：第一条请求 2.4s 由活节点返回 302，三次后死节点 `parked`，之后只用活节点。
+- 三次真实失败（不只是慢）也会 `park`：以前只把 `fails` 加上去，节点从此不进候选却永远不会被
+  重新探测，等于永久拉黑；现在第 3 次即进入冷却，冷却后才重新探测。
+- 面板高亮跟随**实际在用的节点**（`active_node`）；配置的起始节点只留一道细边，不再把死节点
+  画成“生效”。
+- **启动/刷新后自动全量探测**：等接管起来、节点集合稳定 8 秒后跑一轮（不与 canary、订阅写入抢），
+  结果写进健康表，所以第一次打开面板就有延时数据，不用手动点「节点探测」。
+- **订阅条**（页面顶部第二行）：地址输入框（`type=password`，只存本机 `subscription.url`）+
+  「保存地址」+「重新获取订阅」。`GET /api/subscription` **只回掩码**（`https://host/…`），
+  完整地址不落日志、不回显；`PUT` 校验 http(s) 并重置 10 分钟节流（换供应商不该被旧节奏挡住）；
+  `POST /api/subscription/refresh` 只置标志，由持有节流器的循环真去取，取完自动再跑一轮全量探测。
+- 探测失败先重试一次（换 `www.gstatic.com` 目标），仍失败才算不通——避免一次抖动就把节点停用。
+- 面板不再把展开后的 58 个名字写回文件：`GET /api/nodegroups` 带 `all` 标记，页面 PUT 时对
+  “全部节点”的组发送 `members: []`，所以改排序/阈值不会把订阅钉死在当时那批节点上。
+- 探测**不是定时轮询**：只在启动一次、刷新订阅一次、真实流失败后（≥15 秒限流）各一轮；空闲时
+  `/api/subscription.probes` 不增长（实测 45 秒内保持 3）。唯一持续探测的是手动打开的「节点探测」
+  窗口（1.3 秒一轮），关窗即停。该计数也显示在订阅条上（“探测 N 轮”）。
+- 刷新后**不用重启**：解析出的节点通过 `sv_net::set_live_nodes` 交给转发面，relay 每条流读最新快照
+  （名字/密码/端口都可能换）；新节点地址用 `sv_net::refresh_node_exempts` 补 host 路由（网关+物理网卡
+  索引在接管时记下），否则我们自己的拨号会绕回自己的 TUN。面板拉完订阅会一并重取 `/api/nodegroups`
+  （空 members 由服务端按当时的节点名展开，不重取就会显示旧名字）。
+- 验收：`cargo test --workspace` 全绿（sv-net 24 项）；`scripts/accept.cmd` 三步判红；`scripts/check-page.mjs` 校验页面内联脚本语法。
+
+### 已知缺陷 / 下一步
+
+1. **传输层，不是包级路由**：直连和走节点都是“接住 TCP → 重新拨号”（tun2socks）。TLS 字节和 SNI 保留，源端口不保留；UDP/QUIC 完全不转发。要真路由需 WinDivert/WFP callout 驱动。
+2. **IPv6 不接管**：只走 IPv4 半默认路由；v6 走原路（用户决定）。
+3. **节点恢复只验证连通性**：转发能力无法探测，所以 10 分钟后探通就放回，可能仍不好用（用户已接受）。
+4. **探测/选路的持久化**：`parked` 状态只在内存，重启丢失（可接受，重启即重新开始）。
+5. **面板排序 UI**：延时优先会写完 members 顺序；计费优先同理。列表里的“生效”是 `active_node`，可能与配置的起始节点不同，属预期。
+6. **`default:` 与 UI**：面板会写 `default: direct`；旧的 `default: block` 文件仍能读。
+
+### 环境变量
+
+- `SMARTVPN_SCOPE=all`：`--tun` 时自动设置，全量接管；手动改为其它值可做范围测试。
+- `SMARTVPN_PARK_SECS`：节点冷却秒数（默认 600，测试用 5）。
+- `SMARTVPN_LOCK_NAME`：单实例互斥名（测试用，避免和运行中的引擎冲突）。
+- `SMARTVPN_TAKEOVER_DRYRUN=1` / `SMARTVPN_TAKEOVER_PROBE=force-fail`：接管演练。
+- `SMARTVPN_POLICY` / `SMARTVPN_NODEGROUPS` / `SMARTVPN_CN_TABLE`：覆盖文件路径。
+- `SMARTVPN_FETCH=0`：禁止自动拉订阅（默认开启：缓存超过 1 小时即拉取，启动时判断一次，运行中也每小时判断）。
+
+### 代码审查（2026-11-22，四路并行）已修
+
+- 引擎监督循环：`run_relay` 每 120 秒正常返回一次，旧代码把“正常结束”算成一次中断，六次后（约 12 分钟）
+  永久放弃转发。现在成功返回会清零重试计数。
+- `measure()` 旧实现把参数 `nodes` 用整份订阅覆盖，所以“只探一个节点”实际探了全部 58 个，`probe_ok()`
+  还取第一个完成的节点结果；现在只探传入的列表，`probe_ok` 按名字取行。
+- `dial_out` 在被 TUN 接管时不再回退到普通 `connect`（那会连进自己的 netstack，死节点探测成“通”）。
+- 接管只在两条半默认路由确实添加成功时才 `mark_takeover(true)`；半默认缺失会明确写 notes。
+- 豁免路由只在 `route add` 成功后才记为已豁免（失败会一直重试而不是永久跳过）。
+- `copy_bidirectional` 的错误不再被吞掉：记一次节点失败并写进轨迹（客户端连接已被消费，无法同连接换节点）。
+- 显式成员列表全部失配（订阅改名/删除）时回退到 fallback，不再悄悄扩大成“全部节点”。
+- 单实例互斥量改为 `Global\`（会话 0 的 SYSTEM 任务与用户会话共享），并在 `CreateMutexW` 前 `SetLastError(0)`。
+- 面板保存新订阅地址时若正好有拉取在跑，门限重置会被记住而不是丢掉；自动刷新循环每次重读 `subscription.url`。
+- `--fake-node` 或占位（127.0.0.1）订阅不再发布给转发面。
+- 面板：`未命中` 下拉改绑 `[decide] default:`（原来只写全局 `miss:`，删掉 ANY 兜底后默认仍在走隧道）；
+  `ANY` 兜底识别兼容 `RAW "ANY:"`；正在输入的阈值/搜索框不再被轮询重建冲掉；节点恢复后红点会清；
+  `active_name` 优先于索引显示；拉取等待循环等“获取中”出现再判断结束。
+
+### 安全检查（第三路）已修
+
+- 所有配置写入改为“私有临时名 + `create_new` + rename”（`sv_model::atomic_file::write`）：固定 `.tmp`
+  在用户可写目录里是硬链接目标，提权进程会顺着链接覆盖任意可写文件。
+- 订阅拉取：禁用跟随重定向（避免从 SYSTEM 打本机/内网，SSRF）、限制响应 8 MiB、reqwest 错误用
+  `without_url()`（否则日志和 `/api/state.last_error` 里带完整订阅 token）。
+- `PUT /api/nodegroups` 校验结构（三个对象、字段类型），`GET` 对旧的非对象数据跳过而不是 panic。
+- 订阅节点名在解析时剥掉控制字符（防日志伪造 / 终端转义注入）；面板对 `max_ms` 做数值化与转义。
+
+### 不做的事（明确禁止）
+
+- **不要自动改全局 IPv6 路由**。试过“接管时把 `::/1`、`8000::/1` 指到 TUN，强制浏览器回落 IPv4”：
+  本机 IPv6 本身不通，装上后等于把整机 IPv6 黑洞，强杀引擎还会把路由留到接口消失，用户因此断网重启。
+  已全部回退；`repair` 里只保留“删除 SmartVPN* 适配器上的这两条”的清理逻辑。
+  页面半加载的正解是用户自己在网卡属性里禁用 IPv6（或换有 IPv6 的网络），我不代劳。
+
+### 仍未处理（已知风险）
+
+- 接管时先枚举**本机真实解析器**（IP Helper `GetAdaptersAddresses`），再补 `SMARTVPN_DNS` / 114/202，
+  并把“解析节点主机名”挪到任何路由安装之前——否则主机名节点在 half-default 之后解析会被自己的 TUN 吞掉。
+- **接管 canary 在 `start_session` 之前跑**：此时 TUN 适配器还没有会话，Windows 会退回物理路由，
+  检查偏宽松（不会误报失败，但也没证明 TUN 这一跳通）。建议在会话起来后再跑一次真正穿过 TUN 的探测。
+- **崩溃后 `/32` 豁免只靠进程内记录**：`repair` 看不到进程已死的记录（运行期新增的有 `EXTRA_EXEMPTS`，
+  初始那批没有）。彻底做法是把已加豁免写进文件，`repair` 读取后删除。
+- 豁免/探测都只处理前 64 个节点；超过 64 个的订阅末尾节点可能没有 /32。
+- **令牌与订阅地址落在 `%PROGRAMDATA%`（Users 可读）**：同一台机器的其他本地用户能读
+  `engine.json` / `panel.url` / `engine.log` 并驱动 SYSTEM 引擎。单用户机器上可接受，多用户机器需要
+  收紧 ACL（只给 SYSTEM + 当前用户）或把控制面改成命名管道 + 用户 SID 校验。
+- 引擎监督循环原来把“正常运行到时间预算”当失败，六次后放弃转发；已在 `report.ok` 分支清零（连带把
+  `run_relay` 的 120 秒硬上限去掉，它每两分钟会掐断所有连接）。
+
+### 退出与清理（实测）
+
+- 退出有三条入口：托盘菜单「退出」、瘦托盘（双击时复用已在跑的引擎）退出、`smartvpn.exe quit` /
+  `POST /api/quit`（带 token）。三条都会让引擎 `request_stop()` → 删路由/适配器 → 进程退出。
+- relay 的 accept 循环原来只在超时分支看“流量上限”标志，不看全局 `stop_requested()`，所以托盘退出后
+  线程要等满预算（一小时），`join` 卡住、路由留在机器上——这正是“退出后 IPv4 仍被劫持”。
+- 收尾有界：relay 10 秒不退出就强制 `repair()`；最后 `std::process::exit(0)`，避免 Runtime drop 等
+  不可取消的 `spawn_blocking`（托盘消息循环）而永不退出。
+- 实测：托盘引擎与无托盘引擎都在 `/api/quit` 后 1 秒内进程消失、两条 `/1` 路由归零，`bing` 302。
+
+### IPv6 接管（2026-11-22 实测）
+
+- TUN 配 `fd00:53::1/64`（关闭 DAD），装 `::/1`、`8000::/1` 指向 TUN，与 v4 半默认路由同表登记、同路径删除。
+- MTU 1280：smoltcp 在 `Medium::Ip` 下会丢弃超过接口 MTU 的 v6 出站包，而 TUN 侧收不到 ICMPv6，PMTUD 无从工作。
+- v6 canary 拨号到自家 `/64` 内的 `fd00:53::2:80`：只有真的进了 TUN 才能完成握手；失败只回滚 v6，不影响 v4。`SMARTVPN_V6_CANARY=off|<addr:port>` 可关或改用真实目标。
+- 直连 v6 的出口也 pin（`IPV6_UNICAST_IF`，索引用主机字节序），否则直连会绕回自己的 netstack。
+- 实测：v6 请求 `[2606:4700:3031::6815:2d3a]:443` 出现在轨迹里并走节点（`tw-example-2`），TLS 0.97s、首字节 1.6s；`/api/quit` 后进程、v4/v6 路由、v6 地址、适配器全部归零；`taskkill /F` 后同样为 0，`repair` 报 `Z left = 0`。
+- 规则：`IP-CIDR` 支持 v6 且不跨族匹配，非法前缀在解析期报错；`GEOIP: CN` 对 v6 明确为假（表只有 v4）。
+
+### IPv6 直连：能通，但出境丢包极高（2026-11-22 更正）
+
+- IPv6 本身是通的：国内目标正常；出境（联通方向）**丢包率极高**，所以跨境 v6 直连会超时或截断。
+- v4/v6 默认路由都在同一块物理网卡（`ifIndex 9`）；`IPV6_UNICAST_IF` 用 host 字节序被接受（net 序返回 10022）。
+- 直连拨号有 4 秒预算（`SMARTVPN_DIRECT_DIAL_MS`，下限 500ms），失败写进轨迹：
+  `direct dial [2606:…]:443 failed: connect to … timed out after 4000 ms`，流记 `dial_failed`。
+- 之前观察到的 v6 "成功"（404 / 4.5s）是**走隧道**的；直连到跨境 v6 目标在当前链路下基本都会失败。这是链路质量，不是引擎缺陷。
+- 结论：跨境 v6 想稳定，需要走隧道；智能路由探测到 v6 高丢包/慢 → 判 `tunnel` 即可。
+
+### 两份列表的语义（旧文档写错过，以此为准）
+
+- `[gate] 准入` 与 `[gate] 拦截` 是**访问控制列表**，不是路由段。
+  - **空列表 = 该段不生效**（直接放行到下一段）。
+  - **有内容 = 生效**：白名单模式下"命中 → 继续下一段"，未命中 → 走 `miss:` 的处置；黑名单模式相反。
+- `[decide] 分流` 才是选路：first-match，未命中用 `default:`。
+- 因此 `miss: direct` 的含义是"被生效的准入列表拒绝的流量 → 直连"，这是设计意图，不是短路 bug。
+- 想让某个域名走隧道：把它加进生效的白名单（命中 → 继续 → 分流 → `ANY -> tunnel`），或者把 `miss:` 改成走节点。
+
+## 十一、压缩前状态（2026-11-23）智能路由
+
+### 已实现（有提交）
+
+| 提交 | 内容 |
+|---|---|
+| `44eec75` | `crates/sv-smart` 纯模型：四态、`classify` 真值表、两次迟滞 + 60s 驻留、手动锁定、后缀匹配、请求模板/解析来源校验；22 项测试，无 I/O |
+| `e44eca6` | 接线：`sv-net` 进程内 `Arc<Smart>` 快照；relay 在 `eval` 前问智能阶段，命中不调 `eval`；按 `group_id` 解析节点组；`smart.json` 热加载；`/api/smart`；`domain_unknown` 计数 |
+| `25c4b8e` | 轨迹与统计：`Trace.smart = {entry, decision}`；`Runtime` 单独计 `smart_hits`，不进 `unmatched`/`stage:entry`；轨迹行带 `smart` |
+| `05abaa2` | 页面只读「智能路由」卡（lane 第一个子元素）：域名、状态、方法、间隔、命中数；空态提示 |
+| `389e153` | `/api/runtime` 返回完整 200 条轨迹环（原来只切 40 条） |
+| `0686fd9` | `sv-net/src/resolve.rs`：A/AAAA 查询（多解析来源、CNAME 一跳、v4 pin）、候选并行测速、缓存 60s 下限/300s 上限；仅在 `force_v4`/`force_v6` + 有域名时替换直连目标。真机已验证：baidu→v4 `110.242.70.57`（4 候选/15ms）、v6 `2408:…:7ebc`（2 候选/17ms） |
+| `90d28b4` | `PUT /api/smart`：`sv-smart::prepare_for_write` 纯校验（版本/组/64 上限/去重/裸主机名/间隔下限/强制族必须手动/字面 IP 解析器/HTTP 模板），原子写；GET 增加无损 `smart` 基座与 `smart_problem` |
+| `03a5df3` | `sv_smart::Window`：5 分钟被动窗口（边界含 300s、64 条上限、中位拨号、失败/截断占比）；`summary` 必须带阈值，和 `verdict` 同一口径 |
+| `1739c8b` | 主动探测调度：每域名按 `interval_s`±10% 抖动、≥60s、并发 4；tcp/tls/http；失败=慢、无地址=缺席、不可 pin/接管未就绪=inconclusive 不投票；**只在 `apply()` 提交迁移时**合并写盘（否则 2s 热加载会把 pending/streak 冲掉） |
+| `e4658dc` | 页面配置弹窗：节点组、解析来源、域名行（方法/间隔/状态/手动/删除）、行内 400 错误、保存后刷新卡片；真机走通「添加 baidu force_v4 → 2s 热加载生效 → 删除 → 空态」 |
+
+### 做完验证（§13）
+
+- 自动迁移实测：`www.google.com` 两族直连都不通 → 两轮后 `free → tunnel`，`generation=1` 落盘，用户字段不变，卡片无「手动」徽章。
+- `pin` 不再恒为 null：探测把实际拨通地址/来源/耗时写进去；`tunnel` 清空，`free` 取更快族。
+- 卡片每行显示最近一次两族结论（快/慢/无地址/不可信）与当前出口。
+- 被动闭环实测：3 次被墙流量 → `samples 6 / triggers 1` → 探测执行 → `free→tunnel`。
+- HTTP 探测实测（`auto_http`）与请求编辑器实测（`HEAD /robots.txt` + `{host}` 原样往返）。
+- 「测试」按钮已接线：每行立即双栈探测，显示两族 kind/建连耗时/选中地址与可展开候选表（`来源 → 地址 → 建连ms → 选中/未选中`）；`POST /api/smart/test` 复用调度器的 resolve/rank/method 探测与预算，不写 `smart.json`、不调用 `Domain::apply`。路由单测覆盖 200/400 与只读性；真实接管下的双栈实测留给整机验收。
+- 节点组缺失时卡片显示「节点组缺失 → 直连」。
+
+### 域基线（2026-11-24，未提交）
+
+- 每个智能域名一条**自适应分段折线**：`t`=本地当天分钟，初始单段 800ms 水平线；`α=0.05`；只存控制点（≤32），不存样本数组。
+- 只喂直连测量：探测的 `connect_ms`（源 A）+ 真实直连流的 `dial_ms`（源 B）；隧道流的拨号是节点握手，永不进曲线。
+- 键 = `(domain, egress_fp)`；换网卡/默认网关重置为 800ms；pin/DNS 变化不清空。
+- 连续 3 个**向上**越界样本才分裂（取三样本中位数）；持续变快用 EWMA 收敛，保证「0–8 点一条直线」。容差 `max(50ms, 20%)`；值域 50–4000ms；首尾环形连续（`last(1440)==first.v0`）。
+- 突发：5 分钟桶，失败桶或 `ewma > max(150ms, 基线×1.5)` 计 breach；连续 2 桶触发一次 `request_now`，5 分钟冷却（取调度器真实 `last_probe`）。
+- `Window` 只保留失败通道：`verdict` 的 `slow_ms` 固定 4000（拨号预算），延迟判定只有基线一条。
+- 持久化 `smart-baseline.json`（version 1，原子写，5 分钟/32 样本/退出落盘；`install_smart` 按当前域名裁剪）。卡片每行多一行只读 `基线 HH:MM Nms · 当前 Nms（N×）· 突发 n/2`，无可编辑输入。
+- 测试：`crates/sv-smart/tests/baseline.rs` 15 项（平直/分裂/合并/插值/收敛/上下限/突发冷却/真实探测冷却/degraded/键失效/序列化/失败桶/跨零点）；`sv-net` 覆盖 `Window` 只保留失败触发与直连才喂基线。
+- 验收：`cargo test -p sv-smart -p sv-net -p sv-cli -p sv-control`；`cd ui && node build.mjs && node scripts/check-page.mjs crates/sv-control/ui-dist/policy.html && cmp ui/public/policy.html crates/sv-control/ui-dist/policy.html`。
+
+### 未实现（§13 剩余）
+
+1. 长连接说明与「探测结果 → 已有连接不重连」的界面提示；
+2. 长期观察：真实网络下的自动迁移/恢复是否抖（驻留 60s + 两次一致已生效）；
+3. `degraded` 目前只在卡片显示，策略流水线里没有对应可视化。
+
+### 关键语义（不要再搞错）
+
+- 智能阶段**优先于** `[gate]` 与 `[decide]`；命中即决定，命中域名原有规则（含拦截）不生效。
+- 空 `members` = 全部节点（默认 A/B/C 都是空成员）；只有 id 不存在才降级。
+- `[gate]` 空列表 = 该段不生效（已修，`f2d1ec1`）；有内容才按名单判定，未命中走 `miss:`。
+- `miss: direct` 是"被准入名单拒绝 → 直连"，不是 bug。
+- `force_v4`/`force_v6` 由**托管 hosts 段**实现；继电器不再替换直连目标。
+
+### SmartEgress 自报限制（写进实现说明）
+
+CNAME 只跟一跳；有物理 pin 时跳过 v6 解析器；系统解析器路径无法 pin（公网系统 DNS 会被 TUN 捕获）；无 DoH/TCP 回退/EDNS 选项处理；缓存键不含解析器集合与端口（改解析器 60–300s 后生效）。
+
+### 当前运行时事实
+
+- 引擎运行的是**当前代码**（主动探测 + 被动窗口 + 触发 + 测试按钮 + 模式下拉）。
+- `smart.json` **有用户自己加的 `github.com` 条目**（`state: free`、`manual: false`）——不要再用"还原为空"覆盖它。
+- 面板地址每次重启都变，以 `%LOCALAPPDATA%\SmartVPN\panel.url` 为准；根路径现在直接服务控制台。
+- 卡片上的 `命中 / 直连 / 隧道 / 无域名` 都是**进程内累计**，重启归零；`无域名` 只在至少有一个配置条目时增长（UDP 不经过中继，只算 TCP 流）。
+- hosts 里的手工行 `203.0.113.9 api.app.example.com` **已删除**（备份 `hosts.smartvpn-<timestamp>.bak`）。
+- `smart.json` 目前只有 `github.com`（`free`）。`app.example.com` / `api.app.example.com` **不再由智能路由管理**；两者实测仍可直连（`/v1/models` 401、apex 200，apex 偶尔 10s）。因为条目现在**只接受确切主机名**，若要接管子域必须逐个添加（例如 `api.app.example.com`）。
+- 手动语义：手动 `force_v4/v6` 只探该族、不投票，但仍会被"变慢"提前触发；**手动隧道不探测**（自动推导的隧道继续探测以便恢复）。
+- 匹配：`NAME_IPS`（IP→域名，30 分钟 TTL）仍可能把同一 CDN IP 的其他站点归到已学名字上，命中只决定走向，不改变实际连接目标。
+## 十六、订阅自动拉取与流量读数（2026-11-23 晚）
+
+- **自动拉取恢复为产品默认**：`subscription.url` 由面板维护；`seed_from_cache` 按缓存年龄决定 `next_at`（间隔 1 小时）。启动时缓存 >1 小时立即拉取，运行中满 1 小时再拉；失败路径仍是 600s 短重试。`SMARTVPN_FETCH=0` 可关闭自动拉取（测试/离线）。
+- **真机**：缓存 2.5 小时 → 启动即拉取（`sub-cache.yaml` mtime 22:28:12，节点 75→74，无错误），`/api/state.next_refresh_s=3574`（约 1 小时后）。
+- **流量读数**：`/api/subscription.traffic` 暴露 `left/total/expires_in_days/reset_day`；面板第一行「应用」按钮前显示 `流量 120.0G / 200.0G · 123 天到期`（剩余 <15% 变红）。数据来自订阅里的「流量重置」说明行，不额外请求。
+
+## 十五、节点排序与当前节点判定重写（2026-11-24）
+
+方案：`docs/superpowers/plans/2026-11-24-node-selection.md`（两轮审查后实施，再经代码/对齐审查修一轮）。
+
+- **唯一判定者**：`sv-net::select`。`rank()` 输出确定全序；`selected = rows 中第一个 usable`，usable 仅 `Alive`（已验证且延时 ≤ max_ms）。
+- **状态类**：Alive → Slow → Unverified → Dead → Parked。超过阈值的 Slow 与「不通」同待遇：排最后、不被选中；全部超阈值时 `selected=null`。
+- **模式 key（仅可用段）**：cost=`(multiplier, latency)`；latency=`(latency, multiplier)`；配置序=`config_index`。`max_ms` 默认 500、下限 50，不再有任何「起始节点豁免」。
+- **删除**：`ACTIVE_NODE` 全家、`groups::candidates`、`health::rank`、probe 缓存、`recover_from_trouble`、裸 TCP 冷却、面板 `rowsFor/liveNode/effName/latOf/isDeadNode/nodeUsable/syncOutlet/sett`。
+- **面板零排序**：出口栏只读 `/api/selection`（原子快照，含 rows/selected/phase/revision），revision 变化才重画；`health_rev` 只更新延时文本。
+- **证据一致性**：探测轮与真实流都带 `nodes_rev`/endpoint token；改名但端点唯一相同的节点沿用证据（含 parked）；整轮探测原子写入；常规/按组探测跳过 parked，只有冷却/trouble 显式 `names` 可以强制探测（`force`）。
+- **探测生命周期**：`probe_all_req` 粘性到真正开始；`probe_pending/inflight` 在空轮/stale 也清零；stale 轮不再把 `0/0 可用` 写进订阅状态。
+
+真机：`/api/selection` 三组 invariant 全真（selected=首个 usable、可用段在前、cost 单调）；`max_ms=1` 时三组 `selected=null`（39 个 Slow + 36 个 parked），恢复 500 后重新选中首个 Alive；面板显示「生效（新连接）」，文案为「超过该值视为不可用：排到最后，不选中」，无「自动切换」。`cargo test --workspace` 25 个目标全绿。
+
+## 十四、HTTP 探测改为标准 URL（2026-11-23）
+
+方案：`docs/superpowers/plans/2026-11-23-http-probe-url.md`（两轮审查后实现，再经代码/对齐审查修一轮）。
+
+- UI：每行一个真实网址输入（`https://host[:port][/path][?query]`），原始报文折叠进「高级」；空=默认 `https://<行域名>/`；网址主机必须等于行域名，页面与服务端都拒绝；新行粘贴完整 URL 自动填行域名；测试结果显示“目标 TLS/明文 :port”。
+- 引擎：`url` crate 解析出 `Target{kind,tls,host,host_header,port,path_and_query}`，排序、拨号、重试、SNI、Host 全部取它；`PROBE_PORT` 删除；`http` 走明文、`https` 才 TLS；非默认端口进 Host；`Kind::Invalid` 绝不回退 443。
+- 校验：写路径/测试接口严格（scheme、userinfo、端口 0、host 一致、GET/HEAD）；加载路径宽松，旧文件（host 不符、tcp+URL、大写 scheme）照常加载，探测时记 Invalid 不拨号。`is_http_url` 用 URL 解析判定，scheme 大小写不敏感。
+- DNS 缓存键加入解析器指纹（改解析器立即生效，不再等 60–300s TTL），并清理过期项。
+- 测试隔离：发布全局快照的测试统一先拿提示通道锁，修复偶发红与自锁死锁。
+
+真机证据：`http://example.com/` → port 80、tls=false、fast；`https://example.com:80/` → 建连后失败；`https://www.baidu.com:8443/` → 报告 8443 且无法建连；`https://www.baidu.com/s?wd=1` → 443/TLS/fast；host 不符与 `ftp://` → 400；`tcp`+URL → 归一化为空、443/TLS；`HTTPS://` → 接受并 443/TLS。解析器列表切换后测试来源立即随之变化。
+
+## 十三、压缩前快照（2026-11-23 晚）
+
+### 已完成的实现（Plan 1–6，全部提交）
+
+- 纯文本托管段 `sv_smart::hosts`、写入器 `sv_net::hosts_file`（ReplaceFileW 带备份/恢复、字节级保留、UTF-16 拒绝、刷缓存可重试）；
+- 单状态下拉 `自动/强制 IPv4/强制 IPv6/隧道`，`check-page.mjs` 结构守卫（禁用 `sm-state/sm-mode/sm-manual`，正则断言唯一选项表）；
+- 探测语义：自动双栈投票、手动强制族单族不投票但参与变慢触发、手动隧道停探、自动隧道继续；状态变化走 `request_prompt` 独立通道；
+- 每轮探测结束同步一次；启动 `repair→install→sync`；退出/`repair`/卸载先停活引擎再清理；
+- `pin` 持久化（同地址不重写，忽略 `at_ms`）；free 也写 hosts；候选上限 4；两次失败重解析；
+- 审查修复：族错配、失败分类（方法失败保留旧 pin + warning，硬拨号失败跳过）、`written_pins` 零写入扫描、release 测试安全、反向顺序同步测试。
+
+提交尾部：`78ae163`（审查修复）、`48f65c6`（退避/flush/测试安全）、`030a57b`（验收记录）。
+
+### 当前运行时
+
+- 引擎重启后复用 `engine.json` 的 `port`/`token`（`cf4c80a`）：`pid` 会变，`port`/`token`/`panel.url` 不变，已开标签页 2 秒内自行恢复；显式 `--port` 仍优先，端口绑不上才退回随机。
+- `smart.json`：仅 `github.com`（`free`，auto），pin `20.247.166.64`；
+- hosts 托管段：`20.247.166.64	github.com` 一条；
+- 桌面残留一个模态错误框 pid 26080（`错误: …smartvpn.exe`，来自重建期间重复启动），杀不掉，需手动 Esc/确定。
+
+### 未闭环（下一会话从这些开始）
+
+1. ~~状态切换 prompt 延迟未证明~~ —— 已闭环（`interval_s=3600` 排除周期探测干扰）：PUT accepted 09:04:43.676 → `prompt requested` 09:04:44.721 → `prompt -> probing` 09:04:44.721，**请求到消费 <1ms，PUT 到请求约 1.04s**，这 1s 来自 smart 文件 watcher 的重新加载节拍，不是调度器周期。新增条目同样 <1ms（38.719034→38.719145）。日志行覆盖 `prompt requested` / `prompt requeued` / `prompt -> probing` 三段，可区分「没发」与「发了但排队」。写日志用 `Mutex<File>` 作 writer，锁覆盖整条事件，避免多线程交错。
+2. **仍无真机证据**：变慢触发提前探测、写失败 5s→30s→5m 退避、DNS flush 失败重试、用户冲突跳过、自动隧道继续探测（github 自动隧道样本当时 hosts 为空是正确行为）。
+3. `pin.source` 仍是常量 `probe`，丢失真实解析来源；系统解析器为空时直接写 hosts 的污染风险仍在（已记录）。
+4. `degraded` 仅数据层，无界面呈现。
+
+### 验收已证明（详见 §十二）
+
+启动重建 7.26s 且 `probe:null`；free/force v4/force v6 写入与解析器只返回该条；v6→v4 切换后 hosts 改写；手动隧道 130s 内 `probe.at_ms` 不变；quit 后进程 0、托管段消失、sha 回基线；单下拉 DOM；实时字节增长。
+
+## 十二、托管 hosts 验收记录（2026-11-23 实机）
+
+基线（无托管段）sha：`3e9feafa1eecb71c5f7412c42d180d4f17b5a97d9f7bf4521733afde77c5ee78`
+
+- **启动即刻重建（排除首轮探测的干扰）**：把 `next_check_ms` 推到 10 分钟后重启；托管段在 **7.26 秒**出现，且同一时刻 `/api/smart.probe == null`（首轮探测根本没跑），`hosts.written=1`——证明写入来自启动重建，而不是探测。
+- **free 写最优地址**：`github.com` → `57.155.223.240`；`GetHostAddresses('github.com')` 只返回该条；HTTPS 200（证书对 github.com 有效，属 Fastly 承载，不是污染答案）。
+- **强制族**：临时加 `www.baidu.com` 强制 v4 → 5 秒内写入 `110.242.70.57`；删除条目后托管段只剩 `github.com`，baidu 解析恢复正常多地址。
+- **退出清理**：`POST /api/quit` → 进程 0、托管段消失、sha 回到基线。
+- **单下拉**：真实页面每行 `select.sm-choice` 恰好 1 个、无 `sm-state/sm-mode/sm-manual`、选项序列 `auto,v4,v6,tunnel`；卡片显示 `hosts 钉住 <ip>`（无“出口”误导）。
+- **实时字节**：下载期间 `/api/runtime.live` 与 totals 同步增长（采样 91KB→1.6MB/10s）。
+- **族互换**：`www.baidu.com` 强制 v6 → 5 秒写入 `2408:871a:…:3fbc`，`GetHostAddresses` 只返回该 AAAA；切强制 v4 → 45 秒后托管段变为 `110.242.69.21`，解析只返回该 A。
+- **手动隧道停探**：`www.baidu.com` 设为手动隧道后等待 130 秒，`probe.at_ms` 完全不变（自动隧道仍会探测，由单测覆盖）。
+- **当前线上**：`github.com` 为自动 `free`，pin `20.247.166.64`（探测 135ms），托管段只有这一条。
+
+已知限制：解析来源为空时使用系统解析器（本机解析可被污染）。当前 `github.com` 实测为真实地址（证书有效），但"把单一系统解析结果直接写 hosts"仍是风险面；后续可选：要求至少两个来源一致，或对 443 做证书校验后再钉。
+
+### 关键命令
+
+```
+# 构建（顺序不能错：先杀进程，否则 release exe 被占用）
+taskkill /IM smartvpn.exe /F
+cd ui && npm run build
+node scripts/check-page.mjs crates/sv-control/ui-dist/policy.html
+cargo build --release -p sv-cli
+
+# 启动（双击等价）
+target\release\smartvpn.exe            # 自动 UAC + 托盘 + 引擎
+
+# 单实例验证：第二个实例会打印并退出
+target\release\smartvpn.exe serve --tun
+
+# 测试 / 验收
+cargo test --workspace
+scripts\accept.cmd
+
+# 清理
+taskkill /IM smartvpn.exe /F   # 管理员
+target\release\smartvpn.exe repair
+```
+
+### 环境事实（别再猜）
+
+- 本机 DNS 被污染：`nslookup www.google.com 114.114.114.114` → `104.244.42.197`（Twitter 段）/`2001::1`。
+  所以“google 打不开”多半是 DNS，不是规则；隧道按域名 CONNECT 可绕开。
+- 代理/系统代理已移除（用户明确：我们做路由/转发，不做代理），`ProxyEnable=0`。
+- 订阅：`%PROGRAMDATA%\SmartVPN\sub-cache.yaml`（58 节点，真实）。不要自动拉订阅。
+- 旧文件：`%LOCALAPPDATA%\SmartVPN\nodegroups.json.bak` 已无意义（可删）。
+
+## 十七、断网事故：资源耗尽与拆除缺陷（2026-11-24）
+
+事故：断网后用户关掉 SmartVPN，之后整机网络（含局域网）全死，禁用网卡都挂住，直到断电重启才恢复。
+用户态无法证明根因；代码审计找到具体贡献项，本轮改掉它们——不是“再加固一层”。
+
+接管写的是半默认路由：`0.0.0.0/1` + `128.0.0.0/1`（v4）、`::/1` + `8000::/1`（v6）。
+文档里永远不要写成 `0.0.0.0/0`。
+
+### 缺陷 → 修法
+
+| # | 缺陷（旧行为） | 现在的实现 |
+| --- | --- | --- |
+| A | Wintun→netstack 用 `unbounded_channel` + 每包 `to_vec()`：netstack 排不动时无界积压，死链变成内存/CPU 螺旋 | `channel(RX_QUEUE_CAPACITY=2048)` + `try_send`；满了丢弃并累加 `RX_DROPPED`，日志 ≤1 次/秒（带累计值）；`rx_dropped` 进 `RelayReport` 和 `/api/state` |
+| B | 诊断用 `seen` map（captured→目的）无界 | `SEEN_CAP=2048`，满了不再插入，只累加 `seen_overflow`，报告里写清“计数未记录” |
+| C | 拆除只在 `run_relay` 末尾；`Cleanup::drop` 只有 `Arc::try_unwrap` 成功才删 adapter；路由在尾巴上删 | `Cleanup` 同时持有 adapter 与路由表；`teardown_routes()` 无条件先删路由（与 adapter 引用计数无关），`teardown_adapter()` 之后尽力删设备（`session.shutdown()` 后有界等待 1.5 s + 重试一次 + 每步记日志）；早退路径与 panic 走 `Drop`，同一顺序 |
+| D | tokio 运行时之外没有任何看门狗 | `sv-cli` serve 路径起一条**独立 OS 线程**看门狗：arm 条件是 `QUIT_REQ` **或** `SHUTDOWN_REQ`（serve 拆除开头同步置位，`ShutdownArmGuard` 保证任何 `?` 早退也置位），绝不看 `sv_net::stop_requested`。判据是**心跳**而不是墙钟：`sv_net::relay::progress()` 每完成一步（删路由、删 adapter、adapter 等待轮询、session 起/重试、退避 sleep 每 500 ms）就 +1，只要它在动就不算卡死；连续 `WATCHDOG_IDLE_BOUND=10s` 无变化才清扫（`repair_bounded(10s)`）并 `exit(1)`。relay 线程返回、`CLEAN_SHUTDOWN` 置位、或清扫已被别人认领 → stand down。不依赖 tokio |
+| P0-2 | serve 发现 relay 没回来时只打一条 warn 就 `exit(0)`：可能和看门狗同时扫，也可能在清扫进行中就退出 | 清扫只有一个主人：`TEARDOWN_CLAIMED` 原子认领，`TEARDOWN_DONE` 表示落地。抢到的一方同步跑 `repair_bounded(10s)`，没抢到的一方有界等它完成；两条路都不再 `exit(0)`，而是 `exit(1)`，且绝不把 `CLEAN_SHUTDOWN` 置位 |
+| P1-3 | `repair` 的 30 s 预算不覆盖豁免 /32 清扫；relay 尾巴的 `remove_extra_exempts()` 也无界，失败/没跑到的条目被忘掉 | `remove_extra_exempts_bounded(deadline) -> (removed, left)`：每条命令取 `min(剩余预算, 3s)`，**没跑到的尾巴和删除失败的条目都重新登记**，下一轮 `repair` 仍看得见。`repair_bounded` 第一步与 relay 尾巴（5 s）都走这个版本 |
+| U2 | 节点 dial 是普通 `TcpStream::connect`，不钉出口网卡，而且**解析两次**：dial 前查一次路由、`sv_out` 内部再解析一次名字。多 A 记录 / TTL 轮换时，被豁免的和被 dial 的可能不是同一个地址，SYN 回到自己的 TUN，握手被自家 netstack 完成、流死掉而节点看起来健康 | dial 前 `ensure_node_addr(&node, 2s)`（`spawn_blocking` + 2.5 s 超时）：**解析一次**（≤4 个 A 记录），`pick_exempt_addr` 按顺序试，`route print` 查是否已有路由，没有就 `route add`（非 0 退出 = 这个地址不可 dial，换下一个 A 记录），成功才登记 `EXEMPT_DONE`/`EXTRA_EXEMPTS`（**已存在但没记录的路由也补登记**），并把**它豁免的那个地址**返回给调用方；地址进 `sv_out::Endpoint.addr`，`roundtrip`/`open_tunnel` 直接 `connect(addr)`，不再解析。`Err` ⇒ **不 dial**，trace 写 `node X skipped: <原因>` 并换下一个候选。`probe_pass`（引擎里持续跑的探测轮）先做同样的「解析+豁免」预处理再把地址交给 dial：探测自己拨进 TUN 会伪造出一个健康节点 |
+| U1 | netstack 每 socket 收/发缓冲用 crate 默认 `0x3FFF*20`（≈327 KiB/方向），SYN 阶段、accept 之前就分配 | `tcp_recv_buffer_size = tcp_send_buffer_size = 64 KiB`，`tcp_buffer_size = 1024`。**内存的主约束就是这里**：有界收包队列只兜住收包路径，单独不能防 OOM |
+| U3 | accepted flow 无并发上限，“小缓冲 × 无界”仍是无界 | `MAX_CONCURRENT_FLOWS = 512` 信号量，permit 活在 flow task 里；超限拒绝新流并计数，收尾写进 notes |
+| U3-前 | 512 信号量在 **accept 之后**才计数：SYN 阶段 netstack 已经为每条流分配了 socket 缓冲，所以那道闸不防内存——无界的新流 SYN 仍然能把机器压死 | Wintun reader 线程里的 `FlowGate`（**进栈前**，单线程独占，无锁）：只有新流的 SYN（`SYN && !ACK`）要过闸，按 `flow_key` 记活跃流 + 时间戳，`FLOW_GATE_CAP=512` 到顶就丢弃这个 SYN，累加 `SYN_DROPPED`，日志 ≤1 次/秒（带累计值）；已在表里的流（重传 SYN、数据、FIN/RST）一律放行，FIN/RST 立刻释放槽位，`FLOW_GATE_TTL=120s` 无刷新则回收。`syn_dropped` 进 `RelayReport` 和 `/api/state` |
+| U4/F1 | 拆除路径上的 `route`/`netsh`/`powershell` 全是无界 `Command::output()`；且先跑豁免/地址命令再删路由 | `run_bounded(program,args,budget)`（轮询 `try_wait`，超时 `kill`+`wait`；不用 unstable 的 `ChildExt::wait_timeout`）；`ROUTE_CMD_BUDGET=3s`；`repair()` 外层再加 `REPAIR_BUDGET=30s` 墙钟，超时步骤计数并报告；**顺序固定：路由 → 豁免/地址 → adapter** |
+| F2 | `wintun::Adapter::delete()` 只是丢掉句柄，`is_ok()` 不等于设备没了 | 删除后向驱动核实（`Adapter::open` 再试一次），notes 写 `adapter still present after delete = <bool>`；`cleanup_ok` 也要求它真的没了 |
+| U5 | `repair` 遇到“活着但卡死”的引擎只能报错退出，机器保持被接管 | 先 `engine.json` 的 pid（按端口匹配）→ `pid_alive` 已消失就直接说明“没什么可杀” → `QueryFullProcessImageNameW` 必须等于本 exe → 控制端口**发一个真 HTTP 请求**并读回任何字节才算活着（只 `connect` 不算：卡死的引擎 backlog 仍能完成握手）。三条都过才 `taskkill /F /PID`（有界 + 等 pid 消失）。任一不过：**不杀**，只扫路由/adapter/hosts 并说明原因；杀失败（如 access denied）= 明确失败且不扫描 |
+| U6 | Wintun `try_receive` 报错直接 `break`，数据面死了但路由/netstack/面板都还说“已接管” | `data_plane_failed` 标志：reader 线程置位（`Offer::Closed` = netstack 不再收包，是数据面死亡而不是背压，不计入 `rx_dropped`），桥接任务（netstack 停止消费）与 netstack→Wintun 任务（出向侧结束）也置位；accept 循环退出，报告写“数据面已死”，强制 `ok=false` |
+| E | 外部恢复没有开机入口 | 调查结论：这个入口不需要。引擎加的路由全部易失（`route add` 不带 `-p`，v6 地址 `store=active`），蓝屏/断电/重启后系统自己就清掉；唯一的持久产物是 hosts 托管段，引擎下次启动时清扫。`install` 在引擎任务命令里先跑 `"<exe>" repair&` 再 `serve --tun`（`&` 不是 `&&`：清扫失败不能让用户连不上 VPN）——这是引擎任务内部的启动前清扫，不是单独的开机任务；`repair` 保留为手动应急工具 |
+
+### 保证（有测试或有实测）
+
+- 正常退出、报错退出、`/api/quit`/托盘退出：路由一定被删（与 adapter 引用计数无关），删不掉的条目留在跟踪表里并写进报告，`repair` 能再扫。relay 的早退（session 起不来、runtime 报错）走 `abort_teardown`：路由 → v6 地址 → adapter，并把 `mark_takeover(false)`/`set_v6_status(false)` 一起做掉；panic 走 `Drop`，同一顺序，结果整条写进日志。
+- 收包队列、`seen` map、并发流、socket 缓冲、每条路由命令、`repair` 整体（含豁免 /32 清扫）：全部有界，并有计数/说明。
+- 看门狗在独立 OS 线程上，不依赖 tokio；`QUIT_REQ` 或 `SHUTDOWN_REQ` 之后 arm；**判据是心跳**：relay 只要还在动（每完成一步 / 每 500 ms 退避）就重置静默时钟，连续 10 s 无变化才清扫。relay 返回、`CLEAN_SHUTDOWN` 置位、或清扫已被认领 → stand down。
+- 兜底清扫只有一个主人（`TEARDOWN_CLAIMED`/`TEARDOWN_DONE`）：serve 与看门狗不会同时扫，谁都不会在清扫进行中 `exit(0)`。
+- `repair` 在没有引擎运行时可用（测试 + 实机），不创建 TUN；杀进程前一定先验身（pid 存活 + 镜像路径 + 真 HTTP 探测无响应）。
+- 节点 dial 只在“地址确实有 /32 豁免路由”时发生；拿不到路由就换节点，绝不把 SYN 打进自己的 TUN。
+  而且**豁免哪个地址就 dial 哪个地址**：`ensure_node_addr` 解析一次、把选中的地址交出去，`sv_out` 用 `Endpoint.addr` 直连，不再有第二次解析（多 A / TTL 轮换不再能挑到没豁免的地址）。引擎的探测轮次走同一条路。
+- 新流 SYN 在进入 netstack **之前**就被限流：`FlowGate` 到 512 条活跃流后丢弃新 SYN（`syn_dropped` 计数、日志限速），已在表里的流一律放行，FIN/RST 或 120 s 静默释放槽位。这是唯一在 socket 缓冲分配之前的闸。
+
+### 不保证（必须写清）
+
+- **强杀不算**：`taskkill /F`、断电、蓝屏不跑任何析构，半默认路由可能留在设备上——但这些路由是易失的，重启即自动清除；hosts 托管段在下次引擎启动时被清扫。`repair` 是引擎卡死又不想重启时的手动兜底，不需要任何开机任务兜底。
+- 看门狗不能救“进程整体不存在”的场景；它也不看 `sv_net::stop_requested`（那是 serve 循环设的，卡死的运行时到不了）。10 s 是**静默**上限，不是“10 s 内一定扫完”：清扫本身有界 10 s，最坏情况路由在请求退出后 ~20 s 才落地。
+- adapter 删除仍是尽力而为：设备可能被别的句柄占住，此时只报告，不假装成功。
+- 内存约束来自 U1 + U3 + U3-前；有界队列本身不防 OOM。
+- `ensure_node_addr` 每次 dial 只豁免**一个** A 记录（按解析顺序第一个能装下路由的），不是全部；出口仍然靠那条 /32 主机路由，没有 `IP_UNICAST_IF` 级别的钉死（`sv_out` 是 tokio 异步拨号，`connect_via_if` 这类阻塞调用插不进去）。
+- `probe --live`（独立 CLI 进程）没有接管状态，既不知道物理网关也加不了主机路由，仍按名字解析：它依赖引擎为整张节点表装好的豁免路由。
+- `FlowGate` 按 `目的IP:端口|源端口` 计数，不区分进程；客户端被强杀（没发 FIN/RST）时，那条流最多占住槽位 `FLOW_GATE_TTL=120s`。闸门只限**新**连接，不追踪回程，所以计数是近似值——它要兜的是内存，不是精确记账。
+
+### 新接口
+
+- `GET /api/state` 增加 `rx_dropped` 与 `syn_dropped`（都是进程累计，跨 relay 重启不清零）。
+- `sv_net::repair_bounded(Duration)`；`sv_net::relay::rx_dropped()`；`sv_net::relay::syn_dropped()`；`sv_net::relay::run_bounded(...)`。
+- `sv_net::relay::note_progress()` / `progress()`（看门狗心跳）；`sv_net::remove_extra_exempts_bounded(Option<Instant>) -> (removed, left)`；`sv_net::relay::Offer::{Sent,Dropped,Closed}`。
+- `sv_net::ensure_node_addr(&Node, Duration) -> Result<Option<SocketAddr>, String>`（`Ok(Some(addr))` = 豁免了这个地址、请 dial 它；`Ok(None)` = 没有需要豁免/钉住的东西，可按名字 dial；`Err` = 不要 dial）；`sv_out::Endpoint` 新增 `addr: Option<SocketAddr>`，`roundtrip`/`open_tunnel` 优先用它。
+- `sv_net::relay::FlowGate` + `FLOW_GATE_CAP`/`FLOW_GATE_TTL`（进栈前的新流闸，reader 线程独占）。
+
+### 验证
+
+- `cargo test --workspace` 全绿：sv-net 185（lib）+ 1（集成），sv-cli 22，sv-out 3，sv-control 13，其余 crate 全绿。新增判据：队列满丢弃计数、日志限速、`seen` 上限、`Offer::Closed` 不计入 `rx_dropped`、`run_bounded` 超时杀进程、有界豁免清扫把没跑到的条目留在跟踪表、无接管时 `ensure_node_addr` 返回 `Ok(None)` 不拦 dial、**多 A 记录 dial 的是拿到路由那条**（试过的顺序 + 返回地址）、**没有可豁免地址 ⇒ `Err`（不 dial）**、loopback 不碰路由表也被钉住、预算耗尽不再调用 `route`、**进栈前闸门：到顶丢弃新 SYN 并计数、日志 ≤1/秒、已 admitted 的流（重传/数据）照过、FIN 立刻释放槽位、TTL 回收静默流**、`/api/state` 带 `rx_dropped` 与 `syn_dropped`、`sv_out` 用 `Endpoint.addr` 直连（`server` 故意写成解析不了的名字仍然成功 = 没有第二次解析）、看门狗边界/心跳 stand down/认领竞争/进程级只扫一次、控制端口“接得上但不回答”= 卡死、控制端口回答 = 活着、repair 四个分支、引擎任务命令里 repair 先于 serve 的顺序。
+- 实机（本机无引擎、无 SmartVPN 网卡、hosts 无托管段）：`smartvpn repair` 输出 `routes on SmartVPN adapters: 0 v4 removed, ipv6 blackhole: 0 removed (0 left)` + `loopback healthy`，没创建网卡。
+
+## 十八、压缩前快照（2026-11-24 下午）
+
+### HEAD 与工作区
+
+- `950055e`：canary 成功写回 `note_ok`；`6335c6b`：进栈前 512 流闸 + 节点 dial 解析一次 + canary 候选调度 + 移除 boot-repair；`3694a7a`：资源/拆除加固（§十七，现已提交，标题里的“未提交”作废）。
+- 工作区仅剩用户的未跟踪 `empty`。
+
+### 当前运行
+
+- 引擎 pid 15616，端口 56269；`tun=true`、`syn_dropped=0`、`rx_dropped=0`。
+- `/api/selection`：`phase=ready`，三组 `selected=hk-example-1`（证据来自探测轮，canary 也会写 note_ok）。
+- 配置：smart.json 三个域名（`github.com` free、`app.example.com`/`api.app.example.com` force_v4），hosts 托管段按探测重建。
+
+### 本轮真机证据
+
+- 正常 quit → 3.28s 进程归零，4 条半默认路由全删，无看门狗误触。
+- 300 并发 curl：峰值 RSS 45.9MB，`rx_dropped=0`。
+- 900 条 asyncio 持续连接（非单测）：`syn_dropped=1637`、峰值 RSS 197.6MB、TUN 保持 up，512 流硬上限真实生效；该计数包含被拒 SYN 的重传，可能高于被拒连接数。
+- 挂起引擎 + `smartvpn repair`：真实 HTTP 探针判定 silent → 杀该 pid → 路由 0 → loopback healthy → ping 通。
+- canary：首个节点 203.0.113.20 TCP 不通；现在按选择器顺序试 6 个候选并写 health，接管成功、`tun=true`。
+
+### 已知残留（非阻塞）
+
+- `probe --live` 独立进程仍按名字解析（无豁免上下文），不保证不回环；引擎内探测/流量已改为“解析一次、dial 该地址”。
+- 节点 dial 未用 `IP_UNICAST_IF` 硬绑物理网卡；靠 /32 豁免 + 失败不拨号。
+- `syn_dropped` 计入被拒 SYN 的重传，数值会高于“被拒连接数”。
+- 适配器删除尽力而为；强杀/断电不执行用户态清理，路由易失、重启自动消失；hosts 托管段由下次启动清理。
+- `smart-baseline.json` 的互斥写入与面板保存互不影响。
+
+### 下一步（压缩后第一个话题）
+
+**智能路由一行输入多个域名的可行性**，需要先定：
+
+1. 输入语法：逗号/空格/换行分隔 → 展开为多条独立条目（每条仍独立探测、独立 pin、独立基线），还是共享一条探测结果？
+2. hosts 支持一行多个主机名（`IP a b c`），可以按 IP 合并写入以减少行数；但每条域名仍需自己的探测/状态。
+3. 子域无法枚举（DNS NXDOMAIN/AXFR 拒绝已实测）；批量输入只能来自用户显式提供或 Agent 从实际流量分析。
+4. 上限仍 64 条配置条目；建议输入框一次最多 N 个（如 16），超出提示。
+
+## 十九、组内智能路由与确认激活（2026-11-24 晚）
+
+- `smart.json v2`：一个文件、`profiles[]` 按策略组名分组；v1 自动迁给当前的激活组。
+- 每组独立域名/解析器/隧道节点组/状态/pin；只有激活组探测并写 hosts。
+- 基线仍按域名全局共享，内存只装激活组（≤64）；文件不再全局裁剪。
+- 查看组 ≠ 激活组；打开面板查看激活组，点组只切换编辑内容；激活按钮 + 确认窗。
+- 新建组：空组/复制当前组；复制含三段策略（含 default/miss）与智能路由配置，重置状态/pin/最近样本；订阅/节点组全局，不复制。
+- `POST /api/activate` 唯一激活路径；`PUT /api/policy` 与 `/api/reload` 改 active 一律 400；旧接口 410。
+- 真机验收：创建副本组（active 不变）、取消激活、确认激活、切回、删除；policy 与 smart 同步，hosts 跟随激活组。
+- `cargo test --workspace` 26 个目标全绿；引擎 pid 17052，tun=true。
+
+## 二十、压缩前快照（2026-11-25 晚）
+
+### 代码与仓库
+
+- `master` 工作区干净；无 remote、无 tag。
+- 最近提交：质量审计修复 `b73e843`、`51c69d8`；安全清洗 `1063bcb`；恢复公开服务商名 `0a93b63`；策略组场景说明 `7015c66`；压缩前快照 `658c63d`。
+- 私有仓库已推送：**https://github.com/abc-lee/SmartVPN**（PRIVATE，默认分支 `master`）。
+- 推送内容为清洗后的 `E:/tools/smartVPN-public`（单提交，99 个文件，作者 `abc-lee <abclilei@gmail.com>`，无旧历史/tag/运行配置），不是原仓库。
+- 决策：原仓库历史仍含旧订阅 token、节点密码和旧作者身份，因此**不推原仓库**；Mac 适配从私有仓库 clone 后开 `macos` 分支。两边稳定后直接把该私有仓库转为 public。
+
+### 本轮完成
+
+- 智能路由：多域名行、别名、URL 原样、Profile v2、查看/激活分离、tunnel 只进阶段三、无节点降级直连、无订阅也能接管直连。
+- 首次启动：ProgramData 确定性种子（CN 直连 / ANY tunnel / default tunnel）；旧 LOCALAPPDATA 不再抢首次启动；旧 policy.txt 先迁移。
+- 桌面体验：智能路由窗口可拖动/缩放、域名列表独立滚动；探测间隔按分钟（默认 10）。
+- 质量审计：watcher 串组、GET policy 覆盖、tun-relay 默认组、reload/PUT 改组、CN 空表、配置锁、订阅 URL 校验、失败退出码等全部修复。
+- 安全审计：当前树已去除真实订阅/节点凭据、邮箱、IP、节点名、配额、内部域名、本机路径；`快柠檬`作为公开服务商名保留。
+- 引擎运行：pid 25604，`tun=true`；`cargo test --workspace` 26 个目标全绿；公开仓库同样全绿。
+
+### 压缩后的工作（按顺序）
+
+1. ~~推送私有仓库~~：已完成，推的是清洗后的单提交历史；原仓库不设 remote。
+2. **打包 Release**：版本号/构建脚本、zip（exe + 必要说明；wintun 自动下载说明）、SHA256、发布说明；从 `git archive` 构建，不 zip 工作树。
+3. **自动升级**：尚未设计；需要签名/校验的 manifest、版本比较、下载到临时目录、校验、替换运行中 exe（或提示重启）、失败回滚、与单实例/TUN 拆除的协调。
+4. **完成 README/Skill**：补齐安装/升级/无订阅模式/策略组场景/故障排查，确保与代码一致。
+
+### 已知残留
+
+- 自动升级未实现；当前只能手动替换 exe。
+- 原仓库历史敏感数据未重写；公开仓库是干净历史。
+- 面板 UI 的创建/删除组仍只有 check-page 与有限真机验证，升级功能落地后需再跑一次完整 UI 验收。

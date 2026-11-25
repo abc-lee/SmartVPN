@@ -1,0 +1,12 @@
+/target
+.superpowers/
+
+# Runtime state the engine and panel write at run time; never commit.
+engine.json
+panel.url
+subscription.url
+subscription.lastgood.yaml
+sub-cache.yaml
+smart.json
+*.log
+hosts.smartvpn-*.bak

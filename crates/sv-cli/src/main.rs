@@ -1,0 +1,5013 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use sv_control::{ControlConfig, ControlHost, Dashboard};
+use sv_model::Subscription;
+use sv_out::{Endpoint, Target};
+use sv_probe::{NodeHealth, ProbeOutcome};
+mod tray;
+
+use sv_sub::http::{refresh, HttpFetcher, RefreshOutcome};
+use sv_sub::source::{RefreshPolicy, Source};
+
+#[derive(Parser)]
+#[command(name = "smartvpn", version, about = "SmartVPN core tools")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Parse a subscription file and list nodes/account info; --live probes each node.
+    Probe {
+        #[arg(long)]
+        sub: String,
+        #[arg(long, default_value_t = false)]
+        live: bool,
+    },
+    /// Fetch a subscription URL once and print it.
+    Sub {
+        #[arg(long)]
+        url: String,
+    },
+    /// Put the machine back: remove stranded routes, adapter and loopback state.
+    Repair,
+    /// Snapshot the machine's TCP/UDP table.
+    Conns {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run the refresh loop and expose the on-demand control plane.
+    Serve {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        idle: u64,
+        /// Take over traffic and forward it while the panel is open.
+        #[arg(long, default_value_t = false)]
+        tun: bool,
+        /// Use the in-process fake trojan node instead of a real one.
+        #[arg(long, default_value_t = false)]
+        fake_node: bool,
+        /// Stay in the system tray: right-click for settings and quit.
+        #[arg(long, default_value_t = false)]
+        tray: bool,
+        /// Fixed port for the control plane (0 lets the OS choose).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Write {url, port, token, pid} here so an unelevated tray can find us.
+        #[arg(long)]
+        publish: Option<std::path::PathBuf>,
+    },
+    /// Ask a running engine to stop (it removes its routes and adapter).
+    Quit,
+    /// Register the elevated engine as a logon task, so the tray never needs UAC.
+    Install {
+        #[arg(long, default_value_t = false)]
+        uninstall: bool,
+    },
+    /// Scoped TUN smoke test: capture only 203.0.113.0/24, never the default route.
+    TunSmoke {
+        #[arg(long, default_value = "203.0.113.9")]
+        dest: String,
+        #[arg(long, default_value_t = 6)]
+        seconds: u64,
+        #[arg(long)]
+        report: Option<std::path::PathBuf>,
+    },
+    /// TUN -> netstack -> trojan relay on 203.0.113.0/24.
+    TunRelay {
+        /// Profile path or URL. Ignored with `--fake-node`.
+        #[arg(long, default_value = "")]
+        sub: String,
+        #[arg(long, default_value = "hk-example-1")]
+        node: String,
+        #[arg(long, default_value_t = 20)]
+        seconds: u64,
+        #[arg(long, default_value_t = false)]
+        k1_probe: bool,
+        #[arg(long, default_value_t = false)]
+        exempt_probe: bool,
+        #[arg(long, default_value_t = false)]
+        exempt_probe_any: bool,
+        /// Permit this executable (instead of ourselves) in the exemption probe.
+        #[arg(long)]
+        exempt_app: Option<String>,
+        /// Permit this source port (engine binds it for its direct dial).
+        #[arg(long)]
+        exempt_port: Option<u16>,
+        /// Permit our own executable via a dedicated sublayer.
+        #[arg(long, default_value_t = false)]
+        permit_self: bool,
+        /// Block everything *except* our own executable (negated app-id).
+        #[arg(long, default_value_t = false)]
+        block_not_self: bool,
+        /// Answer the proxy leg from an in-process fake trojan node. No
+        /// provider, no subscription, no quota: a temporary profile points at
+        /// 127.0.0.1 and the real `--sub` is ignored.
+        #[arg(long, default_value_t = false)]
+        fake_node: bool,
+        /// Exit without cleanup after N seconds, to test crash behaviour.
+        #[arg(long)]
+        suicide_after: Option<u64>,
+        /// Hard traffic ceiling for this run, in MiB.
+        #[arg(long)]
+        max_mb: Option<u64>,
+        #[arg(long)]
+        report: Option<std::path::PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // wintun logs an ERROR when `Adapter::open` misses before we create the
+    // adapter, and its ANSI colour codes turn into garbage in cmd.exe.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,wintun=off,wintun::log=off".into());
+    // The tray path self-elevates with SW_HIDE, so stderr is unreachable there:
+    // keep a copy on disk. `SMARTVPN_LOG_FILE` overrides the default location.
+    let log_path = std::env::var_os("SMARTVPN_LOG_FILE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ProgramData").map(|base| {
+                std::path::PathBuf::from(base).join("SmartVPN").join("run.log")
+            })
+        });
+    let log_file = log_path.as_ref().and_then(|path| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > 8 * 1024 * 1024 {
+                let _ = std::fs::rename(path, path.with_extension("log.old"));
+            }
+        }
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            Ok(file) => Some(std::sync::Mutex::new(file)),
+            Err(e) => {
+                eprintln!("log file {path:?}: {e}");
+                None
+            }
+        }
+    });
+    {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        let file_layer = log_file.map(|file| {
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                // `Mutex<File>` as the writer holds the lock for the whole
+                // event, so lines from parallel tasks cannot interleave.
+                .with_writer(file)
+        });
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer().with_ansi(false))
+            .with(file_layer)
+            .init();
+    }
+    let cmd = match Cli::parse().cmd {
+        Some(c) => c,
+        // Double-click with no arguments: the tray is the product.
+        None => {
+            // The tray is a thin client when an elevated engine published
+            // itself: reuse that panel instead of starting a second, powerless
+            // one that would show IPs only.
+            if let Some(url) = published_engine() {
+                let for_quit = url.clone();
+                tray::run(url, "SmartVPN - 右键打开设置".to_string());
+                // The engine outlives this thin client: without asking it to
+                // stop, 退出 leaves the machine captured. Wait for it to die so
+                // a lingering hosts writer is not reported as stopped.
+                if let Err(e) = stop_external_engine(&for_quit) {
+                    eprintln!("quit: {e}");
+                }
+                return Ok(());
+            }
+            // No installer, no service: a double-click asks for elevation once
+            // and the elevated copy is the one that runs. Everything else in
+            // this product works unprivileged.
+            if !running_as_admin() {
+                match relaunch_elevated() {
+                    Ok(true) => {
+                        eprintln!("elevation: a second, elevated instance is starting");
+                        return Ok(());
+                    }
+                    Ok(false) => {
+                        eprintln!("elevation: declined or unavailable — the panel alone cannot capture traffic");
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        eprintln!("elevation: cannot relaunch: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            return serve(None, 0, true, false, true, 0, None).await;
+        }
+    };
+    match cmd {
+        Cmd::Probe { sub, live } => probe(&sub, live).await,
+        Cmd::Sub { url } => sub_cmd(&url).await,
+        Cmd::Conns { json } => conns(json),
+        Cmd::Repair => {
+            // A live engine owns the routes and the managed hosts section: only
+            // after it is really gone may this process sweep them. A stop that
+            // times out aborts before repair clears anything.
+            let notes = repair_with_engine_check(
+                published_engine(),
+                &stop_external_engine,
+                &stalled_engine_pid,
+                &kill_stalled_engine,
+                &sv_net::repair,
+            )
+            .map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&notes)?);
+            Ok(())
+        }
+        Cmd::Quit => {
+            match published_engine() {
+                Some(url) => {
+                    // The engine clears its own managed section before exiting;
+                    // a stop that times out must leave it untouched.
+                    stop_external_engine(&url).map_err(anyhow::Error::msg)?;
+                    println!("engine stopped");
+                }
+                None => {
+                    // No engine to clear up after itself: remove a stranded
+                    // managed hosts section here (idempotent).
+                    let outcome = sv_net::hosts_sync::clear_now();
+                    println!(
+                        "no engine is running; hosts cleanup applied={} {}",
+                        outcome.applied,
+                        outcome.error.unwrap_or_default()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Cmd::Install { uninstall } => install(uninstall),
+        Cmd::Serve { url, idle, tun, fake_node, tray, port, publish } => {
+            serve(url, idle, tun, fake_node, tray, port, publish).await
+        }
+        Cmd::TunSmoke {
+            dest,
+            seconds,
+            report,
+        } => {
+            // reqwest::blocking (used only when wintun.dll must be fetched)
+            // panics if dropped inside a tokio runtime.
+            tokio::task::spawn_blocking(move || tun_smoke(dest, seconds, report)).await?
+        }
+        Cmd::TunRelay {
+            sub,
+            node,
+            seconds,
+            k1_probe,
+            exempt_probe,
+            exempt_probe_any,
+            exempt_app,
+            exempt_port,
+            permit_self,
+            block_not_self,
+            fake_node,
+            suicide_after,
+            max_mb,
+            report,
+        } => {
+            let (sub, node) = if fake_node {
+                fake_profile()?
+            } else {
+                (sub, node)
+            };
+            tokio::task::spawn_blocking(move || {
+                let path = report
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string());
+                let r = sv_net::relay::run_relay(
+                    &sub,
+                    &node,
+                    seconds,
+                    path,
+                    k1_probe,
+                    exempt_probe,
+                    exempt_probe_any,
+                    exempt_app,
+                    exempt_port,
+                    permit_self,
+                    block_not_self,
+                    suicide_after,
+                    max_mb,
+                );
+                let json = serde_json::to_string_pretty(&r)?;
+                println!("{json}");
+                if let Some(path) = report {
+                    std::fs::write(path, &json)?;
+                }
+                // Same contract as `tun-smoke`: a failed run is a failed exit.
+                if let Some(code) = tun_exit_code(r.ok) {
+                    std::process::exit(code);
+                }
+                anyhow::Ok(())
+            })
+            .await?
+        }
+    }
+}
+
+/// The exit contract both tun commands share: a report whose run failed is a
+/// failed exit, so a script reading `$?` cannot mistake a dead relay for a
+/// clean one. `None` means "exit normally".
+fn tun_exit_code(ok: bool) -> Option<i32> {
+    (!ok).then_some(1)
+}
+
+fn tun_smoke(dest: String, seconds: u64, report: Option<std::path::PathBuf>) -> Result<()> {
+    let r = sv_net::run(&dest, seconds);
+    let json = serde_json::to_string_pretty(&r)?;
+    println!("{json}");
+    if let Some(path) = report {
+        std::fs::write(path, &json)?;
+    }
+    if let Some(code) = tun_exit_code(r.ok) {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+async fn probe(path: &str, live: bool) -> Result<()> {
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .with_context(|| format!("cannot read {path}"))?;
+    let sub = sv_sub::parse::parse_subscription(&text, "now")?;
+    print!("{}", render_table(&sub));
+    if !live {
+        return Ok(());
+    }
+
+    let now = Instant::now();
+    for node in &sub.nodes {
+        let ep = Endpoint {
+            server: &node.server,
+            // A one-shot CLI process has no takeover state of its own, so it can
+            // neither know the physical gateway nor add a host route: the engine's
+            // exemptions (installed for the whole node list) are what keep this
+            // dial out of the TUN.
+            addr: None,
+            port: node.port,
+            sni: &node.sni,
+            password: &node.password,
+            skip_cert_verify: node.skip_cert_verify,
+        };
+        let started = Instant::now();
+        let outcome = match sv_out::roundtrip(
+            &ep,
+            &Target::Domain("cp.cloudflare.com".into(), 80),
+            b"GET /generate_204 HTTP/1.0\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        {
+            Ok(body) if body.starts_with(b"HTTP/1.1 204") => ProbeOutcome::Ok,
+            Ok(body) if body.starts_with(b"HTTP/1.1 4") || body.starts_with(b"HTTP/1.1 5") => {
+                ProbeOutcome::AuthSuspect
+            }
+            Ok(_) => ProbeOutcome::BadPayload,
+            Err(_) => ProbeOutcome::Timeout,
+        };
+        let ms = started.elapsed().as_millis() as f64;
+        let mut health = NodeHealth::default();
+        let ev = health.apply(outcome, Some(ms), Some(ms), now);
+        println!(
+            "{:<44} {:>7.0}ms  {:?}{}",
+            node.name,
+            ms,
+            ev.state,
+            if ev.request_refresh {
+                "  (auth suspect -> refresh subscription)"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
+}
+
+async fn sub_cmd(url: &str) -> Result<()> {
+    let now = Instant::now();
+    let mut src = Source::new(RefreshPolicy::default(), now).with_cache(sv_sub::cache::dir());
+    src.seed_from_cache(now);
+    match refresh(&mut src, &HttpFetcher::new(), url, now).await {
+        RefreshOutcome::Applied(sub) => {
+            print!("{}", render_table(&sub));
+            Ok(())
+        }
+        RefreshOutcome::Skipped { next_in } => {
+            // Say plainly that the provider was not contacted: a table printed
+            // from cache must never look like a fresh fetch.
+            match src.last_good() {
+                Some(sub) => {
+                    println!(
+                        "(no request: cached copy is {next_in}s short of the 10-minute gate)"
+                    );
+                    print!("{}", render_table(sub));
+                    Ok(())
+                }
+                None => Err(anyhow::anyhow!(
+                    "no fetch allowed for another {next_in}s and no cached subscription"
+                )),
+            }
+        }
+        RefreshOutcome::Failed(e) => Err(anyhow::anyhow!("{e}")),
+    }
+}
+
+/// IP -> name from the Windows resolver cache. `Get-DnsClientCache` is
+/// structured JSON, unlike parsing `ipconfig /displaydns` whose field names are
+/// localized.
+fn dns_cache() -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(o) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-DnsClientCache | Where-Object { $_.Data } | Select-Object Entry,Data | ConvertTo-Json -Compress",
+        ])
+        .output()
+    else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&o.stdout) else {
+        return out;
+    };
+    let rows = match &v {
+        Value::Array(a) => a.clone(),
+        Value::Object(_) => vec![v.clone()],
+        _ => return out,
+    };
+    for r in rows {
+        let (Some(entry), Some(data)) = (r["Entry"].as_str(), r["Data"].as_str()) else {
+            continue;
+        };
+        let data = data.trim();
+        if data.parse::<std::net::IpAddr>().is_err() {
+            continue; // CNAME targets and PTR noise are not addresses
+        }
+        let name = entry.trim_end_matches('.').to_ascii_lowercase();
+        out.entry(data.to_string()).or_insert(name);
+    }
+    out
+}
+
+fn conn_json(c: &sv_netinfo::Conn) -> Value {
+    json!({
+        "proto": match c.proto { sv_netinfo::Proto::Tcp => "tcp", sv_netinfo::Proto::Udp => "udp" },
+        "local": c.local.to_string(),
+        "remote": c.remote.map(|r| r.to_string()),
+        "state": format!("{:?}", c.state),
+        "pid": c.pid,
+        "process": c.process.as_deref(),
+        "io": sv_netinfo::io_bytes(c.pid),
+    })
+}
+
+fn conns(as_json: bool) -> Result<()> {
+    let poller = sv_netinfo::Poller::default();
+    let list = poller.snapshot();
+    if as_json {
+        let rows: Vec<Value> = list.iter().map(conn_json).collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    println!("{} rows (showing traffic only)", list.len());
+    for c in list.iter().filter(|c| c.is_traffic()).take(40) {
+        println!(
+            "{} {:>6} {:<28} {:<28} {}",
+            match c.proto {
+                sv_netinfo::Proto::Tcp => "TCP",
+                sv_netinfo::Proto::Udp => "UDP",
+            },
+            c.pid,
+            c.local.to_string(),
+            c.remote.map(|r| r.to_string()).unwrap_or_default(),
+            c.process.as_deref().unwrap_or("<unknown>")
+        );
+    }
+    Ok(())
+}
+
+impl EngineState {
+    /// Fold the current table into the recent map. Called on a timer, not just
+    /// when someone asks: a flow that lives 100ms is invisible to a 2s poll.
+    /// Refresh IP→name every 15s while someone is watching. PowerShell is not
+    /// cheap, so this never runs on the request path.
+    fn refresh_names(&self) {
+        const TTL: Duration = Duration::from_secs(15);
+        if self.names_dead.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        {
+            let guard = self.names.lock().expect("names poisoned");
+            if guard.0.elapsed() < TTL {
+                return;
+            }
+        }
+        let fresh = dns_cache();
+        if fresh.is_empty() {
+            let misses = self.names_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if misses >= 2 {
+                self.names_dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!("dns cache unavailable here; names come from SNI only");
+            }
+        } else {
+            self.names_misses.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut guard = self.names.lock().expect("names poisoned");
+        *guard = (Instant::now(), fresh);
+    }
+
+    fn name_of(&self, remote: &str) -> Option<String> {
+        let ip = remote.rsplit_once(':').map(|(h, _)| h.trim_matches(['[', ']'])).unwrap_or(remote);
+        // Names learned from TLS while forwarding beat the resolver cache: they
+        // are what the app actually asked for, not what the cache happens to hold.
+        if let Some(n) = sv_net::learned_name(ip) {
+            return Some(n);
+        }
+        let guard = self.names.lock().ok()?;
+        guard.1.get(ip).cloned()
+    }
+
+    /// Adds name, origin and CN mark. Names come from TLS SNI while the engine
+    /// is in the path; there is no proxy re-dialling, so nothing here invents a
+    /// connection the app did not make itself.
+    fn enrich(&self, row: &mut Value) {
+        let Some(remote) = row["remote"].as_str().map(|s| s.to_string()) else {
+            return;
+        };
+        let ip = remote
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
+            .unwrap_or(remote.clone());
+        // Only two honest sources remain: the SNI of a flow we forwarded, or
+        // the resolver cache. No proxy, so nothing is re-dialled.
+        if let Some(name) = sv_net::learned_name(&ip).or_else(|| self.name_of(&remote)) {
+            row["name"] = json!(name);
+        }
+        if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
+            row["cn"] = json!(sv_rules::cn::contains(addr) == Some(true));
+        }
+        // What the forwarding path measured for this destination.
+        if let Some(f) = sv_net::flows::get(&remote) {
+            row["dial_ms"] = json!(f.dial_ms);
+            row["via"] = json!(f.via);
+            row["outcome"] = json!(f.outcome);
+            if let Some(t) = f.ttfb_ms {
+                row["ttfb_ms"] = json!(t);
+            }
+        }
+    }
+
+    /// Runs one probe round and returns `{rows, stale, revision, selection}`.
+    /// The round is an atomic unit: its subscription generation is checked
+    /// before any evidence is written, so a mid-round refresh discards it.
+    fn measure(&self, nodes: Vec<sv_model::Node>) -> Value {
+        self.probe_inflight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out = self.measure_inner(nodes);
+        self.probe_inflight
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.probe_pending
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        out
+    }
+
+    fn measure_inner(&self, nodes: Vec<sv_model::Node>) -> Value {
+        let token = sv_net::select::ProbeToken::capture(&nodes);
+        if nodes.is_empty() {
+            return sv_net::select::probe_result(false);
+        }
+        // A bare TCP connect is useless here: middleboxes answer the SYN in
+        // under a millisecond, so every node "looks" like 0 ms. Measure the
+        // real thing — a trojan handshake plus a 204 request through the node.
+        let endpoints: std::collections::HashMap<String, u64> = nodes
+            .iter()
+            .map(|n| (n.name.clone(), sv_net::health::endpoint_fp(n)))
+            .collect();
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(_) => return sv_net::select::probe_result(true),
+        };
+        let measured: Vec<(String, Option<u128>)> = rt.block_on(async move {
+            let first = probe_pass(nodes.clone(), "cp.cloudflare.com").await;
+            let failed: Vec<sv_model::Node> = nodes
+                .iter()
+                .filter(|n| {
+                    first
+                        .iter()
+                        .any(|(name, ms)| name == &n.name && ms.is_none())
+                })
+                .cloned()
+                .collect();
+            if failed.is_empty() {
+                return first;
+            }
+            // One failed request is not proof: a node can be slow on the first
+            // handshake, or blocked for one particular host. Retry the failures
+            // against a second host before calling them dead.
+            let second = probe_pass(failed, "www.gstatic.com").await;
+            first
+                .into_iter()
+                .map(|(name, ms)| match ms {
+                    Some(_) => (name, ms),
+                    None => {
+                        let alt = second.iter().find(|(n, _)| n == &name).and_then(|(_, m)| *m);
+                        (name, alt)
+                    }
+                })
+                .collect()
+        });
+        if token.is_stale() {
+            // The subscription changed while this round ran. Writing these
+            // results would attach old-endpoint evidence to new endpoints.
+            return sv_net::select::probe_result(true);
+        }
+        let round: Vec<(String, u64, Option<f64>)> = measured
+            .iter()
+            .map(|(name, best)| {
+                (
+                    name.clone(),
+                    endpoints.get(name).copied().unwrap_or(0),
+                    best.as_ref().map(|ms| *ms as f64),
+                )
+            })
+            .collect();
+        sv_net::health::apply_probe_round(&round);
+        let rows: Vec<Value> = measured
+            .iter()
+            .map(|(name, best)| {
+                json!({ "node": name, "latency_ms": best, "ok": best.is_some() })
+            })
+            .collect();
+        let selection = self.selection_json();
+        json!({
+            "revision": selection.get("revision").cloned().unwrap_or(json!(0)),
+            "stale": false,
+            "rows": rows,
+            "selection": selection,
+        })
+    }
+
+    fn sample_flows(&self) {
+        const KEEP: Duration = Duration::from_secs(10);
+        let now = Instant::now();
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        for c in self.poller.snapshot().into_iter().filter(|c| c.is_visible()) {
+            let key = format!("{:?}|{}|{:?}|{}", c.proto, c.local, c.remote, c.pid);
+            recent.insert(key, (c, now));
+        }
+        recent.retain(|_, (_, seen)| now.duration_since(*seen) <= KEEP);
+    }
+}
+
+impl EngineState {
+    /// `phase = probing` while a round is pending or in flight.
+    fn probing(&self) -> bool {
+        self.probe_pending.load(std::sync::atomic::Ordering::Relaxed)
+            || self.probe_inflight.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+}
+
+/// How many probe rounds this process has run. The panel shows it so "is it
+/// probing in the background again?" is answerable instead of a guess.
+static PROBE_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One concurrent probe round: a trojan handshake plus a 204 request through
+/// every node, so a middlebox answering the SYN cannot fake a working node.
+async fn probe_pass(
+    nodes: Vec<sv_model::Node>,
+    host: &'static str,
+) -> Vec<(String, Option<u128>)> {
+    // Resolve and exempt once per node before the round, then dial that exact
+    // address. Under a takeover a fresh lookup inside `sv_out` can return an A
+    // record nobody put a /32 host route behind, and the SYN lands in our own
+    // TUN: our netstack completes the handshake, so the round would score a node
+    // that is not there at all. A node whose address cannot be made safe is not
+    // dialled and is reported as failed, with the reason in the log.
+    let prepared: Vec<(sv_model::Node, Result<Option<std::net::SocketAddr>, String>)> = {
+        let snapshot = nodes.clone();
+        match tokio::task::spawn_blocking(move || {
+            snapshot
+                .into_iter()
+                .map(|n| {
+                    let pinned = sv_net::ensure_node_addr(&n, Duration::from_millis(1500));
+                    if let Err(why) = &pinned {
+                        tracing::warn!(
+                            "probe: node {} not dialled, its address is not exempt: {why}",
+                            n.name
+                        );
+                    }
+                    (n, pinned)
+                })
+                .collect()
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // The blocking pass itself died: fall back to name-based dials,
+                // which is what this path did before the gate existed.
+                tracing::warn!("probe: exempt pass failed ({e}); dialling by name");
+                nodes.iter().cloned().map(|n| (n, Ok(None))).collect()
+            }
+        }
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for (n, pinned) in prepared {
+        let addr = match pinned {
+            Ok(addr) => addr,
+            Err(_) => continue,
+        };
+        set.spawn(async move {
+            let ep = sv_out::Endpoint {
+                server: &n.server,
+                addr,
+                port: n.port,
+                sni: &n.sni,
+                password: &n.password,
+                skip_cert_verify: n.skip_cert_verify,
+            };
+            let started = Instant::now();
+            let req = format!(
+                "GET /generate_204 HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            );
+            let target = sv_out::Target::Domain(host.to_string(), 80);
+            let ok = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(4),
+                    sv_out::roundtrip(&ep, &target, req.as_bytes())
+                )
+                .await,
+                Ok(Ok(body)) if body.starts_with(b"HTTP/1.1 204")
+            );
+            (n.name.clone(), ok.then(|| started.elapsed().as_millis()))
+        });
+    }
+    // A node that was never dialled still has to be reported: silence would read
+    // as "not measured" instead of "measured, unreachable".
+    let mut out: Vec<(String, Option<u128>)> =
+        nodes.iter().map(|n| (n.name.clone(), None)).collect();
+    while let Some(r) = set.join_next().await {
+        if let Ok(v) = r {
+            if let Some(slot) = out.iter_mut().find(|(name, _)| *name == v.0) {
+                *slot = v;
+            } else {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// Hands a freshly parsed subscription to the forwarder: new nodes become
+/// dialable immediately, and any node address we have not exempted yet gets
+/// its host route so our own dial does not loop into the TUN.
+/// Set by POST /api/quit: the engine must unwind, delete its routes and exit.
+static QUIT_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A saved URL arrived while the source was locked by a fetch.
+static ALLOW_NOW_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// False in `--fake-node` runs: the relay uses its own fake profile, and
+/// publishing a cached provider list would make every flow dial the provider.
+static PUBLISH_NODES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn push_nodes(engine: &EngineState, sub: &Subscription) {
+    if !PUBLISH_NODES.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // A throttled provider reply parses into a placeholder 127.0.0.1 node. The
+    // relay skips it for its own dialling; publishing it would make every flow
+    // pick a node that cannot work.
+    if sub.nodes.iter().all(|n| n.server.trim() == "127.0.0.1") {
+        return;
+    }
+    // Exempt first: publishing makes the new nodes selectable immediately, and
+    // a dial that starts before its /32 route exists would loop into our TUN.
+    let added = sv_net::refresh_node_exempts(&sub.nodes);
+    if added > 0 {
+        tracing::info!("nodes: {added} new exempt route(s) for the updated subscription");
+    }
+    let changed = sv_net::set_live_nodes(sub.nodes.clone());
+    // Every install path asks for a round. The request is sticky: the startup
+    // loop clears it only when a round really starts past the takeover gate.
+    engine
+        .probe_all_req
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // A same-endpoint automatic refresh changes nothing and must not show
+    // "探测中"; a reset/new evidence or a selector with no usable node does.
+    if changed || !sv_net::select::has_usable() {
+        engine
+            .probe_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Puts the probe tally where the panel already reads subscription state, so
+/// "启动/刷新后探测" is visible without opening the probe window.
+fn record_probe(engine: &EngineState, response: &serde_json::Value, when: &str) {
+    if response.get("stale").and_then(|v| v.as_bool()) == Some(true) {
+        return;
+    }
+    let Some(list) = response.get("rows").and_then(|v| v.as_array()) else {
+        return;
+    };
+    if list.is_empty() {
+        return;
+    }
+    let total = list.len();
+    let ok = list
+        .iter()
+        .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    if let Ok(mut st) = engine.refresh_state.lock() {
+        *st = format!("{when}全量探测：{ok}/{total} 可用");
+    }
+}
+
+/// `https://host/path?token=…` → `https://host/…` — the host is enough to
+/// recognise the provider, the token is the private part.
+fn mask_url(url: &str) -> String {
+    let no_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = no_scheme.split(['/', '?', '#']).next().unwrap_or(no_scheme);
+    let scheme = if url.starts_with("https://") { "https://" } else { "http://" };
+    format!("{scheme}{host}/…")
+}
+
+struct EngineState {
+    running: std::sync::atomic::AtomicBool,
+    /// A subscription install asked for a first round (shown as 探测中).
+    probe_pending: std::sync::atomic::AtomicBool,
+    /// Rounds currently running; `> 0` also means probing.
+    probe_inflight: std::sync::atomic::AtomicU64,
+    runtime: Arc<sv_rules::runtime::Runtime>,
+    src: tokio::sync::Mutex<Source>,
+    last: Mutex<Option<Subscription>>,
+    poller: sv_netinfo::Poller,
+    /// Recently seen flows. The table is an instant: a request that opens and
+    /// closes between two polls would otherwise never appear at all, which read
+    /// as "only port 443 exists".
+    recent: std::sync::Mutex<std::collections::HashMap<String, (sv_netinfo::Conn, Instant)>>,
+    /// Last time a page asked for connections. Sampling only runs while someone
+    /// is looking: a 100ms poll forever would burn CPU for nothing.
+    watching: std::sync::Mutex<Option<Instant>>,
+    /// Why the takeover is not running, in one line the panel can show.
+    tun_note: Mutex<String>,
+    /// IP -> hostname, taken from the Windows DNS cache. The connection table
+    /// only knows addresses; this is what lets the panel say "douyin.com"
+    /// instead of "221.204.73.160".
+    names: Mutex<(Instant, std::collections::HashMap<String, String>)>,
+    /// Set after two empty cache reads: this machine either hides the cache or
+    /// keeps it empty, and spawning PowerShell every 15s helps nobody.
+    names_dead: std::sync::atomic::AtomicBool,
+    names_misses: std::sync::atomic::AtomicU8,
+    /// A page asked for a subscription fetch. The loop that owns the source and
+    /// the throttle does the work; the panel must not fetch on its own.
+    refresh_req: std::sync::atomic::AtomicBool,
+    /// One line the panel shows: 未获取 / 获取中 / 已更新 / 冷却中.
+    refresh_state: Mutex<String>,
+    /// Set after a successful refresh: the next probe round must run even when
+    /// the node set looks unchanged.
+    probe_all_req: std::sync::atomic::AtomicBool,
+}
+
+/// The takeover half of `/api/state`: what the relay owns, read straight from
+/// sv-net so the panel cannot drift from the forwarder. `rx_dropped` is the
+/// bounded Wintun→netstack queue's counter: non-zero means netstack could not
+/// keep up and captured frames were dropped instead of queued without bound.
+fn tun_state_json(tun_note: &str) -> Value {
+    let (v6_up, v6_note) = sv_net::v6_status();
+    json!({
+        "tun": sv_net::takeover_up(),
+        "tun_note": tun_note,
+        "rx_dropped": sv_net::relay::rx_dropped(),
+        "syn_dropped": sv_net::relay::syn_dropped(),
+        "ipv6": {"up": v6_up, "note": v6_note},
+    })
+}
+
+/// The subscription address the panel is allowed to store, validated before a
+/// byte is written: an http(s) URL with a host, on one line, with no space or
+/// control character in it. A prefix check alone is not enough — `http://` and
+/// `https://` pass it and then fail at fetch time, and a tab or a second line
+/// survives `trim` to become a URL the fetcher and the file no longer agree on.
+/// Returns the text to write, so what is stored is exactly what was checked.
+fn check_subscription_url(text: &str) -> Result<String, String> {
+    let url = text.trim();
+    if url.is_empty() {
+        return Err("地址不能为空".into());
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("地址不能包含空格或控制字符".into());
+    }
+    let parsed = url::Url::parse(url).map_err(|e| format!("地址不是有效的 URL：{e}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("地址必须以 http:// 或 https:// 开头".into());
+    }
+    if parsed.host_str().unwrap_or_default().is_empty() {
+        return Err("地址缺少主机名".into());
+    }
+    Ok(url.to_string())
+}
+
+impl Dashboard for EngineState {
+    fn state_json(&self) -> Value {
+        // Selection-related fields come from one selector snapshot; `try_lock`
+        // only decides whether the refresh bookkeeping is available. Both
+        // branches carry the same identity fields: the panel depends on them.
+        let snap = sv_net::select::snapshot();
+        let mut out = tun_state_json(
+            &self
+                .tun_note
+                .lock()
+                .map(|n| n.clone())
+                .unwrap_or_default(),
+        );
+        out["nodes"] = json!(snap.nodes.len());
+        out["nodes_rev"] = json!(snap.nodes_rev);
+        out["selection_rev"] = json!(snap.revision);
+        out["probing"] = json!(self.probing());
+        match self.src.try_lock() {
+            Ok(src) => {
+                out["last_error"] = json!(src.last_error());
+                out["next_refresh_s"] = json!(
+                    src.next_at()
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                );
+            }
+            Err(_) => {
+                out["refreshing"] = json!(true);
+            }
+        }
+        out
+    }
+
+    fn selection_json(&self) -> Value {
+        sv_net::select::selection_json(self.probing())
+    }
+
+    fn resolve_group(&self, group: &Value) -> Option<Vec<String>> {
+        let snap = sv_net::select::snapshot();
+        let index = snap.group_index(group)?;
+        let mut names = snap.resolved_members(index)?;
+        // A routine group probe skips parked nodes, exactly like a full
+        // round: only the cooldown loop may reset a park, by naming it.
+        names.retain(|name| {
+            snap.nodes
+                .iter()
+                .find(|n| &n.node.name == name)
+                .map(|n| n.state != sv_net::select::NodeState::Parked)
+                .unwrap_or(false)
+        });
+        Some(names)
+    }
+
+    fn nodegroups_changed(&self) {
+        // The panel just wrote the file; reload it now instead of waiting for
+        // the relay's 2s watcher. An empty/broken load keeps the old groups.
+        let fresh = sv_net::groups::load(&nodegroups_path());
+        if !fresh.is_empty() {
+            sv_net::select::install_groups(fresh);
+        }
+    }
+
+    fn runtime_json(&self) -> Value {
+        let (total, unmatched) = self.runtime.totals();
+        // Bytes in flows that are still open: the cumulative counters only see
+        // a flow when it ends, so a long transfer must be added here or the
+        // panel shows nothing until it closes.
+        let (live_in, live_out) = sv_net::live::totals();
+        fn label(d: &sv_rules::pipeline::Decision) -> String {
+            match d {
+                sv_rules::pipeline::Decision::Direct => "direct".to_string(),
+                sv_rules::pipeline::Decision::Block => "block".to_string(),
+                sv_rules::pipeline::Decision::Tunnel(g) => format!("tunnel {g}"),
+            }
+        }
+        let traces: Vec<Value> = self
+            .runtime
+            // The ring already holds 200; slicing here was the reason a smart
+            // hit looked "missing" seconds after it happened.
+            .traces(200)
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "at": t.at, "app": t.app, "dst": t.dst,
+                    "refs": t.refs.iter().map(|(s, e)| json!([s, e])).collect::<Vec<_>>(),
+                    "steps": t.steps,
+                    "decision": label(&t.decision),
+                    // Present when smart routing decided the flow before the
+                    // pipeline; such rows have empty refs and steps starting
+                    // with 智能路由.
+                    "smart": t.smart.as_ref().map(|s| json!({
+                        "entry": s.entry, "decision": label(&s.decision),
+                    })),
+                    "bytesIn": t.bytes_in, "bytesOut": t.bytes_out,
+                })
+            })
+            .collect();
+        // Per-entry counters, keyed as "stage:entry" so the panel can attach
+        // them to the row that produced them.
+        let mut entries = serde_json::Map::new();
+        for stage in 0u8..3 {
+            for idx in 0u32..64 {
+                if let Some(c) = self.runtime.entry(stage, idx) {
+                    entries.insert(
+                        format!("{stage}:{idx}"),
+                        json!({"hits": c.hits, "packets": c.packets,
+                               "bytesIn": c.bytes_in, "bytesOut": c.bytes_out}),
+                    );
+                }
+            }
+        }
+        let stages: Vec<Value> = self
+            .runtime
+            .stage_counts()
+            .iter()
+            .map(|(arrived, left)| json!({"in": arrived, "exit": left}))
+            .collect();
+        let kinds = self.runtime.kinds();
+        let smart = self.runtime.smart();
+        json!({
+            "entries": entries,
+            "stages": stages,
+            "kinds": {"tunnel": kinds[0], "direct": kinds[1], "block": kinds[2]},
+            "live": {"bytesIn": live_in, "bytesOut": live_out},
+            "totals": {"hits": total.hits, "packets": total.packets,
+                       "bytesIn": total.bytes_in + live_in,
+                       "bytesOut": total.bytes_out + live_out},
+            "unmatched": {"hits": unmatched.hits, "packets": unmatched.packets,
+                          "bytesIn": unmatched.bytes_in, "bytesOut": unmatched.bytes_out},
+            // Smart-decided flows are included in totals/kinds and the trace
+            // ring, but never in `entries`/`stages`/`unmatched`; this bucket
+            // is their breakdown.
+            "smart_hits": {"total": smart.total, "direct": smart.direct,
+                           "tunnel": smart.tunnel,
+                           "domain_unknown": sv_net::smart::domain_unknown()},
+            "traces": traces,
+        })
+    }
+
+    fn smart_json(&self) -> Value {
+        // The same snapshot the relay reads: `None` means the feature is off
+        // (no entries), not "installed but quiet".
+        let snapshot = sv_net::smart_snapshot();
+        let enabled = snapshot.is_some();
+        // One local minute for the whole answer, so two rows rendered in the
+        // same poll cannot show values from different times.
+        let minute = sv_net::local_minute().floor().clamp(0.0, 1439.0) as u16;
+        let baselines = sv_net::smart::baseline_views(minute);
+        let domains = match snapshot.as_deref() {
+            Some(smart) => smart
+                .domains
+                .iter()
+                .map(|d| {
+                    json!({
+                        "domain": d.domain,
+                        "state": d.state,
+                        "generation": d.generation,
+                        "manual": d.manual,
+                        "method": d.method,
+                        "interval_s": d.interval_s,
+                        // Milliseconds on the model's clock; the probe
+                        // layer fills it, 0 means "not scheduled yet".
+                        "next_check_at": d.next_check_ms,
+                        "last": d.last,
+                        // The address the last probe actually dialed, so the
+                        // panel can show the current exit.
+                        "pin": d.pin,
+                        // Read-only latency baseline: the value for this
+                        // local minute, the current bucket's mean and the
+                        // burst count toward 2. `null` only when the engine
+                        // has not built a view at all.
+                        "baseline": baselines.get(d.domain.as_str()),
+                    })
+                })
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
+        let smart = self.runtime.smart();
+        json!({
+            "enabled": enabled,
+            "domains": domains,
+            "hits": {"total": smart.total, "direct": smart.direct, "tunnel": smart.tunnel},
+            // Passive side of the loop: samples stored in windows, and probes
+            // the windows asked for. Visible so "no trigger" can be told apart
+            // from "no samples" without a debugger.
+            "passive": {
+                "samples": sv_net::smart::passive_samples(),
+                "triggers": sv_net::probe::passive_probes(),
+            },
+        })
+    }
+
+    fn probe_filtered(&self, names: &[String], only: &[String], force: bool) -> Value {
+        PROBE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Routine rounds skip parked nodes; only an explicit `names` request
+        // (cooldown retry, one troubled node) may measure them. This is the
+        // one filter: a full round can never shorten another node's cooldown.
+        let nodes = sv_net::select::probe_targets(names, only, force);
+        self.measure(nodes)
+    }
+
+    fn nodes_json(&self) -> Value {
+        sv_net::select::nodes_json()
+    }
+
+    fn reload_json(&self, text: Option<&str>) -> Value {
+        let path = sv_rules::policy::resolve_path();
+        if let Some(text) = text {
+            if let Err(e) = sv_rules::policy::Policy::parse(text) {
+                tracing::warn!("reload rejected: {e}");
+                return json!({ "ok": false, "error": e });
+            }
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = sv_model::atomic_file::write(&path, text.as_bytes()) {
+                return json!({ "ok": false, "error": e.to_string() });
+            }
+        }
+        match sv_rules::policy::Policy::load(&path) {
+            Some(p) => {
+                let Some(active) = p.active_pipeline().cloned() else {
+                    return json!({ "ok": false, "error": "策略文件里没有可用的组" });
+                };
+                let group = p.groups.get(p.active).map(|g| g.name.clone()).unwrap_or_default();
+                let entries = active.first.entries.len()
+                    + active.second.entries.len()
+                    + active.decide.entries.len();
+                let gen = sv_net::install_routing(sv_net::RoutingUpdate::Pipeline(
+                    std::sync::Arc::new(active),
+                ));
+                tracing::info!("reload: group={group} entries={entries} epoch={gen}");
+                json!({
+                    "ok": true,
+                    "group": group,
+                    "entries": entries,
+                    "generation": gen,
+                    "tun": self.running.load(std::sync::atomic::Ordering::Relaxed),
+                    "path": path.display().to_string(),
+                })
+            }
+            None => json!({ "ok": false, "error": format!("读不出 {}（文件不存在或格式错误）", path.display()) }),
+        }
+    }
+
+    fn connections_json(&self) -> Value {
+        const KEEP: Duration = Duration::from_secs(10);
+        *self.watching.lock().expect("watching poisoned") = Some(Instant::now());
+        self.sample_flows();
+        let now = Instant::now();
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<Value> = recent
+            .values()
+            .map(|(c, seen)| {
+                let mut v = conn_json(c);
+                v["age"] = json!(now.duration_since(*seen).as_secs());
+                self.enrich(&mut v);
+                v
+            })
+            .collect();
+        // Fold one row per (process, destination IP): a busy app opens dozens of
+        // ports to the same host, and a LAN peer can leave thousands of
+        // TimeWait rows. The panel wants "who talked to what", not a socket
+        // dump, and this keeps the payload near 200 rows instead of 17k.
+        let mut folded: std::collections::HashMap<String, (Value, u32)> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let proc = row["process"].as_str().unwrap_or("").to_string();
+            let remote = row["remote"].as_str().unwrap_or("").to_string();
+            let ip = remote
+                .rsplit_once(':')
+                .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
+                .unwrap_or_else(|| remote.clone());
+            let key = format!("{proc}|{ip}");
+            match folded.get_mut(&key) {
+                Some((kept, conns)) => {
+                    *conns += 1;
+                    let newer = row["age"].as_u64().unwrap_or(0)
+                        < kept["age"].as_u64().unwrap_or(u64::MAX);
+                    if newer {
+                        *kept = row;
+                    }
+                }
+                None => {
+                    folded.insert(key, (row, 1));
+                }
+            }
+        }
+        let mut rows: Vec<Value> = folded
+            .into_values()
+            .map(|(mut row, conns)| {
+                row["conns"] = json!(conns);
+                row
+            })
+            .collect();
+        // A proxied or tunnelled flow exists twice in the OS table: the app's
+        // own socket and the one we dialled on its behalf. Keep the app's.
+        let seen: std::collections::HashSet<String> = rows
+            .iter()
+            .filter(|r| {
+                !r["process"]
+                    .as_str()
+                    .map(|p| p.to_ascii_lowercase().ends_with("smartvpn.exe"))
+                    .unwrap_or(false)
+            })
+            .filter_map(|r| r["remote"].as_str().map(|s| s.to_string()))
+            .collect();
+        rows.retain(|r| {
+            let ours = r["process"]
+                .as_str()
+                .map(|p| p.to_ascii_lowercase().ends_with("smartvpn.exe"))
+                .unwrap_or(false);
+            !(ours && r["remote"].as_str().map(|s| seen.contains(s)).unwrap_or(false))
+        });
+        rows.sort_by_key(|v| v["age"].as_u64().unwrap_or(0));
+        rows.truncate(200);
+        Value::Array(rows)
+    }
+
+    fn request_quit(&self) -> Value {
+        QUIT_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+        json!({ "ok": true })
+    }
+
+    fn request_refresh_json(&self) -> Value {
+        let url = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if url.is_none() {
+            return json!({ "ok": false, "error": "还没有订阅地址：先填地址再获取" });
+        }
+        self.refresh_req
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        json!({ "ok": true })
+    }
+
+    fn subscription_json(&self) -> Value {
+        let nodes = self.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.nodes.len()).unwrap_or(0);
+        let state = self
+            .refresh_state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        // The address carries the account token: never send it back whole.
+        let raw = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let masked = raw.as_deref().map(mask_url);
+        // Provider-declared quota; the panel shows it in the header so the user
+        // sees the remaining traffic without opening anything.
+        let traffic = self
+            .last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| {
+                json!({
+                    "left": s.meta.traffic_left,
+                    "total": s.meta.traffic_total,
+                    "expires_in_days": s.meta.expires_in_days,
+                    "reset_day": s.meta.reset_day,
+                })
+            })
+            .unwrap_or(Value::Null);
+        json!({
+            "nodes": nodes,
+            "state": state,
+            "has_url": raw.is_some(),
+            "url": masked,
+            "probes": PROBE_ROUNDS.load(std::sync::atomic::Ordering::Relaxed),
+            "traffic": traffic,
+        })
+    }
+
+    fn set_subscription_url(&self, text: &str) -> Value {
+        let url = match check_subscription_url(text) {
+            Ok(url) => url,
+            Err(e) => return json!({ "ok": false, "error": e }),
+        };
+        let dir = sv_sub::cache::dir();
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(dir.join("subscription.url"), &url))
+        {
+            return json!({ "ok": false, "error": e.to_string() });
+        }
+        // A new provider means the old ten-minute gate no longer applies. The
+        // source mutex is held across a fetch, so remember the request and let
+        // the loop apply it once it owns the lock.
+        ALLOW_NOW_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut src) = self.src.try_lock() {
+            src.allow_now(Instant::now());
+            ALLOW_NOW_REQ.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        *self.refresh_state.lock().unwrap_or_else(|e| e.into_inner()) =
+            "地址已保存，点「重新获取订阅」".to_string();
+        json!({ "ok": true, "url": mask_url(&url) })
+    }
+
+}
+
+/// %PROGRAMDATA%\SmartVPN\engine.json — written by the elevated engine, read
+/// by the tray. ProgramData is world-readable, so no elevation is needed to
+/// discover the panel; the token inside is the capability.
+/// Same test the relay uses: `fltmc` succeeds only for an elevated process and
+/// does not depend on an optional service.
+fn running_as_admin() -> bool {
+    std::process::Command::new("fltmc")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Asks Windows to start this executable again with the "runas" verb. Returns
+/// true when the request was accepted, so the caller can exit and leave the
+/// machine to the elevated instance.
+fn relaunch_elevated() -> Result<bool> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let exe = std::env::current_exe()?;
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let file = wide(exe.as_os_str());
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_HIDE,
+        )
+    };
+    // ShellExecuteW returns a value > 32 on success.
+    Ok(result as isize > 32)
+}
+
+fn nodegroups_path() -> std::path::PathBuf {
+    // Same override the control plane and the relay honour; ignoring it here
+    // made a panel save land in a file the engine never reloads.
+    if let Ok(path) = std::env::var("SMARTVPN_NODEGROUPS") {
+        return std::path::PathBuf::from(path);
+    }
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    // Prefer the machine-wide copy the engine works with.
+    if let Ok(pd) = std::env::var("PROGRAMDATA") {
+        let shared = std::path::PathBuf::from(&pd).join("SmartVPN").join("nodegroups.json");
+        if shared.exists() {
+            return shared;
+        }
+    }
+    std::path::PathBuf::from(base).join("SmartVPN").join("nodegroups.json")
+}
+
+/// `SMARTVPN_SMART` wins (tests, hand runs); the engine and the panel share the
+/// machine-wide file otherwise, exactly like `nodegroups.json`.
+fn smart_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("SMARTVPN_SMART") {
+        return std::path::PathBuf::from(p);
+    }
+    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:\\ProgramData".into());
+    std::path::PathBuf::from(base).join("SmartVPN").join("smart.json")
+}
+
+/// The adaptive curves live next to `smart.json`, so a test or a second
+/// profile gets its own file for free. `SMARTVPN_BASELINE` is the explicit
+/// escape hatch for tests that do not want to touch the model path.
+fn baseline_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("SMARTVPN_BASELINE") {
+        return std::path::PathBuf::from(p);
+    }
+    smart_path().with_file_name("smart-baseline.json")
+}
+
+/// Forced write used by shutdown and by the smart watcher after a profile
+/// changed which domains are installed.
+///
+/// An empty snapshot is only legitimate when the user removed every smart
+/// domain. Before the first load (or when `install_baselines` has not run yet)
+/// writing it would truncate a file that still holds learned curves — that is
+/// exactly the startup skeleton that must never reach disk.
+fn persist_baselines() {
+    if sv_net::smart::baselines_snapshot().is_empty() {
+        if let Some(smart) = sv_net::smart::smart_snapshot() {
+            if !smart.domains.is_empty() {
+                tracing::warn!(
+                    "baseline: skip write, {} domain(s) configured but no curve loaded",
+                    smart.domains.len()
+                );
+                return;
+            }
+        }
+    }
+    let path = baseline_path();
+    if let Err(e) = sv_net::smart::merge_baseline_file(&path) {
+        tracing::warn!("baseline: cannot write {e}");
+    }
+}
+
+/// Periodic writer: every five minutes when the curves moved, or after 32 new
+/// observations, whichever comes first. A quiet engine never rewrites the
+/// file.
+fn watch_baselines(path: std::path::PathBuf) {
+    let mut last_samples = sv_net::smart::baseline_samples();
+    let mut last_revision = sv_net::smart::baseline_revision();
+    let mut last_write = std::time::Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        if sv_net::stop_requested() {
+            break;
+        }
+        let samples = sv_net::smart::baseline_samples();
+        let revision = sv_net::smart::baseline_revision();
+        if revision == last_revision {
+            continue;
+        }
+        let due = samples.saturating_sub(last_samples) >= 32
+            || last_write.elapsed() >= Duration::from_secs(300);
+        if !due {
+            continue;
+        }
+        match sv_net::smart::merge_baseline_file(&path) {
+            Ok(()) => {
+                last_samples = samples;
+                last_revision = revision;
+                last_write = std::time::Instant::now();
+            }
+            Err(e) => tracing::warn!("baseline: cannot write {e}"),
+        }
+    }
+    if let Err(e) = sv_net::smart::merge_baseline_file(&path) {
+        tracing::warn!("baseline: final write failed: {e}");
+    }
+}
+
+/// The policy group the engine routes for, or `None` when the policy file is
+/// there but cannot be understood.
+///
+/// This has to be answered before `smart.json` is read: a v1 file has no group
+/// of its own, so the group it migrates into is the one the policy names. A
+/// missing file is seeded, because the panel and the engine have to agree on one
+/// file. A file that exists but cannot be read — not as bytes, not as grammar —
+/// is never overwritten, and its group is not guessed either: migrating the
+/// user's smart file into a profile their policy does not name is worse than
+/// leaving smart routing off.
+fn active_group_at(policy: &std::path::Path) -> Option<String> {
+    let seeded = sv_rules::policy::Policy::seeded();
+    let group_of = |policy: &sv_rules::policy::Policy| {
+        policy
+            .groups
+            .get(policy.active)
+            .map(|group| group.name.clone())
+            .unwrap_or_default()
+    };
+    match std::fs::read_to_string(policy) {
+        Ok(text) => match sv_rules::policy::Policy::parse(&text) {
+            Ok(policy) => Some(group_of(&policy)),
+            Err(e) => {
+                tracing::warn!(
+                    "policy: {} does not parse ({e}); smart routing stays off",
+                    policy.display()
+                );
+                None
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = policy.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = seeded.save(policy) {
+                tracing::warn!("policy: cannot seed {} ({e})", policy.display());
+            }
+            Some(group_of(&seeded))
+        }
+        Err(e) => {
+            tracing::warn!(
+                "policy: cannot read {} ({e}); smart routing stays off",
+                policy.display()
+            );
+            None
+        }
+    }
+}
+
+/// The active group of the policy file this engine shares with the panel.
+fn active_group() -> Option<String> {
+    active_group_at(&sv_rules::policy::resolve_path())
+}
+
+/// Moves an unreadable `smart.json` aside so the next start is clean and the
+/// bytes are kept. A second corrupt write must not be stranded because the
+/// first `.bad` is still there.
+fn quarantine_smart(path: &std::path::Path) {
+    let mut bad = path.as_os_str().to_os_string();
+    bad.push(".bad");
+    let bad = std::path::PathBuf::from(bad);
+    let _ = std::fs::remove_file(&bad);
+    let _ = std::fs::rename(path, &bad);
+}
+
+/// The one profile the engine runs, or smart off when the store has none.
+///
+/// An active profile that fails validation turns the feature off but leaves the
+/// file alone: the other profiles in the same file stay readable, and the
+/// broken body is the user's to fix, not a reason to quarantine the store.
+fn active_profile(
+    file: &sv_smart::SmartFile,
+    group: &str,
+    path: &std::path::Path,
+) -> sv_smart::Smart {
+    match file.profile_smart(group) {
+        Ok(smart) => smart,
+        Err(e) => {
+            tracing::warn!(
+                "smart: profile {group:?} in {} is unusable ({e}); smart routing stays off",
+                path.display()
+            );
+            sv_smart::Smart::default()
+        }
+    }
+}
+
+/// Reads the v2 store and returns the profile of `active_group`.
+///
+/// A v1 file is migrated once into a profile named by that group and written
+/// back atomically, so every later writer (the probe, the panel) sees one
+/// profile per policy group. A file whose JSON cannot be read at all keeps
+/// today's behaviour: it is moved to `smart.json.bad` and smart routing stays
+/// off. A group with no profile is smart off, never a rewrite.
+fn load_smart_file(path: &std::path::Path, active_group: Option<&str>) -> Arc<sv_smart::Smart> {
+    let off = || Arc::new(sv_smart::Smart::default());
+    // No readable policy means no group to select and none to migrate into: the
+    // store is left exactly as it is and smart routing stays off.
+    let Some(active_group) = active_group else {
+        return off();
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return off(),
+    };
+    match sv_smart::SmartFile::from_json(&text) {
+        Ok(file) => Arc::new(active_profile(&file, active_group, path)),
+        Err(sv_smart::LoadError::Version { found: 1, .. }) => {
+            match sv_smart::SmartFile::migrate_v1(&text, active_group) {
+                Ok(file) => {
+                    let smart = Arc::new(active_profile(&file, active_group, path));
+                    // The converted store goes to disk before anything runs on
+                    // it, so a second start reads v2 instead of migrating the
+                    // same bytes again.
+                    let written = serde_json::to_vec_pretty(&file)
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| {
+                            sv_model::config_lock::with_config_lock(|| {
+                                sv_model::atomic_file::write(path, &bytes)
+                                    .map_err(|e| format!("{}", e))
+                            })
+                        });
+                    match written {
+                        Ok(()) => {
+                            tracing::info!(
+                                "smart: {} migrated to profile {active_group:?} (v2)",
+                                path.display()
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "smart: cannot write the migrated {} ({e})",
+                                path.display()
+                            );
+                        }
+                    }
+                    smart
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "smart: {} is invalid ({e}); smart routing stays off",
+                        path.display()
+                    );
+                    quarantine_smart(path);
+                    off()
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "smart: {} is invalid ({e}); smart routing stays off",
+                path.display()
+            );
+            quarantine_smart(path);
+            off()
+        }
+    }
+}
+
+/// Installs the policy group the file names, before the first flow is decided.
+/// The routing slot seeds itself from the built-in policy, so without this a
+/// start that never saw `/api/reload` would run the user's smart profile under
+/// rules their file does not contain — and the group the reload guard compares
+/// against would not be the group the engine routes. `None` means the file is
+/// missing or unreadable: smart routing is off for the same reason, and the
+/// panel's own seed path handles it.
+fn startup_policy_pipeline(policy: &std::path::Path) -> Option<u64> {
+    let policy = sv_rules::policy::Policy::load(policy)?;
+    let pipeline = policy.active_pipeline()?.clone();
+    Some(sv_net::install_routing(sv_net::RoutingUpdate::Pipeline(
+        std::sync::Arc::new(pipeline),
+    )))
+}
+
+/// One startup order for the managed hosts section: repair a dead run, install
+/// the snapshot the relay and watcher read, then rebuild the block from the
+/// persisted pins before the first probe. Split out so the order itself is a
+/// test rather than a comment.
+fn startup_hosts(
+    path: &std::path::Path,
+    active_group: Option<&str>,
+) -> (Arc<sv_smart::Smart>, u64) {
+    startup_hosts_at(
+        path,
+        active_group,
+        || {
+            let notes = sv_net::repair();
+            if notes.iter().any(|n| n.contains("removed") || n.contains("re-registered")) {
+                eprintln!("repair on start: {notes:?}");
+            }
+        },
+        |smart, group| {
+            sv_net::install_routing(sv_net::RoutingUpdate::Smart { profile: group, smart })
+        },
+        sv_net::hosts_sync::sync_now,
+    )
+}
+
+fn startup_hosts_at<R, I, S>(
+    path: &std::path::Path,
+    active_group: Option<&str>,
+    repair: R,
+    install: I,
+    sync: S,
+) -> (Arc<sv_smart::Smart>, u64)
+where
+    R: FnOnce(),
+    I: FnOnce(Arc<sv_smart::Smart>, &str) -> u64,
+    S: FnOnce(),
+{
+    repair();
+    let smart = load_smart_file(path, active_group);
+    // Without a policy group the model is empty, and a blank name records no
+    // identity, so neither the probe nor the panel can pick a slot to write.
+    let gen = install(smart.clone(), active_group.unwrap_or(""));
+    sync();
+    (smart, gen)
+}
+
+/// The watcher's identity for one profile: the group name plus its serialized
+/// body. Two equal digests mean the **live** profile did not change, so an edit
+/// that only touched another group's slot in the same file must not reinstall,
+/// bump the epoch, sync hosts or merge curves.
+fn profile_digest(group: Option<&str>, smart: &sv_smart::Smart) -> String {
+    let body = serde_json::to_string(smart).unwrap_or_default();
+    format!("{}\u{0}{body}", group.unwrap_or("").trim())
+}
+
+/// What the watcher believes is live: the profile body it last installed and the
+/// group that install was for. The group is what tells a pair swap it did not
+/// cause apart from a pipeline-only install of the group it already installed;
+/// the digest is what tells an unchanged store apart from an edit that landed
+/// while the watcher slept.
+struct LiveWatch {
+    digest: String,
+    group: String,
+}
+
+/// The reload half of one watcher tick, split out so the digest rule and the
+/// ordering against an activation are a test rather than a sleep loop. The
+/// caller holds `with_config_lock`, which is what makes `group` and the live
+/// snapshot agree: an activation holds the same lock across its own
+/// read-write-swap, so a tick can neither read the outgoing group and then
+/// install it over a confirmed pair, nor read the incoming group while the pair
+/// is still the outgoing one.
+///
+/// An unchanged active profile updates nothing at all: no install, no epoch
+/// bump, no hosts sync, no curve merge.
+///
+/// A file whose active group is not the live one never installs that group: the
+/// watcher keeps following the live profile — its own slot stays fresh — and an
+/// activation is what moves the pair. Installing the file's active group over a
+/// live one would route B's model under A's pipeline, pins and hosts records.
+fn reload_smart_if_changed(
+    path: &std::path::Path,
+    baseline_path: &std::path::Path,
+    group: Option<&str>,
+    watch: &mut LiveWatch,
+) -> bool {
+    let live = sv_net::routing::routing_snapshot();
+    let wanted = group.unwrap_or("").trim();
+    // A hand-edited `active:` line and a live pair can disagree: the file says
+    // B while the engine still routes A, because only an activation moves both
+    // halves together. Installing B's model then would put it under A's
+    // pipeline, A's probe rows and A's hosts records — a pair no activation
+    // ever decided. The watcher follows what is live until an activation moves
+    // it, so the file's say-so is never stronger than the engine's.
+    let follow: &str = if !live.profile.is_empty() && live.profile != wanted {
+        tracing::warn!(
+            "smart: {} names profile {wanted:?} but the engine routes {:?}; following the live profile — 切换活动组请用 POST /api/activate",
+            path.display(),
+            live.profile
+        );
+        live.profile.as_str()
+    } else {
+        wanted
+    };
+    let smart = load_smart_file(path, Some(follow));
+    let next = profile_digest(Some(follow), &smart);
+    if next == watch.digest {
+        tracing::debug!(
+            "smart: {} changed but the live profile {follow:?} did not",
+            path.display()
+        );
+        return false;
+    }
+    if live.profile != watch.group
+        && live.profile == follow
+        && next == profile_digest(Some(&live.profile), &live.smart)
+    {
+        // The pair was swapped by someone else — an activation installed this
+        // very profile, from this same file, under this same lock, together with
+        // the policy half — and the store still holds exactly what it installed.
+        // Re-installing would drop the curves activation loaded, bump the epoch
+        // and re-sync hosts for nothing: anchor on what is live. Two cases do
+        // **not** qualify: a pipeline-only install of the group this watcher
+        // already installed (its epoch bump says nothing about the model), and an
+        // edit to the just-activated group that landed before this first tick —
+        // that body is not live, so it installs like any other edit.
+        watch.digest = next;
+        watch.group = follow.to_string();
+        tracing::debug!(
+            "smart: profile {follow:?} is already live (epoch {}), nothing to reload",
+            live.epoch
+        );
+        return false;
+    }
+    watch.digest = next;
+    let entries = smart.domains.len();
+    let epoch = sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+        profile: follow,
+        smart,
+    });
+    watch.group = follow.to_string();
+    // The watcher is the live-install path for a panel PUT: rebuild the
+    // managed block from the new model now, not on the next probe round.
+    sv_net::hosts_sync::sync_now();
+    // The install dropped the curves of domains this profile no longer
+    // manages; the save merges them back from disk, so another profile's
+    // curves survive and only the active profile's are rewritten.
+    if let Err(e) = sv_net::smart::merge_baseline_file(baseline_path) {
+        tracing::warn!("baseline: cannot merge {e}");
+    }
+    // The other half of that merge, and the half an added domain needs: memory
+    // has no curve for a row the edit just introduced, and the install pruned
+    // everything the profile does not manage. Reading the curve file back is what
+    // lets a curve another group learned (or this group learned before the row
+    // was removed and re-added) serve the new domain from its first flow, exactly
+    // as activation does. `install_baselines` keeps only the live profile's
+    // domains, so every other group's curve stays in the file.
+    let curves = sv_net::smart::install_baselines(sv_net::smart::stored_baselines(baseline_path));
+    tracing::info!(
+        "smart: reloaded {entries} domain(s) of profile {follow:?} from {} (epoch {epoch}, {curves} curve(s) loaded)",
+        path.display()
+    );
+    true
+}
+
+/// Same shape as the relay's nodegroups watcher: poll the mtime and reload.
+/// A deletion is a change too: removing the file turns the feature off.
+/// `watch` is the pair as startup installed it, so the first event of a tick
+/// that only moved another group's slot is skipped as well.
+fn watch_smart(path: &std::path::Path, baseline_path: std::path::PathBuf, mut watch: LiveWatch) {
+    let mut stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let now = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if now == stamp {
+            continue;
+        }
+        stamp = now;
+        // The policy decides which profile is live, so the reload re-reads it —
+        // and it re-reads it inside the config lock, together with the digest
+        // check and the install. An activation is one read-modify-write of the
+        // policy and the store, and this tick is one too; the lock is what keeps
+        // the two from interleaving into a pair that never existed.
+        sv_model::config_lock::with_config_lock(|| {
+            let group = active_group();
+            reload_smart_if_changed(path, &baseline_path, group.as_deref(), &mut watch);
+        });
+    }
+}
+
+fn publish_path() -> std::path::PathBuf {
+    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:\\ProgramData".into());
+    std::path::PathBuf::from(base).join("SmartVPN").join("engine.json")
+}
+
+/// The engine's own exit path. It never announces itself over HTTP: the control
+/// port is closing in this same process, so a POST would wait on (or race) the
+/// very listener it is shutting down. Cleanup is the bounded
+/// [`sv_net::hosts_sync::shutdown`].
+fn exit_engine_self() {
+    #[cfg(test)]
+    if let Some(cleanup) = SELF_EXIT_CLEANUP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        cleanup();
+        return;
+    }
+    // Curves are cheap but learned slowly: force them out before the process
+    // leaves, or a restart would erase tonight's baseline.
+    persist_baselines();
+    let hosts = sv_net::hosts_sync::shutdown();
+    if let Some(error) = &hosts.error {
+        eprintln!("hosts cleanup on exit: {error}");
+    }
+}
+
+/// Armed once the startup sync has built the managed section: any early return
+/// from `serve` then clears it instead of leaving pinned records behind.
+struct HostsExitGuard;
+
+impl Drop for HostsExitGuard {
+    fn drop(&mut self) {
+        exit_engine_self();
+    }
+}
+
+/// Test seam so the self-exit shape can be executed without touching the real
+/// Windows hosts file. Only the test that arms it sees an effect.
+#[cfg(test)]
+static SELF_EXIT_CLEANUP: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+/// How long an external stop may take: the old engine unwinds routes/relay
+/// first and only then closes the control port.
+const EXTERNAL_STOP_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the stall probe may take to decide the control port is silent. Short
+/// on purpose: `repair` already waited the whole stop budget, and this is a
+/// confirmation, not a second wait.
+const STALL_PROBE: Duration = Duration::from_millis(1500);
+
+/// Budget for `taskkill` and for the wait that follows it.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// True only when the control port answers an actual request. A bare connect
+/// proves nothing: while the accept loop is parked, the listen backlog still
+/// completes TCP handshakes, so a wedged engine looks healthy to a probe that
+/// only connects — and `repair` would refuse to clean up a machine that is in
+/// fact captured by a dead process.
+fn control_port_answers(port: u16, probe: Duration) -> bool {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut sock) = std::net::TcpStream::connect_timeout(&addr, probe) else {
+        return false;
+    };
+    // Both directions bounded: the whole point of the probe is that the other
+    // side may never answer.
+    if sock.set_read_timeout(Some(probe)).is_err() || sock.set_write_timeout(Some(probe)).is_err()
+    {
+        return false;
+    }
+    if sock
+        .write_all(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    match sock.read(&mut buf) {
+        // Any byte back means the accept loop is running and a handler executed:
+        // the engine is alive, however slow it is.
+        Ok(n) if n > 0 => true,
+        // EOF or a timeout: the port is open but nobody is home.
+        _ => false,
+    }
+}
+
+/// The image path of `pid`, or `None` when it is gone or unreadable.
+/// `PROCESS_QUERY_LIMITED_INFORMATION` needs no elevation for a process of the
+/// same user, and asking creates no process.
+#[cfg(windows)]
+fn process_image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+#[cfg(not(windows))]
+fn process_image_path(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Path equality the way Windows reports paths: case-insensitive, and the
+/// `\\?\` prefix the image API sometimes adds is not part of the identity.
+fn same_path(a: &str, b: &std::path::Path) -> bool {
+    let norm = |s: &str| {
+        s.trim_start_matches("\\\\?\\")
+            .replace('\\', "/")
+            .to_lowercase()
+    };
+    norm(a) == norm(&b.to_string_lossy())
+}
+
+/// Proves a stalled engine is *this program* before anything is killed: the pid
+/// must be the one `engine.json` published for that port, that pid's image path
+/// must be this executable, and its control port must really be silent. Any
+/// check that fails means no kill at all. Killing by image name
+/// (`taskkill /IM smartvpn.exe`) is never used — it would take a healthy engine,
+/// or a second user's process, down with it.
+fn stalled_engine_pid(url: &str) -> Result<u32, String> {
+    let (_hostport, port, _token) =
+        engine_url_parts(url).ok_or_else(|| format!("not a published engine URL: {url}"))?;
+    let pid = published_pid(port)
+        .ok_or_else(|| format!("engine.json names no pid for port {port}"))?;
+    // The identity checks below need a live process; a pid that is already gone
+    // is a good outcome, not something to kill.
+    if !pid_alive(pid) {
+        return Err(format!("pid {pid} is already gone; nothing to kill"));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let image = process_image_path(pid)
+        .ok_or_else(|| format!("pid {pid} has no readable image path (already gone, or access denied)"))?;
+    if !same_path(&image, &exe) {
+        return Err(format!(
+            "pid {pid} runs {image}, not {}; refusing to kill it",
+            exe.display()
+        ));
+    }
+    if control_port_answers(port, STALL_PROBE) {
+        return Err(format!(
+            "pid {pid} still answers the control port on {port}: the engine is slow, not stalled"
+        ));
+    }
+    Ok(pid)
+}
+
+/// Ends a stalled engine by its verified pid, then waits (bounded) for the pid
+/// to really go. A failure is reported as a failure: no sweep follows, because
+/// sweeping under a live engine would take down routes it still owns.
+fn kill_stalled_engine(pid: u32) -> Result<(), String> {
+    let out = sv_net::relay::run_bounded(
+        "taskkill",
+        &["/F".into(), "/PID".into(), pid.to_string()],
+        KILL_WAIT,
+    )?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let why = if why.is_empty() {
+            format!("exit {}", out.status)
+        } else {
+            why
+        };
+        return Err(format!("taskkill /F /PID {pid} failed: {why}"));
+    }
+    // `taskkill` can report success for a process that is still being torn down;
+    // the pid disappearing is the fact that matters.
+    let deadline = Instant::now() + KILL_WAIT;
+    while pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if pid_alive(pid) {
+        return Err(format!(
+            "pid {pid} is still alive after taskkill /F (access denied, or a hung kernel thread)"
+        ));
+    }
+    Ok(())
+}
+
+/// `smartvpn repair`, with the engine check made explicit. A live engine owns
+/// the routes and the managed hosts section, so the sweep only runs once it is
+/// really gone — and with **no engine published the sweep runs immediately**.
+/// That is the recovery path a force-killed or crashed engine leaves behind: it
+/// must work with nothing running, and it never creates a TUN. A published
+/// engine that will not answer the stop is treated as stalled: it is identified
+/// before it is ended, and an engine that cannot be identified is never killed.
+/// `stop`, `stalled`, `kill` and `sweep` are injected so every branch is testable
+/// without touching the machine.
+fn repair_with_engine_check(
+    published: Option<String>,
+    stop: &dyn Fn(&str) -> Result<(), String>,
+    stalled: &dyn Fn(&str) -> Result<u32, String>,
+    kill: &dyn Fn(u32) -> Result<(), String>,
+    sweep: &dyn Fn() -> Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    if let Some(url) = &published {
+        // A stop that does not finish used to abort the whole command, which left
+        // the machine captured with nothing left to try. Now the stalled case is
+        // handled: identify first, kill only what is provably ours, and only then
+        // sweep. If identity cannot be proven, no process is touched and the
+        // routing sweep still runs — that is the part that puts the network back.
+        if let Err(e) = stop(url) {
+            match stalled(url) {
+                Err(why) => notes.push(format!(
+                    "engine did not stop ({e}); NOT killing it: {why}; sweeping routes/adapter/hosts only"
+                )),
+                Ok(pid) => {
+                    if let Err(why) = kill(pid) {
+                        return Err(format!(
+                            "engine pid {pid} was stalled and could not be ended: {why}; nothing was swept, because a live engine still owns those routes"
+                        ));
+                    }
+                    notes.push(format!(
+                        "engine pid {pid} was stalled (control port silent); ended it before sweeping"
+                    ));
+                }
+            }
+        }
+    }
+    notes.extend(sweep());
+    Ok(notes)
+}
+
+/// Stops *another* process: POST `/api/quit`, then wait until both its control
+/// port and its pid are gone. A timeout is an error because the engine may
+/// still be writing the managed hosts section; the caller must not clear it.
+fn stop_external_engine(url: &str) -> Result<(), String> {
+    let (hostport, port, token) = engine_url_parts(url)
+        .ok_or_else(|| format!("not a published engine URL: {url}"))?;
+    let pid = published_pid(port).ok_or_else(|| {
+        format!("engine.json does not name a pid for port {port}; refusing to clear hosts")
+    })?;
+    stop_external_engine_at(&hostport, port, &token, pid, EXTERNAL_STOP_WAIT)
+}
+
+/// `http://127.0.0.1:PORT/#t=TOKEN` -> `(host:port, port, token)`.
+fn engine_url_parts(url: &str) -> Option<(String, u16, String)> {
+    let rest = url.trim_start_matches("http://");
+    let (hostport, frag) = rest.split_once("/#t=")?;
+    let port = hostport.rsplit(':').next()?.parse::<u16>().ok()?;
+    Some((hostport.to_string(), port, frag.trim().to_string()))
+}
+
+/// The pid published next to the url. Matched by port so a stale engine.json
+/// for a different process cannot make the wait watch the wrong pid.
+fn published_pid(port: u16) -> Option<u32> {
+    let text = std::fs::read_to_string(publish_path()).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    if v["port"].as_u64()? as u16 != port {
+        return None;
+    }
+    Some(v["pid"].as_u64()? as u32)
+}
+
+fn stop_external_engine_at(
+    hostport: &str,
+    port: u16,
+    token: &str,
+    pid: u32,
+    wait: Duration,
+) -> Result<(), String> {
+    post_quit(hostport, port, token);
+    let deadline = Instant::now() + wait;
+    loop {
+        let port_up = engine_port_open(port);
+        let pid_up = pid_alive(pid);
+        if !port_up && !pid_up {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let still = match (port_up, pid_up) {
+                (true, true) => "port is open and the pid is alive",
+                (true, false) => "port is still open",
+                _ => "pid is still alive",
+            };
+            return Err(format!(
+                "engine on 127.0.0.1:{port} did not stop within {} ms: {still}; hosts left untouched",
+                wait.as_millis()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Plain HTTP over loopback: the token travels in the fragment of the URL the
+/// engine published. A refused connection is not an error here — the wait loop
+/// decides whether the engine is really gone.
+fn post_quit(hostport: &str, port: u16, token: &str) {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "POST /api/quit HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if s.write_all(req.as_bytes()).is_ok() {
+        let mut buf = [0u8; 128];
+        let _ = s.read(&mut buf);
+    }
+}
+
+fn engine_port_open(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    )
+    .is_ok()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .unwrap_or(false)
+}
+
+fn published_engine() -> Option<String> {
+    let text = std::fs::read_to_string(publish_path()).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let url = v["url"].as_str()?.to_string();
+    let pid = v["pid"].as_u64()? as u32;
+    let port = v["port"].as_u64()? as u16;
+    (engine_port_open(port) && pid_alive(pid)).then_some(url)
+}
+
+/// The logon task that owns the engine.
+const ENGINE_TASK: &str = "SmartVPN Engine";
+
+/// The engine task's command line. `repair` runs first, before any TUN start: a
+/// force-killed process runs no destructors, so its half-default routes can still
+/// be on the adapter when the next start comes up, and a second takeover on top
+/// of the first is exactly the "network is dead but the panel says captured"
+/// state. `&` rather than `&&`: a sweep that fails must not cost the user the
+/// VPN. This prefix is cleanup inside the engine task, not a separate scheduled
+/// task: the routes the engine adds are volatile, so a reboot clears them on its
+/// own and there is nothing a boot-time task would have left to sweep.
+fn engine_task_command(
+    exe: &std::path::Path,
+    publish: &std::path::Path,
+    log: &std::path::Path,
+) -> String {
+    // Through cmd so the engine's own output survives: without a log, every
+    // failure here is invisible. SMARTVPN_SCOPE=all is what turns the scoped
+    // smoke test into a real machine-wide takeover; schtasks cannot set
+    // environment variables, so the command line sets it.
+    format!(
+        "cmd /c \"set SMARTVPN_SCOPE=all&& \"{}\" repair& \"{}\" serve --tun --idle 0 --port 17890 --publish \"{}\" > \"{}\" 2>&1\"",
+        exe.display(),
+        exe.display(),
+        publish.display(),
+        log.display()
+    )
+}
+
+fn install(uninstall: bool) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let task = ENGINE_TASK;
+    if uninstall {
+        // The engine owns the machine while it runs. A stop that does not
+        // finish aborts here, before the task/publish file or the managed hosts
+        // section is touched.
+        if let Some(url) = published_engine() {
+            stop_external_engine(&url).map_err(anyhow::Error::msg)?;
+        } else {
+            // No engine to clear up after itself: drop a stranded managed
+            // section before the task that would rebuild it is removed.
+            let outcome = sv_net::hosts_sync::clear_now();
+            if let Some(error) = &outcome.error {
+                eprintln!("uninstall: hosts cleanup: {error}");
+            }
+        }
+        let _ = std::process::Command::new("schtasks")
+            .args(["/End", "/TN", task])
+            .output();
+        let out = std::process::Command::new("schtasks")
+            .args(["/Delete", "/TN", task, "/F"])
+            .output()?;
+        let _ = std::fs::remove_file(publish_path());
+        println!("uninstall: {}", String::from_utf8_lossy(&out.stdout).trim());
+        return Ok(());
+    }
+    let publish = publish_path();
+    let log = publish.with_file_name("engine.log");
+    let tr = engine_task_command(&exe, &publish, &log);
+    let Some(dir) = publish.parent().map(|d| d.to_path_buf()) else {
+        return Ok(());
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    // The engine runs as SYSTEM with its own empty profile: give it the data
+    // files and the policy, once, in a location both accounts can read.
+    let user_dir = sv_sub::cache::dir();
+    let exe_dir = exe.parent().map(|p| p.to_path_buf());
+    // A profile has to come from somewhere the user already blessed. The local
+    // Clash copy is a file, not a fetch, so no provider request is involved.
+    let existing = dir.join("sub-cache.yaml");
+    // An existing file is only good if it actually yields a usable node; a
+    // stale throttle placeholder must be replaced, not kept forever.
+    let existing_ok = std::fs::read_to_string(&existing)
+        .ok()
+        .and_then(|t| sv_sub::parse::parse_subscription(&t, "install").ok())
+        .map(|s| s.nodes.iter().any(|n| n.server.trim() != "127.0.0.1"))
+        .unwrap_or(false);
+    if !existing_ok {
+        // The old file may be owned by SYSTEM; install runs elevated, so drop it
+        // instead of trying to overwrite in place.
+        let _ = std::fs::remove_file(&existing);
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let profiles = std::path::PathBuf::from(appdata)
+                .join("io.github.clash-verge-rev.clash-verge-rev")
+                .join("profiles");
+            if let Ok(entries) = std::fs::read_dir(&profiles) {
+                let newest = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().map(|e| e == "yaml" || e == "yml").unwrap_or(false))
+                    // Clash Verge keeps several small profiles (merge, rules,
+                    // scripts); only one of them actually carries `proxies:`.
+                    .filter(|p| {
+                        std::fs::read_to_string(p)
+                            .map(|t| t.starts_with("proxies:") || t.contains("\nproxies:"))
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|p| std::fs::metadata(&p).ok().and_then(|m| m.modified().ok()).map(|t| (t, p)))
+                    .max_by_key(|(t, _)| *t)
+                    .map(|(_, p)| p);
+                match newest {
+                    Some(src) => match std::fs::copy(&src, &existing) {
+                        Ok(n) => println!("install: profile {} ({} bytes)", src.display(), n),
+                        Err(e) => println!("install: profile copy failed: {e}"),
+                    },
+                    None => println!(
+                        "install: no profile with `proxies:` found in {}",
+                        profiles.display()
+                    ),
+                }
+            }
+        }
+    }
+    // Refresh the managed CN table on every install: older copies are
+    // IPv4-only, and a "copy if missing" rule would keep them forever. Through
+    // the temp-and-rename helper: a half-written table is a table with no
+    // ranges in it, and the loader refuses that on the next run.
+    let cn_dst = dir.join("cn-cidr.txt");
+    if let Err(e) = sv_model::atomic_file::write(&cn_dst, sv_rules::cn::seed_text().as_bytes()) {
+        println!("install: CN table refresh failed: {e}");
+    }
+    for name in ["wintun.dll", "nodegroups.json", "subscription.url", "sub-attempt.ts"] {
+        let dst = dir.join(name);
+        if dst.exists() {
+            continue;
+        }
+        for src in [user_dir.join(name)]
+            .into_iter()
+            .chain(exe_dir.as_ref().map(|d| d.join(name)))
+        {
+            if src.exists() {
+                let _ = std::fs::copy(&src, &dst);
+                break;
+            }
+        }
+    }
+    // A fresh install gets the built-in split in the machine-wide file, not
+    // whatever a stale per-user `policy.cfg` happens to hold: the engine runs as
+    // SYSTEM and reads `%ProgramData%\SmartVPN\policy.cfg` when it exists.
+    let shared_policy = dir.join("policy.cfg");
+    match sv_rules::policy::seed_shared_policy() {
+        Ok(Some(p)) => println!("install: policy seeded {}", p.display()),
+        Ok(None) => {}
+        Err(e) => println!("install: policy seed failed: {e}"),
+    }
+    if !shared_policy.exists() {
+        let _ = std::fs::copy(sv_rules::policy::resolve_path(), &shared_policy);
+    }
+    let out = std::process::Command::new("schtasks")
+        .args([
+            "/Create", "/TN", task, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/RU",
+            "SYSTEM", "/F",
+        ])
+        .output()?;
+    println!("install: {}", String::from_utf8_lossy(&out.stdout).trim());
+    let run = std::process::Command::new("schtasks")
+        .args(["/Run", "/TN", task])
+        .output()?;
+    println!("start: {}", String::from_utf8_lossy(&run.stdout).trim());
+    Ok(())
+}
+
+/// One engine per machine. A second `serve` would capture nothing (the relay
+/// mutex refuses) while still serving a panel whose counters never move —
+/// exactly the "counts are frozen" confusion. Returns false when another
+/// instance already owns the name.
+fn claim_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    // `Global\` so the SYSTEM logon task (session 0) and an elevated user
+    // engine see the same mutex: with `Local\` the second one passed the check
+    // and its `repair()` tore down the live engine's routes.
+    for name in ["Global\\SmartVPN-Serve\0", "Local\\SmartVPN-Serve\0"] {
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        unsafe {
+            // CreateMutexW only reports ERROR_ALREADY_EXISTS when the last-error
+            // slot starts clean; without this a stale 183 (e.g. from
+            // create_dir_all) made a brand-new mutex look taken.
+            SetLastError(0);
+            let h = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if h.is_null() {
+                continue; // ACCESS_DENIED on Global\ for unelevated runs
+            }
+            return GetLastError() != ERROR_ALREADY_EXISTS;
+        }
+    }
+    true // cannot enforce; do not block the run
+}
+
+/// The engine's own relay run has no traffic ceiling. A 256 MiB cap was a test
+/// harness limit that shipped: a working VPN stopped capturing after 256 MiB and
+/// looked like an outage. Only the explicit `tun-relay`/`tun-smoke` commands take
+/// a cap, from their own `--max-mb`.
+const ENGINE_RELAY_CAP_MB: Option<u64> = None;
+
+async fn serve(
+    url: Option<String>,
+    idle: u64,
+    tun: bool,
+    fake_node: bool,
+    tray: bool,
+    port: u16,
+    publish: Option<std::path::PathBuf>,
+) -> Result<()> {
+    // Adopt the user's group file once, so the panel and the relay agree.
+    if let Ok(pd) = std::env::var("PROGRAMDATA") {
+        let shared = std::path::PathBuf::from(&pd).join("SmartVPN").join("nodegroups.json");
+        if !shared.exists() {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let src = std::path::PathBuf::from(local).join("SmartVPN").join("nodegroups.json");
+                if src.exists() {
+                    let _ = std::fs::create_dir_all(shared.parent().unwrap_or(std::path::Path::new(".")));
+                    let _ = std::fs::copy(&src, &shared);
+                }
+            }
+        }
+    }
+    // A first run with nothing machine-wide must not route by an old per-user
+    // policy: seed the built-in split into `%ProgramData%\SmartVPN\policy.cfg`
+    // before anything resolves the policy path — the active group, the startup
+    // pipeline and the smart profile all read that path below. An existing file,
+    // explicit or not, is never overwritten.
+    match sv_rules::policy::seed_shared_policy() {
+        Ok(Some(p)) => tracing::info!("policy: seeded {}", p.display()),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("policy: machine-wide seed failed: {e}"),
+    }
+    if fake_node {
+        // The relay is about to run a profile of its own; the cached provider
+        // list must not become the live one.
+        PUBLISH_NODES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !claim_single_instance() {
+        eprintln!("another SmartVPN engine is already running; this instance will exit");
+        return Ok(());
+    }
+    // Smart routing: repaired, installed and rebuilt in one order. `repair`
+    // first, because a dead run's routes/records must be gone before this run
+    // writes; `sync_now` last, so the managed block exists from the persisted
+    // pins before the first probe round. `HostsExitGuard` is armed below, so
+    // every later return path clears it.
+    {
+        // The policy decides which smart profile is live, so it is resolved
+        // (and seeded on a first run) before the store is read: a v1
+        // `smart.json` has no group of its own and migrates into this one.
+        let group = active_group();
+        let path = smart_path();
+        // The snapshot has to be the active group's **pair** from the first flow
+        // on: the routing slot starts on the seeded policy, so a start that
+        // never saw a reload would decide every flow with rules the user's file
+        // does not contain. The smart install below completes the pair.
+        if let Some(epoch) = startup_policy_pipeline(&sv_rules::policy::resolve_path()) {
+            tracing::info!("policy: group {group:?} installed at startup (epoch {epoch})");
+        }
+        let (smart, gen) = startup_hosts(&path, group.as_deref());
+        let entries = smart.domains.len();
+        tracing::info!(
+            "smart: {entries} domain(s) of profile {group:?} from {} (gen {gen})",
+            path.display()
+        );
+        // The curves are engine state, not part of smart.json: loading after
+        // the snapshot lets `install_baselines` keep only the active profile's.
+        // The file keeps the curves of every other profile.
+        let baseline = baseline_path();
+        let loaded = sv_net::smart::stored_baselines(&baseline);
+        let loaded_count = loaded.len();
+        let installed = sv_net::smart::install_baselines(loaded);
+        if installed != loaded_count {
+            if let Err(e) = sv_net::smart::merge_baseline_file(&baseline) {
+                tracing::warn!("baseline: cannot merge {e}");
+            }
+        }
+        let watch_path = path.clone();
+        let watch_baseline = baseline.clone();
+        // The watcher starts from the profile startup installed: an edit that
+        // leaves this profile's bytes alone is not a reload. The group is the
+        // same install's, so a later pair swap it did not cause is visible, and
+        // a pipeline-only install of this group is not.
+        let watch = LiveWatch {
+            digest: profile_digest(group.as_deref(), &smart),
+            group: group.clone().unwrap_or_default(),
+        };
+        std::thread::spawn(move || watch_smart(&watch_path, watch_baseline, watch));
+        std::thread::spawn(move || watch_baselines(baseline));
+        // Active probing: one task for the process. It waits for `takeover_up`
+        // itself, reads the live snapshot every round (so a file edit needs no
+        // restart), and exits with `stop_requested`. `SMARTVPN_PROBE=off`
+        // disables it for tests and live debugging.
+        sv_net::probe::spawn(path);
+    }
+    // The managed section exists from here on: a clean return and an error
+    // return must both clear it, through the one bounded self-exit path.
+    let _hosts_exit_guard = HostsExitGuard;
+    // An elevated run is machine-scoped by nature: publish the endpoint and use
+    // the shared profile, whether it was started from a task or a double-click.
+    let publish = publish.or_else(|| running_as_admin().then(publish_path));
+    let now = Instant::now();
+    // Running elevated: state (cache, profile, token) lives beside engine.json
+    // in ProgramData, not in a per-user folder a task cannot see.
+    if let Some(dir) = publish.as_ref().and_then(|p| p.parent()) {
+        std::env::set_var("SV_CACHE_DIR", dir);
+    } else if std::env::var("SV_CACHE_DIR").is_err() {
+        // A double-clicked elevated tray has no --publish: use the machine-wide
+        // profile if that is where the real subscription lives.
+        if let Ok(pd) = std::env::var("PROGRAMDATA") {
+            let shared = std::path::PathBuf::from(pd).join("SmartVPN");
+            if shared.join("sub-cache.yaml").exists() {
+                std::env::set_var("SV_CACHE_DIR", &shared);
+            }
+        }
+    }
+    // Automatic fetch is the product default now: the panel owns
+    // `subscription.url` and the cached profile's age decides the cadence
+    // (one hour). `SMARTVPN_FETCH=0` keeps the "never fetch" mode for tests and
+    // offline runs; an explicit `--url` still wins.
+    let fetch_disabled = std::env::var("SMARTVPN_FETCH")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        .unwrap_or(false);
+    let url = match url {
+        Some(u) => Some(u),
+        None if !fetch_disabled => {
+            std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        }
+        None => None,
+    };
+    // Move a legacy policy.txt into place before anything reads the file.
+    let _ = sv_rules::policy::resolve_path();
+    // Seed the China table if this install has none: without it every
+    // `GEOIP: CN -> direct` rule silently stops matching.
+    match sv_rules::cn::load_default() {
+        Some(n) => tracing::info!("cn ranges: {n}"),
+        None => tracing::warn!("cn ranges missing: GEOIP: CN rules will never match"),
+    }
+
+    let runtime = Arc::new(sv_rules::runtime::Runtime::default());
+    sv_net::set_runtime(runtime.clone());
+    let engine = Arc::new(EngineState {
+        running: std::sync::atomic::AtomicBool::new(false),
+        probe_pending: std::sync::atomic::AtomicBool::new(false),
+        probe_inflight: std::sync::atomic::AtomicU64::new(0),
+        runtime: runtime.clone(),
+        src: {
+            // Seed from the on-disk cache so a restart does not fetch early and
+            // a throttled reply can never replace the last good profile.
+            let mut src = Source::new(RefreshPolicy::default(), now)
+                .with_cache(sv_sub::cache::dir());
+            src.seed_from_cache(now);
+            tokio::sync::Mutex::new(src)
+        },
+        last: Mutex::new(None),
+        poller: sv_netinfo::Poller::default(),
+        recent: std::sync::Mutex::new(std::collections::HashMap::new()),
+        watching: std::sync::Mutex::new(None),
+        tun_note: Mutex::new(String::new()),
+        names: Mutex::new((Instant::now() - Duration::from_secs(60), std::collections::HashMap::new())),
+        names_dead: std::sync::atomic::AtomicBool::new(false),
+        names_misses: std::sync::atomic::AtomicU8::new(0),
+        refresh_req: std::sync::atomic::AtomicBool::new(false),
+        refresh_state: Mutex::new("未获取订阅（点「重新获取订阅」）".to_string()),
+        probe_all_req: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    // The selector is the panel's only source of truth; install the groups
+    // before the control plane can serve /api/selection. A missing file gets
+    // the same three defaults the panel shows.
+    {
+        let mut fresh = sv_net::groups::load(&nodegroups_path());
+        if fresh.is_empty() {
+            fresh = sv_net::groups::defaults();
+        }
+        sv_net::select::install_groups(fresh);
+    }
+
+    // Passive evidence -> active probe. Every failed tunnel flow bumps a
+    // counter; this loop turns that into a probe round (rate-limited), which
+    // is what actually re-ranks the nodes.
+    {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let mut seen = sv_net::health::trouble_count();
+            let mut last = std::time::Instant::now() - Duration::from_secs(60);
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let now = sv_net::health::trouble_count();
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                if last.elapsed() < Duration::from_secs(15) {
+                    continue;
+                }
+                last = std::time::Instant::now();
+                // Ask for one real probe of the node that just failed. The
+                // selector derives the switch from the evidence; there is no
+                // second "current node" to write here.
+                if let Some(suspect) = sv_net::health::trouble_node() {
+                    let dash = engine.clone();
+                    let names = vec![suspect.clone()];
+                    let _ = tokio::task::spawn_blocking(move || {
+                        dash.probe_filtered(&names, &[], true)
+                    })
+                    .await;
+                    tracing::info!("trouble: probed {suspect}");
+                }
+            }
+        });
+    }
+
+    // Cooldown retry: forwarding quality cannot be probed, so a parked node is
+    // only re-admitted when its own connectivity answers again after 10 min.
+    {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            loop {
+                // Tick often enough that a short cooldown (tests) is honoured;
+                // the cooldown itself still defaults to 10 minutes.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let cooldown = std::env::var("SMARTVPN_PARK_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(600);
+                let due = sv_net::health::parked_due(Duration::from_secs(cooldown));
+                if due.is_empty() {
+                    continue;
+                }
+                // A bare TCP connect is answered by middleboxes and proves
+                // nothing; the cooldown retry is the same real 204 probe.
+                let dash = engine.clone();
+                let names = due.clone();
+                let response = tokio::task::spawn_blocking(move || {
+                    dash.probe_filtered(&names, &[], true)
+                })
+                .await;
+                let Ok(response) = response else { continue };
+                if response.get("stale").and_then(|v| v.as_bool()) == Some(true) {
+                    continue;
+                }
+                for row in response
+                    .get("rows")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    let Some(name) = row["node"].as_str() else { continue };
+                    if row["ok"].as_bool() == Some(true) && due.iter().any(|d| d == name) {
+                        // The successful probe wrote the evidence; ending the
+                        // park is still an explicit decision of this loop.
+                        sv_net::health::unpark(name);
+                        tracing::info!("cooldown: {name} passed a real probe, back in rotation");
+                    }
+                }
+            }
+        });
+    }
+
+    // Startup / refresh probe: without one, a freshly started engine has no
+    // latency for any node, so the selector has nothing to rank and the panel
+    // shows "—" until something fails. Wait for the takeover to be up and the
+    // node list to stop changing, so the probe does not race the canary or a
+    // refresh that is still writing the subscription.
+    {
+        let engine = engine.clone();
+        let needs_tun = tun;
+        tokio::spawn(async move {
+            let mut last_fp: Option<(u64, usize, String)> = None;
+            let mut stable_since: Option<std::time::Instant> = None;
+            let mut done: Option<(u64, usize, String)> = None;
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let fp = {
+                    let last = engine.last.lock().unwrap_or_else(|e| e.into_inner());
+                    match last.as_ref() {
+                        Some(s) if !s.nodes.is_empty() => Some((
+                            // Endpoint fingerprint too: a provider rotating
+                            // endpoints without renaming must re-probe even
+                            // while the TUN gate is still closed.
+                            sv_net::nodes_rev(),
+                            s.nodes.len(),
+                            s.nodes
+                                .iter()
+                                .map(|n| n.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\u{1}"),
+                        )),
+                        _ => None,
+                    }
+                };
+                let forced = engine
+                    .probe_all_req
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let Some(fp) = fp else {
+                    stable_since = None;
+                    continue;
+                };
+                if forced && (!needs_tun || sv_net::takeover_up()) {
+                    // Sticky until a round really starts: clearing it while the
+                    // takeover gate is down would leave `probe_pending` set
+                    // forever.
+                    engine
+                        .probe_all_req
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    let dash = engine.clone();
+                    let response = tokio::task::spawn_blocking(move || dash.probe_filtered(&[], &[], false))
+                        .await
+                        .unwrap_or(serde_json::Value::Null);
+                    record_probe(&engine, &response, "刷新后");
+                    tracing::info!("probe: full round after a subscription refresh");
+                    done = Some(fp);
+                    continue;
+                }
+                if Some(&fp) != last_fp.as_ref() {
+                    last_fp = Some(fp.clone());
+                    stable_since = None;
+                    continue;
+                }
+                if done.as_ref() == Some(&fp) {
+                    continue;
+                }
+                // Nothing to probe yet: the tunnel canary is still running.
+                if needs_tun && !sv_net::takeover_up() {
+                    stable_since = None;
+                    continue;
+                }
+                let since = *stable_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() < Duration::from_secs(8) {
+                    continue;
+                }
+                let dash = engine.clone();
+                let response = tokio::task::spawn_blocking(move || dash.probe_filtered(&[], &[], false))
+                    .await
+                    .unwrap_or(serde_json::Value::Null);
+                record_probe(&engine, &response, "启动");
+                tracing::info!("probe: full round after start/refresh");
+                done = Some(fp);
+            }
+        });
+    }
+
+    // Sample fast only while a page is open: a 100ms flow is invisible to a 2s
+    // poll, but a timer that runs forever is a waste. Fifteen seconds after the
+    // last request the loop goes quiet.
+    {
+        let sampler = engine.clone();
+        tokio::spawn(async move {
+            loop {
+                let watching = sampler
+                    .watching
+                    .lock()
+                    .ok()
+                    .and_then(|w| *w)
+                    .map(|t| t.elapsed() < Duration::from_secs(15))
+                    .unwrap_or(false);
+                if watching {
+                    sampler.sample_flows();
+                    {
+                        // PowerShell takes a few hundred ms; never block a
+                        // runtime worker that the panel's handlers share.
+                        let s2 = sampler.clone();
+                        let _ = tokio::task::spawn_blocking(move || s2.refresh_names()).await;
+                    }
+                    // The poller cache is 200ms; sampling faster only re-reads
+                    // the same MIB tables and re-opens the same process handles.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        });
+    }
+
+    // Without a refresh the panel still wants "how many nodes am I holding":
+    // read the cached profile once. No network involved.
+    if engine.last.lock().map(|l| l.is_none()).unwrap_or(false) {
+        let cached = [
+            publish.as_ref().and_then(|p| p.parent().map(|d| d.join("sub-cache.yaml"))),
+            Some(sv_sub::cache::dir().join("sub-cache.yaml")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| p.exists());
+        if let Some(path) = cached {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(sub) = sv_sub::parse::parse_subscription(&text, "cache") {
+                    push_nodes(&engine, &sub);
+                    *engine.last.lock().expect("last poisoned") = Some(sub);
+                }
+            }
+        }
+    }
+
+    // Manual fetch: the panel's button sets the flag, this loop owns the
+    // throttle and the network call. Reading subscription.url here (not at
+    // startup) keeps the promise that nothing fetches unless asked.
+    {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                if !engine
+                    .refresh_req
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    continue;
+                }
+                let url = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
+                    .ok()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                let Some(url) = url else {
+                    *engine.refresh_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        "没有 subscription.url".to_string();
+                    continue;
+                };
+                let mut src = engine.src.lock().await;
+                let now = Instant::now();
+                if ALLOW_NOW_REQ.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    src.allow_now(now);
+                }
+                if !src.is_due(now) {
+                    let wait = src.next_at().saturating_duration_since(now).as_secs();
+                    *engine.refresh_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        format!("冷却中：{wait} 秒后才可再次获取");
+                    continue;
+                }
+                *engine.refresh_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    "获取中…".to_string();
+                let outcome = refresh(&mut src, &HttpFetcher::new(), &url, now).await;
+                let state = match outcome {
+                    RefreshOutcome::Applied(sub) => {
+                        let n = sub.nodes.len();
+                        drop(src);
+                        push_nodes(&engine, &sub);
+                        *engine.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(sub);
+                        format!("已更新：{n} 个节点")
+                    }
+                    RefreshOutcome::Failed(e) => format!("获取失败：{e}"),
+                    RefreshOutcome::Skipped { next_in } => format!("冷却中：{next_in} 秒"),
+                };
+                *engine.refresh_state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+            }
+        });
+    }
+
+    if let Some(url) = url {
+        let engine2 = engine.clone();
+        tokio::spawn(async move {
+            loop {
+                // The provider address can be replaced from the panel; a loop
+                // pinned to the address it started with would fetch the old one
+                // and lock the new provider out for ten minutes.
+                let live = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
+                    .ok()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| url.clone());
+                let due = engine2.src.lock().await.is_due(Instant::now());
+                if due {
+                    let mut src = engine2.src.lock().await;
+                    let now = Instant::now();
+                    if ALLOW_NOW_REQ.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        src.allow_now(now);
+                    }
+                    match refresh(&mut src, &HttpFetcher::new(), &live, now).await {
+                        RefreshOutcome::Applied(sub) => {
+                            push_nodes(&engine2, &sub);
+                            *engine2.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(sub);
+                        }
+                        RefreshOutcome::Failed(e) => tracing::warn!("refresh failed: {e}"),
+                        RefreshOutcome::Skipped { .. } => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    // A hand-run `serve --tun` must mean the same thing as the installed task:
+    // without the scope flag the relay would only capture a test range, and the
+    // user would see "it says taken over but nothing changed".
+    if tun && std::env::var("SMARTVPN_SCOPE").is_err() {
+        std::env::set_var("SMARTVPN_SCOPE", "all");
+        eprintln!("tun: SMARTVPN_SCOPE defaulted to all (export it explicitly to override)");
+    }
+
+    let tun_finished = if tun {
+        engine.running.store(true, std::sync::atomic::Ordering::Relaxed);
+        *engine.tun_note.lock().expect("tun_note poisoned") = String::new();
+        let running = engine.clone();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Armed before the relay can even start: a takeover that hangs while
+        // installing routes is the same failure as one that hangs while
+        // forwarding, and in both cases the routes must not stay behind.
+        let watch_finished = finished.clone();
+        std::thread::spawn(move || {
+            let done = move || watch_finished.load(std::sync::atomic::Ordering::SeqCst);
+            run_watchdog(
+                &quit_requested,
+                // The relay's own heartbeat: routes deleted, adapter released,
+                // adapter wait polling, session (re)started, backoff ticking.
+                &sv_net::relay::progress,
+                &claim_fallback_teardown,
+                &done,
+                &|| CLEAN_SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst),
+                WATCHDOG_IDLE_BOUND,
+                WATCHDOG_POLL,
+                &|d| std::thread::sleep(d),
+                // Bounded by construction: the watchdog may not hang inside the
+                // recovery it exists to trigger.
+                &|| {
+                    let notes = sv_net::repair_bounded(WATCHDOG_REPAIR_BUDGET);
+                    TEARDOWN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+                    notes
+                },
+                &|code| std::process::exit(code),
+            )
+        });
+        let relay_returned = finished.clone();
+        std::thread::spawn(move || {
+            let _finished = RelayFinishedGuard(finished);
+            eprintln!("tun: thread start (fake={fake_node})");
+            let (sub, node) = if fake_node {
+                match fake_profile() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("tun: fake node failed: {e}");
+                        *running.tun_note.lock().expect("tun_note poisoned") =
+                            format!("测试节点没起来：{e}");
+                        running
+                            .running
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            } else {
+                if sv_net::stop_requested() {
+                    running
+                        .running
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                // No --url: use whatever profile the app already cached, so the
+                // installed engine works without being handed a token every run.
+                // Nothing here touches the network.
+                let path = [
+                    publish_path().parent().map(|d| d.join("sub-cache.yaml")),
+                    Some(sv_sub::cache::dir().join("sub-cache.yaml")),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|p| p.exists());
+                let ready = path
+                    .as_ref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .and_then(|t| sv_sub::parse::parse_subscription(&t, "engine").ok())
+                    .map(|s| s.nodes.iter().any(|n| n.server.trim() != "127.0.0.1"))
+                    == Some(true);
+                if ready {
+                    // The note was only a "still waiting" hint.
+                    *running.tun_note.lock().expect("tun_note poisoned") = String::new();
+                    (path.unwrap().to_string_lossy().to_string(), String::new())
+                } else {
+                    // No cached profile, or one with nothing but placeholders:
+                    // waiting (15 s, then forever) left the machine uncaptured
+                    // for no reason. The direct-only sentinel starts the relay in
+                    // a mode where adapter, routes and direct forwarding still
+                    // come up, and the fetch loop keeps watching
+                    // `subscription.url`, so nodes that appear later are dialled
+                    // by the flows this session already carries.
+                    *running.tun_note.lock().expect("tun_note poisoned") =
+                        "没有可用订阅：仅直连接管（拿到节点后自动转发）".into();
+                    (sv_net::relay::DIRECT_ONLY_SUB.to_string(), String::new())
+                }
+            };
+            eprintln!(
+                "tun: relay starting with sub={}",
+                if sub == sv_net::relay::DIRECT_ONLY_SUB {
+                    "<direct-only, no subscription>"
+                } else {
+                    &sub
+                }
+            );
+            // A VPN that silently stops capturing is the same class of failure
+            // as an outage. If the relay returns while nobody asked it to stop,
+            // restart it with backoff and say so in the panel.
+            let mut attempt = 0u32;
+            let mut backoff = 2u64;
+            loop {
+                let report = sv_net::relay::run_relay(
+                    &sub, &node, 3600, None, false, false, false, None, None, false, false, None,
+                    ENGINE_RELAY_CAP_MB,
+                );
+                eprintln!("tun: stopped, ok={} notes={:?}", report.ok, report.notes);
+                if sv_net::stop_requested() {
+                    *running.tun_note.lock().expect("tun_note poisoned") =
+                        "已停止（用户退出）".into();
+                    break;
+                }
+                let raw = if report.ok {
+                    format!(
+                        "转发结束（{} 个决定）",
+                        report.direct_ok + report.proxied_ok + report.rejected
+                    )
+                } else {
+                    report
+                        .notes
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "无原因".into())
+                };
+                if report.ok {
+                    // `run_relay` returns after its 120 s budget by design; that
+                    // is a healthy run, not an interruption. Without this reset
+                    // the engine gave up after six good runs (~12 minutes).
+                    attempt = 0;
+                    backoff = 2;
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                // Never give up: a logon start can beat the network by a
+                // minute (DHCP/VPN dial), and the old five-attempt cap left the
+                // machine uncaptured until a manual restart. Backoff is capped
+                // at 30 s, so recovery is prompt once the adapter is usable.
+                attempt = attempt.saturating_add(1);
+                *running.tun_note.lock().expect("tun_note poisoned") =
+                    format!("转发中断，{backoff}s 后第 {attempt} 次重试：{raw}");
+                relay_beating_sleep(backoff * 1000);
+                backoff = (backoff * 2).min(30);
+            }
+            running
+                .running
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+        // Never joined: joining a thread parked in the kernel is the hang this
+        // path exists to avoid. `serve` polls the flag the thread sets on the way
+        // out, bounded by the watchdog's own bound.
+        Some(relay_returned)
+    } else {
+        None
+    };
+
+    // From here on, every way out of `serve` is a shutdown the watchdog must know
+    // about — including an error return that skips the teardown tail. The guard is
+    // tied to `tun_finished` so it exists exactly when a TUN thread can be holding
+    // routes, and it arms when `serve` returns, not when the block above ends.
+    let _shutdown_arm = tun_finished.as_ref().map(|_| ShutdownArmGuard);
+
+    // An open panel talks to the previous port with the previous token. Reuse
+    // both when nothing else holds them, so a restart does not leave every
+    // rendered page polling a dead endpoint and looking "wrong" until the user
+    // finds panel.url again. A saved value that no longer binds falls back.
+    let previous = publish
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let previous_port = previous
+        .as_ref()
+        .and_then(|v| v.get("port"))
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0);
+    let token = previous
+        .as_ref()
+        .and_then(|v| v.get("token"))
+        .and_then(|v| v.as_str())
+        .filter(|t| t.len() >= 16)
+        .map(str::to_string)
+        .unwrap_or_else(new_token);
+    let config = |port: u16| ControlConfig {
+        token: token.clone(),
+        port,
+        // The tray owns the lifetime; the panel may idle out only when the
+        // process is meant to exit with it.
+        idle: Duration::from_secs(if tray { 0 } else { idle }),
+    };
+    let wanted = if port != 0 {
+        port
+    } else {
+        previous_port.unwrap_or(0)
+    };
+    let handle = match ControlHost::start(config(wanted), engine.clone()) {
+        Ok(handle) => handle,
+        Err(e) if wanted != 0 => {
+            eprintln!("control: port {wanted} unavailable ({e}), picking a fresh one");
+            ControlHost::start(config(0), engine.clone())?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Keep the address for the banner, then hand the handle to the waiter.
+    let addr = handle.addr;
+    // A stale tab keeps rendering its last frame and its polls fail, which
+    // looks exactly like "the data is wrong". Publish the live URL in a fixed
+    // place so the user never has to guess which port is current.
+    let panel_url = format!("http://127.0.0.1:{}/#t={}", addr.port(), token);
+    {
+        // Always in the per-user folder, whatever the cache dir is: this is the
+        // path the docs point at and the one a non-elevated reader can open.
+        let dir = sv_sub::cache::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("panel.url"), &panel_url);
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let user_dir = std::path::PathBuf::from(local).join("SmartVPN");
+            let _ = std::fs::create_dir_all(&user_dir);
+            let _ = std::fs::write(user_dir.join("panel.url"), &panel_url);
+        }
+    }
+    if let Some(path) = &publish {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let body = json!({
+            "url": panel_url,
+            "port": addr.port(),
+            "token": token,
+            "pid": std::process::id(),
+        });
+        let _ = std::fs::write(path, body.to_string());
+    }
+    println!(
+        "control: http://127.0.0.1:{}/#t={} (idle {}s)",
+        addr.port(),
+        token,
+        idle
+    );
+
+    // Whoever owns the lifetime — the tray loop or the panel — the engine
+    // leaves only through one path: a stop request, a relay that is really
+    // joined, and a forced cleanup if it is not.
+    if tray {
+        let url = format!("http://127.0.0.1:{}/#t={}", addr.port(), token);
+        eprintln!("tray: starting with {url}");
+        // A thin tray (or the panel) asks for shutdown over HTTP; the tray's
+        // own menu closes this window. Both end the same loop.
+        tokio::spawn(async move {
+            loop {
+                if QUIT_REQ.load(std::sync::atomic::Ordering::Relaxed) {
+                    tray::request_close();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let tray_loop = tokio::task::spawn_blocking(move || {
+            tray::run(url, "SmartVPN - 右键打开设置".to_string())
+        });
+        // Do not depend on the tray window delivering WM_DESTROY: if the engine
+        // is asked to quit (thin tray, CLI, panel) the shutdown must happen even
+        // when the message loop never returns.
+        tokio::select! {
+            _ = tray_loop => {}
+            _ = wait_for_quit() => {}
+        }
+    } else {
+        // The installed logon task runs without --tray and nobody owns the
+        // panel, so "stop because the panel closed" never fires. A thin tray's
+        // POST /api/quit must end it as well, otherwise 退出 leaves the machine
+        // captured in exactly the way the user just saw.
+        // Poll instead of blocking on `wait_stopped`: a spawn_blocking task
+        // cannot be cancelled, and tokio waits for the blocking pool before the
+        // process exits — that is what kept the engine alive after /api/quit
+        // even though its routes were already gone.
+        loop {
+            if QUIT_REQ.load(std::sync::atomic::Ordering::Relaxed) || handle.try_done() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    // Network first, panel second: the user must not see "控制面已退出" while
+    // traffic is still captured by a relay that has not unwound yet.
+    // The marker goes first: the watchdog arms on it, and it must be armed before
+    // the runtime is asked to stop — a runtime that never reaches its teardown
+    // tail is precisely the case the watchdog exists for.
+    SHUTDOWN_REQ.store(true, std::sync::atomic::Ordering::SeqCst);
+    sv_net::request_stop();
+    if let Some(finished) = &tun_finished {
+        // Bounded and flag-based, not a join: a join on a thread parked in the
+        // kernel never returns. The bound is the watchdog's own idle bound, so
+        // whichever of the two notices first is the one that sweeps.
+        let deadline = Instant::now() + WATCHDOG_IDLE_BOUND;
+        while !finished.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !finished.load(std::sync::atomic::Ordering::SeqCst) {
+            // The relay did not answer the stop request, and the routes it
+            // installed are still in the table. They must go before this process
+            // leaves — exiting over a half-deleted route table is how the machine
+            // stays offline with no panel left to blame. One sweep, one owner:
+            // whoever wins the claim runs it, the other waits for it to land.
+            tracing::warn!(
+                "shutdown: the relay thread made no progress for {}s; taking over the sweep",
+                WATCHDOG_IDLE_BOUND.as_secs()
+            );
+            if claim_fallback_teardown() {
+                for note in sv_net::repair_bounded(WATCHDOG_REPAIR_BUDGET) {
+                    eprintln!("repair: {note}");
+                }
+                TEARDOWN_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                let until = Instant::now() + WATCHDOG_REPAIR_BUDGET + Duration::from_secs(2);
+                while !TEARDOWN_DONE.load(std::sync::atomic::Ordering::SeqCst)
+                    && Instant::now() < until
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            // Not a clean exit: the sweep above is the only thing standing between
+            // this machine and a captured network with no engine to blame.
+            exit_engine_self();
+            std::process::exit(1);
+        }
+    }
+    // The engine must not leave pinned hosts records behind: clear them before
+    // the final exit through the same bounded path the guard uses.
+    exit_engine_self();
+    handle.shutdown();
+    eprintln!("serve: exited");
+    // Exit explicitly: a spawn_blocking task (the tray message loop) cannot be
+    // cancelled, and dropping the runtime would wait for it forever — the
+    // process would stay alive with its routes already removed.
+    // Teardown is complete and the process is about to exit on its own terms:
+    // stand the watchdog down so a normal (if slow) shutdown is never preempted
+    // by a second sweep. A relay thread that never returned is the case the
+    // watchdog is still allowed to finish — its routes are the ones left behind.
+    CLEAN_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::process::exit(0);
+}
+
+/// Resolves when an external caller asked the engine to quit.
+async fn wait_for_quit() {
+    loop {
+        if QUIT_REQ.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// How long the relay thread may go *without a heartbeat* after the quit request
+/// before the watchdog sweeps the routing itself. Every step of its teardown is
+/// bounded (3 s per route command, 1.5 s waiting for the adapter) and beats when
+/// it lands, and the start/backoff path beats too — so a live relay is never
+/// silent this long. A fixed 5 s wall-clock bound fired on healthy shutdowns:
+/// movement is the only signal that separates "slow" from "wedged".
+const WATCHDOG_IDLE_BOUND: Duration = Duration::from_secs(10);
+
+/// Poll step of the watchdog thread.
+const WATCHDOG_POLL: Duration = Duration::from_millis(100);
+
+/// Budget for the watchdog's own sweep. Tighter than `smartvpn repair`'s: this
+/// runs on the exit path of a process that is already wedged, so the sweep has
+/// to be the shortest bounded thing that can still put the routing back.
+const WATCHDOG_REPAIR_BUDGET: Duration = Duration::from_secs(10);
+
+/// Set once the engine's own teardown has finished. The watchdog stands down on
+/// it: without this, a clean shutdown that happens to be slow could be preempted
+/// by the watchdog's own sweep and `process::exit`.
+static CLEAN_SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set at the head of serve's teardown — tray close, idle close, page close, an
+/// error path — before the runtime is asked to stop the relay. The watchdog arms
+/// on this *or* on the control plane's quit, and never on `sv_net::stop_requested`:
+/// that flag only appears once a task reaches its tail, which is the very step
+/// that can hang.
+static SHUTDOWN_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One fallback sweep per process: two `repair_bounded` calls racing over the
+/// same routes is how a cleanup ends up half-deleted.
+static TEARDOWN_CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set when that sweep has landed, so whoever lost the claim waits for it
+/// instead of exiting over a route table that is still being edited.
+static TEARDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn claim_fallback_teardown() -> bool {
+    !TEARDOWN_CLAIMED.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// What the watchdog arms on: the control plane's quit (set synchronously by the
+/// control plane thread, before any await) or serve's own teardown marker.
+fn quit_requested() -> bool {
+    QUIT_REQ.load(std::sync::atomic::Ordering::Relaxed)
+        || SHUTDOWN_REQ.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Arms the shutdown marker on every way out of `serve` once a TUN thread exists
+/// — including the `?` paths that never reach the teardown tail. Those early
+/// returns are exactly the ones that used to leave the routes installed.
+struct ShutdownArmGuard;
+
+impl Drop for ShutdownArmGuard {
+    fn drop(&mut self) {
+        SHUTDOWN_REQ.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One watchdog pass: `waited` is the time since the quit request, and the sweep
+/// only runs once `bound` is exceeded. `cleanup` always runs before `exit`; all
+/// three are injected so the bound is testable without a real relay, a real
+/// wait, or a real process exit. `cleanup` must be a bounded primitive — the
+/// watchdog is the last line of defence and may not hang in it.
+/// Returns true when the watchdog ended the run.
+fn watchdog_pass(
+    waited: Duration,
+    bound: Duration,
+    cleanup: &dyn Fn() -> Vec<String>,
+    exit: &dyn Fn(i32),
+) -> bool {
+    if waited < bound {
+        return false;
+    }
+    eprintln!(
+        "watchdog: the relay thread has made no progress {}s after the quit request; removing routes on its behalf",
+        waited.as_secs_f32()
+    );
+    let notes = cleanup();
+    eprintln!("watchdog: bounded repair {notes:?}");
+    eprintln!(
+        "watchdog: exiting the process; the routes are volatile, so a reboot or the next \
+         engine start (which runs `repair` first) clears whatever this left behind"
+    );
+    exit(1);
+    true
+}
+
+/// The watchdog thread body. A plain OS thread on purpose: the failure it covers
+/// is a runtime that can no longer make progress, so the recovery path must not
+/// depend on tokio. It waits for the quit request, gives the relay `idle_bound`
+/// of *silence* — `beat` is the relay's progress counter, and any movement resets
+/// the clock — then runs the bounded sweep before ending the process. It stands
+/// down when the relay returns, when the engine says its own teardown is
+/// complete, or when the shutdown path already owns the sweep.
+fn run_watchdog(
+    quit: &dyn Fn() -> bool,
+    beat: &dyn Fn() -> u64,
+    claim: &dyn Fn() -> bool,
+    relay_finished: &dyn Fn() -> bool,
+    cancelled: &dyn Fn() -> bool,
+    idle_bound: Duration,
+    poll: Duration,
+    sleep: &dyn Fn(Duration),
+    cleanup: &dyn Fn() -> Vec<String>,
+    exit: &dyn Fn(i32),
+) {
+    eprintln!("watchdog: armed; waiting for the quit request");
+    while !quit() {
+        if cancelled() {
+            eprintln!("watchdog: the engine finished without a quit request; standing down");
+            return;
+        }
+        sleep(poll);
+    }
+    eprintln!(
+        "watchdog: quit requested; the relay gets {}s of silence before the sweep",
+        idle_bound.as_secs()
+    );
+    let mut idle = Duration::ZERO;
+    let mut last_beat = beat();
+    loop {
+        if cancelled() {
+            eprintln!("watchdog: teardown is complete; standing down");
+            return;
+        }
+        if relay_finished() {
+            eprintln!("watchdog: the relay thread returned; its own teardown is the answer");
+            return;
+        }
+        let now_beat = beat();
+        if now_beat != last_beat {
+            // The relay is working — mid-teardown, mid-backoff, anything. A slow
+            // shutdown is not a hung one; only silence is.
+            last_beat = now_beat;
+            idle = Duration::ZERO;
+        } else {
+            idle += poll;
+        }
+        if idle >= idle_bound {
+            if !claim() {
+                eprintln!(
+                    "watchdog: the shutdown path already owns the fallback sweep; standing down \
+                     instead of racing it"
+                );
+                return;
+            }
+            watchdog_pass(idle, idle_bound, cleanup, exit);
+            return;
+        }
+        sleep(poll);
+    }
+}
+
+/// Sleeps in slices, beating the relay's progress heartbeat each slice. Waiting
+/// for a node profile or for the next relay attempt is not a hang, and the
+/// watchdog must not read a 30 s backoff as one — it would sweep and exit a
+/// process that was about to recover on its own.
+fn relay_beating_sleep(ms: u64) {
+    let mut left = ms;
+    while left > 0 {
+        let step = left.min(500);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
+        sv_net::relay::note_progress();
+    }
+}
+
+/// Marks the relay thread as returned for the watchdog, on every way out of the
+/// thread body — including the early returns for a missing profile.
+struct RelayFinishedGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for RelayFinishedGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn new_token() -> String {
+    let mut buf = [0u8; 16];
+    if getrandom::getrandom(&mut buf).is_err() {
+        // Fall back to time+pid only if the OS RNG is unavailable.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0) as u64;
+        let mixed = nanos ^ ((std::process::id() as u64) << 32);
+        return format!("{:032x}", mixed as u128 * 0x9e37_79b9_7f4a_7c15);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / 1024.0 / 1024.0 / 1024.0
+}
+
+fn render_table(sub: &Subscription) -> String {
+    let mut s = String::new();
+    let m = &sub.meta;
+    if let Some(a) = &m.account {
+        s.push_str(&format!("账号: {a}\n"));
+    }
+    if let Some(p) = &m.plan {
+        s.push_str(&format!("套餐: {p}"));
+        if let Some(d) = m.expires_in_days {
+            s.push_str(&format!("（剩余 {d} 天）"));
+        }
+        s.push('\n');
+    }
+    if let (Some(left), Some(total)) = (m.traffic_left, m.traffic_total) {
+        s.push_str(&format!(
+            "剩余: {:.1} GiB / {:.1} GiB\n",
+            gib(left),
+            gib(total)
+        ));
+    }
+    if let Some(d) = m.reset_day {
+        s.push_str(&format!("重置: 每月{d}日\n"));
+    }
+    if let Some(t) = &m.server_time {
+        s.push_str(&format!("服务端时间: {t}\n"));
+    }
+    s.push_str(&format!("\n节点 ({}):\n", sub.nodes.len()));
+    for n in &sub.nodes {
+        s.push_str(&format!(
+            "  {:<6} {:<44} {}:{}\n",
+            format!("{}x", n.cost_multiplier),
+            n.name,
+            n.server,
+            n.port
+        ));
+    }
+    s.push_str(&format!("\n组 ({}):\n", sub.groups.len()));
+    for g in &sub.groups {
+        s.push_str(&format!(
+            "  {} [{:?}] {} 成员{}\n",
+            g.name,
+            g.kind,
+            g.members.len(),
+            if g.dropped.is_empty() {
+                String::new()
+            } else {
+                format!("，丢弃伪节点{}", g.dropped.len())
+            }
+        ));
+    }
+    s.push_str(&format!("\n基础规则: {}\n", sub.base_rules.len()));
+    if !m.unparsed.is_empty() {
+        s.push_str("\n未识别文案:\n");
+        for u in &m.unparsed {
+            s.push_str(&format!("  {u}\n"));
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_contains_nodes_and_meta() {
+        let text = include_str!("../../sv-sub/tests/fixtures/clash_sanitized.yaml");
+        let sub = sv_sub::parse::parse_subscription(text, "2026-11-20T08:00:00Z").unwrap();
+        let out = render_table(&sub);
+        assert!(out.contains("hk-example-1"));
+        assert!(out.contains("2x"));
+        assert!(out.contains("账号: user@example.com"));
+        assert!(out.contains("剩余: 120.0 GiB / 200.0 GiB"));
+        assert!(out.contains("重置: 每月1日"));
+    }
+
+    /// The engine's own relay run must never carry a traffic ceiling: the 256
+    /// MiB cap was a harness limit that shipped, and a working VPN stopped
+    /// capturing mid-session. Only `tun-relay`/`tun-smoke` take one, from the
+    /// user's own `--max-mb`.
+    #[test]
+    fn the_engine_relay_runs_without_a_traffic_cap() {
+        assert_eq!(
+            ENGINE_RELAY_CAP_MB,
+            None,
+            "serve must pass None to run_relay; a cap belongs to the tun commands"
+        );
+    }
+
+    /// Both tun commands report a failed run through the exit code, so a script
+    /// cannot mistake a dead relay for a clean one.
+    #[test]
+    fn a_failed_tun_report_exits_nonzero() {
+        assert_eq!(tun_exit_code(false), Some(1), "a failed run is a failed exit");
+        assert_eq!(tun_exit_code(true), None, "a healthy run exits normally");
+    }
+
+    /// The panel's subscription address is checked before it is written: a
+    /// prefix match let `http://` (no host), a bare hostname, an `ftp://` URL
+    /// and a two-line paste through to the fetcher.
+    #[test]
+    fn only_a_real_http_url_is_stored_as_the_subscription() {
+        assert_eq!(
+            check_subscription_url("https://example.com/a.yaml").as_deref(),
+            Ok("https://example.com/a.yaml")
+        );
+        assert_eq!(
+            check_subscription_url("  http://example.com:8080/a  ").as_deref(),
+            Ok("http://example.com:8080/a"),
+            "the surrounding blanks are the panel's, not part of the address"
+        );
+        for bad in [
+            "",
+            "   ",
+            "example.com/a.yaml",
+            "ftp://example.com/a.yaml",
+            "http://",
+            "https://",
+            "https://:8080/a.yaml",
+            "http://exa mple.com/a.yaml",
+            "https://example.com/a.yaml\nhttps://evil.example",
+            "https://example.com/a\t.yaml",
+        ] {
+            assert!(check_subscription_url(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_broken_smart_file_is_off_not_a_crash() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("sv-smart-load-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing: an empty model, so the relay pays nothing.
+        assert!(load_smart_file(&dir.join("missing.json"), Some("默认"))
+            .domains
+            .is_empty());
+
+        let good = dir.join("smart.json");
+        std::fs::write(
+            &good,
+            r#"{"version":2,"profiles":[{"group":"默认","domains":[{"domain":"example.com","state":"tunnel"}]}]}"#,
+        )
+        .unwrap();
+        let model = load_smart_file(&good, Some("默认"));
+        assert_eq!(model.domains.len(), 1);
+        assert_eq!(model.domains[0].state, sv_smart::State::Tunnel);
+
+        // Invalid: still empty, and the bytes are kept beside the file.
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        assert!(load_smart_file(&bad, Some("默认")).domains.is_empty());
+        assert!(!bad.exists(), "the corrupt file is moved aside");
+        assert!(dir.join("bad.json.bad").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v1_smart_file_migrates_to_the_active_group_once() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-smart-migrate-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"group_id":"A","resolvers":["8.8.8.8"],"domains":[{"domain":"example.com","state":"tunnel"}]}"#,
+        )
+        .unwrap();
+
+        let smart = load_smart_file(&path, Some("默认"));
+        assert_eq!(smart.domains.len(), 1);
+        assert_eq!(smart.resolvers, ["8.8.8.8"]);
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.contains("group_id"),
+            "the migrated write drops the dead key: {on_disk}"
+        );
+        let file = sv_smart::SmartFile::from_json(&on_disk).expect("the file is v2 now");
+        assert_eq!(file.version, sv_smart::FILE_VERSION);
+        assert_eq!(file.profiles.len(), 1);
+        assert_eq!(file.for_group("默认").expect("the active group").group, "默认");
+        assert_eq!(file.profile_smart("默认").unwrap().resolvers, ["8.8.8.8"]);
+
+        // A second load is a plain read: the bytes stay as they were written.
+        let again = load_smart_file(&path, Some("默认"));
+        assert_eq!(again.domains.len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), on_disk);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v2_file_loads_only_the_active_profile() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-smart-active-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"默认","domains":[{"domain":"a.example.com"}]},
+                {"group":"工作","domains":[{"domain":"b.example.com"},{"domain":"c.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let active = load_smart_file(&path, Some("工作"));
+        assert_eq!(
+            active
+                .domains
+                .iter()
+                .map(|entry| entry.domain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b.example.com", "c.example.com"],
+            "the other profile is stored config, not routing"
+        );
+
+        // A group with no profile is smart off, not a crash and not a rewrite.
+        let before = std::fs::read_to_string(&path).unwrap();
+        let missing = load_smart_file(&path, Some("没有这个组"));
+        assert!(missing.domains.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_invalid_active_profile_is_off_and_the_file_stays() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-smart-invalid-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"默认","domains":[{"domain":"localhost"}]},
+                {"group":"工作","domains":[{"domain":"b.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let smart = load_smart_file(&path, Some("默认"));
+        assert!(
+            smart.domains.is_empty(),
+            "an unusable active profile turns smart off"
+        );
+        assert!(path.exists(), "the file is not quarantined");
+        assert!(!dir.join("smart.json.bad").exists());
+        // The other profile still reads back.
+        let other = load_smart_file(&path, Some("工作"));
+        assert_eq!(other.domains.len(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_policy_is_seeded_and_names_the_migration_group() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-policy-seed-{}-{nonce}", std::process::id()));
+        let policy = dir.join("policy.cfg");
+
+        // The engine has to know the active group before it can migrate a v1
+        // smart file, so a first run seeds the policy instead of guessing.
+        let group = active_group_at(&policy);
+        assert!(
+            group.as_deref().is_some_and(|g| !g.is_empty()),
+            "a seeded policy always has a group"
+        );
+        assert!(policy.exists(), "the seeded policy is on disk for the panel");
+
+        let smart = dir.join("smart.json");
+        std::fs::write(
+            &smart,
+            r#"{"version":1,"group_id":"A","domains":[{"domain":"example.com"}]}"#,
+        )
+        .unwrap();
+        let smart_model = load_smart_file(&smart, group.as_deref());
+        let file = sv_smart::SmartFile::from_json(&std::fs::read_to_string(&smart).unwrap())
+            .expect("migrated to v2");
+        assert!(
+            file.for_group(group.as_deref().unwrap()).is_some(),
+            "one profile, the active group"
+        );
+        assert_eq!(smart_model.domains.len(), 1);
+
+        // An existing policy is read, never overwritten. A valid file needs two
+        // gate stages and a decide stage, so the text is a real one.
+        std::fs::write(
+            &policy,
+            "active: 工作\nmiss: direct\n\ngroup: 工作\n[gate] a\nmode: whitelist\n[gate] b\nmode: blacklist\n[decide] c\nANY:  -> tunnel 0\n",
+        )
+        .unwrap();
+        assert_eq!(active_group_at(&policy).as_deref(), Some("工作"));
+        let text = std::fs::read_to_string(&policy).unwrap();
+        assert_eq!(active_group_at(&policy).as_deref(), Some("工作"));
+        assert_eq!(std::fs::read_to_string(&policy).unwrap(), text);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_unreadable_policy_is_never_seeded_over_and_keeps_smart_off() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-policy-unreadable-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = dir.join("policy.cfg");
+        // Not UTF-8: reading fails with something other than NotFound, so this
+        // is a file that exists and cannot be read, not a first run.
+        std::fs::write(&policy, [0xff, 0xfe, b'a', 0x00]).unwrap();
+        let before = std::fs::read(&policy).unwrap();
+
+        assert_eq!(
+            active_group_at(&policy),
+            None,
+            "an unreadable policy has no group to report"
+        );
+        assert_eq!(
+            std::fs::read(&policy).unwrap(),
+            before,
+            "the user's bytes are never replaced by a seed"
+        );
+
+        // A v1 store beside it is not migrated into a guessed group, and it is
+        // not quarantined either: nothing here is wrong with it.
+        let smart = dir.join("smart.json");
+        std::fs::write(
+            &smart,
+            r#"{"version":1,"group_id":"A","domains":[{"domain":"example.com"}]}"#,
+        )
+        .unwrap();
+        let smart_before = std::fs::read_to_string(&smart).unwrap();
+        let model = load_smart_file(&smart, active_group_at(&policy).as_deref());
+        assert!(model.domains.is_empty(), "smart routing stays off");
+        assert_eq!(
+            std::fs::read_to_string(&smart).unwrap(),
+            smart_before,
+            "the store is left exactly as it was"
+        );
+        assert!(!dir.join("smart.json.bad").exists(), "nothing is quarantined");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same rule for a file that reads as text but is not a policy: the
+    /// seeded group name is a guess about a file the engine **can** read, so a
+    /// parse failure keeps smart off exactly like an unreadable file does, and
+    /// the v1 store is left for the user to fix.
+    #[test]
+    fn an_unparsable_policy_keeps_smart_off_and_its_v1_store_alone() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-policy-unparsable-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = dir.join("policy.cfg");
+        // Valid UTF-8, and the parser refuses it: no `group:` chunk, so there is
+        // no active group to name and none to migrate into.
+        std::fs::write(&policy, "active: 工作\nmiss: direct\n").unwrap();
+        let before = std::fs::read(&policy).unwrap();
+
+        assert_eq!(
+            active_group_at(&policy),
+            None,
+            "a policy that does not parse has no group to report"
+        );
+        assert_eq!(
+            std::fs::read(&policy).unwrap(),
+            before,
+            "the user's bytes are never replaced by a seed"
+        );
+
+        let smart = dir.join("smart.json");
+        std::fs::write(
+            &smart,
+            r#"{"version":1,"group_id":"A","domains":[{"domain":"example.com"}]}"#,
+        )
+        .unwrap();
+        let smart_before = std::fs::read_to_string(&smart).unwrap();
+        let model = load_smart_file(&smart, active_group_at(&policy).as_deref());
+        assert!(model.domains.is_empty(), "smart routing stays off");
+        assert_eq!(
+            std::fs::read_to_string(&smart).unwrap(),
+            smart_before,
+            "the v1 store is not migrated into a guessed group"
+        );
+        assert!(!dir.join("smart.json.bad").exists(), "nothing is quarantined");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The routing snapshot and the curve store are process-wide, so the tests
+    /// that publish one must not run against each other.
+    static ROUTING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn baseline_save_merges_the_disk_file_instead_of_rewriting_it() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-baseline-merge-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart-baseline.json");
+
+        // The file holds a curve per profile; memory only ever holds the
+        // active profile's curves.
+        let stored = sv_smart::BaselineFile::from_domains(vec![
+            sv_smart::Baseline::new("other-profile.example", 3),
+            sv_smart::Baseline::new("active.example", 3),
+        ]);
+        std::fs::write(&path, stored.to_json().unwrap()).unwrap();
+
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![sv_smart::Domain::new("active.example")];
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "A",
+            smart: std::sync::Arc::new(model),
+        });
+        let mut learned = sv_smart::Baseline::new("active.example", 3);
+        for _ in 0..30 {
+            learned.observe(3_600_000, 60.0, 100.0, true, 0);
+        }
+        assert_eq!(sv_net::smart::install_baselines(vec![learned]), 1);
+
+        sv_net::smart::merge_baseline_file(&path).expect("save");
+        let on_disk =
+            sv_smart::BaselineFile::parse(&std::fs::read_to_string(&path).unwrap()).expect("v1 file");
+        let names: Vec<&str> = on_disk.domains.iter().map(|c| c.domain.as_str()).collect();
+        assert_eq!(names.len(), 2, "the other profile's curve survives: {names:?}");
+        assert!(names.contains(&"other-profile.example"));
+        let active = on_disk
+            .domains
+            .iter()
+            .find(|c| c.domain == "active.example")
+            .expect("the active curve is there");
+        assert!(
+            (active.value_at(60.0) - 800.0).abs() > 1.0,
+            "the learned curve replaced the stored one"
+        );
+
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "A",
+            smart: std::sync::Arc::new(sv_smart::Smart::default()),
+        });
+        sv_net::smart::install_baselines(Vec::new());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The watcher's digest rule: an edit that only moves another group's slot
+    /// must not reinstall the live profile, bump the epoch, sync hosts or merge
+    /// curves — and the same digest must still notice an edit to the live one.
+    #[test]
+    fn a_change_to_another_group_does_not_reload_the_live_profile() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-watch-digest-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        let baseline = dir.join("smart-baseline.json");
+
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"}]},
+                {"group":"B","domains":[{"domain":"b.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+        let model = load_smart_file(&path, Some("A"));
+        let epoch = sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::clone(&model),
+        });
+        let mut watch = LiveWatch {
+            digest: profile_digest(Some("A"), &model),
+            group: "A".into(),
+        };
+
+        // The panel saved group B: the file moved, the live profile did not.
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"}]},
+                {"group":"B","domains":[{"domain":"b.example.com"},{"domain":"new.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(
+            !reload_smart_if_changed(&path, &baseline, Some("A"), &mut watch),
+            "an inactive profile changes nothing"
+        );
+        let live = sv_net::routing::routing_snapshot();
+        assert_eq!(live.epoch, epoch, "no install means no epoch bump");
+        assert_eq!(live.profile, "A");
+        assert_eq!(
+            live.smart
+                .domains
+                .iter()
+                .map(|entry| entry.domain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a.example.com"],
+            "the live model is exactly what startup installed"
+        );
+        assert!(!baseline.exists(), "no curve merge ran");
+
+        // The other direction: the live profile's own body moved.
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"},{"domain":"c.example.com"}]},
+                {"group":"B","domains":[{"domain":"b.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+        let after = load_smart_file(&path, Some("A"));
+        assert_ne!(
+            profile_digest(Some("A"), &after),
+            watch.digest,
+            "an edit to the live profile is a reload"
+        );
+
+        // Leave the process-wide routing without a profile for the other tests.
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The cross-group guard: a hand-edit moved `active:` to B, but no
+    /// activation ran, so the engine still routes A. The tick must not install
+    /// B's model under A's pipeline, A's probe rows and A's hosts records — it
+    /// follows the live profile instead, and a later edit to A's own slot still
+    /// lands while the file keeps naming B.
+    #[test]
+    fn a_hand_moved_active_line_never_installs_another_group() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sv-watch-cross-group-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        let baseline = dir.join("smart-baseline.json");
+        // The follow path installs, and an install syncs hosts: keep that write
+        // inside the temp dir.
+        std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"}]},
+                {"group":"B","domains":[{"domain":"b.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+
+        // Startup: A is live, and the watcher is anchored on that install.
+        let model = load_smart_file(&path, Some("A"));
+        let epoch = sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::clone(&model),
+        });
+        let mut watch = LiveWatch {
+            digest: profile_digest(Some("A"), &model),
+            group: "A".into(),
+        };
+
+        // The tick after the hand-edit: the file names B, the engine routes A.
+        assert!(
+            !reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            "the file's active group is not the live one, so nothing installs"
+        );
+        let live = sv_net::routing::routing_snapshot();
+        assert_eq!(live.epoch, epoch, "no install means no epoch bump");
+        assert_eq!(live.profile, "A", "the live pair did not move");
+        assert!(
+            live.smart
+                .domains
+                .iter()
+                .any(|entry| entry.domain == "a.example.com"),
+            "A's model is still live: {:?}",
+            live.smart.domains
+        );
+        assert!(
+            !live.smart
+                .domains
+                .iter()
+                .any(|entry| entry.domain == "b.example.com"),
+            "B's model must not be installed under A's pipeline"
+        );
+        assert!(!baseline.exists(), "no curve merge ran");
+
+        // Following the live profile is not a frozen watcher: an edit to A's own
+        // slot lands, while the policy still names B.
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"},{"domain":"c.example.com"}]},
+                {"group":"B","domains":[{"domain":"b.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(
+            reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            "an edit to the live profile is still a reload"
+        );
+        let live = sv_net::routing::routing_snapshot();
+        assert_eq!(live.epoch, epoch + 1, "exactly one install");
+        assert_eq!(live.profile, "A", "and it is still A");
+        assert!(
+            live.smart
+                .domains
+                .iter()
+                .any(|entry| entry.domain == "c.example.com"),
+            "the edit landed: {:?}",
+            live.smart.domains
+        );
+        assert!(
+            !live.smart
+                .domains
+                .iter()
+                .any(|entry| entry.domain == "b.example.com"),
+            "B stays out of the live model"
+        );
+
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+        std::env::remove_var("SMARTVPN_HOSTS");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The watcher against a confirmed activation. Activation installed group
+    /// B's profile together with B's pipeline (one write) and loaded B's curves
+    /// from the curve file. The next tick still believes A is live, so its
+    /// digest differs — and it must not re-install B from the store: that would
+    /// drop the curves activation loaded, bump the epoch and re-sync hosts for
+    /// nothing. It anchors on the live pair instead, and still notices a later
+    /// edit to B's own slot.
+    #[test]
+    fn a_tick_after_an_activation_anchors_on_the_live_pair() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sv-watch-activate-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        let baseline = dir.join("smart-baseline.json");
+        // The reload path syncs hosts: keep that write inside the temp dir.
+        std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
+        const STORE: &str = r#"{"version":2,"profiles":[
+            {"group":"A","domains":[{"domain":"a.example.com"}]},
+            {"group":"B","domains":[{"domain":"b.example.com"}]}
+        ]}"#;
+        std::fs::write(&path, STORE).unwrap();
+
+        // Startup: A is live and the watcher is anchored on that install.
+        let model = load_smart_file(&path, Some("A"));
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::clone(&model),
+        });
+        let mut watch = LiveWatch {
+            digest: profile_digest(Some("A"), &model),
+            group: "A".into(),
+        };
+
+        // The activation, exactly as sv_net::routing::activate leaves it: both
+        // halves in one write, then the target's curves in memory.
+        let file = sv_smart::SmartFile::from_json(STORE).expect("a v2 store");
+        let mut pipeline = sv_rules::policy::Policy::seeded()
+            .active_pipeline()
+            .cloned()
+            .expect("the seeded policy has a group");
+        pipeline.decide.name = "激活".into();
+        let activated = sv_net::install_routing(sv_net::RoutingUpdate::Activate {
+            profile: "B",
+            smart: Arc::new(file.profile_smart("B").expect("B has a profile")),
+            pipeline: Arc::new(pipeline),
+        });
+        let mut learned = sv_smart::Baseline::new("b.example.com", 0);
+        for _ in 0..30 {
+            learned.observe(3_600_000, 60.0, 100.0, true, 0);
+        }
+        assert_eq!(sv_net::smart::install_baselines(vec![learned]), 1);
+
+        // The tick: the watcher still believes A, the policy now says B.
+        assert!(
+            !reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            "an activation already installed the live profile"
+        );
+        let live = sv_net::routing::routing_snapshot();
+        assert_eq!(live.epoch, activated, "the tick must not install again");
+        assert_eq!(live.profile, "B");
+        assert_eq!(
+            live.pipeline.decide.name, "激活",
+            "the policy half stays with the profile it was activated with"
+        );
+        let views = sv_net::smart::baseline_views(0);
+        assert!(
+            views
+                .get("b.example.com")
+                .is_some_and(|v| !v.initial && v.value_ms < 800.0),
+            "the curve activation loaded survives: {views:?}"
+        );
+
+        // The anchor is real, not a frozen digest: an edit to B's own slot is a
+        // reload again.
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"}]},
+                {"group":"B","domains":[{"domain":"b.example.com"},{"domain":"new.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(
+            reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            "an edit to the live profile after the anchor is still a reload"
+        );
+        let live = sv_net::routing::routing_snapshot();
+        assert_eq!(live.profile, "B");
+        assert!(
+            live.smart
+                .domains
+                .iter()
+                .any(|entry| entry.domain == "new.example.com"),
+            "the edit landed in the live model"
+        );
+
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+        sv_net::smart::install_baselines(Vec::new());
+        std::env::remove_var("SMARTVPN_HOSTS");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The other side of the anchor: an edit to the group that was just
+    /// activated, landing before that group's first tick. The store no longer
+    /// matches what activation installed, so the tick installs it — exactly once
+    /// — and the following quiet tick installs nothing.
+    #[test]
+    fn an_edit_before_the_first_tick_after_an_activation_still_installs() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sv-watch-activate-edit-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        let baseline = dir.join("smart-baseline.json");
+        std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"}]},
+                {"group":"B","domains":[{"domain":"b.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let model = load_smart_file(&path, Some("A"));
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::clone(&model),
+        });
+        let mut watch = LiveWatch {
+            digest: profile_digest(Some("A"), &model),
+            group: "A".into(),
+        };
+
+        let file = sv_smart::SmartFile::from_json(&std::fs::read_to_string(&path).unwrap())
+            .expect("a v2 store");
+        let mut pipeline = sv_rules::policy::Policy::seeded()
+            .active_pipeline()
+            .cloned()
+            .expect("the seeded policy has a group");
+        pipeline.decide.name = "激活".into();
+        let activated = sv_net::install_routing(sv_net::RoutingUpdate::Activate {
+            profile: "B",
+            smart: Arc::new(file.profile_smart("B").expect("B has a profile")),
+            pipeline: Arc::new(pipeline),
+        });
+
+        // The panel edits B's slot before the watcher wakes for this group.
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"}]},
+                {"group":"B","domains":[{"domain":"b.example.com"},{"domain":"new.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(
+            reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            "an edit to the just-activated group is not already live"
+        );
+        let live = sv_net::routing::routing_snapshot();
+        assert_eq!(live.epoch, activated + 1, "exactly one install");
+        assert_eq!(live.profile, "B", "the activated group stays live");
+        assert_eq!(
+            live.pipeline.decide.name, "激活",
+            "the activated policy survives the model install"
+        );
+        assert!(
+            live.smart
+                .domains
+                .iter()
+                .any(|entry| entry.domain == "new.example.com"),
+            "the edit landed: {:?}",
+            live.smart.domains
+        );
+
+        assert!(
+            !reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            "the edit is live now"
+        );
+        assert_eq!(
+            sv_net::routing::routing_snapshot().epoch,
+            activated + 1,
+            "a quiet tick installs nothing"
+        );
+
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+        std::env::remove_var("SMARTVPN_HOSTS");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The anchor must never swallow a real edit. A reload (or the relay
+    /// watcher, or startup) installs only the policy half: the epoch moves, the
+    /// live profile does not. An edit to that same profile afterwards is still a
+    /// reload — exactly once — and the tick after it is quiet.
+    #[test]
+    fn a_pipeline_only_install_never_anchors_a_real_edit_away() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sv-watch-pipeline-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        let baseline = dir.join("smart-baseline.json");
+        std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let model = load_smart_file(&path, Some("A"));
+        let epoch = sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::clone(&model),
+        });
+        let mut watch = LiveWatch {
+            digest: profile_digest(Some("A"), &model),
+            group: "A".into(),
+        };
+
+        // A reload: only the policy half moves, and the epoch moves with it.
+        let mut pipeline = sv_rules::policy::Policy::seeded()
+            .active_pipeline()
+            .cloned()
+            .expect("the seeded policy has a group");
+        pipeline.decide.name = "重载".into();
+        let reloaded = sv_net::install_routing(sv_net::RoutingUpdate::Pipeline(Arc::new(pipeline)));
+        assert!(reloaded > epoch, "a pipeline-only install bumps the epoch");
+
+        // The user edits the live profile's own slot.
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"},{"domain":"c.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(
+            reload_smart_if_changed(&path, &baseline, Some("A"), &mut watch),
+            "a real edit after a pipeline-only install still installs"
+        );
+        let live = sv_net::routing::routing_snapshot();
+        assert_eq!(live.epoch, reloaded + 1, "exactly one install");
+        assert_eq!(live.profile, "A", "the same group stays live");
+        assert_eq!(
+            live.pipeline.decide.name, "重载",
+            "the reloaded policy survives the model install"
+        );
+        assert!(
+            live.smart
+                .domains
+                .iter()
+                .any(|entry| entry.domain == "c.example.com"),
+            "the edit landed: {:?}",
+            live.smart.domains
+        );
+
+        // The next tick sees the same bytes: nothing moved, nothing installs.
+        assert!(
+            !reload_smart_if_changed(&path, &baseline, Some("A"), &mut watch),
+            "the edit is already live"
+        );
+        assert_eq!(
+            sv_net::routing::routing_snapshot().epoch,
+            reloaded + 1,
+            "a quiet tick installs nothing"
+        );
+
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+        std::env::remove_var("SMARTVPN_HOSTS");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The curve half of an active-profile edit: a domain the edit **adds** has
+    /// no curve in memory, and the install prunes everything the profile does not
+    /// manage. The curve another group learned is in the curve file, so the reload
+    /// has to read the file back — otherwise the new row starts every flow against
+    /// the initial 800 ms line while the answer sits on disk.
+    #[test]
+    fn an_added_domain_reuses_the_curve_already_stored_on_disk() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-watch-curve-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        let baseline = dir.join("smart-baseline.json");
+        std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+
+        // A learned curve for a domain no profile lists yet: another group's, or
+        // this group's before the row was removed. It exists only in the file.
+        let mut learned = sv_smart::Baseline::new("c.example.com", 0);
+        for _ in 0..30 {
+            learned.observe(3_600_000, 60.0, 100.0, true, 0);
+        }
+        let stored = sv_smart::BaselineFile::from_domains(vec![learned]);
+        std::fs::write(&baseline, stored.to_json().unwrap()).unwrap();
+
+        let model = load_smart_file(&path, Some("A"));
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::clone(&model),
+        });
+        let mut watch = LiveWatch {
+            digest: profile_digest(Some("A"), &model),
+            group: "A".into(),
+        };
+        assert!(
+            !sv_net::smart::baseline_views(0).contains_key("c.example.com"),
+            "the domain is not configured yet"
+        );
+
+        // The panel adds the domain to the live profile.
+        std::fs::write(
+            &path,
+            r#"{"version":2,"profiles":[
+                {"group":"A","domains":[{"domain":"a.example.com"},{"domain":"c.example.com"}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(
+            reload_smart_if_changed(&path, &baseline, Some("A"), &mut watch),
+            "the edit installs"
+        );
+        let views = sv_net::smart::baseline_views(0);
+        let view = views
+            .get("c.example.com")
+            .expect("the added domain has a baseline view");
+        assert!(
+            !view.initial && view.value_ms < 800.0,
+            "the stored curve came back for the added domain: {view:?}"
+        );
+
+        // The merge still keeps the curve file whole: the curve is on disk after
+        // the reload, not only in memory.
+        let on_disk = sv_smart::BaselineFile::parse(&std::fs::read_to_string(&baseline).unwrap())
+            .expect("the curve file is still readable");
+        assert!(
+            on_disk.domains.iter().any(|c| c.domain == "c.example.com"),
+            "the curve stays in the file"
+        );
+
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+        sv_net::smart::install_baselines(Vec::new());
+        std::env::remove_var("SMARTVPN_HOSTS");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_corrupt_or_future_baseline_file_rebuilds_from_800ms() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("sv-baseline-load-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(
+            sv_net::smart::stored_baselines(&dir.join("missing.json")).is_empty(),
+            "no file is an empty store, not a crash"
+        );
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        assert!(sv_net::smart::stored_baselines(&bad).is_empty());
+
+        let future = dir.join("future.json");
+        std::fs::write(&future, r#"{"version":2,"domains":[]}"#).unwrap();
+        assert!(
+            sv_net::smart::stored_baselines(&future).is_empty(),
+            "another version is ignored and rebuilt"
+        );
+
+        let good = dir.join("good.json");
+        let text = sv_smart::BaselineFile::from_domains(vec![sv_smart::Baseline::new(
+            "example.com",
+            7,
+        )])
+        .to_json()
+        .unwrap();
+        std::fs::write(&good, text).unwrap();
+        let loaded = sv_net::smart::stored_baselines(&good);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].domain, "example.com");
+        assert!((loaded[0].value_at(360.0) - 800.0).abs() < 0.01);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn token_is_hex_and_varies() {
+        let a = new_token();
+        let b = new_token();
+        assert_eq!(a.len(), 32, "128-bit token in hex");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn startup_sequence_repairs_then_installs_then_syncs_once() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("sv-startup-{}-{nonce}", std::process::id()));
+        let path = dir.join("missing.json");
+        let events = std::cell::RefCell::new(Vec::new());
+
+        let (smart, gen) = startup_hosts_at(
+            &path,
+            Some("默认"),
+            || events.borrow_mut().push("repair"),
+            |model, group| {
+                assert_eq!(group, "默认", "the install names the profile it loaded");
+                assert!(model.domains.is_empty(), "a missing file installs an empty model");
+                events.borrow_mut().push("install");
+                7
+            },
+            || events.borrow_mut().push("sync"),
+        );
+
+        assert_eq!(*events.borrow(), vec!["repair", "install", "sync"]);
+        assert_eq!(gen, 7);
+        assert!(smart.domains.is_empty());
+    }
+
+    fn run_self_exit_with_fake_control_port() -> (usize, bool) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept = {
+            let hits = hits.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok(_) => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let cleaned = Arc::new(AtomicBool::new(false));
+        *SELF_EXIT_CLEANUP.lock().unwrap_or_else(|e| e.into_inner()) = {
+            let cleaned = cleaned.clone();
+            Some(Box::new(move || cleaned.store(true, Ordering::SeqCst)))
+        };
+        exit_engine_self();
+        stop.store(true, Ordering::SeqCst);
+        let _ = accept.join();
+
+        (hits.load(Ordering::SeqCst), cleaned.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn exit_engine_self_never_touches_the_control_port() {
+        let (hits, cleaned) = run_self_exit_with_fake_control_port();
+        assert!(cleaned, "self exit still runs the bounded hosts clear");
+        assert_eq!(hits, 0, "self exit must not POST /api/quit at its own port");
+    }
+
+    fn run_external_stop_against_open_port() -> (Result<(), String>, bool) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let mut buf = [0u8; 512];
+                            let _ = s.read(&mut buf);
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let url = format!("http://127.0.0.1:{port}/#t=t0k");
+        let (hostport, port, token) = engine_url_parts(&url).unwrap();
+        let result = stop_external_engine_at(
+            &hostport,
+            port,
+            &token,
+            std::process::id(),
+            Duration::from_millis(250),
+        );
+        // The caller's contract: clear only after `Ok`, never after `Err`.
+        let cleared = result.is_ok();
+        stop.store(true, Ordering::SeqCst);
+        let _ = accept.join();
+        (result, cleared)
+    }
+
+    #[test]
+    fn an_open_port_makes_the_external_stop_err_and_clear_nothing() {
+        let (result, cleared) = run_external_stop_against_open_port();
+        assert!(result.is_err(), "a live port must not look stopped: {result:?}");
+        assert!(!cleared, "the caller must not clear while the engine is live");
+    }
+
+    /// A wedged engine's listen backlog still completes TCP handshakes, so a
+    /// probe that only connects calls it alive and `repair` refuses to clean up
+    /// the machine. The probe has to ask something and get an answer.
+    #[test]
+    fn a_port_that_accepts_but_never_answers_is_not_an_answer() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Nobody accepts: the connection is taken from the backlog, which is
+        // exactly what a bare connect mistakes for a live engine.
+        assert!(
+            !control_port_answers(port, Duration::from_millis(300)),
+            "an open port with no response must read as stalled"
+        );
+        drop(listener);
+    }
+
+    /// Any response at all — even an error status — proves the accept loop and a
+    /// handler are running: slow, not stalled, and `repair` must not kill it.
+    #[test]
+    fn a_port_that_answers_a_request_is_alive() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            // Read the request first, the way a real handler does: closing with
+            // unread bytes in the queue makes Windows answer with a reset instead
+            // of the response, which would test the wrong thing.
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+        });
+        assert!(
+            control_port_answers(port, Duration::from_millis(1500)),
+            "a reply means the engine is answering"
+        );
+        serve.join().unwrap();
+    }
+
+    /// The watchdog must not sweep while the relay is still inside its silence
+    /// bound, and must sweep *before* it ends the process once the bound is
+    /// exceeded. A virtual clock makes the bound exact without anyone waiting.
+    #[test]
+    fn the_watchdog_sweeps_only_past_the_bound_and_before_exiting() {
+        let events: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let ticks = std::cell::Cell::new(0u32);
+        run_watchdog(
+            &|| true, // the quit request is already out (QUIT_REQ, set by the control plane)
+            &|| 0, // the relay thread never comes back, and never makes progress
+            &|| true, // the fallback sweep is still unclaimed
+            &|| false, // the relay thread never comes back
+            &|| false, // the engine never reported a clean shutdown
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            &|d| {
+                assert_eq!(d, Duration::from_millis(100), "the poll step is fixed");
+                ticks.set(ticks.get() + 1);
+            },
+            &|| {
+                events.lock().unwrap().push("cleanup".into());
+                vec!["routes swept".into()]
+            },
+            &|code| events.lock().unwrap().push(format!("exit {code}")),
+        );
+        assert_eq!(
+            ticks.get() + 1,
+            50,
+            "the sweep fires on the 50th look: exactly the 5s bound of silence"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["cleanup", "exit 1"],
+            "the routes are swept before the process is ended"
+        );
+    }
+
+    /// A relay that is slow but working must not be cut off: each heartbeat
+    /// resets the silence clock, so 20 polls of a 300 ms bound pass without a
+    /// sweep. This is the case a fixed wall-clock bound got wrong.
+    #[test]
+    fn the_watchdog_stands_down_while_the_relay_keeps_making_progress() {
+        let events: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let beats = std::cell::Cell::new(0u32);
+        let polls = std::cell::Cell::new(0u32);
+        run_watchdog(
+            &|| true,
+            &|| {
+                beats.set(beats.get() + 1);
+                beats.get() as u64
+            },
+            &|| true,
+            &|| false,
+            // Stands down only because the heartbeat keeps moving: give the loop
+            // its own way out so the test cannot hang.
+            &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 20
+            },
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+            &|_| {},
+            &|| {
+                events.lock().unwrap().push("cleanup".into());
+                Vec::new()
+            },
+            &|code| events.lock().unwrap().push(format!("exit {code}")),
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            Vec::<String>::new(),
+            "a relay that keeps beating is never swept or ended"
+        );
+        assert!(
+            polls.get() >= 20,
+            "20 polls is far past the 300ms silence bound: {:?}",
+            polls.get()
+        );
+    }
+
+    /// Two sweeps over the same route table is how a cleanup ends up
+    /// half-deleted, so the second claimant stands down instead of racing.
+    #[test]
+    fn the_watchdog_does_not_race_the_shutdown_path_for_the_sweep() {
+        let events: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        run_watchdog(
+            &|| true,
+            &|| 0,
+            &|| false, // the shutdown path already owns the sweep
+            &|| false,
+            &|| false,
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+            &|_| {},
+            &|| {
+                events.lock().unwrap().push("cleanup".into());
+                Vec::new()
+            },
+            &|code| events.lock().unwrap().push(format!("exit {code}")),
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "the watchdog must not sweep a second time, nor exit under the sweep"
+        );
+    }
+
+    /// The claim is process-wide, not per watchdog: serve and the watchdog thread
+    /// both ask, exactly one of them gets to run the sweep.
+    #[test]
+    fn only_one_fallback_sweep_is_allowed_per_process() {
+        assert!(
+            claim_fallback_teardown(),
+            "the first claimant owns the fallback sweep"
+        );
+        assert!(
+            !claim_fallback_teardown(),
+            "nobody else may run it over the same routes"
+        );
+    }
+
+    /// A relay that unwinds on its own needs no sweep: the watchdog stands down
+    /// without touching the routing or the process.
+    #[test]
+    fn the_watchdog_stands_down_when_the_relay_thread_returns() {
+        let events: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let ticks = std::cell::Cell::new(0u32);
+        run_watchdog(
+            &|| true,
+            &|| 0,
+            &|| true,
+            &|| true,
+            &|| false,
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            &|_| ticks.set(ticks.get() + 1),
+            &|| {
+                events.lock().unwrap().push("cleanup".into());
+                Vec::new()
+            },
+            &|code| events.lock().unwrap().push(format!("exit {code}")),
+        );
+        assert_eq!(ticks.get(), 0);
+        assert!(events.lock().unwrap().is_empty(), "no sweep, no exit");
+    }
+
+    /// Guardrail: a shutdown the engine completed itself must never be preempted
+    /// by the watchdog, even if the relay thread is still parked. Without this
+    /// cancellation every normal exit risks a second sweep and a forced exit.
+    #[test]
+    fn the_watchdog_stands_down_on_a_clean_shutdown() {
+        let events: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        run_watchdog(
+            &|| true,
+            &|| 0,
+            &|| true,
+            &|| false, // the relay thread never returns
+            &|| true, // but the engine says its teardown is done
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            &|_| {},
+            &|| {
+                events.lock().unwrap().push("cleanup".into());
+                Vec::new()
+            },
+            &|code| events.lock().unwrap().push(format!("exit {code}")),
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "a clean shutdown must not be swept or ended by the watchdog"
+        );
+    }
+
+    /// Nothing happens before the quit request: an engine that is simply running
+    /// must never be torn down by its own watchdog. The trigger is `QUIT_REQ`
+    /// (set synchronously by the control plane), never `sv_net::stop_requested`,
+    /// which a wedged runtime never reaches.
+    #[test]
+    fn the_watchdog_waits_for_the_quit_request() {
+        let polls = std::cell::Cell::new(0u32);
+        let events: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        run_watchdog(
+            &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 4
+            },
+            &|| 0,
+            &|| true,
+            &|| false,
+            &|| false,
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            &|_| {},
+            &|| {
+                events.lock().unwrap().push("cleanup".into());
+                Vec::new()
+            },
+            &|code| events.lock().unwrap().push(format!("exit {code}")),
+        );
+        assert_eq!(polls.get(), 4, "it polls until the quit request lands");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["cleanup", "exit 1"],
+            "and only then starts its own bound"
+        );
+    }
+
+    /// `/api/state` must carry the drop counter: a bounded queue that drops is
+    /// only honest if the panel can see how much it dropped.
+    #[test]
+    fn state_json_reports_the_takeover_and_the_drop_counter() {
+        let out = tun_state_json("等待订阅配置");
+        assert_eq!(out["tun_note"], "等待订阅配置");
+        assert!(out["tun"].is_boolean());
+        assert!(
+            out["rx_dropped"].is_number(),
+            "the drop counter is part of /api/state: {out}"
+        );
+        assert!(out["ipv6"].is_object());
+    }
+
+    /// `smartvpn repair` with no engine running: the sweep runs immediately,
+    /// with nothing to stop. This is the recovery path a killed engine leaves.
+    #[test]
+    fn repair_sweeps_immediately_when_no_engine_is_running() {
+        let swept = std::sync::atomic::AtomicBool::new(false);
+        let notes = repair_with_engine_check(
+            None,
+            &|_| panic!("no engine means there is nothing to stop"),
+            &|_| panic!("no engine means there is nothing to identify"),
+            &|_| panic!("no engine means there is nothing to kill"),
+            &|| {
+                swept.store(true, std::sync::atomic::Ordering::SeqCst);
+                vec!["routes on SmartVPN adapters: 0 v4 removed".into()]
+            },
+        )
+        .expect("no engine, no reason to refuse");
+        assert!(swept.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(notes.len(), 1);
+    }
+
+    /// Guardrail: an engine that will not stop is only ended when its identity is
+    /// proven. If the pid is not provably this program, nothing is killed — but
+    /// the routing sweep still runs, because that is what puts the network back.
+    #[test]
+    fn repair_never_kills_an_engine_it_cannot_identify_but_still_sweeps() {
+        let out = repair_with_engine_check(
+            Some("http://127.0.0.1:1/#t=t".into()),
+            &|_| Err("stop timed out".into()),
+            &|_| Err("pid 4242 runs C:\\Windows\\System32\\svchost.exe, not our exe".into()),
+            &|_| panic!("an unidentified pid must never be killed"),
+            &|| vec!["routes swept".into()],
+        )
+        .expect("the routing sweep still runs");
+        assert!(
+            out[0].starts_with("engine did not stop (stop timed out); NOT killing it:"),
+            "{out:?}"
+        );
+        assert_eq!(out.last().unwrap(), "routes swept");
+    }
+
+    /// A stalled engine whose identity checks out is ended by pid, and only then
+    /// is the routing swept.
+    #[test]
+    fn repair_ends_a_verified_stalled_engine_before_sweeping() {
+        let killed: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let out = repair_with_engine_check(
+            Some("http://127.0.0.1:1/#t=t".into()),
+            &|_| Err("stop timed out".into()),
+            &|_| Ok(4242),
+            &|pid| {
+                killed.lock().unwrap().push(pid);
+                Ok(())
+            },
+            &|| vec!["routes swept".into()],
+        )
+        .expect("identified, ended, swept");
+        assert_eq!(*killed.lock().unwrap(), [4242], "killed by pid, never by name");
+        assert!(out[0].contains("engine pid 4242 was stalled"), "{out:?}");
+        assert_eq!(out.last().unwrap(), "routes swept");
+    }
+
+    /// A kill that fails (access denied, hung kernel thread) is an explicit
+    /// failure, and nothing is swept: a live engine still owns those routes.
+    #[test]
+    fn repair_reports_a_stalled_engine_it_cannot_end_and_sweeps_nothing() {
+        let out = repair_with_engine_check(
+            Some("http://127.0.0.1:1/#t=t".into()),
+            &|_| Err("stop timed out".into()),
+            &|_| Ok(4242),
+            &|_| Err("taskkill /F /PID 4242 failed: access denied".into()),
+            &|| panic!("nothing may be swept while the engine still owns the routes"),
+        )
+        .unwrap_err();
+        assert!(
+            out.contains("could not be ended") && out.contains("nothing was swept"),
+            "{out}"
+        );
+    }
+
+    /// The engine task itself runs `repair` before any TUN start; that prefix
+    /// is cleanup inside the engine task, not a separate scheduled task.
+    #[test]
+    fn the_engine_task_runs_repair_before_the_tun_starts() {
+        let exe = std::path::Path::new("C:\\SmartVPN\\smartvpn.exe");
+        let publish = publish_path();
+        let log = publish.with_file_name("engine.log");
+        let tr = engine_task_command(exe, &publish, &log);
+        let repair_at = tr.find("repair").expect("the engine line runs repair");
+        let serve_at = tr.find("serve --tun").expect("the engine line starts the relay");
+        assert!(
+            repair_at < serve_at,
+            "repair must come before any TUN start: {tr}"
+        );
+    }
+}
+
+/// Starts the in-process fake trojan node and writes a one-node profile that
+/// points at it, so the relay exercises the real parse path without touching
+/// the provider, the subscription URL or the quota.
+fn fake_profile() -> Result<(String, String)> {
+    let port = sv_net::fake::spawn().context("start fake trojan node")?;
+    let yaml = format!(
+        "proxies:\n  - {{name: \"fake | 1x\", server: 127.0.0.1, port: {port}, type: trojan, \
+         password: {}, sni: {}, skip-cert-verify: true}}\nrules:\n  - DST-PORT,80,fake | 1x\n  - DST-PORT,8080,DIRECT\n  - MATCH,REJECT\n",
+        sv_net::fake::PASSWORD,
+        sv_net::fake::SNI
+    );
+    let path = std::env::temp_dir().join("smartvpn-fake-sub.yaml");
+    std::fs::write(&path, yaml).context("write fake profile")?;
+    Ok((path.to_string_lossy().to_string(), "fake".to_string()))
+}

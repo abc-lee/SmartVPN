@@ -1,0 +1,32 @@
+[package]
+name = "sv-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "smartvpn"
+path = "src/main.rs"
+
+[dependencies]
+sv-model = { path = "../sv-model" }
+sv-sub = { path = "../sv-sub" }
+sv-out = { path = "../sv-out" }
+sv-probe = { path = "../sv-probe" }
+sv-netinfo = { path = "../sv-netinfo" }
+sv-net = { path = "../sv-net" }
+sv-rules = { path = "../sv-rules" }
+sv-smart = { path = "../sv-smart" }
+
+sv-control = { path = "../sv-control" }
+tokio = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+getrandom = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

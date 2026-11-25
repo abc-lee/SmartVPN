@@ -1,0 +1,1223 @@
+//! Turns the live snapshot plus the last probe round into hosts records.
+//!
+//! The planner is pure and takes the probe lookup as a parameter, so its rules
+//! are testable without a network or a clock. Writing happens in `hosts_file`;
+//! serialization, retries and shutdown live further down this module.
+
+use std::net::IpAddr;
+
+use sv_smart::{Domain, Sample, Smart, State};
+
+use crate::hosts_file::{PinRequest, PinWarning, SkippedPin};
+use crate::probe::LastProbe;
+
+#[derive(Debug, Default)]
+pub(crate) struct Plan {
+    pub requests: Vec<PinRequest>,
+    pub skipped: Vec<SkippedPin>,
+    /// Degraded rounds: the previous address was kept, or a now-dead address
+    /// was deliberately dropped. The reason is what the panel surfaces.
+    pub warnings: Vec<PinWarning>,
+    /// Rows whose persisted pin was refused (it was measured for another
+    /// name): they must be probed now instead of waiting out `interval_s`.
+    pub prompts: Vec<String>,
+}
+
+const NO_ADDRESS: &str = "无可用地址";
+const INVALID_ADDRESS: &str = "地址无效";
+const INVALID_NAME: &str = "域名不合法";
+/// A transient failure (failed dial or method probe) is not evidence that the
+/// record is wrong: keep the last address and report the round as degraded.
+const MEASURE_FAILED: &str = "本轮测量失败，保留上次地址";
+/// Every candidate address failed to connect: the previous address is dead.
+const ADDRESS_DEAD: &str = "本轮所有候选地址都无法建连，已移除旧地址";
+
+fn skip(plan: &mut Plan, domain: &str, reason: &str) {
+    plan.skipped.push(SkippedPin {
+        domain: domain.to_string(),
+        reason: reason.to_string(),
+    });
+}
+
+/// What one family contributes to the block, if anything.
+fn family_address<'a>(probe: &'a LastProbe, family: sv_smart::Family) -> Option<&'a str> {
+    let side = match family {
+        sv_smart::Family::V4 => &probe.v4,
+        sv_smart::Family::V6 => &probe.v6,
+    };
+    if side.ok {
+        match side.sample {
+            Sample::Fast | Sample::Slow => side.addr.as_deref(),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// The best address this round actually confirmed, preferring `fast` over a
+/// quicker `slow` measurement (a failed handshake can be fast and still
+/// useless).
+fn best_address(probe: &LastProbe) -> Option<&str> {
+    let candidates = [
+        (probe.v4.sample, probe.v4.ms, probe.v4.addr.as_deref(), probe.v4.ok),
+        (probe.v6.sample, probe.v6.ms, probe.v6.addr.as_deref(), probe.v6.ok),
+    ];
+    let rank = |sample: Sample| match sample {
+        Sample::Fast => 0u8,
+        Sample::Slow => 1,
+        _ => 2,
+    };
+    let mut usable: Vec<(u8, u64, &str)> = candidates
+        .into_iter()
+        .filter_map(|(sample, ms, addr, ok)| {
+            addr.filter(|_| ok && matches!(sample, Sample::Fast | Sample::Slow))
+                .map(|addr| (rank(sample), ms.unwrap_or(u64::MAX), addr))
+        })
+        .collect();
+    usable.sort_by_key(|(rank, ms, _)| (*rank, *ms));
+    usable.first().map(|(_, _, addr)| *addr)
+}
+
+/// Builds the desired pin set.
+///
+/// Startup (`probe` returns `None`) rebuilds from the persisted pin, so the
+/// managed block exists before the first probe completes. A round that could
+/// not confirm an address keeps the previous pin and is reported as a warning;
+/// only a genuine absence, or a dial that proved the old address dead, removes
+/// it.
+pub(crate) fn plan<F>(smart: Option<&Smart>, probe: F) -> Plan
+where
+    F: Fn(&str) -> Option<LastProbe>,
+{
+    let mut plan = Plan::default();
+    let Some(smart) = smart else {
+        return plan;
+    };
+    let mut published: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for domain in &smart.domains {
+        if domain.state == State::Tunnel {
+            continue;
+        }
+        // A round is only evidence about the name it actually measured. The
+        // row's target can move while a round is in flight (a custom URL was
+        // edited, the row was renamed), and republishing that round would put
+        // the old host's address under the new name. An empty `target` is a
+        // legacy/test round, which stays trusted.
+        let current = crate::probe::resolve_name(
+            &domain.domain,
+            &crate::probe::target_of(&domain.domain, &domain.request, domain.method),
+        );
+        let last = probe(&domain.domain).filter(|round| {
+            round.target.is_empty() || round.target.eq_ignore_ascii_case(&current)
+        });
+        if last.is_none() && domain.pin.is_some() && persisted_pin(domain).is_none() {
+            // The file holds a pin this row refuses to publish: without a
+            // prompt the name would sit unprobed (and unpinned) for a full
+            // interval before the first fresh address arrives.
+            plan.prompts.push(domain.domain.clone());
+        }
+        let chosen = choose(domain, last, &mut plan);
+        let Some(ip) = chosen else {
+            skip(&mut plan, &domain.domain, NO_ADDRESS);
+            continue;
+        };
+        if ip.trim().parse::<IpAddr>().is_err() {
+            skip(&mut plan, &domain.domain, INVALID_ADDRESS);
+            continue;
+        }
+        let mut names = Vec::with_capacity(1 + domain.aliases.len());
+        names.push(domain.domain.clone());
+        names.extend(domain.aliases.iter().cloned());
+        let before = names.len();
+        names.retain(|name| published.insert(name.trim_end_matches('.').to_ascii_lowercase()));
+        if names.len() != before {
+            plan.warnings.push(crate::hosts_file::PinWarning {
+                domain: domain.domain.clone(),
+                reason: "同名记录已在前面行发布，本轮跳过重复项".to_string(),
+            });
+        }
+        if names.is_empty() {
+            skip(&mut plan, &domain.domain, INVALID_NAME);
+            continue;
+        }
+        if sv_smart::validate_names(&names).is_err() {
+            skip(&mut plan, &domain.domain, INVALID_NAME);
+            continue;
+        }
+        plan.requests.push(PinRequest {
+            names,
+            ips: vec![ip.trim().to_string()],
+        });
+    }
+    plan
+}
+
+/// The persisted pin, but only when it belongs to the family the state forces
+/// and to the name the row resolves today. A pin records the exact name
+/// resolution that measured it (`target`); a row renamed under a surviving
+/// pin must not republish the old address, and a `force_v4` entry must never
+/// publish a v6 address left behind by an earlier state.
+fn persisted_pin(domain: &Domain) -> Option<String> {
+    let pin = domain.pin.as_ref()?;
+    let normalize = |value: &str| {
+        value
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .to_string()
+    };
+    let current = normalize(&crate::probe::resolve_name(
+        &domain.domain,
+        &crate::probe::target_of(&domain.domain, &domain.request, domain.method),
+    ));
+    // An empty `target` is a legacy pin: it was written before pins recorded
+    // their name, and the probe has always resolved the row's own name.
+    let stored = if pin.target.is_empty() {
+        normalize(&domain.domain)
+    } else {
+        normalize(&pin.target)
+    };
+    if stored != current {
+        return None;
+    }
+    let family_matches = match domain.state {
+        State::ForceV4 => pin.family == sv_smart::Family::V4,
+        State::ForceV6 => pin.family == sv_smart::Family::V6,
+        _ => true,
+    };
+    if !family_matches {
+        return None;
+    }
+    pin.ips.first().map(|ip| ip.trim().to_string())
+}
+
+/// Keeps the previous address and records why this round is degraded.
+fn keep_previous(plan: &mut Plan, domain: &Domain, reason: &str) -> Option<String> {
+    let pin = persisted_pin(domain)?;
+    plan.warnings.push(PinWarning {
+        domain: domain.domain.clone(),
+        reason: reason.to_string(),
+    });
+    Some(pin)
+}
+
+fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<String> {
+    let Some(probe) = probe else {
+        // Startup: rebuild from what the probe persisted last time. The pin
+        // must still match a forced family; a mismatch is no address at all.
+        return persisted_pin(domain);
+    };
+
+    match domain.state {
+        State::Tunnel => None,
+        State::Free => {
+            if let Some(addr) = best_address(&probe) {
+                return Some(addr.to_string());
+            }
+            let sides = [&probe.v4, &probe.v6];
+            // A real absence on both families removes the record. Any other
+            // combination keeps the previous pin, so a transient failure can
+            // never hand the name back to the poisoned system resolver.
+            if sides.iter().all(|side| side.sample == Sample::Absent) {
+                return None;
+            }
+            // Every candidate failed to connect: the old address was just
+            // proven dead, so do not resurrect it.
+            if sides.iter().any(|side| side.dial_failed()) {
+                plan.warnings.push(PinWarning {
+                    domain: domain.domain.clone(),
+                    reason: ADDRESS_DEAD.to_string(),
+                });
+                return None;
+            }
+            if sides.iter().any(|side| side.method_failed()) {
+                return keep_previous(plan, domain, MEASURE_FAILED);
+            }
+            persisted_pin(domain)
+        }
+        State::ForceV4 | State::ForceV6 => {
+            let family = if domain.state == State::ForceV4 {
+                sv_smart::Family::V4
+            } else {
+                sv_smart::Family::V6
+            };
+            if let Some(addr) = family_address(&probe, family) {
+                return Some(addr.to_string());
+            }
+            let side = if family == sv_smart::Family::V4 {
+                &probe.v4
+            } else {
+                &probe.v6
+            };
+            match side.sample {
+                // A real "no such address" is the end of the road for this
+                // family; the stale pin must not resurrect it.
+                Sample::Absent => None,
+                // Nothing completed a TCP connection: the address was just
+                // proven dead, so the stale pin must not resurrect it either.
+                Sample::Slow if side.addr.is_none() => {
+                    plan.warnings.push(PinWarning {
+                        domain: domain.domain.clone(),
+                        reason: ADDRESS_DEAD.to_string(),
+                    });
+                    None
+                }
+                // TCP answered but the method failed: keep the previous
+                // address, and mark the round degraded.
+                Sample::Slow => keep_previous(plan, domain, MEASURE_FAILED),
+                // Untrustworthy or deliberately skipped: keep the last good
+                // address rather than dropping a working record.
+                _ => persisted_pin(domain),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serialized application, retries and shutdown
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::hosts_file::{apply as write_hosts, clear as clear_hosts, Outcome};
+
+static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static LAST: OnceLock<Mutex<Option<Outcome>>> = OnceLock::new();
+/// Milliseconds (since process start of the retry thread) until the next
+/// attempt, or 0 when idle.
+static RETRY_AT: AtomicU64 = AtomicU64::new(0);
+/// Cancellation token: bumped by every schedule and every success. A retry that
+/// woke for an older token must do nothing.
+static RETRY_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Consecutive failed attempts since the last success. Drives the backoff and is
+/// deliberately separate from the generation, which a success also bumps.
+static RETRY_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only counter of real `sync_now` bodies. Used to prove one probe round
+/// reaches the writer exactly once; never touched in release builds.
+#[cfg(test)]
+pub(crate) static SYNC_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only count of retries that reached the gate. Lets a test prove a retry
+/// is queued behind a sync that still holds the gate; never touched in release
+/// builds.
+#[cfg(test)]
+static RETRY_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only writer. Lets a test inject a failure (or count applications)
+/// without touching the real hosts file, and without holding it locked.
+#[cfg(test)]
+type TestWriter = Box<dyn Fn(&[PinRequest]) -> Outcome + Send>;
+
+#[cfg(test)]
+static TEST_WRITER: OnceLock<Mutex<Option<TestWriter>>> = OnceLock::new();
+
+#[cfg(test)]
+fn test_writer_slot() -> &'static Mutex<Option<TestWriter>> {
+    TEST_WRITER.get_or_init(|| Mutex::new(None))
+}
+
+/// Test-only: installs the writer seam. Any test whose path runs a sync — the
+/// hosts tests, or an activation that rebuilds the managed block — sets this so
+/// the real hosts file is never in reach.
+#[cfg(test)]
+pub(crate) fn set_writer<W>(writer: W)
+where
+    W: Fn(&[PinRequest]) -> Outcome + Send + 'static,
+{
+    *test_writer_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(writer));
+}
+
+/// The writer, the shutdown latch, the retry timer, the stored outcome and
+/// `SMARTVPN_HOSTS` are process-wide, so every test that touches them — directly
+/// or by calling a sync — takes this lock.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gate() -> &'static Mutex<()> {
+    GATE.get_or_init(|| Mutex::new(()))
+}
+
+fn last_slot() -> &'static Mutex<Option<Outcome>> {
+    LAST.get_or_init(|| Mutex::new(None))
+}
+
+fn epoch_ms() -> u64 {
+    crate::probe::now_ms()
+}
+
+fn store(outcome: Outcome) {
+    if let Some(error) = &outcome.error {
+        tracing::warn!("smart hosts: {error}");
+    }
+    *last_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+}
+
+pub fn last_outcome() -> Option<Outcome> {
+    last_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Milliseconds until the next retry, or `None` when idle.
+pub fn pending_retry() -> Option<u64> {
+    let at = RETRY_AT.load(Ordering::Acquire);
+    if at == 0 {
+        return None;
+    }
+    Some(at.saturating_sub(epoch_ms()))
+}
+
+fn deschedule_retry() {
+    // Invalidate the timer before clearing the visible deadline: a retry that
+    // already woke checks the generation first, so bumping it first closes the
+    // window where it could still run against a finished cycle. A success is
+    // the only thing that resets the attempt counter; scheduling never does.
+    RETRY_GENERATION.fetch_add(1, Ordering::AcqRel);
+    RETRY_ATTEMPT.store(0, Ordering::Release);
+    RETRY_AT.store(0, Ordering::Release);
+}
+
+/// Writes one plan through the test hook when present, otherwise for real.
+fn write_plan(requests: &[PinRequest]) -> Outcome {
+    #[cfg(test)]
+    if let Some(outcome) = test_writer_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|write| write(requests))
+    {
+        return outcome;
+    }
+    write_hosts(requests)
+}
+
+/// Applies the current plan. Must be called with the gate held.
+fn apply_locked(snapshot: Option<&Smart>) -> Outcome {
+    let plan = plan(snapshot, crate::probe::last_probe);
+    let mut outcome = write_plan(&plan.requests);
+    if !plan.skipped.is_empty() {
+        outcome.skipped.extend(plan.skipped);
+    }
+    outcome.warnings.extend(plan.warnings);
+    for name in plan.prompts {
+        tracing::info!("smart hosts: prompt requested for {name}");
+        crate::probe::request_prompt(&name);
+    }
+    outcome
+}
+
+fn after(outcome: &Outcome) {
+    // A write can succeed while the resolver-cache flush fails. That is still
+    // retryable: the next attempt re-flushes without rewriting the file, so
+    // only a clean success resets the attempt and cancels the timer.
+    if outcome.applied && outcome.error.is_none() {
+        deschedule_retry();
+    } else {
+        schedule_retry();
+    }
+}
+
+/// Bounded exponential backoff: 5 s, 30 s, then a 5 min cap.
+fn retry_backoff(attempt: u64) -> Duration {
+    match attempt {
+        1 => Duration::from_secs(5),
+        2 => Duration::from_secs(30),
+        _ => Duration::from_secs(300),
+    }
+}
+
+/// Runs one scheduled retry. The body is separate from the timer so tests can
+/// drive it deterministically: a shutdown or a newer attempt cancels it before
+/// any snapshot is read or any byte is written.
+fn run_retry(generation: u64) {
+    if STOPPED.load(Ordering::Acquire) {
+        return;
+    }
+    if RETRY_GENERATION.load(Ordering::Acquire) != generation {
+        return;
+    }
+    #[cfg(test)]
+    RETRY_WAITS.fetch_add(1, Ordering::SeqCst);
+    let Ok(_gate) = gate().lock() else {
+        return;
+    };
+    // Re-check under the gate: while this retry waited, a newer sync may have
+    // succeeded (bumping the generation) or shutdown may have latched. A check
+    // only before the lock would let a retry that woke first write after that
+    // newer success. A stale retry must also leave the deadline alone: a newer
+    // failure may already have armed its own.
+    if STOPPED.load(Ordering::Acquire) || RETRY_GENERATION.load(Ordering::Acquire) != generation {
+        return;
+    }
+    RETRY_AT.store(0, Ordering::Release);
+    sync_locked();
+}
+
+fn schedule_retry() {
+    let generation = RETRY_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let attempt = RETRY_ATTEMPT.fetch_add(1, Ordering::AcqRel) + 1;
+    let backoff = retry_backoff(attempt);
+    RETRY_AT.store(epoch_ms().saturating_add(backoff.as_millis() as u64), Ordering::Release);
+    if cfg!(test) {
+        // Unit tests call `run_retry` directly so the suite never sleeps and
+        // the timer thread cannot race the serialized test environment.
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(backoff);
+        run_retry(generation);
+    });
+}
+
+/// Rebuilds the managed section from the live snapshot. Safe to call from any
+/// thread; the gate serializes it with probes and shutdown.
+pub fn sync_now() {
+    let Ok(_gate) = gate().lock() else {
+        return;
+    };
+    if STOPPED.load(Ordering::Acquire) {
+        return;
+    }
+    sync_locked();
+}
+
+/// One application of the live snapshot. Callers must hold the gate and have
+/// checked the shutdown latch.
+fn sync_locked() {
+    #[cfg(test)]
+    SYNC_CALLS.fetch_add(1, Ordering::SeqCst);
+    let snapshot = crate::smart_snapshot();
+    let outcome = apply_locked(snapshot.as_deref());
+    after(&outcome);
+    store(outcome);
+}
+
+/// Removes the managed section, bounded so a wedged writer cannot hang exit.
+pub fn clear_now() -> Outcome {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match gate().try_lock() {
+            Ok(_guard) => {
+                let outcome = clear_hosts();
+                store(outcome.clone());
+                return outcome;
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                drop(poisoned);
+                let outcome = clear_hosts();
+                store(outcome.clone());
+                return outcome;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    let outcome = Outcome {
+                        applied: false,
+                        error: Some("hosts writer busy for 2s; not cleared".into()),
+                        ..Outcome::default()
+                    };
+                    store(outcome.clone());
+                    return outcome;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// One-way latch used on every engine exit path: stop future writes, cancel a
+/// scheduled retry, then clear with the same bound as [`clear_now`].
+pub fn shutdown() -> Outcome {
+    STOPPED.store(true, Ordering::Release);
+    deschedule_retry();
+    clear_now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sv_smart::{Domain, Pin, Smart};
+
+    fn domain(state: State, manual: bool, pin: Option<&str>) -> Domain {
+        let mut domain = Domain::new("example.com");
+        domain.state = state;
+        domain.manual = manual;
+        domain.pin = pin.map(|ip| Pin {
+            family: sv_smart::Family::V4,
+            ips: vec![ip.to_string()],
+            source: "test".into(),
+            at_ms: 1,
+            target: String::new(),
+        });
+        domain
+    }
+
+    fn snapshot(domains: Vec<Domain>) -> Smart {
+        let mut smart = Smart::default();
+        smart.domains = domains;
+        smart
+    }
+
+    fn probe(v4: (Sample, Option<&str>, Option<u64>), v6: (Sample, Option<&str>, Option<u64>)) -> LastProbe {
+        LastProbe {
+            at_ms: 1,
+            target: String::new(),
+            v4: crate::probe::ProbeFamily {
+                sample: v4.0,
+                addr: v4.1.map(str::to_string),
+                ms: v4.2,
+                ok: matches!(v4.0, Sample::Fast | Sample::Slow) && v4.1.is_some(),
+            },
+            v6: crate::probe::ProbeFamily {
+                sample: v6.0,
+                addr: v6.1.map(str::to_string),
+                ms: v6.2,
+                ok: matches!(v6.0, Sample::Fast | Sample::Slow) && v6.1.is_some(),
+            },
+        }
+    }
+
+    /// A method failure: TCP reached the address but the TLS/HTTP probe did
+    /// not, so there is a dialed address but it is not publishable.
+    fn failed_method_probe(ip: &str) -> LastProbe {
+        let mut round = probe((Sample::Slow, Some(ip), Some(5)), (Sample::NotMeasured, None, None));
+        round.v4.ok = false;
+        round
+    }
+
+    #[test]
+    fn free_restart_uses_the_persisted_pin() {
+        // A legacy pin (empty `target`) was measured for the row's own name,
+        // so it still matches and is published.
+        let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| None);
+        assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
+        assert!(plan.prompts.is_empty(), "an accepted pin needs no prompt");
+    }
+
+    #[test]
+    fn a_pin_measured_for_another_name_is_refused_at_startup() {
+        // The pin records the exact name resolution used when it was
+        // measured. A row that now resolves a different name must not
+        // republish it: the stored address belongs to the previous target.
+        // The row is prompted so the fresh probe does not wait interval_s.
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.method = sv_smart::Method::Http;
+        entry.request = "https://other.example.net/".into();
+        entry.pin.as_mut().unwrap().target = "old.example.net".into();
+        let smart = snapshot(vec![entry]);
+        let plan = plan(Some(&smart), |_| None);
+        assert!(
+            plan.requests.is_empty(),
+            "the pin belongs to the old target's address"
+        );
+        assert_eq!(
+            plan.prompts,
+            vec!["example.com".to_string()],
+            "the refused row must be probed now, not after interval_s"
+        );
+    }
+
+    #[test]
+    fn a_round_measured_for_the_old_target_is_ignored() {
+        // The row used to probe `https://old.example.net/`; the user edited the
+        // request to `https://other.example.net/` while the round was in
+        // flight. The cached round holds the *old* host's address, so plan must
+        // not publish it, and the stale pin must prompt a fresh probe.
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.method = sv_smart::Method::Http;
+        entry.request = "https://other.example.net/".into();
+        entry.pin.as_mut().unwrap().target = "old.example.net".into();
+        let smart = snapshot(vec![entry]);
+        let mut round = probe(
+            (Sample::Fast, Some("203.0.113.9"), Some(9)),
+            (Sample::NotMeasured, None, None),
+        );
+        round.target = "old.example.net".into();
+        let stale = plan(Some(&smart), |_| Some(round.clone()));
+        assert!(
+            stale.requests.is_empty(),
+            "the round measured the old target's address"
+        );
+        assert_eq!(
+            stale.prompts,
+            vec!["example.com".to_string()],
+            "a round that cannot be used must probe now"
+        );
+
+        // The same round recorded for the name the row resolves today is used.
+        round.target = "other.example.net".into();
+        let fresh = plan(Some(&smart), |_| Some(round.clone()));
+        assert_eq!(fresh.requests[0].ips, vec!["203.0.113.9".to_string()]);
+        assert!(fresh.prompts.is_empty());
+    }
+
+    #[test]
+    fn free_prefers_a_fast_family_over_a_quicker_slow_one() {
+        let smart = snapshot(vec![domain(State::Free, false, None)]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe(
+                (Sample::Slow, Some("203.0.113.9"), Some(5)),
+                (Sample::Fast, Some("2001:db8::9"), Some(500)),
+            ))
+        });
+        assert_eq!(plan.requests[0].ips, vec!["2001:db8::9".to_string()]);
+    }
+
+    #[test]
+    fn a_fresh_absent_round_does_not_resurrect_the_pin() {
+        let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Absent, None, None), (Sample::NotMeasured, None, None)))
+        });
+        assert!(plan.requests.is_empty());
+        assert_eq!(plan.skipped[0].reason, "无可用地址");
+        assert!(plan.warnings.is_empty(), "absence is not a degraded round");
+    }
+
+    #[test]
+    fn a_force_v4_startup_never_uses_a_v6_pin() {
+        let mut entry = domain(State::ForceV4, true, Some("2001:db8::9"));
+        entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
+        let smart = snapshot(vec![entry]);
+        let plan = plan(Some(&smart), |_| None);
+        assert!(plan.requests.is_empty(), "the wrong family is no address");
+        assert_eq!(plan.skipped[0].reason, "无可用地址");
+    }
+
+    #[test]
+    fn a_force_v6_startup_never_uses_a_v4_pin() {
+        let smart = snapshot(vec![domain(State::ForceV6, true, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| None);
+        assert!(plan.requests.is_empty(), "the pin is v4, the state forces v6");
+        assert_eq!(plan.skipped[0].reason, "无可用地址");
+    }
+
+    #[test]
+    fn a_force_v4_inconclusive_round_never_falls_back_to_a_v6_pin() {
+        let mut entry = domain(State::ForceV4, true, Some("2001:db8::9"));
+        entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
+        let smart = snapshot(vec![entry]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Inconclusive, None, None), (Sample::NotMeasured, None, None)))
+        });
+        assert!(plan.requests.is_empty(), "the wrong family is no address");
+        assert_eq!(plan.skipped[0].reason, "无可用地址");
+    }
+
+    #[test]
+    fn a_slow_round_without_an_address_skips_and_warns() {
+        // Nothing completed a TCP connection: the previous address was just
+        // proven dead, so it must not be reused.
+        let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Slow, None, None), (Sample::NotMeasured, None, None)))
+        });
+        assert!(plan.requests.is_empty(), "a dead address must not be written");
+        assert_eq!(plan.skipped[0].reason, "无可用地址");
+        assert_eq!(plan.warnings.len(), 1);
+        assert_eq!(plan.warnings[0].domain, "example.com");
+        assert!(plan.warnings[0].reason.contains("无法建连"));
+    }
+
+    #[test]
+    fn a_method_failure_keeps_the_pin_and_does_not_publish_the_failed_address() {
+        // TCP reached 203.0.113.9 but the TLS/HTTP probe failed. That is not
+        // proof the address is dead, and the failed address must not replace
+        // the working pin.
+        let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.7"))]);
+        let plan = plan(Some(&smart), |_| Some(failed_method_probe("203.0.113.9")));
+        assert_eq!(plan.requests[0].ips, vec!["203.0.113.7".to_string()]);
+        assert!(plan.skipped.is_empty(), "a method failure is not a skip");
+        assert_eq!(plan.warnings.len(), 1);
+        assert_eq!(plan.warnings[0].domain, "example.com");
+        assert!(plan.warnings[0].reason.contains("保留上次地址"));
+    }
+
+    #[test]
+    fn free_skips_when_a_family_proved_its_address_dead() {
+        let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Slow, None, None), (Sample::Inconclusive, None, None)))
+        });
+        assert!(plan.requests.is_empty());
+        assert_eq!(plan.skipped[0].reason, "无可用地址");
+        assert_eq!(plan.warnings.len(), 1);
+    }
+
+    #[test]
+    fn free_keeps_the_pin_when_one_family_is_absent_and_the_other_inconclusive() {
+        let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Inconclusive, None, None), (Sample::Absent, None, None)))
+        });
+        assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
+        assert!(plan.warnings.is_empty(), "inconclusive is not a failure");
+    }
+
+    #[test]
+    fn free_removes_the_record_only_when_both_families_are_absent() {
+        let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Absent, None, None), (Sample::Absent, None, None)))
+        });
+        assert!(plan.requests.is_empty());
+        assert_eq!(plan.skipped[0].reason, "无可用地址");
+    }
+
+    #[test]
+    fn an_inconclusive_round_keeps_the_previous_address() {
+        let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Inconclusive, None, None), (Sample::NotMeasured, None, None)))
+        });
+        assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
+    }
+
+    #[test]
+    fn a_tunnel_domain_is_never_written() {
+        let smart = snapshot(vec![domain(State::Tunnel, true, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Fast, Some("203.0.113.9"), Some(1)), (Sample::Fast, None, None)))
+        });
+        assert!(plan.requests.is_empty());
+        assert!(plan.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_tunnel_state_domain_has_no_hosts_record() {
+        let mut entry = domain(State::Tunnel, false, Some("203.0.113.9"));
+        entry.aliases = vec!["www.example.com".into()];
+        let plan = super::plan(Some(&snapshot(vec![entry])), |_| None);
+        assert!(plan.requests.is_empty());
+    }
+
+    #[test]
+    fn aliases_are_published_with_the_canonical_name() {
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.aliases = vec!["www.example.com".into()];
+        let plan = plan(Some(&snapshot(vec![entry])), |_| None);
+        assert_eq!(
+            plan.requests[0].names,
+            vec!["example.com".to_string(), "www.example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_name_claimed_by_an_earlier_row_is_not_published_twice() {
+        let mut first = domain(State::Free, false, Some("203.0.113.9"));
+        first.aliases = vec!["other.example.com".into()];
+        let mut second = domain(State::Free, false, Some("203.0.113.10"));
+        second.domain = "other.example.com".into();
+        let plan = plan(Some(&snapshot(vec![first, second])), |_| None);
+        assert_eq!(plan.requests.len(), 1, "{plan:?}");
+        assert_eq!(plan.requests[0].names[1], "other.example.com");
+        assert!(plan.warnings.iter().any(|w| w.domain == "other.example.com"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Serialized application, retry and shutdown
+    // -----------------------------------------------------------------------
+
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::mpsc;
+    use std::sync::{Arc, MutexGuard};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn reset_globals() {
+        STOPPED.store(false, Ordering::Release);
+        deschedule_retry();
+        SYNC_CALLS.store(0, Ordering::SeqCst);
+        RETRY_WAITS.store(0, Ordering::SeqCst);
+        *last_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *test_writer_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn temp_hosts(tag: &str, seed: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-hosts-sync-{}-{}-{tag}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("hosts");
+        std::fs::write(&path, seed).expect("seed hosts");
+        path
+    }
+
+    /// Serializes global state and restores it (including the env var) even
+    /// when the test panics.
+    struct Serial {
+        _guard: MutexGuard<'static, ()>,
+        hosts: PathBuf,
+        old_env: Option<OsString>,
+    }
+
+    impl Serial {
+        fn new(tag: &str, seed: &str) -> Self {
+            let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            reset_globals();
+            let hosts = temp_hosts(tag, seed);
+            let old_env = std::env::var_os("SMARTVPN_HOSTS");
+            std::env::set_var("SMARTVPN_HOSTS", &hosts);
+            Self {
+                _guard: guard,
+                hosts,
+                old_env,
+            }
+        }
+    }
+
+    impl Drop for Serial {
+        fn drop(&mut self) {
+            reset_globals();
+            match &self.old_env {
+                Some(value) => std::env::set_var("SMARTVPN_HOSTS", value),
+                None => std::env::remove_var("SMARTVPN_HOSTS"),
+            }
+            if let Some(dir) = self.hosts.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn request(name: &str, ip: &str) -> PinRequest {
+        PinRequest {
+            names: vec![name.to_string()],
+            ips: vec![ip.to_string()],
+        }
+    }
+
+    #[cfg(all(debug_assertions, windows))]
+    #[test]
+    fn shutdown_latches_and_prevents_later_syncs() {
+        let seed = format!(
+            "127.0.0.1 localhost\n{}\n203.0.113.9\texample.com\n{}\n",
+            sv_smart::START_MARKER,
+            sv_smart::END_MARKER
+        );
+        let serial = Serial::new("shutdown-latch", &seed);
+        let before = std::fs::read_to_string(&serial.hosts).expect("read");
+        assert!(before.contains(sv_smart::START_MARKER), "{before}");
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        set_writer(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            // If the latch failed this would add a managed section.
+            write_hosts(&[request("example.com", "203.0.113.9")])
+        });
+
+        let outcome = shutdown();
+        assert!(outcome.applied, "{outcome:?}");
+        let after_shutdown = std::fs::read_to_string(&serial.hosts).expect("read");
+        assert!(!after_shutdown.contains(sv_smart::START_MARKER), "{after_shutdown}");
+
+        sync_now();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "sync_now ran after shutdown");
+        let after_sync = std::fs::read_to_string(&serial.hosts).expect("read");
+        assert_eq!(after_sync, after_shutdown, "a latched sync must not touch the file");
+        assert!(!after_sync.contains(sv_smart::START_MARKER), "{after_sync}");
+        assert_eq!(pending_retry(), None);
+    }
+
+    #[cfg(all(debug_assertions, windows))]
+    #[test]
+    fn a_retry_after_shutdown_cannot_readd_the_block() {
+        let serial = Serial::new("retry-after-shutdown", "127.0.0.1 localhost\n");
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        set_writer(move |_| {
+            let attempt = seen.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                Outcome {
+                    applied: false,
+                    error: Some("injected write failure".into()),
+                    ..Outcome::default()
+                }
+            } else {
+                write_hosts(&[request("example.com", "203.0.113.9")])
+            }
+        });
+
+        // First apply fails, which arms the retry through the production path.
+        sync_now();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "first apply must run");
+        let scheduled = RETRY_GENERATION.load(Ordering::Acquire);
+        assert!(pending_retry().is_some(), "a failed apply must schedule a retry");
+
+        let outcome = shutdown();
+        assert!(outcome.applied, "{outcome:?}");
+        assert_eq!(pending_retry(), None, "shutdown must cancel the retry");
+        let cleared = std::fs::read_to_string(&serial.hosts).expect("read");
+        assert!(!cleared.contains(sv_smart::START_MARKER), "{cleared}");
+
+        // The originally armed generation, and a generation captured after
+        // shutdown, must both be refused: one by the generation check, one by
+        // the latch itself.
+        run_retry(scheduled);
+        run_retry(RETRY_GENERATION.load(Ordering::Acquire));
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "retry body wrote after shutdown");
+        assert_eq!(
+            std::fs::read_to_string(&serial.hosts).expect("read"),
+            cleared,
+            "retry body re-added the block"
+        );
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded() {
+        assert_eq!(retry_backoff(1), Duration::from_secs(5));
+        assert_eq!(retry_backoff(2), Duration::from_secs(30));
+        assert_eq!(retry_backoff(3), Duration::from_secs(300));
+        assert_eq!(retry_backoff(4), Duration::from_secs(300));
+        assert_eq!(retry_backoff(u64::MAX), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn pending_retry_units_are_milliseconds_until_next() {
+        let _serial = Serial::new("pending-units", "127.0.0.1 localhost\n");
+        set_writer(|_| Outcome {
+            applied: false,
+            error: Some("injected write failure".into()),
+            ..Outcome::default()
+        });
+
+        sync_now();
+
+        let attempt = RETRY_ATTEMPT.load(Ordering::Acquire);
+        assert_eq!(attempt, 1, "the first failure is attempt 1");
+        let backoff = retry_backoff(attempt).as_millis() as u64;
+        let pending = pending_retry().expect("a failed apply must schedule a retry");
+        assert!(pending > 0, "pending must be positive, got {pending}");
+        assert!(
+            pending <= backoff,
+            "pending {pending}ms exceeds the {backoff}ms backoff"
+        );
+        // Reading back happens immediately, so a millisecond value is close to
+        // the full backoff; a seconds value (e.g. 5 instead of 5000) is not.
+        assert!(
+            pending > backoff / 2,
+            "pending {pending} does not look like milliseconds of a {backoff}ms backoff"
+        );
+
+        deschedule_retry();
+        assert_eq!(pending_retry(), None, "idle must report None");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_probe_round_calls_sync_exactly_once() {
+        let _serial = Serial::new("one-round", "127.0.0.1 localhost\n");
+        // The seam keeps this test safe in release builds, where SMARTVPN_HOSTS
+        // is ignored and a real sync would target the system hosts file.
+        set_writer(|_| Outcome {
+            applied: true,
+            ..Outcome::default()
+        });
+        SYNC_CALLS.store(0, Ordering::SeqCst);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(crate::probe::evaluate_sync_round("one-round.example.com"));
+        assert_eq!(
+            SYNC_CALLS.load(Ordering::SeqCst),
+            1,
+            "one evaluate round must call sync exactly once"
+        );
+    }
+
+    /// Releases a blocking test writer even when an assertion panics, so a
+    /// failed test cannot leave the process-wide gate locked for the suite.
+    struct Release(mpsc::Sender<()>);
+
+    impl Release {
+        fn now(&self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.now();
+        }
+    }
+
+    #[test]
+    fn the_first_failure_after_a_success_uses_the_short_backoff() {
+        let _serial = Serial::new("retry-attempt-reset", "127.0.0.1 localhost\n");
+        set_writer(|_| Outcome {
+            applied: true,
+            ..Outcome::default()
+        });
+        sync_now();
+        assert_eq!(
+            RETRY_ATTEMPT.load(Ordering::Acquire),
+            0,
+            "a success must reset the attempt"
+        );
+        assert_eq!(pending_retry(), None);
+
+        set_writer(|_| Outcome {
+            applied: false,
+            error: Some("injected write failure".into()),
+            ..Outcome::default()
+        });
+        sync_now();
+
+        // The generation also moved (success bumped it), so using it as the
+        // attempt number would schedule 30s here instead of 5s.
+        assert_eq!(
+            RETRY_ATTEMPT.load(Ordering::Acquire),
+            1,
+            "the first failure after a success must be attempt 1"
+        );
+        let pending = pending_retry().expect("a failure must schedule a retry");
+        assert!(
+            pending > 2_500 && pending <= 5_000,
+            "first failure retried after {pending}ms, expected ~5000ms"
+        );
+    }
+
+    #[test]
+    fn a_flush_only_error_keeps_the_retry_armed_until_a_clean_sync() {
+        let _serial = Serial::new("flush-only-retry", "127.0.0.1 localhost\n");
+        set_writer(|_| Outcome {
+            applied: true,
+            error: Some("hosts written, DNS cache flush failed: injected".into()),
+            ..Outcome::default()
+        });
+        sync_now();
+        assert_eq!(
+            RETRY_ATTEMPT.load(Ordering::Acquire),
+            1,
+            "a flush-only error must schedule a retry"
+        );
+        assert!(
+            pending_retry().is_some(),
+            "a flush-only error must leave the retry armed"
+        );
+
+        set_writer(|_| Outcome {
+            applied: true,
+            ..Outcome::default()
+        });
+        sync_now();
+        assert_eq!(pending_retry(), None, "a clean sync must cancel the retry");
+        assert_eq!(RETRY_ATTEMPT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_retry_waiting_on_the_gate_does_not_run_after_a_newer_success() {
+        let _serial = Serial::new("retry-vs-success", "127.0.0.1 localhost\n");
+        set_writer(|_| Outcome {
+            applied: false,
+            error: Some("injected write failure".into()),
+            ..Outcome::default()
+        });
+        sync_now();
+        assert_eq!(SYNC_CALLS.load(Ordering::SeqCst), 1);
+        let scheduled = RETRY_GENERATION.load(Ordering::Acquire);
+        assert!(pending_retry().is_some(), "the failure must arm a retry");
+
+        // A newer successful sync parks inside the gate while the stale retry
+        // queues behind it.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release = Release(release_tx);
+        let first_call = Arc::new(AtomicBool::new(true));
+        set_writer(move |_| {
+            if first_call.swap(false, Ordering::SeqCst) {
+                entered_tx.send(()).ok();
+                release_rx.recv().ok();
+            }
+            Outcome {
+                applied: true,
+                ..Outcome::default()
+            }
+        });
+
+        let success = std::thread::spawn(sync_now);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the newer sync never reached the writer");
+        let retry = std::thread::spawn(move || run_retry(scheduled));
+        // The retry records that it is about to wait on the gate; the newer
+        // success still holds it, so this attempt cannot pass the post-lock
+        // generation check once the gate is released.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while RETRY_WAITS.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the retry never reached the gate");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Let it park in lock() while the success is still inside the writer.
+        std::thread::sleep(Duration::from_millis(50));
+
+        release.now();
+        success.join().expect("the newer sync panicked");
+        retry.join().expect("the retry panicked");
+
+        assert_eq!(
+            SYNC_CALLS.load(Ordering::SeqCst),
+            2,
+            "the retry applied after a newer successful sync cancelled it"
+        );
+        assert_eq!(pending_retry(), None);
+    }
+
+    #[test]
+    fn a_second_sync_cannot_read_the_snapshot_until_the_gate_is_released() {
+        let _serial = Serial::new("reverse-order", "127.0.0.1 localhost\n");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release = Release(release_tx);
+        let first_call = Arc::new(AtomicBool::new(true));
+        set_writer(move |_| {
+            if first_call.swap(false, Ordering::SeqCst) {
+                entered_tx.send(()).ok();
+                release_rx.recv().ok();
+            }
+            Outcome {
+                applied: true,
+                ..Outcome::default()
+            }
+        });
+
+        let first = std::thread::spawn(sync_now);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first sync never reached the writer");
+
+        let second = std::thread::spawn(move || {
+            started_tx.send(()).ok();
+            sync_now();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second sync never started");
+        // SYNC_CALLS counts bodies that got past the gate, immediately before
+        // the snapshot is read. A second body would mean it read/planned while
+        // the first still held the gate.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            SYNC_CALLS.load(Ordering::SeqCst),
+            1,
+            "the second sync read the snapshot before the first released the gate"
+        );
+
+        release.now();
+        first.join().expect("the first sync panicked");
+        second.join().expect("the second sync panicked");
+        assert_eq!(SYNC_CALLS.load(Ordering::SeqCst), 2);
+    }
+}

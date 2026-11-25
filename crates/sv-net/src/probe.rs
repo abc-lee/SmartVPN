@@ -1,0 +1,3929 @@
+//! Active probing for smart-managed domains.
+//!
+//! One scheduler task turns the live `Smart` snapshot into measurements: each
+//! entry is resolved per family through [`crate::resolve`], the best candidate
+//! is dialled through the same physical-NIC-pinned path the relay uses, and the
+//! two family samples drive [`Domain::apply`]. Nothing here caches a model
+//! across rounds, so a `smart.json` edit reaches the scheduler without a
+//! restart.
+//!
+//! Only a committed transition writes the file. `watch_smart` replaces the
+//! whole snapshot whenever the file changes and `pending`/`streak` are
+//! `#[serde(skip)]`; persisting display-only samples would restart the
+//! two-evaluation hysteresis on every probe and the state could never move.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use sv_smart::{Domain, Method, Sample, Smart};
+
+/// One family's measurement as the planner and the panel see it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProbeFamily {
+    pub sample: Sample,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
+    /// The TCP dial reached the address **and** the method (TLS/HTTP)
+    /// succeeded. `addr` can still be present when `ok` is false: the address
+    /// answered TCP but the method failed, which does not prove it is dead.
+    pub ok: bool,
+}
+
+impl ProbeFamily {
+    /// A family is usable for the hosts block only when the whole measurement
+    /// succeeded and produced an address.
+    fn measured_addr(&self) -> Option<&str> {
+        match self.sample {
+            Sample::Fast | Sample::Slow if self.ok => self.addr.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// TCP reached this address, but the method probe failed. The address is
+    /// not publishable, yet it is not proven dead either.
+    pub(crate) fn method_failed(&self) -> bool {
+        !self.ok && self.addr.is_some()
+    }
+
+    /// No candidate address completed a TCP connection: this family's address
+    /// was just proven dead.
+    pub(crate) fn dial_failed(&self) -> bool {
+        !self.ok && self.addr.is_none() && self.sample == Sample::Slow
+    }
+}
+
+/// The last completed round for one domain, success or failure.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LastProbe {
+    pub at_ms: u64,
+    /// The exact resolution name this round measured. A round whose target has
+    /// since moved (a custom URL edited, the row renamed) measured a different
+    /// host's addresses and must never be republished for the new one. Empty
+    /// means a legacy/test round, which stays trusted.
+    pub target: String,
+    pub v4: ProbeFamily,
+    pub v6: ProbeFamily,
+}
+
+static LAST_PROBES: OnceLock<Mutex<std::collections::HashMap<String, LastProbe>>> = OnceLock::new();
+
+fn last_probes() -> &'static Mutex<std::collections::HashMap<String, LastProbe>> {
+    LAST_PROBES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Records the round that is about to be installed. Called for every round,
+/// including failures, so the planner can tell "this round found nothing" from
+/// "no round has run since startup".
+pub fn record_last_probe(domain: &str, probe: LastProbe) {
+    last_probes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(domain.to_string(), probe);
+}
+
+pub fn last_probe(domain: &str) -> Option<LastProbe> {
+    last_probes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(domain)
+        .cloned()
+}
+
+/// Drops the cached round for `domain`. Called when a row's probe target
+/// changes: the stored addresses were measured against the old target, and
+/// the planner must not reuse them for the new one.
+pub fn forget_last_probe(domain: &str) {
+    last_probes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(domain);
+}
+
+/// The families one round must measure, and whether the result may move the
+/// state. Driven by the user's intent (`manual`), not by the derived state:
+/// an automatic `force_v4` must still measure both families and vote, or it
+/// could never recover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+    pub v4: bool,
+    pub v6: bool,
+    pub votes: bool,
+}
+
+pub fn probe_scope(state: sv_smart::State, manual: bool) -> Scope {
+    use sv_smart::State;
+    match (state, manual) {
+        (State::Tunnel, true) => Scope { v4: false, v6: false, votes: false },
+        (State::ForceV4, true) => Scope { v4: true, v6: false, votes: false },
+        (State::ForceV6, true) => Scope { v4: false, v6: true, votes: false },
+        _ => Scope { v4: true, v6: true, votes: true },
+    }
+}
+
+/// A domain with a user-chosen tunnel is the only one that stops probing.
+pub fn probing_enabled(domain: &Domain) -> bool {
+    !(domain.manual && domain.state == sv_smart::State::Tunnel)
+}
+
+/// Never probe one domain more often than this, whatever `interval_s` says.
+pub const MIN_GAP_MS: u64 = 60_000;
+/// At most this many domain probes run at once.
+pub const CONCURRENCY: usize = 4;
+/// Rank at most this many resolved addresses per family. Every extra candidate
+/// multiplies dials inside the same ranking budget (spec §8.3).
+pub const MAX_RANKED_CANDIDATES: usize = 4;
+
+/// Truncates a family's resolved addresses to [`MAX_RANKED_CANDIDATES`].
+fn cap_candidates<T>(mut candidates: Vec<T>) -> Vec<T> {
+    candidates.truncate(MAX_RANKED_CANDIDATES);
+    candidates
+}
+
+/// The configured interval with the model's 60 s floor applied.
+pub fn interval_ms(interval_s: u64) -> u64 {
+    interval_s
+        .max(sv_smart::MIN_INTERVAL_S)
+        .saturating_mul(1000)
+}
+
+/// The shortest gap allowed between two probes of one domain: 90% of the
+/// interval, never below the 60 s floor. This is what makes a burst of early
+/// `next_check_ms` values harmless.
+pub fn min_gap_ms(interval_s: u64) -> u64 {
+    interval_ms(interval_s)
+        .saturating_mul(9)
+        .saturating_div(10)
+        .max(MIN_GAP_MS)
+}
+
+/// One interval plus jitter. `jitter_permille` is clamped to ±100 (±10%) and
+/// the result never drops below [`MIN_GAP_MS`].
+pub fn jittered_interval_ms(interval_s: u64, jitter_permille: i32) -> u64 {
+    let base = interval_ms(interval_s);
+    let pct = jitter_permille.clamp(-100, 100);
+    let delta = (base / 1000).saturating_mul(pct.unsigned_abs() as u64);
+    let out = if pct >= 0 {
+        base.saturating_add(delta)
+    } else {
+        base.saturating_sub(delta)
+    };
+    out.max(MIN_GAP_MS)
+}
+
+/// A deterministic jitter in `[-100, +100]` per mille. The scheduler seeds it
+/// with the domain name and the current millisecond, so two domains due in the
+/// same tick do not line up forever.
+pub fn jitter_permille(seed: u64) -> i32 {
+    (seed % 201) as i32 - 100
+}
+
+/// Is this entry due at `now_ms`? Both gates are load-bearing: the persisted
+/// `next_check_ms` survives a reload, while `last_probe_ms` is the in-process
+/// floor that keeps a hot-reloaded/stale timestamp from causing a burst.
+pub fn is_due(
+    now_ms: u64,
+    next_check_ms: u64,
+    last_probe_ms: Option<u64>,
+    interval_s: u64,
+) -> bool {
+    if next_check_ms > now_ms {
+        return false;
+    }
+    match last_probe_ms {
+        Some(last) if now_ms.saturating_sub(last) < min_gap_ms(interval_s) => false,
+        _ => true,
+    }
+}
+
+/// Maps one completed method attempt to a sample. A failure is a real path
+/// failure (`Slow`), not an untrusted measurement; the threshold is inclusive,
+/// matching `WindowSummary::looks_slow`'s strict-greater comparison.
+pub fn timed_sample(success: bool, elapsed_ms: u64, slow_ms: u32) -> Sample {
+    if !success {
+        Sample::Slow
+    } else if elapsed_ms <= slow_ms as u64 {
+        Sample::Fast
+    } else {
+        Sample::Slow
+    }
+}
+
+/// Maps a resolver error. A missing record is a fact (`Absent`); anything that
+/// says the measurement itself is untrustworthy must never move a state.
+pub fn resolve_error_sample(err: &crate::resolve::ResolveError) -> Sample {
+    use crate::resolve::ResolveError as E;
+    match err {
+        // NOERROR with no records, and NXDOMAIN, both mean "no address in
+        // this family".
+        E::NoAddress | E::Rcode(3) => Sample::Absent,
+        E::InvalidName
+        | E::NoResolver
+        | E::Timeout
+        | E::Truncated
+        | E::BadId
+        | E::Rcode(_)
+        | E::Malformed(_)
+        | E::Io(_) => Sample::Inconclusive,
+    }
+}
+
+/// The exit precondition from the spec: without a takeover and a pinned
+/// physical interface a probe would measure our own netstack (or the polluted
+/// default route), so the sample is inconclusive and nothing may migrate.
+pub fn precondition_sample(takeover_up: bool, egress_if: u32) -> Option<Sample> {
+    if !takeover_up || egress_if == 0 {
+        Some(Sample::Inconclusive)
+    } else {
+        None
+    }
+}
+
+/// The user-facing half of [`precondition_sample`]: why a measurement could
+/// not be pinned. The panel shows this instead of a bare "inconclusive".
+pub fn precondition_reason(takeover_up: bool, egress_if: u32) -> Option<&'static str> {
+    if !takeover_up {
+        Some("接管未运行（takeover_up=false），无法固定出口")
+    } else if egress_if == 0 {
+        Some("出口网卡未固定（egress_if=0），无法固定出口")
+    } else {
+        None
+    }
+}
+
+/// What one address family measured for a manual test. `chosen` is the address
+/// that was actually dialled; `candidates` is the complete ranking, including
+/// entries that failed to connect.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FamilyTest {
+    pub family: String,
+    pub sample: Sample,
+    pub chosen: Option<String>,
+    pub connect_ms: Option<u64>,
+    pub candidates: Vec<crate::resolve::Candidate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The answered shape of `POST /api/smart/test`. `ok` is always true on a 200;
+/// validation failures use the same `{ok:false, problems:[…]}` shape as
+/// `PUT /api/smart`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TestReport {
+    pub ok: bool,
+    pub domain: String,
+    /// The name actually resolved and dialled: the URL's host for a custom
+    /// URL, otherwise the row name.
+    pub host: String,
+    /// What the probe actually aimed at, so a "success" cannot hide a silent
+    /// 443/TLS fallback: the panel shows both values.
+    pub port: u16,
+    pub tls: bool,
+    pub kind: &'static str,
+    pub v4: FamilyTest,
+    pub v6: FamilyTest,
+    pub elapsed_ms: u64,
+}
+
+/// Frames one family's raw measurement for [`TestReport`]. Pure so the JSON
+/// the panel receives can be tested with a fake candidate table, without a
+/// network or a Windows pin.
+pub fn family_test(
+    family: crate::resolve::Family,
+    sample: Sample,
+    chosen: Option<std::net::IpAddr>,
+    connect_ms: Option<u64>,
+    candidates: Vec<crate::resolve::Candidate>,
+    reason: Option<String>,
+) -> FamilyTest {
+    FamilyTest {
+        family: family.as_str().to_string(),
+        sample,
+        chosen: chosen.map(|addr| addr.to_string()),
+        connect_ms,
+        candidates,
+        reason,
+    }
+}
+
+/// The answered shape of `POST /api/smart/packet-test`: one dialled attempt at
+/// the URL, stopped at the first body-data read. `ok` is true only when one
+/// read returned at least one body byte (`bytes_read` may be far below the
+/// 1500-byte probe buffer); `stalled` marks the single deadline expiring before
+/// any body data. `phase` names where a failed attempt stopped
+/// (`resolve`/`dial`/`tls`/`head`/`body`). Read-only by construction: a
+/// diagnostic never records a pin, a sample, `LAST_PROBES` or a hosts sync.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PacketReport {
+    pub ok: bool,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub elapsed_ms: u64,
+    pub bytes_read: usize,
+    pub status: Option<u16>,
+    pub stalled: bool,
+    pub phase: Option<&'static str>,
+    pub reason: Option<String>,
+}
+
+/// How a row's probe target is expressed. Derived from the string alone: no
+/// hidden `auto_http` switch decides whether the user wrote a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Url,
+    Template,
+    Invalid(String),
+}
+
+/// One parsed probe target. Dial port, TLS choice, SNI, Host header and the
+/// request line all read this single value, so they cannot drift apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub kind: Kind,
+    pub tls: bool,
+    /// Lowercase, no trailing dot, no brackets: SNI and DNS use this.
+    pub host: String,
+    /// IPv6 literals keep their brackets here; a non-default port is appended.
+    pub host_header: String,
+    pub port: u16,
+    pub path_and_query: String,
+}
+
+impl Target {
+    fn plain_tls(domain: &str, kind: Kind) -> Self {
+        let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        Target {
+            kind,
+            tls: true,
+            host_header: host.clone(),
+            host,
+            port: 443,
+            path_and_query: "/".to_string(),
+        }
+    }
+
+    fn invalid(domain: &str, why: impl Into<String>) -> Self {
+        let mut target = Target::plain_tls(domain, Kind::Invalid(why.into()));
+        target.port = 0;
+        target
+    }
+}
+
+/// The exact name resolution (and SNI) uses for this row: the target's host,
+/// which is the URL's own host for a custom URL and the normalized row name
+/// otherwise. Every pin records this value, so a stored pin can be checked
+/// against the row that now carries it instead of guessing from the current
+/// request.
+pub fn resolve_name(domain: &str, target: &Target) -> String {
+    let host = target.host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        domain.trim().trim_end_matches('.').to_ascii_lowercase()
+    } else {
+        host
+    }
+}
+
+/// The answer for a target whose name is already an IP literal: the resolver is
+/// never asked, because a DNS query for `::1` can only come back empty. The
+/// family the literal belongs to dials it; the other family gets an empty
+/// answer. `None` means the name is a real domain, so the resolver has to run.
+fn literal_resolved(
+    name: &str,
+    family: crate::resolve::Family,
+) -> Option<crate::resolve::Resolved> {
+    let ip = name.parse::<std::net::IpAddr>().ok()?;
+    let mine = matches!(
+        (family, ip),
+        (
+            crate::resolve::Family::V4,
+            std::net::IpAddr::V4(_)
+        ) | (
+            crate::resolve::Family::V6,
+            std::net::IpAddr::V6(_)
+        )
+    );
+    let addrs = if mine {
+        vec![crate::resolve::ResolvedAddr {
+            addr: ip,
+            source: "literal".to_string(),
+        }]
+    } else {
+        Vec::new()
+    };
+    Some(crate::resolve::Resolved { addrs, ttl: None })
+}
+
+/// What an empty ranking report means. A literal of the other family has no
+/// address in this family at all, which is `Absent`: `classify` ignores any
+/// pairing containing `Inconclusive`, so such a row could never move state. A
+/// real name (or a literal of this family) whose ranking produced no verdict is
+/// simply untrustworthy.
+fn empty_report_outcome(literal: Option<&crate::resolve::Resolved>) -> (Sample, &'static str) {
+    match literal {
+        Some(answer) if answer.addrs.is_empty() => {
+            (Sample::Absent, "该 IP 字面量不属于这个地址族")
+        }
+        _ => (
+            Sample::Inconclusive,
+            "没有候选地址完成建连（排序超时）",
+        ),
+    }
+}
+
+/// Resolves a row into what will actually be dialled and sent.
+///
+/// Rules, in order: a non-HTTP method ignores the request; an empty HTTP
+/// request is the default `https://<domain>/`; a parseable http(s) URL is used
+/// verbatim; anything else must be a GET/HEAD template; the rest is invalid and
+/// must not be dialled at all (never a silent 443 fallback).
+pub fn target_of(domain: &str, request: &str, method: Method) -> Target {
+    if method != Method::Http {
+        return Target::plain_tls(domain, Kind::Template);
+    }
+    let text = request.trim();
+    if text.is_empty() {
+        return Target::plain_tls(domain, Kind::Url);
+    }
+    if let Ok(url) = url::Url::parse(text) {
+        if matches!(url.scheme(), "http" | "https") {
+            let tls = url.scheme() == "https";
+            // `host_str()` keeps the brackets around an IPv6 literal; SNI and
+            // the DNS call need the bare address, the Host header adds them
+            // back below.
+            let Some(url_host) = url.host() else {
+                return Target::invalid(domain, "URL 缺少主机名");
+            };
+            let raw_host = match url_host {
+                url::Host::Ipv6(addr) => addr.to_string(),
+                other => other.to_string(),
+            };
+            let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() {
+                return Target::invalid(domain, "URL 缺少主机名");
+            }
+            if !url.username().is_empty() || url.password().is_some() {
+                return Target::invalid(domain, "URL 不能带用户名或密码");
+            }
+            // The user's URL is the probe target, host included; the row name
+            // is only what hosts publishes.
+            let default_port = if tls { 443 } else { 80 };
+            let port = url.port().unwrap_or(default_port);
+            if port == 0 {
+                return Target::invalid(domain, "端口不能是 0");
+            }
+            let mut path_and_query = url.path().to_string();
+            if path_and_query.is_empty() {
+                path_and_query.push('/');
+            }
+            if let Some(query) = url.query() {
+                path_and_query.push('?');
+                path_and_query.push_str(query);
+            }
+            let shown = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            let host_header = if port == default_port {
+                shown
+            } else {
+                format!("{shown}:{port}")
+            };
+            return Target {
+                kind: Kind::Url,
+                tls,
+                host,
+                host_header,
+                port,
+                path_and_query,
+            };
+        }
+    }
+    if text.starts_with("GET ") || text.starts_with("HEAD ") {
+        return Target::plain_tls(domain, Kind::Template);
+    }
+    Target::invalid(domain, "既不是 http(s) URL，也不是 GET/HEAD 请求")
+}
+
+pub fn kind_label(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Url => "url",
+        Kind::Template => "template",
+        Kind::Invalid(_) => "invalid",
+    }
+}
+
+/// Bytes for a URL target (and for the empty-request default).
+pub fn url_request(target: &Target) -> Vec<u8> {
+    format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        target.path_and_query, target.host_header
+    )
+    .into_bytes()
+}
+
+/// Bytes for a user-written GET/HEAD template; `{host}` is the entry domain.
+/// URLs (and the empty default) never come through here — they go through
+/// [`url_request`] with a parsed [`Target`].
+pub fn http_request(domain: &str, template: &str) -> Vec<u8> {
+    let host = domain.trim().trim_end_matches('.');
+    normalize_request(&template.replace("{host}", host))
+}
+
+/// Textareas hand over LF-only line breaks, and an HTTP/1.1 request without CRLF
+/// can stall until the dial budget expires — which would then be recorded as
+/// `Slow` and could move a healthy domain into the tunnel. Normalise here, at
+/// the single place every user template passes through, and always terminate
+/// the head with a blank line.
+pub fn normalize_request(request: &str) -> Vec<u8> {
+    let mut out = String::with_capacity(request.len() + 4);
+    let mut chars = request.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\r\n");
+            }
+            '\n' => out.push_str("\r\n"),
+            other => out.push(other),
+        }
+    }
+    if !out.ends_with("\r\n\r\n") {
+        if !out.ends_with("\r\n") {
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
+}
+
+/// Index just past the response head (`\r\n\r\n`) once the status line and all
+/// headers have arrived. `None` means "keep reading".
+pub fn response_head_len(buf: &[u8]) -> Option<usize> {
+    if !buf.starts_with(b"HTTP/") {
+        return None;
+    }
+    let line_end = find(buf, b"\r\n")?;
+    // "HTTP/1.1 200" is the minimum useful status line.
+    if line_end < 12 {
+        return None;
+    }
+    find(&buf[line_end + 2..], b"\r\n\r\n").map(|index| line_end + 2 + index + 4)
+}
+
+/// The numeric status from a buffer that starts with a complete status line.
+pub fn status_code(buf: &[u8]) -> Option<u16> {
+    std::str::from_utf8(buf.get(9..12)?).ok()?.parse().ok()
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Whether the (complete) response head declares an empty body.
+#[cfg(any(windows, test))]
+fn content_length_zero(head: &[u8]) -> bool {
+    String::from_utf8_lossy(head).lines().any(|line| {
+        line.trim_end_matches('\r')
+            .split_once(':')
+            .is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("content-length") && value.trim() == "0"
+            })
+    })
+}
+
+/// The packet test reads at most this many bytes per read: the first body read
+/// is the whole measurement, and one buffer is enough to prove bytes arrive.
+#[cfg(any(windows, test))]
+const BODY_PROBE_BYTES: usize = 1500;
+
+/// What the first body read decided. `ok` means one read returned >=1 body
+/// byte; the response is then deliberately left unread. A complete head with
+/// no body to deliver (HEAD answer, 204, 304, `Content-Length: 0`, or EOF
+/// before any body byte) is a failure with reason `no body`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BodyRead {
+    ok: bool,
+    status: Option<u16>,
+    bytes_read: usize,
+    reason: Option<String>,
+}
+
+/// Writes `request`, then reads until the response head is complete. Returns
+/// the buffer and the index just past the head. EOF before a complete head is
+/// an error: the diagnostic never guesses at a status it never saw.
+#[cfg(any(windows, test))]
+async fn read_response_head<S>(stream: &mut S, request: &[u8]) -> io::Result<(Vec<u8>, usize)>
+where
+    S: tokio::io::AsyncReadExt + tokio::io::AsyncWriteExt + Unpin,
+{
+    stream.write_all(request).await?;
+    stream.flush().await?;
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; BODY_PROBE_BYTES];
+    loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return match response_head_len(&buf) {
+                Some(head_end) => Ok((buf, head_end)),
+                None => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before the response head",
+                )),
+            };
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(head_end) = response_head_len(&buf) {
+            return Ok((buf, head_end));
+        }
+    }
+}
+
+/// Waits for the FIRST body data after a complete head: bytes already sitting
+/// past the head count, otherwise exactly one more read of at most
+/// [`BODY_PROBE_BYTES`] bytes decides. >=1 byte is success; EOF or a
+/// body-less answer is the `no body` failure.
+#[cfg(any(windows, test))]
+async fn first_body_read<S>(
+    stream: &mut S,
+    buf: &[u8],
+    head_end: usize,
+    head_only: bool,
+) -> io::Result<BodyRead>
+where
+    S: tokio::io::AsyncReadExt + Unpin,
+{
+    let status = status_code(buf);
+    if buf.len() > head_end {
+        return Ok(BodyRead {
+            ok: true,
+            status,
+            bytes_read: buf.len() - head_end,
+            reason: None,
+        });
+    }
+    let code = status.unwrap_or(0);
+    if head_only || code == 204 || code == 304 || content_length_zero(&buf[..head_end]) {
+        return Ok(BodyRead {
+            ok: false,
+            status,
+            bytes_read: 0,
+            reason: Some("no body".to_string()),
+        });
+    }
+    let mut chunk = [0u8; BODY_PROBE_BYTES];
+    let read = stream.read(&mut chunk).await?;
+    if read == 0 {
+        return Ok(BodyRead {
+            ok: false,
+            status,
+            bytes_read: 0,
+            reason: Some("no body".to_string()),
+        });
+    }
+    Ok(BodyRead {
+        ok: true,
+        status,
+        bytes_read: read,
+        reason: None,
+    })
+}
+
+/// The two phases in one call — the shape the pure tests exercise.
+#[cfg(test)]
+async fn read_first_body<S>(stream: &mut S, request: &[u8]) -> io::Result<BodyRead>
+where
+    S: tokio::io::AsyncReadExt + tokio::io::AsyncWriteExt + Unpin,
+{
+    let head_only = request.starts_with(b"HEAD ");
+    let (buf, head_end) = read_response_head(stream, request).await?;
+    first_body_read(stream, &buf, head_end, head_only).await
+}
+
+/// Re-reads `smart.json`, copies only the engine-owned fields of the matching
+/// domain inside the profile the round was measured against, and atomically
+/// rewrites the file.
+///
+/// Everything the user owns is preserved byte-for-value (the merge works on a
+/// `serde_json::Value`, not on a reserialized `Smart`), and every other
+/// profile's slot is copied through exactly as it was read: a probe result for
+/// the active group must never move another group's routing. A missing file, a
+/// file this build cannot read (including a v1 file the load path has not
+/// migrated yet), a missing profile, a missing/renamed domain or a non-object
+/// entry is a silent no-op: the file must not be mutated by a stale probe
+/// result. Returns whether a write happened.
+pub(crate) fn persist_transition(
+    path: &Path,
+    updated: &Domain,
+    profile: &str,
+    epoch: u64,
+) -> bool {
+    persist_transition_at(path, &updated.domain, updated, profile, epoch)
+}
+
+/// The profile-scoped half of [`persist_transition`]. `domain` names the row
+/// inside the round's profile, separately from `updated.domain`, so a caller can
+/// persist a row under the name the file uses.
+///
+/// `profile`/`epoch` are the identity the round **committed** against, carried in
+/// by the caller instead of being read back here. The live profile is re-read
+/// inside the config lock and must still match: an activation can land in the
+/// gap between the commit and this write, and a writer that asked the live
+/// routing which profile it owned at that moment would file A's sample under
+/// B's row — the two groups list the same domain, and the row itself cannot tell
+/// them apart. A round whose identity moved is dropped, exactly as
+/// [`imp::update_live`] drops it before a commit.
+///
+/// The read-modify-write runs inside the process-wide config lock: the control
+/// plane does the same read-modify-write on the same file, and two of them
+/// interleaving would leave behind a file that never existed.
+pub(crate) fn persist_transition_at(
+    path: &Path,
+    domain: &str,
+    updated: &Domain,
+    profile: &str,
+    epoch: u64,
+) -> bool {
+    if profile.trim().is_empty() {
+        tracing::warn!(
+            "smart probe: no profile installed; not writing {}",
+            path.display()
+        );
+        return false;
+    }
+    sv_model::config_lock::with_config_lock(|| {
+        let live = crate::routing::routing_snapshot();
+        if live.profile != profile || live.epoch != epoch {
+            tracing::info!(
+                "smart probe: round measured profile {profile:?} epoch {epoch}, live routing is {:?} epoch {}; not writing {}",
+                live.profile,
+                live.epoch,
+                path.display()
+            );
+            return false;
+        }
+        write_profile_row(path, profile, domain, updated)
+    })
+}
+
+fn write_profile_row(path: &Path, profile: &str, domain: &str, updated: &Domain) -> bool {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    // Validate before touching anything. A malformed file, a future schema or a
+    // v1 file the engine has not migrated is the load path's business (it
+    // quarantines or converts it); a probe must leave the bytes alone rather
+    // than overwrite a file it cannot fully understand.
+    let Ok(file) = sv_smart::SmartFile::from_json(&text) else {
+        tracing::warn!(
+            "smart probe: {} is not a readable v2 smart.json; not writing",
+            path.display()
+        );
+        return false;
+    };
+    // A hand-edited file may pad the group name while the policy parser trims,
+    // so the comparison trims too. The stored bytes keep their padding: this
+    // writer only ever touches the engine-owned fields of one row.
+    let same_group = |name: &str| name.trim() == profile.trim();
+    let Some(slot) = file.profiles.iter().find(|slot| same_group(&slot.group)) else {
+        // The active group has no stored profile: nothing in this file is ours.
+        return false;
+    };
+    if serde_json::from_value::<sv_smart::Profile>(slot.body.clone()).is_err() {
+        tracing::warn!(
+            "smart probe: profile {profile:?} in {} does not parse; not writing",
+            path.display()
+        );
+        return false;
+    }
+    let mut root: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let Some(entry) = root
+        .get_mut("profiles")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|profiles| {
+            profiles.iter_mut().find(|slot| {
+                slot.get("group")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| same_group(name))
+            })
+        })
+        .and_then(|slot| {
+            slot.get_mut("domains")
+                .and_then(serde_json::Value::as_array_mut)
+        })
+        .and_then(|domains| {
+            domains.iter_mut().find(|entry| {
+                entry
+                    .get("domain")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| same_name(name, domain))
+            })
+        })
+    else {
+        // A domain the user removed or renamed is not an error: nothing to
+        // update and nothing else may change.
+        return false;
+    };
+    let Some(object) = entry.as_object_mut() else {
+        return false;
+    };
+    let engine = serde_json::json!({
+        "state": updated.state,
+        "generation": updated.generation,
+        "state_since_ms": updated.state_since_ms,
+        "next_check_ms": updated.next_check_ms,
+        "pin": &updated.pin,
+        "last": updated.last,
+    });
+    let Some(engine) = engine.as_object() else {
+        return false;
+    };
+    for (key, value) in engine {
+        object.insert(key.clone(), value.clone());
+    }
+    let bytes = match serde_json::to_vec_pretty(&root) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!("smart probe: cannot serialize {}: {e}", path.display());
+            return false;
+        }
+    };
+    match sv_model::atomic_file::write(path, &bytes) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("smart probe: cannot write {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    let norm = |name: &str| name.trim().trim_end_matches('.').to_ascii_lowercase();
+    norm(a) == norm(b)
+}
+
+/// First passive trigger may repeat 60 s after the previous one; each
+/// consecutive trigger doubles that gap, capped at ten minutes (spec §9.2).
+pub const TRIGGER_MIN_GAP_MS: u64 = 60_000;
+pub const TRIGGER_MAX_GAP_MS: u64 = 600_000;
+
+#[derive(Debug)]
+struct TriggerEntry {
+    last_ms: u64,
+    /// Minimum wait before the *next* trigger is honored. Starts at the floor
+    /// and doubles when a trigger is accepted (the first trigger has no wait).
+    gap_ms: u64,
+}
+
+/// Scheduler-owned backoff for passive triggers.
+///
+/// The model deliberately knows nothing about this: it is not persisted, not
+/// part of a reload, and cannot change a route. `allow` is the one place the
+/// sequence advances; a refused request does not. A probe that ends without
+/// `Slow` resets the next gap to the floor.
+#[derive(Debug, Default)]
+pub(crate) struct TriggerGate {
+    entries: std::collections::HashMap<String, TriggerEntry>,
+}
+
+impl TriggerGate {
+    /// Whether a request for `domain` at `now_ms` may start a probe now.
+    pub(crate) fn allow(&mut self, domain: &str, now_ms: u64) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.entries.entry(domain.to_string()) {
+            Entry::Vacant(slot) => {
+                slot.insert(TriggerEntry {
+                    last_ms: now_ms,
+                    gap_ms: TRIGGER_MIN_GAP_MS,
+                });
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                let entry = slot.get_mut();
+                if now_ms.saturating_sub(entry.last_ms) < entry.gap_ms {
+                    return false;
+                }
+                entry.last_ms = now_ms;
+                entry.gap_ms = entry.gap_ms.saturating_mul(2).min(TRIGGER_MAX_GAP_MS);
+                true
+            }
+        }
+    }
+
+    /// Feed back a completed probe. Only `Slow` keeps the doubled backoff;
+    /// anything else is evidence that the path works, so the next trigger is
+    /// allowed after the 60 s floor.
+    pub(crate) fn note_probe(&mut self, domain: &str, slow: bool) {
+        if slow {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(domain) {
+            entry.gap_ms = TRIGGER_MIN_GAP_MS;
+        }
+    }
+}
+
+/// Passive requests coalesce here until the scheduler drains them. A set (not
+/// a queue) is deliberate: one domain can never have more than one probe
+/// waiting, no matter how many slow flows finish before the next tick.
+static PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Prompt requests coalesce here. Kept apart from [`PENDING`] because they are
+/// not passive triggers: they bypass the trigger gate and are retried when the
+/// domain is already probing.
+static PROMPT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Probes the scheduler actually started because of a passive trigger.
+static PASSIVE_SCHEDULED: AtomicU64 = AtomicU64::new(0);
+
+fn pending() -> &'static Mutex<HashSet<String>> {
+    PENDING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn take_pending() -> Vec<String> {
+    let mut set = pending().lock().unwrap_or_else(|e| e.into_inner());
+    set.drain().collect()
+}
+
+fn requeue_pending(domain: String) {
+    pending()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(domain);
+}
+
+fn prompt() -> &'static Mutex<HashSet<String>> {
+    PROMPT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn take_prompt() -> Vec<String> {
+    let mut set = prompt().lock().unwrap_or_else(|e| e.into_inner());
+    set.drain().collect()
+}
+
+fn requeue_prompt(domain: String) {
+    prompt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(domain);
+}
+
+/// Drains prompt requests for this tick. A domain already in flight (or one
+/// with no free slot) is put back for the next tick rather than dropped. The
+/// prompt path never consults [`TriggerGate`]: a user change is not a passive
+/// trigger and must not wait out the backoff.
+fn drain_prompts(smart: &Smart, in_flight: &HashSet<String>, slots: &mut usize) -> Vec<String> {
+    let mut ready = Vec::new();
+    for domain in take_prompt() {
+        if *slots == 0 || in_flight.contains(&domain) {
+            tracing::info!("smart probe: prompt requeued for {domain}");
+            requeue_prompt(domain);
+            continue;
+        }
+        let Some(entry) = smart.domains.iter().find(|entry| entry.domain == domain) else {
+            continue;
+        };
+        if !probing_enabled(entry) {
+            continue;
+        }
+        *slots -= 1;
+        tracing::info!("smart probe: prompt -> probing {domain}");
+        ready.push(domain);
+    }
+    ready
+}
+
+/// Asks the scheduler for one passive probe of `domain`.
+///
+/// Called from the relay's passive window on the flow's own task, so this only
+/// records the request and wakes the sleeping scheduler: it never resolves,
+/// dials or waits. Repeated requests before the scheduler runs are coalesced;
+/// the scheduler still refuses one that arrives inside the [`TriggerGate`]
+/// backoff window. Nothing is queued for a domain the current snapshot does
+/// not manage, because [`crate::smart::observe`] is the only caller.
+///
+/// A state or manual change is not a passive trigger: use [`request_prompt`]
+/// for that, which bypasses the gate and retries while the domain is in
+/// flight.
+pub fn request_now(domain: &str) {
+    if domain.is_empty() {
+        return;
+    }
+    let mut set = pending().lock().unwrap_or_else(|e| e.into_inner());
+    if !set.insert(domain.to_string()) {
+        return;
+    }
+    drop(set);
+    imp::wake();
+}
+
+/// Asks the scheduler for one immediate probe of `domain` because its state or
+/// manual flag changed.
+///
+/// This is the prompt channel, separate from [`request_now`]: it is drained
+/// before passive triggers, does not consult the passive [`TriggerGate`], and a
+/// request for a domain that is already probing is queued for the next tick
+/// instead of being dropped. Like [`request_now`] it only records and wakes.
+pub fn request_prompt(domain: &str) {
+    if domain.is_empty() {
+        return;
+    }
+    let mut set = prompt().lock().unwrap_or_else(|e| e.into_inner());
+    if !set.insert(domain.to_string()) {
+        return;
+    }
+    drop(set);
+    imp::wake();
+}
+
+/// Passive-triggered probes the scheduler launched since process start. This
+/// is the live counter that distinguishes "the window saw Slow and asked" from
+/// "the scheduler honored the request"; refused/coalesced requests do not count.
+pub fn passive_probes() -> u64 {
+    PASSIVE_SCHEDULED.load(Ordering::Relaxed)
+}
+
+/// Milliseconds since the Unix epoch: the clock the scheduler, persistence and
+/// the passive window share.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn pending_count(domain: &str) -> usize {
+    pending()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|name| name.as_str() == domain)
+        .count()
+}
+
+#[cfg(test)]
+pub(crate) fn clear_pending(domain: &str) {
+    pending()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(domain);
+}
+
+#[cfg(test)]
+pub(crate) fn prompt_count(domain: &str) -> usize {
+    prompt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|name| name.as_str() == domain)
+        .count()
+}
+
+#[cfg(test)]
+pub(crate) fn clear_prompt(domain: &str) {
+    prompt()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(domain);
+}
+
+/// Prompt-channel tests (including the ones in `smart`) share the process-wide
+/// set, so they serialize on this lock: one test's drain must not steal
+/// another's queued request.
+#[cfg(test)]
+pub(crate) static PROMPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Measures one domain right now for the panel's 「测试」 action.
+///
+/// This is the scheduler's own probe path (`resolve` → `rank` →
+/// `probe_method`) with the same budgets and the same exit precondition, but
+/// it deliberately stops before [`Domain::apply`]: it returns a report and
+/// never touches the snapshot or `smart.json`. `slow_ms` comes from the live
+/// entry when one exists, so the fast/slow label matches what the scheduler
+/// would decide; an unconfigured name uses the model default.
+pub async fn test(
+    domain: &str,
+    method: Method,
+    request: &str,
+    auto_http: bool,
+    resolvers: &[String],
+) -> TestReport {
+    imp::probe_test(domain, method, request, auto_http, resolvers).await
+}
+
+/// The one-packet diagnostic behind `POST /api/smart/packet-test`: parse the
+/// URL with the same target parser the rows use, then walk the scheduler's own
+/// pinned path (`resolve` → `rank` → pinned dial → TLS) and stop at the first
+/// body-data read. One deadline covers DNS, the ranked dials, TLS, the request
+/// write, the response head and that first read; expiring before any body byte
+/// is `stalled`, never a success. Nothing is recorded: no pin, no sample, no
+/// `LAST_PROBES`, no `update_live`, no hosts sync.
+pub async fn packet_test(url: &str, timeout_ms: u64) -> PacketReport {
+    imp::packet_test(url, timeout_ms).await
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use crate::resolve::Family;
+    use crate::routing::RoutingSnapshot;
+    use std::collections::{HashMap, HashSet};
+    use std::io;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::task::JoinSet;
+
+    /// Smart probes use the same 4 s budget as a tunnel dial.
+    static SPAWNED: AtomicBool = AtomicBool::new(false);
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    /// Consecutive failed family dials, keyed by `(domain, family, port)`.
+    /// The port belongs in the key: a success on 443 must not clear strikes
+    /// earned on 8443.
+    /// Process-wide because the scheduler outlives any one snapshot; a success
+    /// removes the key, so only currently-failing names stay in the map.
+    static DIAL_STRIKES: OnceLock<Mutex<HashMap<(String, Family, u16), u8>>> = OnceLock::new();
+    /// Sleeping scheduler wake-up. `request_now` only stores a permit; the
+    /// pending set is the source of truth.
+    static WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+    fn dial_strikes() -> &'static Mutex<HashMap<(String, Family, u16), u8>> {
+        DIAL_STRIKES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn strike_key(domain: &str) -> String {
+        domain.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    /// Records one family dial result. Returns `true` exactly on the second
+    /// consecutive failure, when the caller must drop the cache and re-resolve
+    /// once in this round. That second failure resets the pair, so a later
+    /// failure starts a new two-strike cycle; a success clears it outright.
+    fn note_dial(domain: &str, family: Family, port: u16, ok: bool) -> bool {
+        let key = (strike_key(domain), family, port);
+        let mut strikes = dial_strikes().lock().unwrap_or_else(|e| e.into_inner());
+        if ok {
+            strikes.remove(&key);
+            return false;
+        }
+        let count = strikes.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= 2 {
+            *count = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn wake() {
+        WAKE.get_or_init(tokio::sync::Notify::new).notify_one();
+    }
+
+    async fn wait_wake() {
+        WAKE.get_or_init(tokio::sync::Notify::new).notified().await;
+    }
+
+    /// Sleeps for at most `ms`, returning early when a passive request arrives.
+    /// A permit stored while no one is waiting is consumed here, so a request
+    /// that raced the previous iteration is still prompt.
+    async fn idle(ms: u64) {
+        tokio::select! {
+            _ = wait_wake() => {}
+            _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+        }
+    }
+
+    /// Starts the scheduler once. `SMARTVPN_PROBE=off` exists for tests and
+    /// live debugging; there are no other knobs.
+    pub fn spawn(path: PathBuf) {
+        let disabled = std::env::var("SMARTVPN_PROBE")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "off" | "0" | "false"
+                )
+            })
+            .unwrap_or(false);
+        if disabled {
+            tracing::info!("smart probe: disabled by SMARTVPN_PROBE");
+            return;
+        }
+        if SPAWNED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tracing::info!("smart probe: scheduler started for {}", path.display());
+        tokio::spawn(run(path));
+    }
+
+    /// What the panel shows as the current exit: the forced family's address,
+    /// and nothing while tunneled. `Free` also returns `None`: the client's own
+    /// family is dialed, so presenting an "exit" address would be misleading.
+    /// `None` therefore means "no pin for this state / no measurement this
+    /// round", which must not erase a previous record.
+    /// The probe picks the best address regardless of family; hosts is
+    /// written from this pin, so `free` must produce one too. Fast beats slow
+    /// even when the slow measurement happened to be quicker: a failed TLS
+    /// handshake can be fast and still useless.
+    fn free_pick<'a>(
+        v4: &'a ProbeFamily,
+        v6: &'a ProbeFamily,
+    ) -> Option<(sv_smart::Family, &'a str)> {
+        let rank = |p: &ProbeFamily| match p.sample {
+            Sample::Fast => 0u8,
+            Sample::Slow => 1,
+            _ => 2,
+        };
+        let mut candidates: Vec<(u8, u64, sv_smart::Family, &str)> = Vec::new();
+        for (family, probe) in [(sv_smart::Family::V4, v4), (sv_smart::Family::V6, v6)] {
+            if let Some(addr) = probe.measured_addr() {
+                candidates.push((rank(probe), probe.ms.unwrap_or(u64::MAX), family, addr));
+            }
+        }
+        candidates.sort_by_key(|(kind, ms, _, _)| (*kind, *ms));
+        candidates
+            .first()
+            .map(|(_, _, family, addr)| (*family, *addr))
+    }
+
+    pub(crate) fn chosen_pin(
+        state: sv_smart::State,
+        v4: &ProbeFamily,
+        v6: &ProbeFamily,
+        now_ms: u64,
+    ) -> Option<sv_smart::Pin> {
+        let pin = |family: sv_smart::Family, addr: &str| sv_smart::Pin {
+            family,
+            ips: vec![addr.to_string()],
+            source: "probe".to_string(),
+            at_ms: now_ms,
+            // `update_live` stamps the measured name; the chooser itself
+            // stays a pure function of the round.
+            target: String::new(),
+        };
+        match state {
+            sv_smart::State::Tunnel => None,
+            sv_smart::State::ForceV4 => v4
+                .measured_addr()
+                .map(|addr| pin(sv_smart::Family::V4, addr)),
+            sv_smart::State::ForceV6 => v6
+                .measured_addr()
+                .map(|addr| pin(sv_smart::Family::V6, addr)),
+            sv_smart::State::Free => free_pick(v4, v6).map(|(family, addr)| pin(family, addr)),
+        }
+    }
+
+    /// Everything one family measured, before the scheduler applies it (and
+    /// the only thing a manual test reports). Keeping the candidate table here
+    /// means the panel's trace is the scheduler's ranking, not a second pass.
+    struct FamilyOutcome {
+        sample: Sample,
+        /// The address the TCP dial reached, even when the method then failed.
+        /// `None` means no candidate completed a connection at all.
+        dialed: Option<std::net::IpAddr>,
+        /// The TCP dial and the method (TLS/HTTP) both succeeded.
+        ok: bool,
+        connect_ms: Option<u64>,
+        candidates: Vec<crate::resolve::Candidate>,
+        reason: Option<String>,
+    }
+
+    impl FamilyOutcome {
+        /// The family was deliberately skipped (a manual forced family probes
+        /// only its own family). It must not vote and must not claim "no
+        /// address".
+        fn not_measured() -> Self {
+            FamilyOutcome {
+                sample: Sample::NotMeasured,
+                dialed: None,
+                ok: false,
+                connect_ms: None,
+                candidates: Vec::new(),
+                reason: None,
+            }
+        }
+    }
+
+    /// What one round captured from the routing snapshot. Config that can change
+    /// while the probes are in flight is re-read at apply time; the identity
+    /// captured here (`profile` + `epoch`) decides whether the result is still
+    /// current, and the entry's own generation catches a row the user edited.
+    pub(crate) struct ProbeSpec {
+        pub(crate) domain: String,
+        pub(crate) method: Method,
+        pub(crate) request: String,
+        pub(crate) auto_http: bool,
+        pub(crate) target: Target,
+        pub(crate) resolvers: Vec<String>,
+        pub(crate) slow_ms: u32,
+        pub(crate) generation: u64,
+        /// The policy group whose profile this round measured, so a result can
+        /// never be written into another group's slot.
+        pub(crate) profile: String,
+        /// The routing epoch the round started against. Any swap — a reload, an
+        /// activation, a policy change — makes this round stale.
+        pub(crate) epoch: u64,
+        pub(crate) state: sv_smart::State,
+        pub(crate) manual: bool,
+    }
+
+    impl ProbeSpec {
+        fn from_domain(domain: &Domain, resolvers: &[String], routing: &RoutingSnapshot) -> Self {
+            ProbeSpec {
+                domain: domain.domain.clone(),
+                method: domain.method,
+                request: domain.request.clone(),
+                auto_http: domain.auto_http,
+                target: target_of(&domain.domain, &domain.request, domain.method),
+                resolvers: resolvers.to_vec(),
+                slow_ms: domain.thresholds.slow_ms,
+                generation: domain.generation,
+                profile: routing.profile.clone(),
+                epoch: routing.epoch,
+                state: domain.state,
+                manual: domain.manual,
+            }
+        }
+    }
+
+    async fn run(path: PathBuf) {
+        let mut last_probe: HashMap<String, u64> = HashMap::new();
+        let mut in_flight: HashSet<String> = HashSet::new();
+        let mut jobs: JoinSet<(String, u64, bool)> = JoinSet::new();
+        let mut triggers = TriggerGate::default();
+        let mut round: u64 = 0;
+
+        loop {
+            if crate::stop_requested() {
+                return;
+            }
+            while let Some(joined) = jobs.try_join_next() {
+                finish(joined, &mut in_flight, &mut last_probe, &mut triggers);
+            }
+
+            // No takeover or no pinned interface: probing now would measure
+            // our own netstack. Wait instead of recording worthless samples.
+            if precondition_sample(crate::takeover_up(), crate::egress_if()).is_some() {
+                idle(2_000).await;
+                continue;
+            }
+            // One snapshot per round: the model, the policy group that owns it
+            // and the epoch that binds the two. Every spec scheduled below
+            // carries that identity, so a swap while probes are in flight makes
+            // the whole round stale instead of writing into a new profile.
+            let routing = crate::routing::routing_snapshot();
+            if !routing.smart.has_entries() {
+                idle(2_000).await;
+                continue;
+            }
+            let snapshot = &routing.smart;
+
+            let now = now_ms();
+            let mut slots = CONCURRENCY.saturating_sub(in_flight.len());
+
+            // Prompt requests (a state or manual change) come first and ignore
+            // `next_check_ms`. They bypass `TriggerGate` on purpose: a user
+            // action must not wait out a passive backoff. An in-flight domain
+            // is requeued for the next tick instead of being dropped.
+            for domain in drain_prompts(snapshot, &in_flight, &mut slots) {
+                let Some(entry) = snapshot.domains.iter().find(|entry| entry.domain == domain)
+                else {
+                    continue;
+                };
+                round = round.wrapping_add(1);
+                schedule(
+                    entry,
+                    snapshot,
+                    &routing,
+                    &path,
+                    round,
+                    now,
+                    &mut jobs,
+                    &mut in_flight,
+                );
+            }
+
+            // Passive triggers next: they ignore `next_check_ms`, but still
+            // obey the global concurrency cap and the per-domain backoff. A
+            // request for a domain already probing is dropped, never queued a
+            // second time.
+            for domain in take_pending() {
+                if slots == 0 {
+                    requeue_pending(domain);
+                    continue;
+                }
+                if in_flight.contains(&domain) {
+                    continue;
+                }
+                let Some(entry) = snapshot.domains.iter().find(|entry| entry.domain == domain)
+                else {
+                    continue;
+                };
+                if !probing_enabled(entry) {
+                    continue;
+                }
+                if !triggers.allow(&domain, now) {
+                    tracing::debug!("smart probe: passive trigger {domain} refused by backoff");
+                    continue;
+                }
+                super::PASSIVE_SCHEDULED.fetch_add(1, Ordering::Relaxed);
+                tracing::info!("smart probe: passive trigger -> probing {domain}");
+                round = round.wrapping_add(1);
+                schedule(
+                    entry,
+                    snapshot,
+                    &routing,
+                    &path,
+                    round,
+                    now,
+                    &mut jobs,
+                    &mut in_flight,
+                );
+                slots -= 1;
+            }
+
+            for entry in &snapshot.domains {
+                if slots == 0 {
+                    break;
+                }
+                if !probing_enabled(entry) {
+                    continue;
+                }
+                if in_flight.contains(&entry.domain) {
+                    continue;
+                }
+                if !is_due(
+                    now,
+                    entry.next_check_ms,
+                    last_probe.get(&entry.domain).copied(),
+                    entry.interval_s,
+                ) {
+                    continue;
+                }
+                round = round.wrapping_add(1);
+                schedule(
+                    entry,
+                    snapshot,
+                    &routing,
+                    &path,
+                    round,
+                    now,
+                    &mut jobs,
+                    &mut in_flight,
+                );
+                slots -= 1;
+            }
+
+            if jobs.is_empty() {
+                // A short tick is what makes a hot-reloaded snapshot and a
+                // newly added domain visible; it never probes anything early.
+                idle(500).await;
+            } else {
+                tokio::select! {
+                    Some(joined) = jobs.join_next() => {
+                        finish(joined, &mut in_flight, &mut last_probe, &mut triggers);
+                    }
+                    _ = idle(500) => {}
+                }
+            }
+        }
+    }
+
+    fn schedule(
+        entry: &Domain,
+        snapshot: &Smart,
+        routing: &RoutingSnapshot,
+        path: &Path,
+        round: u64,
+        now: u64,
+        jobs: &mut JoinSet<(String, u64, bool)>,
+        in_flight: &mut HashSet<String>,
+    ) {
+        let seed = entry
+            .domain
+            .bytes()
+            .fold(round ^ now, |acc, byte| {
+                acc.wrapping_mul(1099511628211).wrapping_add(byte as u64)
+            })
+            .wrapping_add(SEED.fetch_add(1, Ordering::Relaxed));
+        let jitter = jitter_permille(seed);
+        let spec = ProbeSpec::from_domain(entry, &snapshot.resolvers, routing);
+        in_flight.insert(entry.domain.clone());
+        jobs.spawn(evaluate(path.to_path_buf(), spec, jitter));
+    }
+
+    fn finish(
+        joined: Result<(String, u64, bool), tokio::task::JoinError>,
+        in_flight: &mut HashSet<String>,
+        last_probe: &mut HashMap<String, u64>,
+        triggers: &mut TriggerGate,
+    ) {
+        match joined {
+            Ok((name, at, slow)) => {
+                in_flight.remove(&name);
+                last_probe.insert(name.clone(), at);
+                // A triggered probe that found a working path earns a faster
+                // retry; a `Slow` result keeps the doubled gap.
+                triggers.note_probe(&name, slow);
+            }
+            Err(e) => {
+                // A panicking probe task must not keep its slot forever. The
+                // in-process gap still prevents re-probing within the window.
+                tracing::warn!("smart probe: task failed: {e}");
+                in_flight.clear();
+            }
+        }
+    }
+
+    async fn evaluate(path: PathBuf, spec: ProbeSpec, jitter: i32) -> (String, u64, bool) {
+        let scope = probe_scope(spec.state, spec.manual);
+        let (v4, v6) = tokio::join!(
+            async {
+                if scope.v4 {
+                    probe_family(&spec, Family::V4).await
+                } else {
+                    FamilyOutcome::not_measured()
+                }
+            },
+            async {
+                if scope.v6 {
+                    probe_family(&spec, Family::V6).await
+                } else {
+                    FamilyOutcome::not_measured()
+                }
+            }
+        );
+        let (v4_sample, v6_sample) = (v4.sample, v6.sample);
+        // "The probe ended in Slow" is the family-level answer: either path
+        // measured slow. Inconclusive/Absent are not evidence of slowness and
+        // therefore do not keep the doubled trigger backoff.
+        let slow = v4_sample == Sample::Slow || v6_sample == Sample::Slow;
+        let now = now_ms();
+        let v4_probe = ProbeFamily {
+            sample: v4_sample,
+            addr: v4.dialed.map(|addr| addr.to_string()),
+            ok: v4.ok,
+            ms: v4.connect_ms,
+        };
+        let v6_probe = ProbeFamily {
+            sample: v6_sample,
+            addr: v6.dialed.map(|addr| addr.to_string()),
+            ok: v6.ok,
+            ms: v6.connect_ms,
+        };
+        record_last_probe(
+            &spec.domain,
+            LastProbe {
+                at_ms: now,
+                target: resolve_name(&spec.domain, &spec.target),
+                v4: v4_probe.clone(),
+                v6: v6_probe.clone(),
+            },
+        );
+        // Source A for the adaptive baseline: only a `tcp` probe measures the
+        // same thing as a direct flow's dial_ms (a TCP connect). `tls`/`http`
+        // probes add a handshake and a request round trip; feeding those would
+        // inflate the curve and hide the bursts the baseline exists for.
+        if !spec.domain.is_empty() && spec.method == Method::Tcp {
+            let minute = crate::local_minute();
+            for probe in [&v4_probe, &v6_probe] {
+                if probe.ok {
+                    if let Some(ms) = probe.ms {
+                        crate::smart::note_probe_latency(&spec.domain, now, minute, ms);
+                    }
+                }
+            }
+        }
+        if let Some(updated) = update_live(
+            &spec,
+            v4_sample,
+            v6_sample,
+            (v4_probe, v6_probe),
+            now,
+            jitter,
+            scope.votes,
+        ) {
+            tracing::info!(
+                "smart probe: {} -> {:?} (v4 {v4_sample:?}, v6 {v6_sample:?})",
+                spec.domain,
+                updated.state
+            );
+            // The identity this round measured is what the writer checks, not
+            // whatever profile happens to be live when the blocking task runs:
+            // an activation landing in between must drop the write, not move it
+            // into the incoming group's row.
+            let path = path.clone();
+            let profile = spec.profile.clone();
+            let epoch = spec.epoch;
+            let _ = tokio::task::spawn_blocking(move || {
+                persist_transition(&path, &updated, &profile, epoch)
+            })
+            .await;
+        } else {
+            tracing::debug!(
+                "smart probe: {} v4 {v4_sample:?} v6 {v6_sample:?}",
+                spec.domain
+            );
+        }
+        // One sync per round, after the sample and the pin are recorded. The
+        // writer no-ops when the bytes already match, so this is cheap and it
+        // is what makes address changes reach the hosts file immediately.
+        let _ = tokio::task::spawn_blocking(crate::hosts_sync::sync_now).await;
+        (spec.domain, now, slow)
+    }
+
+    /// One real [`evaluate`] round that measures nothing: a manual tunnel puts
+    /// both families out of scope, so the round is deterministic and never
+    /// touches the network. Used by the hosts-sync wiring test.
+    #[cfg(test)]
+    pub(crate) async fn evaluate_sync_round(domain: &str) -> (String, u64, bool) {
+        let routing = crate::routing::routing_snapshot();
+        let spec = ProbeSpec {
+            domain: domain.to_string(),
+            method: Method::Tcp,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(domain, "", Method::Tcp),
+            resolvers: Vec::new(),
+            slow_ms: 900,
+            generation: 0,
+            profile: routing.profile.clone(),
+            epoch: routing.epoch,
+            state: sv_smart::State::Tunnel,
+            manual: true,
+        };
+        evaluate(PathBuf::from("unused-smart.json"), spec, 0).await
+    }
+
+    /// Whether a refreshed pin is a real change. `at_ms` is stamped on every
+    /// successful round, so comparing the whole value would rewrite
+    /// `smart.json` (and wake the watcher for a second hosts sync) after every
+    /// probe even when the address did not move.
+    pub(crate) fn pin_changed(
+        before: Option<&sv_smart::Pin>,
+        after: Option<&sv_smart::Pin>,
+    ) -> bool {
+        match (before, after) {
+            (None, None) => false,
+            (Some(before), Some(after)) => {
+                before.family != after.family
+                    || before.ips != after.ips
+                    || before.source != after.source
+                    || before.target != after.target
+            }
+            _ => true,
+        }
+    }
+
+    /// A manual forced round refreshes only the family it measured. Writing
+    /// `NotMeasured` over the other side would erase the last real sample the
+    /// panel (and the next automatic round) rely on.
+    pub(crate) fn merge_manual_last(last: &mut sv_smart::LastSamples, v4: Sample, v6: Sample) {
+        if v4 != Sample::NotMeasured {
+            last.v4 = v4;
+        }
+        if v6 != Sample::NotMeasured {
+            last.v6 = v6;
+        }
+    }
+
+    /// Applies one completed pair to the *current* routing and publishes the
+    /// result (display fields included). Returns the updated domain only when
+    /// a state transition committed, which is the sole reason to write the
+    /// file.
+    ///
+    /// The round's identity is checked first: it must name the profile the
+    /// engine owns **and** the epoch it was captured against. A reload of the
+    /// same profile at the same epoch keeps its samples; an activation, a policy
+    /// swap or any other install drops them, so a slow round for group A can
+    /// never move group B's row — not even when both list the same domain at the
+    /// same generation.
+    ///
+    /// The update is then a compare-and-swap: a concurrent sample or a user
+    /// reload makes the swap fail, and the samples are re-applied to the new
+    /// snapshot by name. A generation that moved on means the entry was
+    /// reconfigured while the probes were in flight, so the sample is dropped.
+    pub(crate) fn update_live(
+        spec: &ProbeSpec,
+        v4: Sample,
+        v6: Sample,
+        probes: (ProbeFamily, ProbeFamily),
+        now_ms: u64,
+        jitter: i32,
+        votes: bool,
+    ) -> Option<Domain> {
+        for _ in 0..4 {
+            let current = crate::routing::routing_snapshot();
+            if spec.profile != current.profile || spec.epoch != current.epoch {
+                tracing::info!(
+                    "smart probe: {} measured profile {:?} epoch {}, live routing is {:?} epoch {}; sample dropped",
+                    spec.domain,
+                    spec.profile,
+                    spec.epoch,
+                    current.profile,
+                    current.epoch
+                );
+                return None;
+            }
+            let snapshot = Arc::clone(&current.smart);
+            let mut touched = false;
+            let mut committed = None;
+            let applied = crate::routing::update_smart(&snapshot, |next| {
+                let Some(entry) = next
+                    .domains
+                    .iter_mut()
+                    .find(|entry| same_name(&entry.domain, &spec.domain))
+                else {
+                    return;
+                };
+                if entry.generation != spec.generation {
+                    return;
+                }
+                touched = true;
+                entry.next_check_ms =
+                    now_ms.saturating_add(jittered_interval_ms(entry.interval_s, jitter));
+                let transitioned = if votes {
+                    entry.apply(v4, v6, now_ms).is_some()
+                } else {
+                    // Manual forced family: refresh the display only. The
+                    // user owns the state until they switch back to 自动.
+                    merge_manual_last(&mut entry.last, v4, v6);
+                    false
+                };
+                // A round with no measurement must not erase a previous
+                // record; only a tunnel state actively clears its pin.
+                let pin_before = entry.pin.clone();
+                if let Some(mut pin) = chosen_pin(entry.state, &probes.0, &probes.1, now_ms) {
+                    // The pin is self-describing: it records the exact name
+                    // this round resolved, so a later row (or a restart) can
+                    // tell whose address it actually is.
+                    pin.target = resolve_name(&spec.domain, &spec.target);
+                    entry.pin = Some(pin);
+                } else if entry.state == sv_smart::State::Tunnel {
+                    entry.pin = None;
+                }
+                let changed = pin_changed(pin_before.as_ref(), entry.pin.as_ref());
+                if transitioned {
+                    // The committed state is a new engine-owned generation;
+                    // an in-flight probe started against the old one is stale.
+                    entry.generation = entry.generation.saturating_add(1);
+                    committed = Some(entry.clone());
+                } else if changed {
+                    // Persist the refreshed address even when the state did
+                    // not move: startup rebuilds the hosts block from it, so an
+                    // in-memory-only pin would leave the next start empty.
+                    committed = Some(entry.clone());
+                }
+            });
+            if applied {
+                if touched {
+                    return committed;
+                }
+                tracing::info!(
+                    "smart probe: {} changed while probing; sample dropped",
+                    spec.domain
+                );
+                return None;
+            }
+        }
+        tracing::debug!(
+            "smart probe: {} sample not installed (snapshot kept changing)",
+            spec.domain
+        );
+        None
+    }
+
+    /// One manual test: the same dual-stack probe the scheduler runs, with no
+    /// `update_live` and no persistence. Preconditions are checked inside
+    /// [`probe_family`], so an unpinned engine reports `inconclusive` with a
+    /// reason instead of dialling through our own netstack.
+    pub(super) async fn probe_test(
+        domain: &str,
+        method: Method,
+        request: &str,
+        auto_http: bool,
+        resolvers: &[String],
+    ) -> TestReport {
+        let started = Instant::now();
+        let routing = crate::routing::routing_snapshot();
+        let spec = ProbeSpec {
+            domain: domain.to_string(),
+            method,
+            request: request.to_string(),
+            auto_http,
+            target: target_of(domain, request, method),
+            resolvers: resolvers.to_vec(),
+            slow_ms: configured_slow_ms(domain),
+            generation: 0,
+            profile: routing.profile.clone(),
+            epoch: routing.epoch,
+            state: sv_smart::State::Free,
+            manual: false,
+        };
+        let (v4, v6) = tokio::join!(
+            probe_family(&spec, Family::V4),
+            probe_family(&spec, Family::V6)
+        );
+        TestReport {
+            ok: true,
+            domain: domain.to_string(),
+            host: resolve_name(domain, &spec.target),
+            port: spec.target.port,
+            tls: spec.target.tls,
+            kind: kind_label(&spec.target.kind),
+            v4: frame_family(Family::V4, v4),
+            v6: frame_family(Family::V6, v6),
+            elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        }
+    }
+
+    /// One diagnostic attempt at a URL: the scheduler's own
+    /// `resolve` → `rank` → pinned dial → TLS path, then the first body read.
+    /// The deadline starts before DNS and covers every phase; the phase atomic
+    /// records where the attempt had reached, so a deadline firing mid-flight
+    /// still names the stalled stage. Nothing is recorded on the way out: no
+    /// pin, no sample, no `LAST_PROBES`, no hosts sync.
+    pub(super) async fn packet_test(url: &str, timeout_ms: u64) -> PacketReport {
+        let started = Instant::now();
+        let timeout = Duration::from_millis(timeout_ms.max(1));
+        let target = target_of("", url, Method::Http);
+        let host = resolve_name("", &target);
+        let base = PacketReport {
+            ok: false,
+            host: host.clone(),
+            port: target.port,
+            tls: target.tls,
+            elapsed_ms: 0,
+            bytes_read: 0,
+            status: None,
+            stalled: false,
+            phase: None,
+            reason: None,
+        };
+        let finish = |mut report: PacketReport| {
+            report.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            report
+        };
+        match &target.kind {
+            Kind::Invalid(why) => {
+                return finish(PacketReport {
+                    reason: Some(format!("URL 无效：{why}")),
+                    ..base
+                })
+            }
+            // The diagnostic only speaks URLs: a GET/HEAD template or an
+            // empty URL would dial a target the caller never named.
+            Kind::Template => {
+                return finish(PacketReport {
+                    reason: Some("url 必须是 http(s) URL".to_string()),
+                    ..base
+                })
+            }
+            Kind::Url if target.host.is_empty() => {
+                return finish(PacketReport {
+                    reason: Some("URL 缺少主机名".to_string()),
+                    ..base
+                })
+            }
+            Kind::Url => {}
+        }
+        let if_index = crate::egress_if();
+        let takeover = crate::takeover_up();
+        if precondition_sample(takeover, if_index).is_some() {
+            return finish(PacketReport {
+                reason: precondition_reason(takeover, if_index).map(str::to_string),
+                ..base
+            });
+        }
+        // 0 resolve, 1 dial (ranking dials and the pinned dial), 2 tls,
+        // 3 head, 4 body. Set before each stage; read after the future is
+        // dropped, which is exactly the timeout case.
+        let phase = AtomicU8::new(0);
+        let attempt = async {
+            let resolvers = crate::routing::routing_snapshot().smart.resolvers.clone();
+            // The scheduler's resolve step, both families merged into one
+            // ranking — the same candidate path `probe_family` walks.
+            let (v4, v6) = tokio::join!(
+                crate::resolve::resolve(&host, Family::V4, &resolvers, if_index),
+                crate::resolve::resolve(&host, Family::V6, &resolvers, if_index)
+            );
+            let mut addrs = Vec::new();
+            let mut resolve_errors = Vec::new();
+            for answer in [v4, v6] {
+                match answer {
+                    Ok(resolved) => addrs.extend(cap_candidates(resolved.addrs)),
+                    Err(err) => resolve_errors.push(err.to_string()),
+                }
+            }
+            if addrs.is_empty() {
+                let reason = if resolve_errors.is_empty() {
+                    "没有候选地址".to_string()
+                } else {
+                    resolve_errors.join("；")
+                };
+                return Err(io::Error::other(reason));
+            }
+            phase.store(1, Ordering::Relaxed);
+            let ranked = crate::resolve::rank(target.port, addrs, if_index).await;
+            let Some(best) = ranked.into_iter().find(|candidate| candidate.ok) else {
+                return Err(io::Error::other("所有候选地址都无法建连"));
+            };
+            let addr = SocketAddr::new(best.addr, target.port);
+            let tcp = connect_pinned(if_index, addr, timeout).await?;
+            let _ = tcp.set_nodelay(true);
+            let request = url_request(&target);
+            let head_only = request.starts_with(b"HEAD ");
+            let outcome = if target.tls {
+                phase.store(2, Ordering::Relaxed);
+                let mut tls = tls_handshake(tcp, &target.host).await?;
+                phase.store(3, Ordering::Relaxed);
+                let (buf, head_end) = read_response_head(&mut tls, &request).await?;
+                phase.store(4, Ordering::Relaxed);
+                first_body_read(&mut tls, &buf, head_end, head_only).await?
+            } else {
+                let mut plain = tcp;
+                phase.store(3, Ordering::Relaxed);
+                let (buf, head_end) = read_response_head(&mut plain, &request).await?;
+                phase.store(4, Ordering::Relaxed);
+                first_body_read(&mut plain, &buf, head_end, head_only).await?
+            };
+            Ok(outcome)
+        };
+        let phase_name = |p: u8| -> &'static str {
+            match p {
+                0 => "resolve",
+                1 => "dial",
+                2 => "tls",
+                3 => "head",
+                _ => "body",
+            }
+        };
+        match tokio::time::timeout(timeout, attempt).await {
+            Err(_elapsed) => {
+                let phase = phase_name(phase.load(Ordering::Relaxed));
+                finish(PacketReport {
+                    stalled: true,
+                    phase: Some(phase),
+                    reason: Some(format!("超时：{phase} 阶段没有收到任何响应体数据包")),
+                    ..base
+                })
+            }
+            Ok(Err(err)) => finish(PacketReport {
+                phase: Some(phase_name(phase.load(Ordering::Relaxed))),
+                reason: Some(err.to_string()),
+                ..base
+            }),
+            Ok(Ok(body)) => finish(PacketReport {
+                ok: body.ok,
+                bytes_read: body.bytes_read,
+                status: body.status,
+                phase: if body.ok { None } else { Some("body") },
+                reason: body.reason,
+                ..base
+            }),
+        }
+    }
+
+    /// The fast/slow threshold of the live entry when the tested name is
+    /// configured, otherwise the model default. Read-only: `smart_snapshot`
+    /// hands out an `Arc` and nothing here applies a sample.
+    fn configured_slow_ms(domain: &str) -> u32 {
+        let name = domain.trim().trim_end_matches('.');
+        crate::smart_snapshot()
+            .and_then(|snapshot| {
+                snapshot
+                    .domains
+                    .iter()
+                    .find(|entry| entry.domain.eq_ignore_ascii_case(name))
+                    .map(|entry| entry.thresholds.slow_ms)
+            })
+            .unwrap_or_else(|| sv_smart::Thresholds::default().slow_ms)
+    }
+
+    fn frame_family(family: Family, outcome: FamilyOutcome) -> FamilyTest {
+        let chosen = if outcome.ok { outcome.dialed } else { None };
+        super::family_test(
+            family,
+            outcome.sample,
+            chosen,
+            outcome.connect_ms,
+            outcome.candidates,
+            outcome.reason,
+        )
+    }
+
+    /// One family attempt plus the facts the strike rule needs. A resolve
+    /// error and an untrustworthy race are neither a failed dial nor a
+    /// success, so they leave the counter untouched.
+    struct FamilyAttempt {
+        outcome: FamilyOutcome,
+        /// The round failed hard enough to count against the resolved cache:
+        /// nothing answered, or the method probe then failed.
+        dial_failed: bool,
+        /// The chosen address answered and the method succeeded; this clears
+        /// the pair's strikes.
+        dial_ok: bool,
+    }
+
+    /// Runs one attempt and, on the second consecutive dial failure, drops the
+    /// `(domain, family)` cache entry and immediately runs the attempt once
+    /// more in this same round. That failure already reset the pair's counter,
+    /// so the retry cannot trigger another re-resolve.
+    async fn attempt_with_two_strikes<A, Fut, I>(
+        domain: &str,
+        family: Family,
+        port: u16,
+        mut attempt: A,
+        invalidate: I,
+    ) -> FamilyOutcome
+    where
+        A: FnMut() -> Fut,
+        Fut: std::future::Future<Output = FamilyAttempt>,
+        I: FnOnce(),
+    {
+        let first = attempt().await;
+        if first.dial_ok {
+            note_dial(domain, family, port, true);
+            return first.outcome;
+        }
+        if !first.dial_failed || !note_dial(domain, family, port, false) {
+            return first.outcome;
+        }
+        invalidate();
+        attempt().await.outcome
+    }
+
+    async fn probe_family(spec: &ProbeSpec, family: Family) -> FamilyOutcome {
+        let if_index = crate::egress_if();
+        let takeover = crate::takeover_up();
+        if let Some(sample) = precondition_sample(takeover, if_index) {
+            return FamilyOutcome {
+                sample,
+                dialed: None,
+                ok: false,
+                connect_ms: None,
+                candidates: Vec::new(),
+                reason: precondition_reason(takeover, if_index).map(str::to_string),
+            };
+        }
+        let name = resolve_name(&spec.domain, &spec.target);
+        attempt_with_two_strikes(
+            &name,
+            family,
+            spec.target.port,
+            || family_attempt(spec, family, if_index),
+            || crate::resolve::invalidate(&name, family),
+        )
+        .await
+    }
+
+    async fn family_attempt(spec: &ProbeSpec, family: Family, if_index: u32) -> FamilyAttempt {
+        if let Kind::Invalid(why) = &spec.target.kind {
+            // A malformed URL must never be probed as "the default 443": that
+            // would report a green sample for a target the user never asked for.
+            return FamilyAttempt {
+                outcome: FamilyOutcome {
+                    sample: Sample::Inconclusive,
+                    dialed: None,
+                    ok: false,
+                    connect_ms: None,
+                    candidates: Vec::new(),
+                    reason: Some(format!("URL 无效：{why}")),
+                },
+                dial_failed: false,
+                dial_ok: false,
+            };
+        }
+        let name = resolve_name(&spec.domain, &spec.target);
+        let literal = literal_resolved(&name, family);
+        // Only used if ranking produces no report at all; computed before
+        // `literal` is moved into the resolve step below.
+        let empty_outcome = empty_report_outcome(literal.as_ref());
+        let resolved = match literal {
+            Some(resolved) => resolved,
+            None => match crate::resolve::resolve(&name, family, &spec.resolvers, if_index).await
+            {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    let sample = resolve_error_sample(&err);
+                    tracing::debug!(
+                        "smart probe: {} {} resolve failed: {err} -> {sample:?}",
+                        name,
+                        family.as_str()
+                    );
+                    return FamilyAttempt {
+                        outcome: FamilyOutcome {
+                            sample,
+                            dialed: None,
+                            ok: false,
+                            connect_ms: None,
+                            candidates: Vec::new(),
+                            reason: Some(err.to_string()),
+                        },
+                        dial_failed: false,
+                        dial_ok: false,
+                    };
+                }
+            },
+        };
+        // Reuse the resolver's own candidate ranking instead of inventing a
+        // second resolver: reachable candidates first, then connect time.
+        let port = spec.target.port;
+        let report =
+            crate::resolve::rank(port, cap_candidates(resolved.addrs), if_index).await;
+        let Some(best) = report.iter().find(|candidate| candidate.ok).cloned() else {
+            if report.is_empty() {
+                // Ranking itself timed out before a verdict: untrustworthy,
+                // not evidence that the address is dead. A literal of the other
+                // family has no address in this family at all: that is Absent.
+                let (sample, reason) = empty_outcome;
+                return FamilyAttempt {
+                    outcome: FamilyOutcome {
+                        sample,
+                        dialed: None,
+                        ok: false,
+                        connect_ms: None,
+                        candidates: report,
+                        reason: Some(reason.to_string()),
+                    },
+                    dial_failed: false,
+                    dial_ok: false,
+                };
+            }
+            // Every candidate completed and failed to connect: that is a real
+            // path failure.
+            return FamilyAttempt {
+                outcome: FamilyOutcome {
+                    sample: Sample::Slow,
+                    dialed: None,
+                    ok: false,
+                    connect_ms: None,
+                    candidates: report,
+                    reason: Some("所有候选地址都无法建连".to_string()),
+                },
+                dial_failed: true,
+                dial_ok: false,
+            };
+        };
+        let addr = SocketAddr::new(best.addr, port);
+        let started = Instant::now();
+        let success = probe_method(spec, addr, if_index).await;
+        // A teardown or a re-takeover while the probe was in flight makes the
+        // measurement untrustworthy: it must not vote.
+        if crate::egress_if() != if_index
+            || precondition_sample(crate::takeover_up(), if_index).is_some()
+        {
+            return FamilyAttempt {
+                outcome: FamilyOutcome {
+                    sample: Sample::Inconclusive,
+                    dialed: None,
+                    ok: false,
+                    connect_ms: None,
+                    candidates: report,
+                    reason: Some("探测途中接管或出口网卡变化，结果不可信".to_string()),
+                },
+                dial_failed: false,
+                dial_ok: false,
+            };
+        }
+        let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        FamilyAttempt {
+            outcome: FamilyOutcome {
+                sample: timed_sample(success, elapsed, spec.slow_ms),
+                dialed: Some(best.addr),
+                ok: success,
+                connect_ms: Some(elapsed),
+                candidates: report,
+                reason: if success {
+                    None
+                } else {
+                    Some("建连后方法探测失败".to_string())
+                },
+            },
+            dial_failed: !success,
+            dial_ok: success,
+        }
+    }
+
+    async fn probe_method(spec: &ProbeSpec, addr: SocketAddr, if_index: u32) -> bool {
+        let budget = dial_budget();
+        let attempt = async {
+            let tcp = connect_pinned(if_index, addr, budget).await?;
+            let _ = tcp.set_nodelay(true);
+            match spec.method {
+                Method::Tcp => Ok::<(), io::Error>(()),
+                Method::Tls => {
+                    let _tls = tls_handshake(tcp, &spec.target.host).await?;
+                    Ok(())
+                }
+                Method::Http => {
+                    http_roundtrip(tcp, spec).await?;
+                    Ok(())
+                }
+            }
+        };
+        tokio::time::timeout(budget, attempt)
+            .await
+            .is_ok_and(|result| result.is_ok())
+    }
+
+    fn dial_budget() -> Duration {
+        let ms = std::env::var("SMARTVPN_DIAL_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(4000);
+        Duration::from_millis(ms.max(500))
+    }
+
+    async fn connect_pinned(
+        if_index: u32,
+        addr: SocketAddr,
+        budget: Duration,
+    ) -> io::Result<tokio::net::TcpStream> {
+        let stream = tokio::task::spawn_blocking(move || {
+            crate::relay::connect_via_if(if_index, addr, budget)
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))??;
+        stream.set_nonblocking(true)?;
+        tokio::net::TcpStream::from_std(stream)
+    }
+
+    fn tls_connector() -> Arc<tokio_rustls::TlsConnector> {
+        static CONFIG: OnceLock<Arc<tokio_rustls::TlsConnector>> = OnceLock::new();
+        CONFIG
+            .get_or_init(|| {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let config = rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                Arc::new(tokio_rustls::TlsConnector::from(Arc::new(config)))
+            })
+            .clone()
+    }
+
+    async fn tls_handshake(
+        tcp: tokio::net::TcpStream,
+        domain: &str,
+    ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+        let name = rustls_pki_types::ServerName::try_from(domain.trim_end_matches('.').to_string())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        tls_connector().connect(name, tcp).await
+    }
+
+    async fn http_roundtrip(tcp: tokio::net::TcpStream, spec: &ProbeSpec) -> io::Result<()> {
+        let request = match spec.target.kind {
+            Kind::Url => url_request(&spec.target),
+            _ => http_request(&spec.domain, &spec.request),
+        };
+        if spec.target.tls {
+            let mut tls = tls_handshake(tcp, &spec.target.host).await?;
+            exchange(&mut tls, &request).await
+        } else {
+            let mut plain = tcp;
+            exchange(&mut plain, &request).await
+        }
+    }
+
+    /// Reads until a complete response head arrives. Shared by the TLS and the
+    /// plaintext path so the two cannot drift.
+    async fn exchange<S>(stream: &mut S, request: &[u8]) -> io::Result<()>
+    where
+        S: AsyncReadExt + AsyncWriteExt + Unpin,
+    {
+        let head_only = request.starts_with(b"HEAD ");
+        stream.write_all(request).await?;
+        stream.flush().await?;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                // A server may close right after the head (HEAD, 204, a
+                // zero-length page). A complete head is still an answer.
+                return if response_head_len(&buf).is_some() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed before the response head",
+                    ))
+                };
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if let Some(head_end) = response_head_len(&buf) {
+                // The probe stops at the first body byte: any valid status,
+                // including 401/403/404, proves the path works.
+                if buf.len() > head_end {
+                    return Ok(());
+                }
+                let code = status_code(&buf).unwrap_or(0);
+                if head_only || code == 204 || code == 304 || content_length_zero(&buf[..head_end])
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod strike_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn attempt(sample: Sample) -> FamilyAttempt {
+            FamilyAttempt {
+                outcome: FamilyOutcome {
+                    sample,
+                    dialed: None,
+                    ok: sample == Sample::Fast,
+                    connect_ms: None,
+                    candidates: Vec::new(),
+                    reason: None,
+                },
+                dial_failed: sample == Sample::Slow,
+                dial_ok: sample == Sample::Fast,
+            }
+        }
+
+        #[tokio::test]
+        async fn two_consecutive_dial_failures_re_resolve_once() {
+            let domain = "two-strike.example";
+            let lookups = AtomicUsize::new(0);
+            let invalidations = AtomicUsize::new(0);
+            // The immediate retry (call 3 and call 6) succeeds; every other
+            // call is a failed round.
+            let mut attempt = || {
+                let call = lookups.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if call == 3 || call == 6 {
+                        attempt(Sample::Fast)
+                    } else {
+                        attempt(Sample::Slow)
+                    }
+                }
+            };
+            let invalidate = || {
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            };
+
+            // First failure: recorded only; the cache is left alone.
+            let round = attempt_with_two_strikes(
+                domain,
+                Family::V4,
+                443,
+                &mut attempt,
+                &invalidate,
+            )
+            .await;
+            assert_eq!(round.sample, Sample::Slow);
+            assert_eq!(lookups.load(Ordering::SeqCst), 1, "no retry on strike one");
+            assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+            // Second consecutive failure: invalidate + exactly one fresh
+            // resolve/rank/dial happens in the same round.
+            let round = attempt_with_two_strikes(
+                domain,
+                Family::V4,
+                443,
+                &mut attempt,
+                &invalidate,
+            )
+            .await;
+            assert_eq!(round.sample, Sample::Fast);
+            assert_eq!(
+                lookups.load(Ordering::SeqCst),
+                3,
+                "one extra lookup in the second round"
+            );
+            assert_eq!(
+                invalidations.load(Ordering::SeqCst),
+                1,
+                "the second strike invalidates the cache once"
+            );
+
+            // The trigger reset the counter: the next failure is strike one
+            // again and must not re-resolve.
+            let round = attempt_with_two_strikes(
+                domain,
+                Family::V4,
+                443,
+                &mut attempt,
+                &invalidate,
+            )
+            .await;
+            assert_eq!(round.sample, Sample::Slow);
+            assert_eq!(lookups.load(Ordering::SeqCst), 4);
+            assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+
+            // ... and the failure after that is strike two once more.
+            let round = attempt_with_two_strikes(
+                domain,
+                Family::V4,
+                443,
+                &mut attempt,
+                &invalidate,
+            )
+            .await;
+            assert_eq!(round.sample, Sample::Fast);
+            assert_eq!(lookups.load(Ordering::SeqCst), 6);
+            assert_eq!(invalidations.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::{
+        family_test, kind_label, resolve_name, target_of, Method, PacketReport, Sample,
+        TestReport,
+    };
+    use std::path::PathBuf;
+
+    pub fn spawn(_path: PathBuf) {
+        tracing::info!("smart probe: not available on this platform");
+    }
+
+    /// There is no scheduler on this platform, so a passive request only
+    /// stays queued; nothing wakes up to honor it.
+    pub(super) fn wake() {}
+
+    /// No pinned dial path exists here, so the honest answer is the same one
+    /// the precondition gives: nothing was measured.
+    pub(super) async fn probe_test(
+        domain: &str,
+        _method: Method,
+        _request: &str,
+        _auto_http: bool,
+        _resolvers: &[String],
+    ) -> TestReport {
+        let reason = Some("主动探测只在 Windows 上可用".to_string());
+        let target = target_of(domain, _request, _method);
+        TestReport {
+            ok: true,
+            domain: domain.to_string(),
+            host: resolve_name(domain, &target),
+            port: target.port,
+            tls: target.tls,
+            kind: kind_label(&target.kind),
+            v4: family_test(
+                crate::resolve::Family::V4,
+                Sample::Inconclusive,
+                None,
+                None,
+                Vec::new(),
+                reason.clone(),
+            ),
+            v6: family_test(
+                crate::resolve::Family::V6,
+                Sample::Inconclusive,
+                None,
+                None,
+                Vec::new(),
+                reason,
+            ),
+            elapsed_ms: 0,
+        }
+    }
+
+    /// No pinned dial path exists here either: the honest answer is a failure
+    /// that says so, with the parsed target echoed back.
+    pub(super) async fn packet_test(url: &str, _timeout_ms: u64) -> PacketReport {
+        let target = target_of("", url, Method::Http);
+        PacketReport {
+            ok: false,
+            host: resolve_name("", &target),
+            port: target.port,
+            tls: target.tls,
+            elapsed_ms: 0,
+            bytes_read: 0,
+            status: None,
+            stalled: false,
+            phase: None,
+            reason: Some("单包诊断只在 Windows 上可用".to_string()),
+        }
+    }
+}
+
+pub use imp::spawn;
+
+#[cfg(all(test, windows))]
+pub(crate) use imp::evaluate_sync_round;
+
+/// The apply step and its captured identity, visible to the routing tests that
+/// prove a stale round cannot commit.
+#[cfg(all(test, windows))]
+pub(crate) use imp::{update_live, ProbeSpec};
+
+#[cfg(test)]
+mod tests {
+    fn domain(state: State, manual: bool) -> Domain {
+        let mut d = Domain::new("a.example.com");
+        d.state = state;
+        d.manual = manual;
+        d
+    }
+
+    #[test]
+    fn scope_depends_on_manual_not_only_state() {
+        assert_eq!(
+            probe_scope(State::Free, false),
+            Scope { v4: true, v6: true, votes: true }
+        );
+        // An automatically derived forced family must be able to recover.
+        assert_eq!(
+            probe_scope(State::ForceV4, false),
+            Scope { v4: true, v6: true, votes: true }
+        );
+        assert_eq!(
+            probe_scope(State::ForceV4, true),
+            Scope { v4: true, v6: false, votes: false }
+        );
+        assert_eq!(
+            probe_scope(State::ForceV6, true),
+            Scope { v4: false, v6: true, votes: false }
+        );
+        assert_eq!(
+            probe_scope(State::Tunnel, false),
+            Scope { v4: true, v6: true, votes: true }
+        );
+        assert_eq!(
+            probe_scope(State::Tunnel, true),
+            Scope { v4: false, v6: false, votes: false }
+        );
+    }
+
+    #[test]
+    fn only_a_manual_tunnel_disables_probing() {
+        assert!(!probing_enabled(&domain(State::Tunnel, true)));
+        assert!(probing_enabled(&domain(State::Tunnel, false)));
+        assert!(probing_enabled(&domain(State::ForceV4, true)));
+        assert!(probing_enabled(&domain(State::Free, true)));
+    }
+
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use sv_smart::{LastSamples, Pin, State};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sv-probe-{}-{}-{tag}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("smart.json")
+    }
+
+    fn cleanup(path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    const FIXTURE: &str = r#"{
+      "version": 1,
+      "group_id": "A",
+      "resolvers": ["223.5.5.5", "2400:3200::1"],
+      "domains": [
+        {
+          "domain": "example.com",
+          "method": "tls",
+          "request": "",
+          "auto_http": false,
+          "interval_s": 300,
+          "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 5},
+          "state": "tunnel",
+          "manual": true,
+          "generation": 3,
+          "state_since_ms": 1000,
+          "next_check_ms": 2000,
+          "pin": {"family": "v6", "ips": ["2001:db8::1"], "source": "old", "at_ms": 1500},
+          "last": {"v4": "slow", "v6": "fast"},
+          "user_note": "keep me"
+        },
+        {
+          "domain": "other.example",
+          "method": "tcp",
+          "interval_s": 60
+        }
+      ],
+      "unknown_top_level": {"keep": true}
+    }"#;
+
+    /// The same file as v2: two profiles, only the first one active. The probe
+    /// owns the active slot's rows and nothing else.
+    const FIXTURE_V2: &str = r#"{
+  "version": 2,
+  "profiles": [
+    {
+      "group": "A",
+      "group_id": "A",
+      "resolvers": ["223.5.5.5", "2400:3200::1"],
+      "domains": [
+        {
+          "domain": "example.com",
+          "method": "tls",
+          "request": "",
+          "auto_http": false,
+          "interval_s": 300,
+          "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 5},
+          "state": "tunnel",
+          "manual": true,
+          "generation": 3,
+          "state_since_ms": 1000,
+          "next_check_ms": 2000,
+          "pin": {"family": "v6", "ips": ["2001:db8::1"], "source": "old", "at_ms": 1500},
+          "last": {"v4": "slow", "v6": "fast"},
+          "user_note": "keep me"
+        },
+        {
+          "domain": "other.example",
+          "method": "tcp",
+          "interval_s": 60
+        }
+      ]
+    },
+    {
+      "group": "B",
+      "group_id": "B",
+      "resolvers": [],
+      "domains": [
+        {
+          "domain": "b.example.com",
+          "state": "tunnel",
+          "pin": {"family": "v4", "ips": ["203.0.113.1"], "source": "probe", "at_ms": 10, "target": ""}
+        }
+      ],
+      "profile_note": "keep me"
+    }
+  ],
+  "unknown_top_level": {"keep": true}
+}"#;
+
+    /// Publishes the routing snapshot and names the profile the engine owns.
+    /// That name is what tells [`persist_transition`] which slot of a v2 file it
+    /// may write, and the returned epoch is the identity every round carries.
+    fn install(model: sv_smart::Smart, profile: &str) -> u64 {
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile,
+            smart: std::sync::Arc::new(model),
+        })
+    }
+
+    /// Publishes the snapshot and names the profile the engine owns. That name
+    /// is what tells [`persist_transition`] which slot of a v2 file it may
+    /// write, and the returned epoch is the identity the round (and so the
+    /// writer) has to still be holding; every test that persists installs first.
+    fn install_active(profile: &str, names: &[&str]) -> u64 {
+        let mut model = sv_smart::Smart::default();
+        model.domains = names.iter().map(|name| Domain::new(*name)).collect();
+        install(model, profile)
+    }
+
+    /// Reads one profile back out of a v2 file, as the watcher would.
+    fn profile_of(path: &Path, group: &str) -> sv_smart::Smart {
+        sv_smart::SmartFile::from_json(&std::fs::read_to_string(path).unwrap())
+            .unwrap()
+            .profile_smart(group)
+            .unwrap()
+    }
+
+    /// Replaces one profile's body in a v2 file, leaving the other slots alone.
+    fn write_profile(path: &Path, group: &str, model: &sv_smart::Smart) {
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut file = sv_smart::SmartFile::from_json(&text).unwrap();
+        file.upsert(sv_smart::Profile {
+            group: group.to_string(),
+            resolvers: model.resolvers.clone(),
+            domains: model.domains.clone(),
+        });
+        std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn jitter_stays_within_ten_percent_and_the_60s_floor() {
+        assert_eq!(jittered_interval_ms(300, 0), 300_000);
+        assert_eq!(jittered_interval_ms(300, -100), 270_000);
+        assert_eq!(jittered_interval_ms(300, 100), 330_000);
+        assert_eq!(jittered_interval_ms(300, -1_000), 270_000, "clamped");
+        assert_eq!(jittered_interval_ms(300, 1_000), 330_000, "clamped");
+        assert_eq!(jittered_interval_ms(60, -100), 60_000, "60 s floor");
+        assert_eq!(jittered_interval_ms(5, 0), 60_000, "interval floor");
+    }
+
+    #[test]
+    fn jitter_seeds_are_bounded() {
+        for seed in 0..2_000 {
+            let jitter = jitter_permille(seed);
+            assert!((-100..=100).contains(&jitter), "seed {seed} -> {jitter}");
+        }
+    }
+
+    #[test]
+    fn a_passive_trigger_backs_off_60_120_240_and_caps_at_ten_minutes() {
+        let mut gate = TriggerGate::default();
+        let mut now = 0u64;
+        assert!(
+            gate.allow("backoff.example", now),
+            "the first trigger is free"
+        );
+        for wait in [60_000u64, 120_000, 240_000, 480_000, 600_000, 600_000] {
+            assert!(
+                !gate.allow("backoff.example", now + wait - 1),
+                "must refuse 1 ms before the {wait} ms gap"
+            );
+            now += wait;
+            assert!(
+                gate.allow("backoff.example", now),
+                "must allow at the {wait} ms gap"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_slow_probe_resets_the_trigger_gap_and_a_slow_one_keeps_it() {
+        let mut gate = TriggerGate::default();
+        assert!(gate.allow("reset.example", 0));
+        assert!(gate.allow("reset.example", 60_000), "gap is now 120 s");
+        assert!(!gate.allow("reset.example", 120_000), "only 60 s elapsed");
+
+        gate.note_probe("reset.example", false);
+        assert!(
+            gate.allow("reset.example", 120_000),
+            "a non-slow probe resets the gap to 60 s"
+        );
+        assert!(!gate.allow("reset.example", 180_000), "gap doubled again");
+
+        gate.note_probe("reset.example", true);
+        assert!(
+            !gate.allow("reset.example", 180_000),
+            "a slow probe must keep the doubled gap"
+        );
+        assert!(gate.allow("reset.example", 240_000));
+    }
+
+    #[test]
+    fn repeated_requests_queue_only_one_probe_per_domain() {
+        let name = "queue-once.example";
+        clear_pending(name);
+        request_now(name);
+        request_now(name);
+        assert_eq!(pending_count(name), 1, "requests coalesce per domain");
+        clear_pending(name);
+        assert_eq!(pending_count(name), 0);
+    }
+
+    #[test]
+    fn a_prompt_for_an_in_flight_domain_is_requeued_not_dropped() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "prompt-in-flight.example";
+        clear_prompt(name);
+        let mut smart = Smart::default();
+        smart.domains.push(Domain::new(name));
+        let in_flight: HashSet<String> = [name.to_string()].into_iter().collect();
+        let mut slots = CONCURRENCY;
+
+        request_prompt(name);
+        assert_eq!(
+            drain_prompts(&smart, &in_flight, &mut slots),
+            Vec::<String>::new(),
+            "an in-flight domain must not be probed twice"
+        );
+        assert_eq!(prompt_count(name), 1, "it stays queued for the next tick");
+        assert_eq!(slots, CONCURRENCY, "no slot was consumed");
+
+        let mut slots = CONCURRENCY;
+        assert_eq!(
+            drain_prompts(&smart, &HashSet::new(), &mut slots),
+            vec![name.to_string()],
+            "the retry runs once the domain is free"
+        );
+        assert_eq!(prompt_count(name), 0);
+    }
+
+    #[test]
+    fn a_prompt_bypasses_the_passive_trigger_backoff() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "prompt-backoff.example";
+        clear_prompt(name);
+        clear_pending(name);
+        let mut gate = TriggerGate::default();
+        assert!(gate.allow(name, 0));
+        assert!(gate.allow(name, 60_000), "the passive gap doubles to 120 s");
+        assert!(!gate.allow(name, 120_000), "the passive gate would refuse here");
+
+        request_prompt(name);
+        request_prompt(name);
+        assert_eq!(prompt_count(name), 1, "prompt requests coalesce per domain");
+        assert_eq!(pending_count(name), 0, "the prompt uses its own channel");
+
+        let mut smart = Smart::default();
+        smart.domains.push(Domain::new(name));
+        let mut slots = CONCURRENCY;
+        assert_eq!(
+            drain_prompts(&smart, &HashSet::new(), &mut slots),
+            vec![name.to_string()],
+            "the prompt drain never consults TriggerGate"
+        );
+        assert!(!gate.allow(name, 120_000), "the passive gate is untouched");
+    }
+
+    #[test]
+    fn due_math_respects_next_check_and_the_minimum_gap() {
+        assert!(!is_due(1_000, 2_000, None, 60), "next_check in the future");
+        assert!(is_due(2_000, 2_000, None, 60), "next_check reached");
+        assert!(is_due(2_001, 0, None, 60));
+        assert!(!is_due(10_000, 0, Some(9_000), 60), "one second apart");
+        assert!(!is_due(69_999, 0, Some(10_000), 60), "just below 60 s");
+        assert!(is_due(70_000, 0, Some(10_000), 60), "at 60 s");
+        assert!(
+            !is_due(279_999, 0, Some(10_000), 300),
+            "below 90% of a 300 s interval"
+        );
+        assert!(is_due(280_000, 0, Some(10_000), 300), "at 90%");
+        assert_eq!(min_gap_ms(60), 60_000, "the floor wins over 54 s");
+        assert_eq!(min_gap_ms(300), 270_000);
+    }
+
+    #[test]
+    fn sample_mapping_is_strict_at_the_threshold() {
+        assert_eq!(timed_sample(true, 800, 800), Sample::Fast);
+        assert_eq!(timed_sample(true, 801, 800), Sample::Slow);
+        assert_eq!(timed_sample(false, 5, 800), Sample::Slow);
+    }
+
+    #[test]
+    fn resolver_failures_are_absent_only_when_the_family_is_really_empty() {
+        use crate::resolve::ResolveError as E;
+        assert_eq!(resolve_error_sample(&E::NoAddress), Sample::Absent);
+        assert_eq!(resolve_error_sample(&E::Rcode(3)), Sample::Absent);
+        for err in [
+            E::InvalidName,
+            E::NoResolver,
+            E::Timeout,
+            E::Truncated,
+            E::Rcode(2),
+            E::BadId,
+            E::Malformed("bad"),
+            E::Io("down".into()),
+        ] {
+            assert_eq!(
+                resolve_error_sample(&err),
+                Sample::Inconclusive,
+                "{err} must not move a state"
+            );
+        }
+    }
+
+    #[test]
+    fn no_takeover_or_no_pin_is_inconclusive() {
+        assert_eq!(precondition_sample(false, 7), Some(Sample::Inconclusive));
+        assert_eq!(precondition_sample(true, 0), Some(Sample::Inconclusive));
+        assert_eq!(precondition_sample(true, 7), None);
+        assert!(precondition_reason(false, 7).is_some());
+        assert!(precondition_reason(true, 0).is_some());
+        assert_eq!(precondition_reason(true, 7), None);
+    }
+
+    #[test]
+    fn test_report_maps_fast_slow_and_absent_with_the_candidate_table() {
+        use crate::resolve::{Candidate, Family};
+        let addr: std::net::IpAddr = "203.0.113.7".parse().expect("v4");
+        let candidate = Candidate {
+            addr,
+            source: "223.5.5.5".into(),
+            connect_ms: 11,
+            ok: true,
+        };
+
+        let fast = serde_json::to_value(family_test(
+            Family::V4,
+            timed_sample(true, 12, 800),
+            Some(addr),
+            Some(12),
+            vec![candidate.clone()],
+            None,
+        ))
+        .expect("serialize");
+        assert_eq!(fast["family"], "v4");
+        assert_eq!(fast["sample"], "fast");
+        assert_eq!(fast["chosen"], "203.0.113.7");
+        assert_eq!(fast["connect_ms"], 12);
+        assert_eq!(
+            fast["candidates"][0],
+            serde_json::json!({
+                "addr": "203.0.113.7",
+                "source": "223.5.5.5",
+                "connect_ms": 11,
+                "ok": true,
+            })
+        );
+        assert!(fast.get("reason").is_none(), "no reason on a good dial");
+
+        let slow = serde_json::to_value(family_test(
+            Family::V4,
+            timed_sample(true, 4_001, 800),
+            Some(addr),
+            Some(4_001),
+            vec![candidate],
+            None,
+        ))
+        .expect("serialize");
+        assert_eq!(slow["sample"], "slow");
+        assert_eq!(slow["connect_ms"], 4_001);
+
+        let absent = serde_json::to_value(family_test(
+            Family::V6,
+            Sample::Absent,
+            None,
+            None,
+            Vec::new(),
+            Some("no address in the requested family".into()),
+        ))
+        .expect("serialize");
+        assert_eq!(absent["family"], "v6");
+        assert_eq!(absent["sample"], "absent");
+        assert!(absent["chosen"].is_null());
+        assert_eq!(absent["candidates"], serde_json::json!([]));
+        assert_eq!(absent["reason"], "no address in the requested family");
+    }
+
+    #[test]
+    fn lf_only_templates_are_sent_as_crlf_with_a_blank_line() {
+        let bytes = http_request(
+            "example.com",
+            "HEAD / HTTP/1.1\nHost: {host}\nConnection: close\n",
+        );
+        let text = String::from_utf8(bytes).expect("ascii");
+        assert_eq!(
+            text,
+            "HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn an_already_terminated_template_is_not_given_extra_blank_lines() {
+        let bytes = http_request(
+            "example.com",
+            "GET /x HTTP/1.1\r\nHost: {host}\r\n\r\n",
+        );
+        assert_eq!(
+            String::from_utf8(bytes).expect("ascii"),
+            "GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_http_request_is_the_default_url_not_an_error() {
+        let target = target_of("example.com", "", Method::Http);
+        assert_eq!(target.kind, Kind::Url);
+        assert!(target.tls);
+        assert_eq!(target.port, 443);
+        assert_eq!(target.path_and_query, "/");
+        let request = String::from_utf8(url_request(&target)).unwrap();
+        assert_eq!(
+            request,
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn a_url_keeps_scheme_port_path_and_query() {
+        let https = target_of("example.com", "https://example.com/v1/models?x=1", Method::Http);
+        assert_eq!(https.kind, Kind::Url);
+        assert!(https.tls);
+        assert_eq!(https.port, 443);
+        assert_eq!(https.path_and_query, "/v1/models?x=1");
+        assert_eq!(https.host_header, "example.com");
+
+        let port = target_of("example.com", "https://example.com:8443/p?q=1", Method::Http);
+        assert_eq!(port.port, 8443);
+        assert_eq!(port.host_header, "example.com:8443");
+        assert_eq!(port.path_and_query, "/p?q=1");
+
+        let plain = target_of("example.com", "http://example.com/x", Method::Http);
+        assert!(!plain.tls);
+        assert_eq!(plain.port, 80);
+
+        // An IPv6 literal is dialled as-is; the Host header keeps the brackets
+        // the URL lost, so the server sees a valid authority.
+        let v6 = target_of("example.com", "https://[::1]:8443/x", Method::Http);
+        assert_eq!(v6.kind, Kind::Url);
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 8443);
+        assert_eq!(v6.host_header, "[::1]:8443");
+    }
+
+    #[test]
+    fn a_url_for_another_host_is_used_verbatim() {
+        let target = target_of("example.com", "https://m.example.com/x", Method::Http);
+        assert_eq!(target.kind, Kind::Url);
+        assert_eq!(target.host, "m.example.com");
+        assert_eq!(target.port, 443);
+        assert_eq!(target.path_and_query, "/x");
+    }
+
+    #[test]
+    fn a_custom_url_resolves_its_own_host() {
+        let url = target_of("example.com", "https://m.example.com/x", Method::Http);
+        assert_eq!(resolve_name("example.com", &url), "m.example.com");
+
+        let default = target_of("example.com", "", Method::Http);
+        assert_eq!(resolve_name("example.com", &default), "example.com");
+
+        let tcp = target_of("example.com", "https://m.example.com/x", Method::Tcp);
+        assert_eq!(resolve_name("example.com", &tcp), "example.com");
+    }
+
+    #[test]
+    fn an_ip_literal_target_never_reaches_the_resolver() {
+        let v6 = literal_resolved("::1", crate::resolve::Family::V6)
+            .expect("an IP literal is its own answer");
+        assert_eq!(v6.addrs.len(), 1);
+        assert_eq!(v6.addrs[0].addr.to_string(), "::1");
+        assert_eq!(v6.addrs[0].source, "literal");
+        assert_eq!(v6.ttl, None);
+
+        // The other family has nothing to dial, and must not ask DNS for it.
+        let wrong = literal_resolved("::1", crate::resolve::Family::V4)
+            .expect("the other family gets an empty answer, not a query");
+        assert!(wrong.addrs.is_empty());
+
+        let v4 = literal_resolved("203.0.113.9", crate::resolve::Family::V4)
+            .expect("a v4 literal");
+        assert_eq!(v4.addrs[0].addr.to_string(), "203.0.113.9");
+
+        assert!(literal_resolved("m.example.com", crate::resolve::Family::V4).is_none());
+    }
+
+    #[test]
+    fn a_wrong_family_literal_is_absent_not_inconclusive() {
+        // A name with no address in this family is Absent: classify ignores any
+        // pairing that contains Inconclusive, so a literal row could never move.
+        let other_family = literal_resolved("::1", crate::resolve::Family::V4);
+        assert_eq!(
+            empty_report_outcome(other_family.as_ref()),
+            (Sample::Absent, "该 IP 字面量不属于这个地址族")
+        );
+
+        // A real name whose ranking never produced a verdict stays untrustworthy,
+        // and so does a literal of this family that got no verdict.
+        assert_eq!(
+            empty_report_outcome(None),
+            (Sample::Inconclusive, "没有候选地址完成建连（排序超时）")
+        );
+        let same_family = literal_resolved("::1", crate::resolve::Family::V6);
+        assert_eq!(
+            empty_report_outcome(same_family.as_ref()),
+            (Sample::Inconclusive, "没有候选地址完成建连（排序超时）")
+        );
+    }
+
+    #[test]
+    fn a_non_http_method_ignores_a_url_request() {
+        let target = target_of("example.com", "https://example.com:8443/x", Method::Tcp);
+        assert_eq!(target.kind, Kind::Template);
+        assert!(target.tls);
+        assert_eq!(target.port, 443);
+    }
+
+    #[test]
+    fn a_malformed_target_is_invalid_and_never_dials_443() {
+        for bad in ["ftp://example.com/x", "example.com:8443", "hello"] {
+            let target = target_of("example.com", bad, Method::Http);
+            assert!(
+                matches!(target.kind, Kind::Invalid(_)),
+                "{bad} must not be treated as a target: {target:?}"
+            );
+            assert_eq!(target.port, 0, "{bad} must not carry a dialable port");
+        }
+        let zero_port = target_of("example.com", "https://example.com:0/", Method::Http);
+        assert!(matches!(zero_port.kind, Kind::Invalid(_)), "port 0 must not dial");
+    }
+
+    #[test]
+    fn a_pinned_template_is_sent_with_the_host_placeholder_filled() {
+        let request = String::from_utf8(http_request(
+            "example.com",
+            "GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
+        ))
+        .unwrap();
+        assert!(request.contains("Host: example.com\r\n"), "{request}");
+        assert!(request.starts_with("GET /health HTTP/1.1\r\n"), "{request}");
+    }
+
+    #[test]
+    fn a_partial_response_head_is_not_an_answer() {
+        assert_eq!(response_head_len(b"HTTP/1.1 200 OK\r\nContent-Len"), None);
+        let full = b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno";
+        let end = response_head_len(full).expect("complete head");
+        assert_eq!(&full[end..], b"no");
+        assert_eq!(status_code(full), Some(404));
+    }
+
+    fn updated_domain() -> Domain {
+        let mut domain = Domain::new("Example.COM.");
+        domain.state = State::ForceV4;
+        domain.generation = 7;
+        domain.state_since_ms = 1_700_000_000_000;
+        domain.next_check_ms = 1_700_000_300_000;
+        domain.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe-direct".into(),
+            at_ms: 1_700_000_000_000,
+            target: String::new(),
+        });
+        domain.last = LastSamples {
+            v4: Sample::Fast,
+            v6: Sample::Absent,
+        };
+        domain
+    }
+
+    #[test]
+    fn persist_merges_only_engine_owned_fields() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_path("merge");
+        std::fs::write(&path, FIXTURE_V2).unwrap();
+        let before: serde_json::Value = serde_json::from_str(FIXTURE_V2).unwrap();
+        let epoch = install_active("A", &["example.com", "other.example"]);
+        assert!(persist_transition(&path, &updated_domain(), "A", epoch));
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &raw["profiles"][0]["domains"][0];
+        assert_eq!(entry["state"], "force_v4");
+        assert_eq!(entry["generation"], 7);
+        assert_eq!(entry["state_since_ms"], 1_700_000_000_000u64);
+        assert_eq!(entry["next_check_ms"], 1_700_000_300_000u64);
+        assert_eq!(entry["pin"]["ips"][0], "203.0.113.9");
+        assert_eq!(entry["last"]["v4"], "fast");
+        assert_eq!(entry["last"]["v6"], "absent");
+
+        // User-owned fields are untouched, including ones absent from the
+        // in-memory value used for the merge. A legacy `group_id` a pre-stage-3
+        // file still carries is dead schema, but this writer is not the one
+        // that removes it: the panel's full save is.
+        assert_eq!(raw["profiles"][0]["group_id"], "A");
+        assert_eq!(raw["profiles"][0]["resolvers"][0], "223.5.5.5");
+        assert_eq!(entry["method"], "tls");
+        assert_eq!(entry["interval_s"], 300);
+        assert_eq!(entry["thresholds"]["slow_ms"], 900);
+        assert_eq!(entry["manual"], true);
+        assert_eq!(entry["user_note"], "keep me");
+        assert_eq!(raw["unknown_top_level"]["keep"], true);
+        assert_eq!(
+            raw["profiles"][0]["domains"][1], before["profiles"][0]["domains"][1],
+            "other entry untouched"
+        );
+        assert_eq!(
+            raw["profiles"][1], before["profiles"][1],
+            "the inactive profile keeps its bytes"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn probe_persistence_updates_only_the_active_profile() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_path("two-profiles");
+        std::fs::write(&path, FIXTURE_V2).unwrap();
+        let before: serde_json::Value = serde_json::from_str(FIXTURE_V2).unwrap();
+        let epoch = install_active("A", &["example.com", "other.example"]);
+
+        assert!(persist_transition_at(
+            &path,
+            "example.com",
+            &updated_domain(),
+            "A",
+            epoch
+        ));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file = sv_smart::SmartFile::from_json(&text).unwrap();
+        assert!(
+            file.profile_smart("A").unwrap().domains[0].pin.is_some(),
+            "the active profile takes the new pin"
+        );
+        assert_eq!(
+            file.profile_smart("A").unwrap().domains[0].state,
+            State::ForceV4
+        );
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            raw["profiles"][1], before["profiles"][1],
+            "the other profile is byte-for-value identical"
+        );
+        assert_eq!(raw["profiles"][1]["profile_note"], "keep me");
+        cleanup(&path);
+    }
+
+    /// The window the round identity closes: a round for A commits while A is
+    /// live, an activation of B lands before the blocking write runs, and **both
+    /// groups list the same domain**. The row itself cannot tell the two profiles
+    /// apart, so the writer has to check the identity it was handed rather than
+    /// ask the live routing which profile it owns at write time.
+    #[cfg(windows)]
+    #[test]
+    fn a_committed_round_cannot_persist_into_the_group_that_replaced_it() {
+        let _probe = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _smart = crate::smart::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_path("activate-race");
+        // B lists the same domain A's round measured: the shape that turns a
+        // profile-blind writer into a cross-profile write.
+        let fixture = FIXTURE_V2.replace("\"domain\": \"b.example.com\"", "\"domain\": \"example.com\"");
+        std::fs::write(&path, &fixture).unwrap();
+        let before: serde_json::Value = serde_json::from_str(&fixture).unwrap();
+
+        let mut domain = Domain::new("example.com");
+        domain.state = State::ForceV4;
+        domain.manual = true;
+        domain.pin = None;
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![domain];
+        let epoch = install(model, "A");
+
+        let spec = super::imp::ProbeSpec {
+            domain: "example.com".to_string(),
+            method: Method::Tcp,
+            request: String::new(),
+            auto_http: false,
+            target: target_of("example.com", "", Method::Tcp),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch,
+            state: State::ForceV4,
+            manual: true,
+        };
+        let v4 = ProbeFamily {
+            sample: Sample::Fast,
+            addr: Some("203.0.113.9".into()),
+            ms: Some(9),
+            ok: true,
+        };
+        let v6 = ProbeFamily {
+            sample: Sample::NotMeasured,
+            addr: None,
+            ms: None,
+            ok: false,
+        };
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0, false)
+            .expect("the round commits while A is live");
+
+        // The same write with the identity still live does land, so the refusal
+        // below is the identity check and not a writer that never writes.
+        assert!(
+            persist_transition(&path, &updated, "A", epoch),
+            "A is still the live profile"
+        );
+        let landed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(landed["profiles"][0]["domains"][0]["state"], "force_v4");
+        assert_eq!(
+            landed["profiles"][1], before["profiles"][1],
+            "B's row is untouched while A is live"
+        );
+
+        // The activation lands in the gap before the blocking write runs: B is
+        // live now, with its own row for the very same domain.
+        let mut b_model = sv_smart::Smart::default();
+        b_model.domains = vec![Domain::new("example.com")];
+        let pipeline = sv_rules::policy::Policy::seeded()
+            .active_pipeline()
+            .cloned()
+            .expect("the seeded policy has a group");
+        let activated = crate::install_routing(crate::RoutingUpdate::Activate {
+            profile: "B",
+            smart: std::sync::Arc::new(b_model),
+            pipeline: std::sync::Arc::new(pipeline),
+        });
+        assert!(activated > epoch, "an activation is a new identity");
+
+        assert!(
+            !persist_transition(&path, &updated, "A", epoch),
+            "A's round must not write the group that replaced it"
+        );
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["profiles"][1], before["profiles"][1],
+            "B's row never took A's sample: {}",
+            raw["profiles"][1]
+        );
+        assert_eq!(raw, landed, "and nothing else moved either");
+
+        install(sv_smart::Smart::default(), "");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_padded_group_name_in_the_file_is_still_the_active_profile() {
+        // The policy parser trims group names; a hand-edited store may not have
+        // been. The probe still owns that slot, and it leaves the stored name
+        // exactly as the user wrote it.
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_path("padded-group");
+        let text = FIXTURE_V2.replace("\"group\": \"A\"", "\"group\": \" A \"");
+        std::fs::write(&path, &text).unwrap();
+        let epoch = install_active("A", &["example.com", "other.example"]);
+
+        assert!(
+            persist_transition_at(&path, "example.com", &updated_domain(), "A", epoch),
+            "the padded slot is the active profile's slot"
+        );
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(raw["profiles"][0]["group"], " A ", "the padding survives the write");
+        let written = serde_json::from_value::<sv_smart::Profile>(
+            raw["profiles"][0].clone(),
+        )
+        .expect("the padded slot still parses");
+        assert_eq!(
+            written.domains[0].state,
+            State::ForceV4,
+            "the padded slot took the new state"
+        );
+        assert!(written.domains[0].pin.is_some(), "and the new pin");
+        let before: serde_json::Value = serde_json::from_str(FIXTURE_V2).unwrap();
+        assert_eq!(
+            raw["profiles"][1], before["profiles"][1],
+            "the other profile is byte-for-value identical"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_probe_never_rewrites_a_v1_file() {
+        // Migrating the store is the load path's job; a probe result must not
+        // half-convert a file the engine has not migrated yet.
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_path("v1");
+        std::fs::write(&path, FIXTURE).unwrap();
+        let epoch = install_active("A", &["example.com"]);
+        assert!(!persist_transition(&path, &updated_domain(), "A", epoch));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), FIXTURE);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn only_the_active_profiles_curves_are_in_memory() {
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _smart = crate::smart::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_active("A", &["a.example.com"]);
+        let installed = crate::smart::install_baselines(vec![
+            sv_smart::Baseline::new("a.example.com", 7),
+            sv_smart::Baseline::new("b.example.com", 7),
+        ]);
+        assert_eq!(installed, 1, "another profile's curve stays on disk");
+        let views = crate::smart::baseline_views(0);
+        assert!(views.contains_key("a.example.com"));
+        assert!(!views.contains_key("b.example.com"));
+        assert_eq!(
+            crate::smart::baselines_snapshot()
+                .iter()
+                .map(|curve| curve.domain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a.example.com"]
+        );
+        install_active("A", &[]);
+    }
+
+    #[test]
+    fn persist_skips_an_unknown_domain_without_touching_the_bytes() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_path("unknown");
+        std::fs::write(&path, FIXTURE_V2).unwrap();
+        let epoch = install_active("A", &["example.com"]);
+        let mut missing = updated_domain();
+        missing.domain = "missing.example".into();
+        assert!(!persist_transition(&path, &missing, "A", epoch));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), FIXTURE_V2);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn persist_leaves_a_malformed_or_missing_file_alone() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = install_active("A", &["example.com"]);
+
+        let path = temp_path("malformed");
+        let broken = "{ this is not json";
+        std::fs::write(&path, broken).unwrap();
+        assert!(!persist_transition(&path, &updated_domain(), "A", epoch));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        cleanup(&path);
+
+        let missing = temp_path("missing");
+        assert!(!persist_transition(&missing, &updated_domain(), "A", epoch));
+        assert!(!missing.exists(), "a missing file must not be created");
+        cleanup(&missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pin_change_is_persisted_even_without_a_transition() {
+        // `install` publishes the routing snapshot and queues a prompt for state
+        // changes; serialize with the smart tests.
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut domain = Domain::new("pin-persist.example");
+        domain.state = sv_smart::State::ForceV4;
+        domain.manual = true;
+        domain.pin = None;
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![domain];
+        let epoch = install(model, "A");
+
+        let spec = super::imp::ProbeSpec {
+            domain: "pin-persist.example".to_string(),
+            method: Method::Tcp,
+            request: String::new(),
+            auto_http: false,
+            target: target_of("pin-persist.example", "", Method::Tcp),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch,
+            state: sv_smart::State::ForceV4,
+            manual: true,
+        };
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true };
+        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0, false)
+            .expect("a pin change must be returned for persistence");
+        assert_eq!(updated.pin.as_ref().and_then(|p| p.ips.first()).map(String::as_str), Some("203.0.113.9"));
+        assert_eq!(updated.generation, 0, "pin refresh is not a state transition");
+
+        // A later round that measures the same address must not rewrite the
+        // file: the watcher would otherwise run a second hosts sync per round.
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true };
+        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+        assert!(
+            super::imp::update_live(
+                &spec,
+                Sample::Fast,
+                Sample::NotMeasured,
+                (v4, v6),
+                2_000,
+                0,
+                false
+            )
+            .is_none(),
+            "the same address with a new at_ms must not be persisted again"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_round_pin_records_the_name_it_measured() {
+        // `install` publishes the routing snapshot; serialize with the smart
+        // tests like the other `update_live` test does.
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "target-pin.example";
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![Domain::new(name)];
+        let epoch = install(model, "A");
+
+        let spec = super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tcp,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tcp),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch,
+            state: sv_smart::State::Free,
+            manual: false,
+        };
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true };
+        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0, false)
+            .expect("a fresh pin is a change worth committing");
+        assert_eq!(
+            updated.pin.as_ref().map(|pin| pin.target.as_str()),
+            Some(resolve_name(&spec.domain, &spec.target).as_str()),
+            "the pin records the exact name resolution used"
+        );
+
+        install(sv_smart::Smart::default(), "A");
+    }
+
+    #[test]
+    fn a_failed_round_overwrites_the_previous_last_probe() {
+        let name = "last-probe.example";
+        record_last_probe(
+            name,
+            LastProbe {
+                at_ms: 10,
+                target: String::new(),
+                v4: ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true },
+                v6: ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(9), ok: true },
+            },
+        );
+        record_last_probe(
+            name,
+            LastProbe {
+                at_ms: 20,
+                target: String::new(),
+                v4: ProbeFamily { sample: Sample::Absent, addr: None, ms: None, ok: false },
+                v6: ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false },
+            },
+        );
+        let last = last_probe(name).expect("recorded");
+        assert_eq!(last.at_ms, 20);
+        assert!(last.v4.addr.is_none(), "the planner must see this round's failure");
+        assert_eq!(last.v6.sample, Sample::NotMeasured);
+    }
+
+    #[test]
+    fn the_pin_records_the_exit_each_state_would_use() {
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(40), ok: true };
+        let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(12), ok: true };
+
+        // Free: the probe picks the fastest measured family; hosts is written
+        // from this pin, so it must exist.
+        let free = super::imp::chosen_pin(sv_smart::State::Free, &v4, &v6, 7).expect("free pin");
+        assert_eq!(free.ips, vec!["2001:db8::9".to_string()]);
+        assert_eq!(free.family, sv_smart::Family::V6);
+
+        // Fast beats a quicker slow measurement (a failed handshake is fast).
+        let slow_v4 = ProbeFamily { sample: Sample::Slow, addr: Some("203.0.113.9".into()), ms: Some(5), ok: true };
+        let free = super::imp::chosen_pin(sv_smart::State::Free, &slow_v4, &v6, 7).expect("free pin");
+        assert_eq!(free.family, sv_smart::Family::V6);
+
+        let forced = super::imp::chosen_pin(sv_smart::State::ForceV6, &v4, &v6, 7).expect("forced pin");
+        assert_eq!(forced.ips, vec!["2001:db8::9".to_string()]);
+        let forced_v4 = super::imp::chosen_pin(sv_smart::State::ForceV4, &v4, &v6, 7).expect("forced v4 pin");
+        assert_eq!(forced_v4.ips, vec!["203.0.113.9".to_string()]);
+
+        assert!(super::imp::chosen_pin(sv_smart::State::Tunnel, &v4, &v6, 7).is_none());
+        let absent = ProbeFamily { sample: Sample::Absent, addr: None, ms: None, ok: false };
+        assert!(
+            super::imp::chosen_pin(sv_smart::State::ForceV4, &absent, &absent, 7).is_none(),
+            "no measurement this round must not invent a pin"
+        );
+    }
+
+    #[test]
+    fn a_failed_method_has_no_usable_address() {
+        let failed = ProbeFamily {
+            sample: Sample::Slow,
+            addr: Some("203.0.113.9".into()),
+            ms: Some(5),
+            ok: false,
+        };
+        assert!(
+            failed.measured_addr().is_none(),
+            "a TLS/HTTP failure must not be published as an exit"
+        );
+        assert!(failed.method_failed(), "TCP answered but the method failed");
+
+        let dead = ProbeFamily {
+            sample: Sample::Slow,
+            addr: None,
+            ms: None,
+            ok: false,
+        };
+        assert!(dead.measured_addr().is_none());
+        assert!(dead.dial_failed(), "no candidate completed a connection");
+        assert!(!dead.method_failed());
+
+        let usable = ProbeFamily {
+            sample: Sample::Slow,
+            addr: Some("203.0.113.9".into()),
+            ms: Some(5),
+            ok: true,
+        };
+        assert_eq!(usable.measured_addr(), Some("203.0.113.9"));
+    }
+
+    #[test]
+    fn at_most_four_candidates_are_ranked_per_family() {
+        let addrs: Vec<crate::resolve::ResolvedAddr> = (1..=5)
+            .map(|last| crate::resolve::ResolvedAddr {
+                addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, last)),
+                source: "223.5.5.5".to_string(),
+            })
+            .collect();
+        let capped = cap_candidates(addrs);
+        assert_eq!(capped.len(), MAX_RANKED_CANDIDATES);
+        assert_eq!(
+            capped.last().map(|resolved| resolved.addr),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 4))),
+            "the first four stay in resolver order"
+        );
+    }
+
+    #[test]
+    fn a_refreshed_pin_with_the_same_address_is_not_a_change() {
+        let pin = |at_ms| Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".to_string()],
+            source: "probe".to_string(),
+            at_ms,
+            target: String::new(),
+        };
+        let first = pin(1_000);
+        let same = pin(2_000);
+        assert!(
+            !super::imp::pin_changed(Some(&first), Some(&same)),
+            "a new at_ms with the same family/ips/source is not a change"
+        );
+        let moved = Pin {
+            ips: vec!["203.0.113.10".to_string()],
+            ..pin(3_000)
+        };
+        assert!(
+            super::imp::pin_changed(Some(&first), Some(&moved)),
+            "a new address is a change"
+        );
+        // Same address, different name: the pin is now a record of a different
+        // host, so it has to reach smart.json or the next start republishes it
+        // under the wrong row.
+        let retargeted = Pin {
+            target: "other.example.net".to_string(),
+            ..pin(4_000)
+        };
+        assert!(
+            super::imp::pin_changed(Some(&first), Some(&retargeted)),
+            "a new target name is a change even when the address did not move"
+        );
+        assert!(super::imp::pin_changed(None, Some(&first)));
+        assert!(!super::imp::pin_changed(None, None));
+    }
+
+    #[test]
+    fn a_manual_forced_round_only_updates_the_measured_side() {
+        let mut last = LastSamples {
+            v4: Sample::Inconclusive,
+            v6: Sample::Slow,
+        };
+        super::imp::merge_manual_last(&mut last, Sample::Fast, Sample::NotMeasured);
+        assert_eq!(last.v4, Sample::Fast, "the measured side is refreshed");
+        assert_eq!(
+            last.v6,
+            Sample::Slow,
+            "the other family's last real sample survives"
+        );
+
+        super::imp::merge_manual_last(&mut last, Sample::NotMeasured, Sample::Fast);
+        assert_eq!(last.v4, Sample::Fast, "v4 survives a v6-only round");
+        assert_eq!(last.v6, Sample::Fast);
+    }
+
+    #[test]
+    fn a_committed_transition_survives_a_reload_but_the_streak_does_not() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_path("reload");
+        std::fs::write(&path, FIXTURE_V2).unwrap();
+        let epoch = install_active("A", &["example.com", "other.example"]);
+
+        // Put the fixture's first entry into the initial free state, as the
+        // engine would see it after a user save.
+        let mut model = profile_of(&path, "A");
+        {
+            let entry = &mut model.domains[0];
+            entry.state = State::Free;
+            entry.manual = false;
+            entry.generation = 0;
+            entry.state_since_ms = 0;
+            entry.next_check_ms = 0;
+            entry.pin = None;
+            entry.last = LastSamples::default();
+        }
+        write_profile(&path, "A", &model);
+
+        // Two consecutive slow evaluations commit tunnel at 121 s.
+        let mut live = profile_of(&path, "A");
+        let entry = &mut live.domains[0];
+        assert_eq!(entry.apply(Sample::Slow, Sample::Slow, 61_000), None);
+        assert_eq!(
+            entry.apply(Sample::Slow, Sample::Slow, 121_000),
+            Some(State::Tunnel)
+        );
+        entry.generation = entry.generation.saturating_add(1);
+        entry.next_check_ms = 181_000;
+        assert!(persist_transition(&path, entry, "A", epoch));
+
+        // What the 2 s watcher installs.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let reloaded = profile_of(&path, "A");
+        assert_eq!(reloaded.domains[0].state, State::Tunnel);
+        assert_eq!(reloaded.domains[0].state_since_ms, 121_000);
+        assert_eq!(
+            profile_of(&path, "B").domains[0].state,
+            State::Tunnel,
+            "the other profile never moved"
+        );
+
+        // In the pre-reload memory one fast evaluation is the second vote and
+        // would commit free.
+        let mut memory = reloaded.domains[0].clone();
+        assert_eq!(memory.apply(Sample::Fast, Sample::Fast, 181_000), None);
+        assert_eq!(
+            memory.apply(Sample::Fast, Sample::Fast, 181_001),
+            Some(State::Free)
+        );
+
+        // After a reload the streak starts at zero: the same one evaluation is
+        // only the first vote again.
+        let mut installed = sv_smart::SmartFile::from_json(&text)
+            .unwrap()
+            .profile_smart("A")
+            .unwrap();
+        let installed_entry = &mut installed.domains[0];
+        assert_eq!(
+            installed_entry.apply(Sample::Fast, Sample::Fast, 181_001),
+            None,
+            "a reload must restart the two-evaluation streak"
+        );
+        assert_eq!(
+            installed_entry.apply(Sample::Fast, Sample::Fast, 181_002),
+            Some(State::Free)
+        );
+        cleanup(&path);
+    }
+}
+
+#[cfg(test)]
+mod packet_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x.example\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn first_body_chunk_shorter_than_the_buffer_is_success() {
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nabcdefg")
+            .await
+            .unwrap();
+        let out = read_first_body(&mut client, GET).await.unwrap();
+        assert!(out.ok, "{out:?}");
+        assert_eq!(out.status, Some(200));
+        assert_eq!(out.bytes_read, 7, "one short chunk is the whole measurement");
+        assert!(out.reason.is_none(), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn body_arriving_in_a_later_read_is_the_first_packet() {
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+            .await
+            .unwrap();
+        let writer = tokio::spawn(async move {
+            server.write_all(b"ping").await.unwrap();
+        });
+        let out = read_first_body(&mut client, GET).await.unwrap();
+        assert!(out.ok, "{out:?}");
+        assert_eq!(out.bytes_read, 4);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_less_answers_fail_with_no_body() {
+        for head in [
+            "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            server.write_all(head.as_bytes()).await.unwrap();
+            // Close only the write half: the reader's request still lands,
+            // and the buffered head is followed by EOF.
+            server.shutdown().await.unwrap();
+            let out = read_first_body(&mut client, GET).await.unwrap();
+            assert!(!out.ok, "{head:?}");
+            assert_eq!(out.bytes_read, 0, "{head:?}");
+            assert_eq!(out.reason.as_deref(), Some("no body"), "{head:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_before_any_body_byte_is_a_no_body_failure() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n")
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let out = read_first_body(&mut client, GET).await.unwrap();
+        assert!(!out.ok);
+        assert_eq!(out.status, Some(200));
+        assert_eq!(out.reason.as_deref(), Some("no body"));
+    }
+
+    #[tokio::test]
+    async fn a_head_answer_never_waits_for_a_body() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n")
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let out = read_first_body(&mut client, b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(!out.ok);
+        assert_eq!(out.reason.as_deref(), Some("no body"));
+    }
+
+    #[tokio::test]
+    async fn a_truncated_head_is_an_error_not_a_body_answer() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n")
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let err = read_first_body(&mut client, GET).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn packet_test_records_nothing_and_syncs_nothing() {
+        // Serialize against the hosts-sync tests: they reset SYNC_CALLS.
+        let _hosts_serial = crate::hosts_sync::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut model = Smart::default();
+        model.domains = vec![Domain::new("packet-readonly.example")];
+        crate::install_routing(crate::routing::RoutingUpdate::Smart {
+            profile: "packet-readonly",
+            smart: std::sync::Arc::new(model),
+        });
+        let stored_before = serde_json::to_value(
+            crate::smart_snapshot()
+                .expect("installed")
+                .domains
+                .iter()
+                .find(|entry| entry.domain == "packet-readonly.example")
+                .expect("the row"),
+        )
+        .unwrap();
+        let syncs_before = crate::hosts_sync::SYNC_CALLS.load(Ordering::SeqCst);
+
+        // Takeover is off in tests: the honest refusal path, no network.
+        let report = packet_test("https://Packet-Diagnostic.example/x", 1000).await;
+        assert!(!report.ok, "{report:?}");
+        assert!(!report.stalled, "{report:?}");
+        assert_eq!(report.host, "packet-diagnostic.example");
+        assert_eq!(report.port, 443);
+        assert!(report.tls);
+        assert!(
+            report.reason.as_deref().is_some_and(|r| !r.is_empty()),
+            "a refused diagnostic must say why: {report:?}"
+        );
+
+        assert!(
+            last_probe("packet-diagnostic.example").is_none(),
+            "a diagnostic must not feed LAST_PROBES"
+        );
+        assert_eq!(
+            crate::hosts_sync::SYNC_CALLS.load(Ordering::SeqCst),
+            syncs_before,
+            "a diagnostic must not run a hosts sync"
+        );
+        let stored_after = serde_json::to_value(
+            crate::smart_snapshot()
+                .expect("installed")
+                .domains
+                .iter()
+                .find(|entry| entry.domain == "packet-readonly.example")
+                .expect("the row"),
+        )
+        .unwrap();
+        assert_eq!(stored_after, stored_before, "stored fields must not move");
+    }
+}

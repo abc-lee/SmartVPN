@@ -1,0 +1,1070 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartVPN · 判定通道</title>
+<style>
+:root{
+  --bg:#070A0F; --pn:#0F1621; --pn2:#0C1119; --ln:#1E2A38; --ln2:#2E3C4A;
+  --tx:#E4EAF1; --tx2:#B6C2CF; --tx3:#98A7B8;
+  --px:#4FD3BE; --di:#EFB44F; --rj:#F8817A; --se:#7FA9FF;
+  --mono:"Cascadia Mono",ui-monospace,Consolas,"SFMono-Regular","Courier New",monospace;
+  --sans:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;display:flex;flex-direction:column;background:
+    radial-gradient(1100px 620px at 12% -14%,#111d29 0%,rgba(17,29,41,0) 62%),
+    radial-gradient(900px 520px at 100% 100%,#131a1f 0%,rgba(19,26,31,0) 60%),var(--bg);
+  color:var(--tx);font:14px/1.55 var(--sans);-webkit-font-smoothing:antialiased;overflow:hidden}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.mini{font-size:12px;color:var(--tx3)}
+.k-proxy{color:var(--px)} .k-direct{color:var(--di)} .k-reject{color:var(--rj)} .k-go{color:var(--se)}
+
+/* ---------- 顶栏 ---------- */
+header.bar{display:flex;align-items:center;gap:18px;padding:10px 18px 8px;border-bottom:1px solid var(--ln);
+  background:linear-gradient(180deg,rgba(20,30,40,.75),rgba(9,13,19,.35))}
+.brand{display:flex;align-items:baseline;gap:10px;white-space:nowrap}
+.brand b{font-size:16px;letter-spacing:.14em;font-weight:600}
+.brand em{font-style:normal;font-size:12px;color:var(--tx3);letter-spacing:.05em}
+.tun{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--px);
+  border:1px solid #1d3a37;background:#0d1b1d;padding:2px 8px;border-radius:2px}
+.tun i{width:6px;height:6px;border-radius:50%;background:var(--px);animation:beat 2.4s infinite}
+@keyframes beat{0%,100%{opacity:.35}50%{opacity:1;box-shadow:0 0 8px var(--px)}}
+.grpchip{display:flex;align-items:center;gap:8px;padding:3px 10px;border:1px solid var(--ln2);border-radius:2px;
+  background:#0d141d;font-size:13px}
+.grpchip span{color:var(--tx3);font-size:12px}
+.hstats{display:flex;gap:2px;margin-left:auto;flex-wrap:wrap}
+.hs{padding:2px 11px;border-left:1px solid var(--ln);display:flex;flex-direction:column;line-height:1.25}
+.hs i{font-style:normal;font-size:12px;color:var(--tx3);letter-spacing:.08em}
+.hs b{font-family:var(--mono);font-size:15px;font-weight:500}
+.hact{display:flex;gap:8px;align-items:center}
+.btn{border:1px solid var(--ln2);background:#111a24;padding:6px 12px;border-radius:2px;font-size:13px;
+  transition:.16s;color:var(--tx)}
+.btn:hover{background:#17222e;border-color:#37485a}
+.btn.pri{border-color:#1f4b45;background:#0e1e1f;color:var(--px)}
+.btn.pri:hover{background:#12282a}
+.btn.ghost{color:var(--tx3);border-style:dashed;background:none}
+.btn.sm{padding:3px 8px;font-size:12px}
+.btn[disabled]{opacity:.5;cursor:not-allowed}
+
+
+/* ---------- 主栅格 ---------- */
+main{flex:1;display:grid;min-height:0;
+  grid-template-columns:236px minmax(0,1fr) 372px;
+  grid-template-rows:minmax(0,1fr) 244px;
+  grid-template-areas:"rail lane outlet" "rail feed feed";gap:0}
+#rail{grid-area:rail;border-right:1px solid var(--ln);overflow:auto;padding:14px 12px 20px}
+#lane{grid-area:lane;position:relative;overflow:auto;padding:16px 18px 26px 44px;
+  background-image:linear-gradient(rgba(255,255,255,.021) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(255,255,255,.021) 1px,transparent 1px);
+  background-size:30px 30px}
+#outlet{grid-area:outlet;border-left:1px solid var(--ln);overflow:auto;padding:14px 14px 24px}
+#feed{grid-area:feed;border-top:1px solid var(--ln);display:flex;flex-direction:column;min-height:0;
+  background:rgba(8,12,17,.6)}
+
+/* 流量轨道 */
+.spine{position:absolute;left:0;top:0;bottom:0;width:26px;border-right:1px dashed #223140}
+.spine i{position:absolute;left:calc(50% - 2px);width:4px;height:4px;border-radius:50%;background:var(--px);
+  animation:flow 5.2s linear infinite}
+.spine i:nth-child(2){animation-delay:1.7s} .spine i:nth-child(3){animation-delay:3.4s}
+@keyframes flow{0%{top:-8px;opacity:0}5%{opacity:.9}90%{opacity:.9}100%{top:100%;opacity:0}}
+body.paused .spine i{display:none}
+
+/* ---------- 组轨 ---------- */
+h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font-weight:600}
+.gcard{border:1px solid var(--ln);background:var(--pn2);padding:9px 10px;margin-bottom:8px;border-radius:2px;
+  position:relative;transition:.16s}
+.gcard:hover{border-color:#33445a}
+.gcard{position:relative}
+.gcard .del{position:absolute;right:6px;bottom:6px;display:none;font-size:12px;padding:1px 7px;
+  background:#2a1717;border:1px solid #5b2b2b;color:#e08a8a;border-radius:3px;cursor:pointer}
+.gcard:hover .del{display:block}
+.gcard.on{border-color:#2a5a52;background:#0d181c;box-shadow:inset 2px 0 0 var(--px)}
+.gcard b{display:block;font-size:13.5px;font-weight:600}
+.gcard p{margin:3px 0 0;font-size:12px;color:var(--tx3);line-height:1.45}
+.gcard .tag{position:absolute;right:8px;top:8px;font-size:12px;letter-spacing:.1em;color:var(--px);display:none}
+.gcard.on .tag{display:block}
+.gcard .num{display:flex;gap:9px;margin-top:6px;font-family:var(--mono);font-size:12px;color:var(--tx3)}
+.legend{margin-top:18px;border-top:1px solid var(--ln);padding-top:12px;font-size:12px;color:var(--tx2)}
+.legend div{display:flex;align-items:center;gap:7px;margin-bottom:5px}
+.legend s{width:9px;height:9px;border-radius:2px;text-decoration:none;flex:none}
+.smartroute{margin-top:16px;border:1px dashed #2a3644;padding:10px;border-radius:2px;background:rgba(255,255,255,.015)}
+.smartroute b{font-size:12.5px;color:var(--tx2)}
+.smartroute p{margin:5px 0 0;font-size:12px;color:var(--tx3);line-height:1.5}
+.sw{display:inline-block;width:26px;height:13px;border-radius:7px;background:#212c38;border:1px solid #31404f;
+  position:relative;vertical-align:-2px}
+.sw::after{content:"";position:absolute;left:2px;top:1.5px;width:8px;height:8px;border-radius:50%;background:#5b6a7a}
+
+/* ---------- 阶段带 ---------- */
+.stage{border:1px solid var(--ln);background:linear-gradient(180deg,#0f1722,#0c121a);border-radius:3px;
+  margin-bottom:6px}
+.sthd{display:flex;align-items:center;gap:12px;padding:9px 12px;border-bottom:1px solid var(--ln);flex-wrap:wrap}
+.stix{font-family:var(--mono);font-size:12px;letter-spacing:.14em;color:var(--tx3);border:1px solid var(--ln2);
+  padding:2px 7px;border-radius:2px;background:#0c1219}
+.stname{background:none;border:0;border-bottom:1px solid transparent;padding:1px 2px;font-size:14.5px;font-weight:600;
+  min-width:120px;flex:1}
+.stname:focus{outline:none;border-bottom-color:var(--se)}
+.seg{display:flex;border:1px solid var(--ln2);border-radius:2px;overflow:hidden}
+.seg button{padding:4px 11px;font-size:12.5px;color:var(--tx2);background:#0d141d}
+.seg button+button{border-left:1px solid var(--ln2)}
+.seg button.on{color:#0a1016;background:var(--se);font-weight:600}
+.seg button.on.wl{background:var(--px)}
+label.miss{font-size:12.5px;color:var(--tx2);display:flex;align-items:center;gap:6px}
+select{background:#0d141d;border:1px solid var(--ln2);border-radius:2px;padding:4px 6px;font-size:12.5px}
+select:focus{outline:none;border-color:var(--se)}
+.stflow{display:flex;align-items:center;gap:10px;padding:7px 12px;border-bottom:1px solid var(--ln)}
+.pbar{flex:1;height:6px;display:flex;background:#131c26;border-radius:1px;overflow:hidden;max-width:420px}
+.pbar s{text-decoration:none;height:100%;transition:width .5s}
+.pbar s.go{background:#2b5f79}.pbar s.px{background:#2f7d70}.pbar s.di{background:#8a6a30}.pbar s.rj{background:#8b3b39}
+.stcnt{font-family:var(--mono);font-size:12px;color:var(--tx2);display:flex;gap:14px}
+.stcnt s{text-decoration:none;text-align:right;min-width:62px}
+.stcnt s:first-child{min-width:74px}
+.stcnt b{color:var(--tx);font-weight:500;margin-left:7px}
+
+.ents{padding:2px 0}
+.erow{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:14px;
+  padding:6px 12px;border-bottom:1px dotted #1a2431;transition:.18s}
+.erow:last-child{border-bottom:0}
+.erow:hover{background:rgba(255,255,255,.028)}
+.erow.hl{background:#152230;box-shadow:inset 2px 0 0 var(--se)}
+.fields{display:flex;flex-wrap:wrap;gap:5px;align-items:center;min-width:0}
+.f{font-family:var(--mono);font-style:normal;font-size:12px;border:1px solid #24333f;background:#0b111a;padding:1.5px 6px;
+  border-radius:2px;color:var(--tx);white-space:nowrap}
+.f.app{color:var(--tx);border-color:#33445a}
+.f.any{color:var(--tx3);border-style:dashed;border-color:#33445a}
+.arw{color:var(--tx3);font-size:12px}
+.dest{font-size:13px;color:var(--tx)}
+.right{display:flex;align-items:center;gap:10px;justify-content:flex-end;white-space:nowrap}
+.hits{font-family:var(--mono);font-size:12px;color:var(--tx2);display:flex;gap:12px;white-space:nowrap}
+.hits s{text-decoration:none;text-align:right}
+.hits s:nth-child(1){min-width:46px}.hits s:nth-child(2){min-width:52px}.hits s:nth-child(3){min-width:66px}
+.hits u{text-decoration:none;color:var(--tx3);font-size:12px;margin-left:3px}
+.hits b{color:var(--tx);font-weight:500}
+.ops{display:flex;gap:2px}
+.ops button{min-width:22px;height:20px;padding:0 4px;border:1px solid #24333f;border-radius:2px;color:var(--tx3);
+  font-size:12px;background:#0d141d}
+.ops button:hover{color:var(--tx);border-color:#3a4c5e}
+.ops .hide{opacity:.35}
+.erow:hover .ops .hide{opacity:1}
+.ops button[data-act="del"]:hover{color:var(--rj);border-color:#5c2f2e}
+.stadd{padding:7px 12px;display:flex;align-items:center;gap:12px}
+.note{font-size:12px;color:var(--tx3)}
+
+/* 出口支路 */
+.dd{position:relative}
+.ddbtn{background:#0d141d;border:1px solid var(--ln2);color:var(--tx);border-radius:3px;padding:3px 9px;font:inherit;font-size:12px;cursor:pointer;max-width:190px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ddmenu{display:none;position:absolute;right:0;top:calc(100% + 4px);z-index:9;background:#131a23;border:1px solid var(--ln2);border-radius:5px;padding:6px;min-width:150px;box-shadow:0 10px 24px rgba(0,0,0,.5)}
+.ddmenu.open{display:block}
+.dditem{display:flex;gap:7px;align-items:center;padding:3px 4px;font-size:12px;cursor:pointer}
+.ddsearch{width:100%;background:#0b0d11;border:1px solid var(--ln2);color:var(--tx);border-radius:3px;padding:3px 6px;font:inherit;font-size:12px;margin-bottom:5px}
+.ddlist{max-height:190px;overflow:auto}
+.ddfoot{border-top:1px solid #223040;margin-top:4px;padding-top:5px;text-align:right}
+.exitWire{height:14px;margin:0 0 8px 22px;border-left:1px dashed #2f3a48;width:1px}
+.exit{display:flex;align-items:center;gap:10px;padding:5px 12px 5px 0;margin:0 0 12px;font-size:13px;
+  color:var(--tx2)}
+.exit .stub{width:44px;border-top:1px dashed currentColor;position:relative;flex:none;opacity:.7}
+.exit .stub::after{content:"";position:absolute;right:-1px;top:-4px;border:3.5px solid transparent;
+  border-left-color:currentColor}
+.exit b{font-family:var(--mono);font-weight:500;color:var(--tx)}
+.exit.k-direct{color:var(--di)} .exit.k-reject{color:var(--rj)}
+.defrow{border:1px solid var(--ln);border-top:2px solid #2b3a48;background:#0d141c;padding:9px 12px;
+  display:flex;align-items:center;gap:12px;border-radius:3px}
+
+/* ---------- 出口 / 节点 ---------- */
+.ng{border:1px solid var(--ln);background:var(--pn2);border-radius:3px;margin-bottom:12px}
+.ng.unused{opacity:.72}
+.ng>div.h{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--ln)}
+.ng>div.h b{font-size:13.5px}
+.pill{font-size:12px;border:1px solid var(--ln2);padding:1px 7px;border-radius:2px;color:var(--tx2)}
+.pill.on{color:var(--px);border-color:#245149;background:#0d1b1c}
+.eff{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--px)}
+.prio{display:flex;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px dotted #24333f;font-size:12px}
+.prio .p{border:1px solid var(--ln2);background:#0d141d;padding:2px 7px;border-radius:2px;font-size:12px;
+  display:flex;align-items:center;gap:4px}
+.prio .p u{text-decoration:none;color:var(--tx2)}
+.prio .p button{font-size:12px}
+.fb{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px dotted #24333f;font-size:12px;
+  color:var(--tx2)}
+.nrow{display:grid;grid-template-columns:1fr 104px 52px;gap:8px;align-items:center;padding:5px 10px;
+  border-bottom:1px dotted #1E2A38;font-size:13px}
+.nrow:last-child{border-bottom:0}
+.nrow.eff{background:#0e1a1b}
+.nrow .nm{display:flex;align-items:center;gap:6px;min-width:0}
+.nrow .nm span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nrow .nm span:first-of-type{flex:none}
+.nrow .bl{margin-left:auto;flex:none;color:var(--tx2);font-size:12px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--px);flex:none}
+.dot.dead{background:var(--rj)}
+.nrow .lat{font-family:var(--mono);font-size:12px;color:var(--tx2);display:flex;align-items:center;gap:5px}
+.lb{flex:1;height:4px;background:#151f29;border-radius:1px;overflow:hidden}
+.lb s{display:block;height:100%;background:var(--px);transition:width .45s,background .3s}
+.nrow .act{display:flex;gap:3px;justify-content:flex-end}
+.nrow .act button{font-size:12px}
+.probenote{font-size:12px;color:var(--tx3);padding:6px 10px;border-top:1px solid var(--ln)}
+.bump{animation:bump .6s ease-out}
+@keyframes bump{0%{color:#fff;text-shadow:0 0 10px currentColor}100%{}}
+
+/* ---------- 轨迹 ---------- */
+.feedhd{display:flex;align-items:center;gap:14px;padding:7px 16px;border-bottom:1px solid var(--ln);
+  font-size:13px;color:var(--tx2)}
+.feedhd b{font-size:14px;color:var(--tx);letter-spacing:.04em}
+.feedhd .grp{display:flex;gap:16px;font-size:12px;color:var(--tx3)}
+.feedhd .grp b{color:var(--tx2);font-weight:500;font-size:12px}
+#feedlist{flex:1;overflow:auto;padding:0 8px 10px}
+.frow{display:grid;grid-template-columns:70px minmax(0,1.5fr) minmax(0,2.5fr) 104px;gap:12px;align-items:center;
+  padding:5px 8px;border-bottom:1px dotted #1E2A38;font-size:13.5px;cursor:pointer;transition:.15s}
+.frow:hover{background:rgba(127,169,255,.08)}
+.frow .t{font-family:var(--mono);font-size:12px;color:var(--tx3)}
+.frow .c{font-family:var(--mono);font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx)}
+.frow .c em{font-style:normal;color:var(--tx3)}
+.chips{display:flex;gap:5px;flex-wrap:wrap}
+.chip{font-size:14px;border:1px solid #2b3a48;background:#0c1219;padding:1px 7px;border-radius:2px;color:var(--tx2);
+  white-space:nowrap}
+.chip.go{border-color:#31567a;color:#a8cbe8}
+.chip.proxy{border-color:#2c6159;color:var(--px)} .chip.direct{border-color:#6d5a2b;color:var(--di)}
+.chip.reject{border-color:#6d3937;color:var(--rj)}
+.frow .out{font-size:12.5px;text-align:right;font-family:var(--mono)}
+.frow.dead{opacity:.78}
+
+/* ---------- 探测窗口 ---------- */
+.win{position:fixed;z-index:40;width:640px;height:472px;left:50%;top:8%;transform:translateX(-50%);
+  background:#0a1017;border:1px solid #2b3a48;border-radius:4px;box-shadow:0 24px 60px -12px #000,0 0 0 1px rgba(0,0,0,.5);
+  display:flex;flex-direction:column;overflow:hidden}
+.win.hidden,.modal.hidden{display:none}
+.win .tb{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--ln);
+  background:#101923;cursor:grab}
+.win .tb b{font-size:13.5px}
+.sweep{width:14px;height:14px;border-radius:50%;border:1px solid #245149;position:relative;flex:none}
+.sweep::after{content:"";position:absolute;inset:-1px;border-radius:50%;
+  background:conic-gradient(var(--px) 0deg,transparent 110deg);animation:spin 1.3s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.win .tb .sp{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--tx3)}
+.win .tb button{border:1px solid var(--ln2);border-radius:2px;width:24px;height:22px;color:var(--tx2);background:#0d141d}
+.win .tb button:hover{color:var(--rj);border-color:#5c2f2e}
+.win .hd{display:grid;grid-template-columns:1.5fr 104px 150px 78px 62px;gap:10px;padding:6px 14px;font-size:12px;
+  color:var(--tx3);letter-spacing:.06em;border-bottom:1px solid var(--ln)}
+#wprobe{flex:1;overflow:auto;padding:2px 0}
+.prow{display:grid;grid-template-columns:1.5fr 104px 150px 78px 62px;gap:10px;align-items:center;padding:6px 14px;
+  border-bottom:1px dotted #1E2A38;font-size:13px}
+.prow .who span{font-family:var(--mono);font-size:12px;color:var(--tx3);margin-left:6px}
+.spark{display:flex;align-items:flex-end;gap:2px;height:26px}
+.spark s{flex:1;min-height:2px;background:#2f7d70;border-radius:1px;transition:height .4s ease-out,background .4s}
+.prow .now{font-family:var(--mono);font-size:15px;text-align:right;color:var(--tx)}
+.prow .now u{text-decoration:none;font-size:12px;color:var(--tx3)}
+.prow .jit{font-family:var(--mono);font-size:12px;color:var(--tx2);text-align:right}
+.prow button{border:1px solid var(--ln);border-radius:2px;padding:2px 7px;font-size:12px;color:var(--tx2);
+  background:#0d141d}
+.prow button:hover{color:var(--di);border-color:#4d4022}
+.prow.down{opacity:.78}
+.win .ft{padding:7px 14px;border-top:1px solid var(--ln);font-size:12px;color:var(--tx3);display:flex;gap:16px;
+  background:#0b1118}
+
+/* ---------- 条目编辑 ---------- */
+.modal{position:fixed;inset:0;z-index:50;background:rgba(4,7,11,.66);display:flex;align-items:center;
+  justify-content:center}
+.mbox{width:474px;background:#0d141d;border:1px solid #2b3a48;border-radius:4px;padding:0 0 14px;
+  box-shadow:0 24px 60px -12px #000}
+.mbox h3{margin:0;padding:12px 16px;border-bottom:1px solid var(--ln);font-size:14px;font-weight:600}
+.mbox h3 span{font-family:var(--mono);font-size:12px;color:var(--tx3);font-weight:400;margin-left:8px}
+.mrow{padding:9px 16px;display:grid;grid-template-columns:88px 1fr;gap:12px;align-items:center}
+.mrow label{font-size:13px;color:var(--tx2)}
+.mrow select{width:100%}
+.mrow input{width:100%;background:#0b0d11;border:1px solid var(--ln2);color:var(--tx);
+  border-radius:3px;padding:6px 8px;font:inherit;font-size:13px}
+.mrow input:focus{outline:none;border-color:var(--px)}
+.mrow input::placeholder{color:#54606f}
+.mrow input.bad{border-color:var(--rj)}
+.mrow .err{grid-column:2;color:var(--rj);font-size:12px;margin-top:-4px}
+.mfoot{display:flex;gap:8px;padding:12px 16px 0;border-top:1px solid var(--ln);margin-top:6px}
+.mfoot .btn.danger{border-color:#4c2726;color:var(--rj)}
+.mfoot .sp{margin-left:auto}
+.hintline{padding:2px 16px 0;font-size:12px;color:var(--tx3);line-height:1.5}
+
+/* toast */
+#toasts{position:fixed;right:18px;bottom:16px;z-index:60;display:flex;flex-direction:column;gap:6px;align-items:flex-end}
+.toast{background:#101c22;border:1px solid #2a4a45;border-left:2px solid var(--px);padding:7px 12px;font-size:13px;
+  border-radius:2px;animation:tin .22s ease-out;max-width:460px}
+.toast.warn{border-color:#5a4a24;border-left-color:var(--di);background:#1a1710}
+@keyframes tin{from{opacity:0;transform:translateY(8px)}}
+#rail::-webkit-scrollbar,#lane::-webkit-scrollbar,#outlet::-webkit-scrollbar,#feedlist::-webkit-scrollbar,#wprobe::-webkit-scrollbar{width:9px}
+#rail::-webkit-scrollbar-thumb,#lane::-webkit-scrollbar-thumb,#outlet::-webkit-scrollbar-thumb,
+#feedlist::-webkit-scrollbar-thumb,#wprobe::-webkit-scrollbar-thumb{background:#22303d;border-radius:4px}
+</style>
+</head>
+<body>
+
+<header class="bar">
+  <div class="brand"><b>SMARTVPN</b><em>TUN 全量接管 实时生效</em>
+    <span class="tun"><i></i>引擎运行中</span></div>
+  <div class="grpchip"><span>激活组</span><b id="gname">—</b></div>
+  <div class="hstats">
+    <span class="hs"><i>连接</i><b data-stat="conns">0</b></span>
+    <span class="hs"><i>包</i><b data-stat="pkts">0</b></span>
+    <span class="hs"><i>字节</i><b data-stat="bytes">0</b></span>
+    <span class="hs"><i>走节点</i><b class="k-proxy" data-stat="k-proxy">0</b></span>
+    <span class="hs"><i>直连</i><b class="k-direct" data-stat="k-direct">0</b></span>
+    <span class="hs"><i>拦截</i><b class="k-reject" data-stat="k-reject">0</b></span>
+  </div>
+  <div class="hact">
+    <button class="btn sm" data-act="pause" id="pauseBtn">暂停判定</button>
+    <button class="btn pri" data-act="probeopen">节点探测</button>
+    <button class="btn ghost" data-act="smart" title="预留：按延时自动把目标放进/移出 VPN，定时复测">智能路由 预留</button>
+  </div>
+</header>
+
+
+
+<main>
+  <aside id="rail"></aside>
+  <section id="lane">
+    <div class="spine"><i></i><i></i><i></i></div>
+    <div id="laneIn"></div>
+  </section>
+  <aside id="outlet"></aside>
+  <section id="feed">
+    <div class="feedhd">
+      <b>实时连接与逐阶段判定轨迹</b>
+      <span class="mini">点一行可在通道里标出命中的条目</span>
+      <span class="grp mono" id="feedn"></span>
+      <span style="margin-left:auto"></span>
+    </div>
+    <div id="feedlist"></div>
+  </section>
+</main>
+
+<div class="win hidden" id="probeWin">
+  <div class="tb" id="probeBar"><span class="sweep"></span><b>节点探测</b>
+    <span class="mini">按需运行 · 关闭即停止</span>
+    <span class="sp" id="probeRound">待启动</span>
+    <button data-act="probeclose">&times;</button></div>
+  <div class="hd"><span>节点 / 归属组</span><span>抖动 · EWMA</span><span>近 18 次采样</span>
+    <span style="text-align:right">当前延时</span><span style="text-align:right">故障注入</span></div>
+  <div id="wprobe"></div>
+  <div class="ft"><span>探测结果只用于显示与自动选节点</span><span>不写入策略文件</span>
+    <span id="probeTail" style="margin-left:auto"></span></div>
+</div>
+
+<div class="modal hidden" id="modal">
+  <div class="mbox">
+    <h3 id="mtitle">新增条目<span id="msub"></span></h3>
+    <div class="mrow"><label>源应用</label><input id="m-app" list="dl-app" placeholder="输入或从下拉选，留空＝Any" autocomplete="off"><datalist id="dl-app"></datalist></div>
+    <div class="mrow"><label>目的</label><input id="m-dest" list="dl-dest" placeholder="域名或 IP，留空＝Any" autocomplete="off"><datalist id="dl-dest"></datalist></div>
+    <div class="mrow"><label>目的端口</label><input id="m-port" list="dl-port" placeholder="先选目的，再从这里挑；也可直接输入" autocomplete="off"><datalist id="dl-port"></datalist></div>
+    <div class="mrow"><label></label><span class="err" id="merr"></span></div>
+    <div class="mrow" id="m-actrow"><label>命中后</label><select id="m-act"></select></div>
+    <div class="hintline" id="mhint"></div>
+    <div class="mfoot">
+      <button class="btn" data-act="msave">保存</button>
+      <button class="btn" data-act="mcancel">取消</button>
+      <button class="btn danger sp" data-act="mdel">删除该条目</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+/* ================= 数据 ================= */
+const APPS=["chrome.exe","edge.exe","dingtalk.exe","git.exe","docker-desktop.exe","wechat.exe","qq.exe","steam.exe","bilibili.exe","notepad.exe"];
+const DESTS=[
+  ...["google.com","github.com","openai.com","youtube.com","stackoverflow.com","docker.io","steampowered.com","cnb.cool","jsdelivr.net","onedrive.live.com"].map(v=>({k:"域名",v})),
+  ...["wx.qq.com","qq.com","dingtalk.com","gitee.com","bilibili.com","aliyun.com","cn.bing.com"].map(v=>({k:"域名",v})),
+  ...["8.8.8.0/24","1.1.1.0/24","101.200.0.0/16","192.168.2.0/24"].map(v=>({k:"IP网段",v}))
+];
+const PORTS=[443,80,53,22,8080,3389];
+const NODES=[
+  {id:"hk1",name:"HK-01 香港",cc:"香港",bill:"2x",lat:96,jit:9},
+  {id:"hk2",name:"HK-02 香港",cc:"香港",bill:"1x",lat:131,jit:14},
+  {id:"sg1",name:"SG-01 新加坡",cc:"新加坡",bill:"3x",lat:158,jit:11},
+  {id:"jp1",name:"JP-01 东京",cc:"日本",bill:"2x",lat:112,jit:7},
+  {id:"jp2",name:"JP-02 东京",cc:"日本",bill:"1x",lat:143,jit:19},
+  {id:"us1",name:"US-01 洛杉矶",cc:"美国",bill:"3x",lat:238,jit:26},
+  {id:"us2",name:"US-02 圣何塞",cc:"美国",bill:"1x",lat:262,jit:33},
+  {id:"de1",name:"DE-01 法兰克福",cc:"德国",bill:"4x",lat:311,jit:29},
+  {id:"kr1",name:"KR-01 首尔",cc:"韩国",bill:"0x",lat:127,jit:12},
+  {id:"tw1",name:"TW-01 台北",cc:"台湾",bill:"2x",lat:104,jit:8},
+  {id:"nl1",name:"NL-01 阿姆斯特丹",cc:"荷兰",bill:"月付 58",lat:344,jit:35},
+  {id:"uk1",name:"UK-01 伦敦",cc:"英国",bill:"4x",lat:298,jit:24}
+].map(n=>({...n,alive:true,hist:[],ewma:null}));
+const N=(...ids)=>ids;
+const NODEGROUPS=[
+  {id:"ng1",name:"节点组 A",members:N("hk1","hk2","jp1","tw1"),active:"hk1",auto:true,prio:["lat","bill"],ccFilter:[],fb:"next"},
+  {id:"ng2",name:"节点组 B",members:N("jp1","kr1","tw1","hk1"),active:"jp1",auto:true,prio:["lat","bill"],ccFilter:[],fb:"next"},
+  {id:"ng3",name:"节点组 C",members:N("us1","us2","de1","nl1","uk1"),active:"us1",auto:false,prio:["lat","bill"],ccFilter:[],fb:"fast"}
+];
+const PRIO={lat:"延时",bill:"计费"};
+let ddOpen=null; const ccQuery={};
+const FB={next:"按组内顺位取下一个可用节点",fast:"全局最快节点",direct:"直接连接",reject:"拦截"};
+let EID=0;
+const E=(app,dest,port,region,act)=>({id:"e"+(++EID),app,dest,port,region,act});
+const STAGE=(name,mode,miss,entries)=>({name,mode,miss,entries});
+const GROUPS=[
+  {id:"g1",name:"日常办公",note:"办公应用先过闸，其余直接放行走公网",
+   s1:STAGE("本机应用白名单","白","直连",[
+     E("chrome.exe","Any","Any","Any"),E("edge.exe","Any","Any","Any"),
+     E("git.exe","Any","Any","Any"),E("docker-desktop.exe","Any","Any","Any"),
+     E("dingtalk.exe","Any","Any","Any")]),
+   s2:STAGE("已知滥用黑名单","黑","拦截",[
+     E("Any","onedrive.live.com","Any","Any"),E("qq.exe","Any",3389,"Any")]),
+   s3:{def:"direct",entries:[
+     E("Any","cn.bing.com","Any","Any","direct"),E("Any","gitee.com","Any","Any","direct"),
+     E("Any","aliyun.com","Any","Any","direct"),E("Any","192.168.2.0/24","Any","Any","direct"),
+     E("Any","bilibili.com","Any","Any","direct"),
+     E("Any","8.8.8.0/24","Any","Any","ng1"),
+     E("git.exe","github.com",22,"Any","ng2"),
+     E("Any","github.com","Any","Any","ng1"),
+     E("Any","google.com","Any","Any","ng1"),
+     E("Any","openai.com","Any","Any","ng1"),
+     E("Any","youtube.com","Any","Any","ng3"),
+     E("docker-desktop.exe","docker.io","Any","Any","ng2")]}},
+  {id:"g2",name:"公司合规",note:"只有批准的域名能继续，其余一律拦截",
+   s1:STAGE("批准域名白名单","白","拦截",[
+     E("Any","dingtalk.com","Any","Any"),E("Any","cnb.cool","Any","Any"),
+     E("Any","aliyun.com","Any","Any"),E("Any","192.168.2.0/24","Any","Any")]),
+   s2:STAGE("出境审计黑名单","黑","拦截",[
+     E("Any","onedrive.live.com","Any","Any"),E("Any","jsdelivr.net","Any","Any"),
+     E("steam.exe","Any","Any","Any")]),
+   s3:{def:"reject",entries:[
+     E("Any","cnb.cool","Any","Any","ng2"),E("Any","aliyun.com","Any","Any","direct"),
+     E("git.exe","github.com","Any","Any","ng2")]}},
+  {id:"g3",name:"低信任网络",note:"什么都不放过：默认全部走节点，只拦已知滥用",
+   s1:STAGE("本地应用白名单","白","拦截",[E("Any","Any","Any","Any")]),
+   s2:STAGE("恶意出口黑名单","黑","拦截",[E("Any","8.8.8.0/24","Any","Any")]),
+   s3:{def:"ng1",entries:[
+     E("Any","cn.bing.com","Any","CN","direct"),E("Any","bilibili.com","Any","Any","direct"),
+     E("Any","gitee.com","Any","Any","direct"),E("Any","qq.com","Any","Any","direct")]}}
+];
+let ACTIVE="g1";
+const group=()=>GROUPS.find(g=>g.id===ACTIVE);
+
+/* ================= 计数 ================= */
+const Z=()=>({conns:0,pkts:0,bytes:0,k:{"proxy":0,"direct":0,"reject":0},
+  s:[0,1].map(()=>({in:0,inP:0,inB:0,go:0,goB:0,x:0,xP:0,xB:0})),
+  d:{c:0,p:0,b:0},e:{}});
+const STATS={};
+const st=g=>STATS[g]||(STATS[g]=Z());
+function bumpE(id,c){const S=st(ACTIVE);const o=S.e[id]||(S.e[id]={c:0,p:0,b:0});
+  o.c++;o.p+=c.pkts;o.b+=c.bytes;}
+function bumpS(i,f,c){const s=st(ACTIVE).s[i];s["in"]++;s.inP+=c.pkts;s.inB+=c.bytes;
+  if(f){s.go++;s.goB+=c.bytes;}else{s.x++;s.xP+=c.pkts;s.xB+=c.bytes;}}
+
+/* ================= 判定 ================= */
+const DMAP=Object.fromEntries(DESTS.map(d=>[d.v,d]));
+function ip2n(s){return s.split(".").reduce((a,x)=>(a<<8)+ +x,0)>>>0}
+function netMatch(ip,cidr){const[i,m]=cidr.split("/");const mm=+m===0?0:(0xffffffff<<(32-+m))>>>0;
+  return (ip2n(ip)&mm)===(ip2n(i)&mm)}
+function destMatch(dv,c){const d=DMAP[dv];if(d.k==="IP网段")return netMatch(c.ip,dv);
+  return c.host===dv||c.host.endsWith("."+dv)}
+function entryMatch(e,c){
+  if(e.app!=="Any"&&e.app!==c.app)return false;
+  if(e.dest!=="Any"&&!destMatch(e.dest,c))return false;
+  if(e.port!=="Any"&&String(e.port)!==String(c.port))return false;
+  if(e.region!=="Any"&&e.region!==c.region)return false;
+  return true}
+const firstMatch=(es,c)=>{for(const e of es)if(entryMatch(e,c))return e;return null};
+const stageOf=(g,i)=>i===0?g.s1:g.s2;
+const entsOf=(g,i)=>i===2?g.s3.entries:stageOf(g,i).entries;
+const destLabel=a=>a==="direct"?"直连":a==="reject"?"拦截":"走 "+NODEGROUPS.find(n=>n.id===a).name;
+const destKind=a=>a==="direct"?"direct":a==="reject"?"reject":"proxy";
+
+function evaluate(c){
+  const g=group(),steps=[];
+  for(let i=0;i<2;i++){
+    const stage=stageOf(g,i),nm="阶段"+(i+1);
+    const hit=firstMatch(stage.entries,c);
+    const goOn=stage.mode==="白"?!!hit:!hit;
+    bumpS(i,goOn,c);
+    if(stage.mode==="白"){
+      if(hit){bumpE(hit.id,c);steps.push({t:nm+" 白名单命中",d:brief(hit),k:"go",eid:hit.id});}
+      else{const k=stage.miss==="直连"?"direct":"reject";
+        steps.push({t:nm+" 白名单未命中 → "+stage.miss,d:"",k});
+        return{steps,k,by:nm+" 未命中",why:destLabel(g.s3.def)};}
+    }else{
+      if(hit){bumpE(hit.id,c);const k=stage.miss==="直连"?"direct":"reject";
+        steps.push({t:nm+" 黑名单命中 → "+stage.miss,d:brief(hit),k,eid:hit.id});
+        return{steps,k,by:nm+" 命中",why:stage.miss};}
+      steps.push({t:nm+" 黑名单未命中",d:"",k:"go"});
+    }
+  }
+  const hit=firstMatch(g.s3.entries,c);
+  if(hit){const idx=g.s3.entries.indexOf(hit)+1;bumpE(hit.id,c);
+    steps.push({t:"阶段三 第 "+idx+" 条",d:brief(hit)+" → "+destLabel(hit.act),k:destKind(hit.act),eid:hit.id});
+    return{steps,k:destKind(hit.act),by:"访问列表 第 "+idx+" 条",why:destLabel(hit.act)};}
+  const S=st(ACTIVE);S.d.c++;S.d.p+=c.pkts;S.d.b+=c.bytes;
+  steps.push({t:"未命中任何条目 → 默认",d:destLabel(g.s3.def),k:destKind(g.s3.def)});
+  return{steps,k:destKind(g.s3.def),by:"默认处置",why:destLabel(g.s3.def)};
+}
+function apply(c,r){const S=st(ACTIVE);S.conns++;S.pkts+=c.pkts;S.bytes+=c.bytes;S.k[r.k]++;
+  return{...c,...r,ts:new Date()};}
+
+/* ================= 格式化 ================= */
+const nf=n=>n.toLocaleString("en-US");
+const fs=b=>b<1024?b+" B":b<1048576?(b/1024).toFixed(1)+" KB":b<1073741824?(b/1048576).toFixed(1)+" MB":(b/1073741824).toFixed(2)+" GB";
+const hhmmss=d=>d.toTimeString().slice(0,8);
+const brief=e=>[e.app,e.dest,e.port,e.region].filter(x=>x!=="Any").map(x=>String(x)).join(" ");
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function fchip(f,label){return `<i class="f ${f==="Any"?"any":""}">${esc(label||f)}</i>`}
+
+/* ================= 渲染：左轨 ================= */
+function renderRail(){
+  document.getElementById("rail").innerHTML=`
+  <h4 class="sect">判定策略组</h4>
+  ${GROUPS.map(g=>{const S=st(g.id);return `<div class="gcard ${g.id===ACTIVE?"on":""}" data-act="grp" data-id="${g.id}">
+    <span class="tag">激活</span><b>${esc(g.name)}</b><p>${esc(g.note)}</p>
+    <div class="num"><span>条目 ${(g.s1.entries.length+g.s2.entries.length+g.s3.entries.length)}</span>
+      <span>连接 <b data-gc="${g.id}">0</b></span></div>
+    <button class="del" data-act="delgrp" data-id="${g.id}" title="删除该组">删除</button></div>`}).join("")}
+  <button class="btn sm" data-act="newgrp" style="width:100%">＋ 新建组</button>
+  <div class="legend">
+    <h4 class="sect" style="margin-top:4px">处置配色</h4>
+    <div><s style="background:var(--px)"></s>走节点组出口</div>
+    <div><s style="background:var(--di)"></s>直接连接</div>
+    <div><s style="background:var(--rj)"></s>拦截</div>
+    <div><s style="background:#2b5f79"></s>继续进入下一阶段</div>
+  </div>
+  <div class="smartroute"><b>智能路由（预留）</b><span class="sw" style="float:right"></span>
+    <p>按实测延时把目标自动放进 / 移出 VPN，定时复测；探测数据不足时不做改动。当前版本不生效。</p></div>`;
+  document.getElementById("gname").textContent=group().name;
+}
+
+/* ================= 渲染：通道 ================= */
+function entRow(e,i,stageIdx){
+  const S=(st(ACTIVE).e[e.id])||{c:0,p:0,b:0};
+  const tail=stageIdx===2?`<span class="arw">→</span><span class="dest ${"k-"+destKind(e.act)}">${esc(destLabel(e.act))}</span>`:"";
+  return `<div class="erow" data-eid="${e.id}">
+    <div class="fields">${fchip(e.app,e.app)}<span class="arw">→</span>${fchip(e.dest,e.dest)}
+      ${fchip(e.port,"端口 "+e.port)}${fchip(e.region,e.region==="Any"?"地区 Any":"地区 "+e.region)}${tail}</div>
+    <div class="right"><span class="hits"><s><b data-stat="e:${e.id}:c">0</b><u>次</u></s><s><span data-stat="e:${e.id}:p">0</span><u>包</u></s><s><span data-stat="e:${e.id}:b">0</span></s></span>
+      <span class="ops">
+        <button class="hide" data-act="up" data-e="${e.id}" data-st="${stageIdx}" title="上移一位">▲</button>
+        <button class="hide" data-act="down" data-e="${e.id}" data-st="${stageIdx}" title="下移一位">▼</button>
+        <button data-act="edit" data-e="${e.id}" data-st="${stageIdx}" title="编辑条目">编辑</button>
+        <button data-act="del" data-e="${e.id}" data-st="${stageIdx}" title="删除条目">&times;</button></span></div></div>`;
+}
+function stageBlock(idx){
+  const g=group(),sg=idx===0?g.s1:g.s2,S=st(ACTIVE).s[idx];
+  const nm="阶段"+(idx+1);
+  const tot=Math.max(S.in,1);
+  const exitKind=sg.miss==="直连"?"direct":"reject";
+  return `<div class="stage">
+    <div class="sthd"><span class="stix">${nm}</span>
+      <input class="stname" value="${esc(sg.name)}" data-act="stname" data-st="${idx}" spellcheck="false">
+      <div class="seg">
+        <button class="${sg.mode==="白"?"on wl":""}" data-act="mode" data-st="${idx}" data-v="白">白名单</button>
+        <button class="${sg.mode==="黑"?"on":""}" data-act="mode" data-st="${idx}" data-v="黑">黑名单</button></div>
+      <span class="mini mono">条目 ${sg.entries.length}</span></div>
+    <div class="stflow">
+      <div class="pbar">
+        <s class="go" style="width:${S.in?S.go/tot*100:0}%"></s>
+        <s class="${exitKind}" style="width:${S.in?S.x/tot*100:0}%"></s></div>
+      <div class="stcnt"><s>进入<b data-stat="s:${idx}:in">0</b></s><s class="k-go">继续<b data-stat="s:${idx}:go">0</b></s></div></div>
+    <div class="ents">${sg.entries.map((e,i)=>entRow(e,i,idx)).join("")||
+      '<div class="stadd"><span class="note">无条目：任何连接都在此阶段处置</span></div>'}</div>
+    <div class="stadd"><button class="btn sm" data-act="add" data-st="${idx}">＋ 加条目</button>
+      <span class="note">${sg.mode==="白"?"命中＝进下一阶段":"命中＝离开本阶段"}</span></div>
+  </div>
+  <div class="exitWire"></div>`;
+}
+function renderLane(){
+  const g=group(),S=st(ACTIVE),defKind=destKind(g.s3.def);
+  document.getElementById("laneIn").innerHTML=
+    stageBlock(0)+stageBlock(1)+`
+    <div class="stage" style="border-top:2px solid #2c3b49">
+      <div class="sthd"><span class="stix">阶段三</span>
+        <span class="stname" style="padding:0">访问列表（逐条 first-match）</span>
+        <span class="note">自上而下第一条命中决定去向；条目自带去向</span>
+        <span class="mini mono" style="margin-left:auto">条目 ${g.s3.entries.length}</span></div>
+      <div class="ents">${g.s3.entries.map((e,i)=>entRow(e,i,2)).join("")||
+        '<div class="stadd"><span class="note">无条目：全部走默认处置</span></div>'}</div>
+      <div class="stadd"><button class="btn sm" data-act="add" data-st="2">＋ 加条目</button>
+        <span class="note">用行右侧箭头调整顺序＝调整优先；只有第一条命中的作数</span></div>
+    </div>
+    <div class="defrow" id="hitrow"><span class="stix">命中</span>
+      <span>按条目各自去向 →</span>
+      <span id="hitdest" class="note"></span>
+      <span style="margin-left:auto;font-size:13px" class="note">已命中流量</span>
+      <span class="hits"><s><b data-stat="h:c">0</b><u>次</u></s><s><span data-stat="h:p">0</span><u>包</u></s><s><span data-stat="h:b">0</span></s></span></div>
+    <div class="defrow"><span class="stix">未命中</span>
+      <span>未通过 / 未命中 →</span>
+      <select data-act="def"><option value="direct" ${g.s3.def==="direct"?"selected":""}>直连</option>
+        <option value="reject" ${g.s3.def==="reject"?"selected":""}>拦截</option>
+        ${NODEGROUPS.map(n=>`<option value="${n.id}" ${g.s3.def===n.id?"selected":""}>走 ${esc(n.name)}</option>`).join("")}
+      </select>
+      <span class="k-${defKind}" style="margin-left:auto;font-size:13px">未命中流量</span>
+      <span class="hits"><s><b data-stat="d:c">0</b><u>次</u></s><s><span data-stat="d:p">0</span><u>包</u></s><s><span data-stat="d:b">0</span></s></span></div>`;
+  syncStats();
+  renderHitRow();
+}
+function renderHitRow(){
+  const g=group(),S=st(ACTIVE);
+  const byKind={direct:{c:0,p:0,b:0},reject:{c:0,p:0,b:0}};
+  const groups={};
+  for(const e of g.s3.entries){
+    const o=S.e[e.id]||{c:0,p:0,b:0};
+    const k=destKind(e.act);
+    if(k==="proxy"){const t=groups[e.act]||(groups[e.act]={c:0,p:0,b:0});t.c+=o.c;t.p+=o.p;t.b+=o.b;}
+    else {byKind[k].c+=o.c;byKind[k].p+=o.p;byKind[k].b+=o.b;}
+  }
+  const tot={c:0,p:0,b:0};
+  const add=o=>{tot.c+=o.c;tot.p+=o.p;tot.b+=o.b};
+  add(byKind.direct);add(byKind.reject);Object.values(groups).forEach(add);
+  const parts=[];
+  if(byKind.direct.c) parts.push(`直连 ${byKind.direct.c}次`);
+  if(byKind.reject.c) parts.push(`拦截 ${byKind.reject.c}次`);
+  for(const [id,o] of Object.entries(groups)) if(o.c) parts.push(`${esc(NGBY(id)?NGBY(id).name:id)} ${o.c}次`);
+  const el=document.getElementById("hitdest");
+  if(el) el.innerHTML=parts.length?parts.join("　"):"暂无命中";
+  setStat(document.querySelector('[data-stat="h:c"]'),nf(tot.c));
+  setStat(document.querySelector('[data-stat="h:p"]'),nf(tot.p));
+  setStat(document.querySelector('[data-stat="h:b"]'),fs(tot.b));
+}
+function renderOutlet(){
+  const used=new Set(group().s3.entries.filter(e=>destKind(e.act)==="proxy").map(e=>e.act));
+  document.getElementById("outlet").innerHTML=`<h4 class="sect">出口／节点组</h4>`+
+  NODEGROUPS.map(ng=>{
+    const eff=ng.auto?autoPick(ng):(NODES.find(n=>n.id===ng.active)||autoPick(ng));
+    return `<div class="ng ${used.has(ng.id)?"":"unused"}" data-ng="${ng.id}">
+      <div class="h"><b>${esc(ng.name)}</b>${used.has(ng.id)?"":'<span class="pill">未被引用</span>'}
+        <button class="pill ${ng.auto?"on":""}" data-act="auto" data-ng="${ng.id}">${ng.auto?"自动选节点":"固定节点"}</button>
+        <span class="eff">生效 ${effText(eff)}</span></div>
+      <div class="prio"><span class="mini">优先级</span>
+        ${ng.prio.map((p,i)=>`<span class="p"><u>${PRIO[p]}</u>
+          <button class="sm" style="border:0;padding:0;color:var(--tx3)" data-act="pu" data-ng="${ng.id}" data-i="${i}" title="提高顺位">▲</button>
+          <button class="sm" style="border:0;padding:0;color:var(--tx3)" data-act="pd" data-ng="${ng.id}" data-i="${i}" title="降低顺位">▼</button></span>`).join("")}</div>
+      <div class="prio"><span class="mini">限定国家</span>
+        <div class="dd" data-ng="${ng.id}">
+          <button class="ddbtn" data-act="ddopen" data-ng="${ng.id}">${ng.ccFilter.length?ng.ccFilter.join("、"):"不限"} ▾</button>
+          <div class="ddmenu ${ddOpen===ng.id?"open":""}">
+            <input class="ddsearch" placeholder="输入筛选…" data-act="ccq" data-ng="${ng.id}" value="${ccQuery[ng.id]||""}">
+            <div class="ddlist">
+              ${COUNTRY_LIST.filter(c=>!(ccQuery[ng.id])||c.includes(ccQuery[ng.id]))
+                .map(c=>`<label class="dditem"><input type="checkbox" data-act="cc" data-ng="${ng.id}" data-cc="${c}" ${ng.ccFilter.includes(c)?"checked":""}><span>${c}</span></label>`).join("")
+                || '<div class="dditem" style="color:var(--tx3)">没有匹配</div>'}
+            </div>
+            <div class="ddfoot"><button class="sm" data-act="ccclear" data-ng="${ng.id}">清空（不限）</button></div>
+          </div>
+        </div></div>
+      <div class="fb">静态节点故障时 <select data-act="fb" data-ng="${ng.id}">
+        ${Object.entries(FB).map(([k,v])=>`<option value="${k}" ${ng.fb===k?"selected":""}>${v}</option>`).join("")}</select></div>
+      ${ng.members.map(id=>{const n=NODES.find(x=>x.id===id);const isEff=eff&&eff.id===id;
+        return `<div class="nrow ${isEff?"eff":""}" data-n="${n.id}">
+          <span class="nm"><i class="dot ${n.alive?"":"dead"}"></i><span>${esc(n.name)}</span>
+            <span class="bl">${esc(n.bill)}</span></span>
+          <span class="lat"><s class="lb"><s data-latbar="${n.id}" style="width:0%"></s></s><span data-lat="${n.id}">—</span></span>
+          <span class="act">
+            <button data-act="seteff" data-ng="${ng.id}" data-n="${n.id}" title="设为生效节点">●</button>
+            <button data-act="fail" data-n="${n.id}" title="注入 / 恢复故障">${n.alive?"⌁":"↺"}</button></span></div>`}).join("")}
+      <div class="probenote">${probeNote()}</div>
+    </div>`}).join("");
+  syncLat();
+}
+
+/* ================= 统计写入 ================= */
+function setStat(el,v){if(el.textContent!==v){el.textContent=v;el.classList.remove("bump");void el.offsetWidth;
+  el.classList.add("bump")}}
+function syncStats(){
+  const S=st(ACTIVE),g=group();
+  document.querySelectorAll("[data-stat]").forEach(el=>{
+    const[key,f,which]=el.dataset.stat.split(":");
+    let v=null;
+    if(key==="conns")v=nf(S.conns); else if(key==="pkts")v=nf(S.pkts); else if(key==="bytes")v=fs(S.bytes);
+    else if(key==="k-proxy")v=nf(S.k.proxy); else if(key==="k-direct")v=nf(S.k.direct);
+    else if(key==="k-reject")v=nf(S.k.reject);
+    else if(key==="s"){const s=S.s[+f];v=which==="in"?nf(s.in):which==="go"?nf(s.go):which==="x"?nf(s.x):fs(s.xB);}
+    else if(key==="d")v=f==="c"?nf(S.d.c):f==="p"?nf(S.d.p):fs(S.d.b);
+    else if(key==="e"){const o=S.e[f]||{c:0,p:0,b:0};v=which==="c"?nf(o.c):which==="p"?nf(o.p):fs(o.b);}
+    if(v!=null)setStat(el,v);
+  });
+  document.querySelectorAll("[data-gc]").forEach(el=>setStat(el,nf(st(el.dataset.gc).conns)));
+  const fn=document.getElementById("feedn");
+  const h=`<span>共 <b>${nf(S.conns)}</b> 条</span><span>未命中默认 <b>${nf(S.d.c)}</b> 条</span>
+    <span>本组 ${esc(g.name)}</span>`;
+  if(fn.dataset.h!==h){fn.dataset.h=h;fn.innerHTML=h}
+  const bars=document.querySelectorAll(".pbar");
+  [0,1].forEach(i=>{const s=S.s[i],b=bars[i];if(!b)return;const t=Math.max(s.in,1);
+    b.children[0].style.width=(s.go/t*100)+"%";
+    b.children[1].style.width=(s.x/t*100)+"%";});
+}
+
+/* ================= 节点延时 / 自动选择 ================= */
+const fmtLat=n=>n==null?"—":Math.round(n)+"ms";
+const COUNTRY_LIST=[...new Set(NODES.map(n=>n.cc))];
+const NEARBY=["香港","台湾","日本","韩国","新加坡","美国","德国","荷兰","英国"];
+function lat(n){if(!n.alive)return 1e9;const v=n.ewma!=null?n.ewma:n.lat;return v==null?1e9:v}
+function autoPick(ng){
+  const ms=ng.members.map(id=>NODES.find(n=>n.id===id))
+    .filter(n=>n&&n.alive)
+    .filter(n=>!ng.ccFilter||!ng.ccFilter.length||ng.ccFilter.includes(n.cc));
+  if(!ms.length)return null;
+  return ms.slice().sort((a,b)=>{
+    for(const p of ng.prio){
+      let d=0;
+      if(p==="lat")d=lat(a)-lat(b);
+      else if(p==="bill")d=bill(a)-bill(b);
+      if(d)return d;
+    } return 0})[0]}
+function bill(n){return +n.bill.replace("x","")}
+function pick(ng){return ng.auto?autoPick(ng):(NODES.find(n=>n.id===ng.active)||autoPick(ng))}
+function syncLat(){
+  document.querySelectorAll("[data-lat]").forEach(el=>{const n=NODES.find(x=>x.id===el.dataset.lat);
+    setStat(el,fmtLat(n&&n.alive?n.lat:null));});
+  document.querySelectorAll("[data-latbar]").forEach(el=>{const n=NODES.find(x=>x.id===el.dataset.latbar);
+    const v=n&&n.alive?n.lat:null;el.style.width=v==null?"0%":Math.min(100,v/260*100)+"%";
+    el.style.background=v==null?"#3a2422":v<130?"var(--px)":v<220?"#c9a94f":"var(--rj)";});
+}
+const NGBY=id=>NODEGROUPS.find(x=>x.id===id);
+const effShort=n=>n.name.replace(/\s.*$/,"");
+const effText=eff=>eff?effShort(eff)+" "+(eff.alive?fmtLat(eff.lat):"故障"):"—";
+function probeNote(){return probeOn?"探测运行中，每 1.3s 一轮；关窗即停":
+  "延时来自最近一次探测 "+probeAt+"　点右上「节点探测」按需复测"}
+function syncOutlet(){
+  document.querySelectorAll(".ng[data-ng]").forEach(card=>{
+    const ng=NGBY(card.dataset.ng),eff=pick(ng),ef=card.querySelector(".eff");
+    ef.textContent="生效 "+effText(eff);ef.classList.toggle("k-reject",!!eff&&!eff.alive);
+    const ab=card.querySelector('[data-act="auto"]');
+    ab.textContent=ng.auto?"自动选节点":"固定节点";ab.classList.toggle("on",ng.auto);
+    card.querySelectorAll(".nrow").forEach(r=>{const n=NODES.find(x=>x.id===r.dataset.n);
+      r.classList.toggle("eff",!!eff&&eff.id===n.id);
+      r.querySelector(".dot").className="dot "+(n.alive?"":"dead");
+      r.querySelector('[data-act="fail"]').textContent=n.alive?"⌁":"↺"});
+    card.querySelector(".probenote").textContent=probeNote();});
+  syncLat();
+}
+function fallbackCheck(){
+  NODEGROUPS.forEach(ng=>{
+    if(ng.auto){ng.lastAuto=(autoPick(ng)||{id:null}).id;return;}
+    const cur=NODES.find(n=>n.id===ng.active);
+    if(cur&&cur.alive){ng.fbDone=false;return;}
+    if(ng.fbDone)return;
+    const pool=ng.members.map(id=>NODES.find(n=>n.id===id)).filter(n=>n.alive);
+    const tag=`「${ng.name}」生效节点${cur?" "+cur.name:""} 故障`;
+    if(ng.fb==="next"&&pool[0]){ng.active=pool[0].id;toast(`${tag} → 按组内顺位切到 ${pool[0].name}`,"warn")}
+    else if(ng.fb==="fast"){const nx=NODES.filter(n=>n.alive).sort((a,b)=>lat(a)-lat(b))[0];
+      if(nx){ng.active=nx.id;toast(`${tag} → 按回落设置改用全局最快 ${nx.name}`,"warn")}}
+    else if(ng.fb==="direct")toast(`${tag} → 按回落设置该组连接改走直连`,"warn");
+    else toast(`${tag} → 按回落设置该组连接一律拦截`,"warn");
+    ng.fbDone=true;});
+}
+
+/* ================= 流量模拟 ================= */
+const SCEN=[
+  ["chrome.exe","www.google.com","142.250.4.18",443,""],
+  ["chrome.exe","github.com","20.205.243.166",443,""],
+  ["git.exe","github.com","20.205.243.166",22,""],
+  ["chrome.exe","chat.openai.com","104.18.32.7",443,""],
+  ["chrome.exe","cn.bing.com","202.89.226.1",443,"CN"],
+  ["chrome.exe","gitee.com","180.76.198.77",443,"CN"],
+  ["chrome.exe","www.aliyun.com","101.200.23.9",443,"CN"],
+  ["bilibili.exe","api.bilibili.com","101.200.139.80",443,"CN"],
+  ["qq.exe","wx.qq.com","101.200.139.81",443,"CN"],
+  ["qq.exe","101.200.0.9","101.200.0.9",3389,"CN"],
+  ["docker-desktop.exe","registry-1.docker.io","34.203.172.80",443,""],
+  ["chrome.exe","onedrive.live.com","13.107.42.13",443,""],
+  ["chrome.exe","dns.google","8.8.8.8",53,""],
+  ["steam.exe","steamcommunity.com","162.254.197.190",443,""],
+  ["dingtalk.exe","www.dingtalk.com","106.11.43.11",443,"CN"],
+  ["wechat.exe","wx.qq.com","101.200.139.82",443,"CN"],
+  ["edge.exe","cdn.jsdelivr.net","104.16.129.186",443,""],
+  ["notepad.exe","www.google.com","142.250.4.18",443,""],
+  ["chrome.exe","local.lan","192.168.2.40",8080,"CN"],
+  ["chrome.exe","www.youtube.com","172.217.164.78",443,""]
+];
+let running=true;
+function makeConn(){const[app,host,ip,port,region]=SCEN[Math.floor(Math.random()*SCEN.length)];
+  return{app,host,ip,port,region,pkts:3+Math.floor(Math.random()*28),
+    bytes:400+Math.floor(Math.random()*7600)}}
+function runOne(){const c=makeConn();addFeed(apply(c,evaluate(c)));syncStats();}
+function addFeed(r){
+  const list=document.getElementById("feedlist");
+  const d=document.createElement("div");
+  d.className="frow"+(r.k==="reject"?" dead":"");d.dataset.row=r.ts.getTime()+"_"+Math.random().toString(36).slice(2,6);
+  d.innerHTML=`<span class="t">${hhmmss(r.ts)}</span>
+    <span class="c">${esc(r.app)} <em>→</em> ${esc(r.host)}<em>:${r.port}</em>${r.region==="CN"?' <em>CN</em>':""}</span>
+    <span class="chips">${r.steps.map(s=>`<span class="chip ${s.k}" ${s.eid?`data-chip="${s.eid}"`:""}>${esc(s.t)}${s.d?"　"+esc(s.d):""}</span>`).join("")}</span>
+    <span class="out k-${r.k}">${esc(r.why)}</span>`;
+  d.onclick=()=>{document.querySelectorAll(".erow.hl").forEach(x=>x.classList.remove("hl"));
+    r.steps.filter(s=>s.eid).forEach(s=>{const el=document.querySelector(`.erow[data-eid="${s.eid}"]`);if(el)el.classList.add("hl")});
+    document.querySelectorAll(".frow.hl").forEach(x=>x.classList.remove("hl"));d.classList.add("hl");};
+  list.prepend(d);
+  while(list.children.length>140)list.lastChild.remove();
+}
+setInterval(()=>{if(running)runOne()},950);
+
+/* ================= 探测 ================= */
+let probeOn=false,probeTimer=null,probeRound=0,probeAt="（未探测）";
+function probeWindow(){
+  const ngOf={};NODEGROUPS.forEach(ng=>ng.members.forEach(m=>(ngOf[m]=ngOf[m]||[]).push(ng.name)));
+  document.getElementById("wprobe").innerHTML=NODES.map(n=>`
+    <div class="prow ${n.alive?"":"down"}" data-prow="${n.id}">
+      <span class="who"><i class="dot ${n.alive?"":"dead"}"></i> ${esc(n.name)}
+        <span>${(ngOf[n.id]||["—"]).join("/")}</span></span>
+      <span class="jit">${n.jit}ms · <span data-ewma="${n.id}">—</span></span>
+      <span class="spark" data-sp="${n.id}">${Array.from({length:18},()=>'<s style="height:2px"></s>').join("")}</span>
+      <span class="now"><span data-pdlat="${n.id}">${fmtLat(n.lat)}</span><u>ms</u></span>
+      <span><button data-act="fail" data-n="${n.id}">${n.alive?"注入":"恢复"}</button></span></div>`).join("");
+  NODES.forEach(n=>{const box=document.querySelector(`[data-sp="${n.id}"]`);
+    n.hist.forEach((v,i)=>{if(box&&box.children[i])paint(box.children[i],v)})});
+}
+function paint(bar,v){if(v==null){bar.style.height="2px";bar.style.background="#1c2733";return}
+  bar.style.height=Math.max(2,Math.min(26,v/400*26))+"px";
+  bar.style.background=v<130?"#2f7d70":v<220?"#8a6a30":"#8b3b39"}
+function probeTick(){
+  probeRound++;
+  NODES.forEach(n=>{
+    if(!n.alive){n.lat=null;n.ewma=null;n.hist.push(null);if(n.hist.length>18)n.hist.shift();return}
+    const base=n.base||(n.base=n.lat);
+    const v=Math.max(18,Math.round(base+(Math.random()-0.5)*n.jit*3));
+    n.lat=v;n.ewma=n.ewma==null?v:n.ewma*0.72+v*0.28;n.hist.push(v);if(n.hist.length>18)n.hist.shift();});
+  document.querySelectorAll("[data-sp]").forEach(box=>{const n=NODES.find(x=>x.id===box.dataset.sp);
+    [...box.children].forEach((b,i)=>paint(b,n.hist[i]==null?null:n.hist[i]))});
+  document.querySelectorAll("[data-pdlat]").forEach(el=>{const n=NODES.find(x=>x.id===el.dataset.pdlat);
+    el.textContent=n.alive?n.lat:"故障"});
+  document.querySelectorAll("[data-ewma]").forEach(el=>{const n=NODES.find(x=>x.id===el.dataset.ewma);
+    el.textContent=n.ewma?Math.round(n.ewma)+"ms":"—"});
+  document.querySelectorAll("[data-prow]").forEach(r=>{const n=NODES.find(x=>x.id===r.dataset.prow);
+    r.classList.toggle("down",!n.alive);r.querySelector("button").textContent=n.alive?"注入":"恢复";
+    r.querySelector(".dot").className="dot "+(n.alive?"":"dead")});
+  document.getElementById("probeRound").textContent="第 "+probeRound+" 轮 · "+hhmmss(new Date());
+  probeAt=hhmmss(new Date());
+  const before=NODEGROUPS.map(ng=>ng.id+":"+(pick(ng)||{id:""}).id).join();
+  fallbackCheck();NODEGROUPS.forEach(ng=>{if(ng.auto)ng.lastAuto=(autoPick(ng)||{id:null}).id});
+  const after=NODEGROUPS.map(ng=>ng.id+":"+(pick(ng)||{id:""}).id).join();
+  if(before!==after){const ch=NODEGROUPS.find((ng,i)=>before.split(",")[i]!==after.split(",")[i]);
+    toast(`按优先级「${ch.prio.map(p=>PRIO[p]).join(" › ")}」，「${ch.name}」生效节点换为 ${pick(ch).name}`)}
+  syncOutlet();
+}
+function openProbe(){
+  if(probeOn)return;
+  probeOn=true;probeRound=0;
+  document.getElementById("probeWin").classList.remove("hidden");
+  probeWindow();document.getElementById("probeTail").textContent="共 "+NODES.length+" 个节点";
+  probeTick();probeTimer=setInterval(probeTick,1300);
+  syncOutlet();
+}
+function closeProbe(){
+  probeOn=false;clearInterval(probeTimer);probeTimer=null;
+  document.getElementById("probeWin").classList.add("hidden");
+  syncOutlet();toast("探测已停止：延时只留在内存，不写入配置");
+}
+
+/* ================= 条目编辑 ================= */
+let EDIT=null;
+
+/* 观测到的真实连接：应用 / 目的 / 端口 / 地区。下拉候选全部来自这里。 */
+function observed(){
+  const rows=[];
+  document.querySelectorAll("#feedlist .frow").forEach(r=>{
+    const m=r.querySelector(".c");
+    if(!m) return;
+    const txt=m.textContent;
+    const mm=txt.match(/^(\S+)\s*→\s*(\S+?):(\d+)/);
+    if(mm) rows.push({app:mm[1],dest:mm[2],port:mm[3],region:txt.includes(" CN")?"CN":""});
+  });
+  for(const [app,host,,port,region] of SCEN) rows.push({app,dest:host,port:String(port),region});
+  return rows;
+}
+function fillModalDatalists(){
+  const rows=observed();
+  const apps=[...new Set(rows.map(r=>r.app))].sort();
+  const dests=[...new Set(rows.map(r=>isIpOrCidr(r.dest)&&!r.dest.includes("/")?r.dest+"/32":r.dest))].sort();
+  const regions=["CN",""];
+  document.getElementById("dl-app").innerHTML=apps.map(a=>`<option value="${esc(a)}">`).join("");
+  document.getElementById("dl-dest").innerHTML=dests.map(d=>`<option value="${esc(d)}">`).join("");
+  refreshPortDatalist();
+  void regions;
+}
+function refreshPortDatalist(){
+  const dest=document.getElementById("m-dest").value.trim();
+  const app=document.getElementById("m-app").value.trim();
+  const bare=dest.replace(/\/32$/,"");
+  const rows=observed().filter(r=>!dest||r.dest===bare).filter(r=>!app||r.app===app);
+  const ports=[...new Set(rows.map(r=>r.port))].sort((a,b)=>a-b);
+  document.getElementById("dl-port").innerHTML=ports.map(p=>`<option value="${p}">`).join("");
+}
+const OPTS=(arr,val,fmt)=>arr.map(v=>`<option value="${esc(v)}" ${String(v)===String(val)?"selected":""}>${esc(fmt?fmt(v):v)}</option>`).join("");
+function openModal(stageIdx,eid){
+  EDIT={stage:stageIdx,eid};
+  const e=eid?findEntry(stageIdx,eid):{app:"Any",dest:"Any",port:"Any",region:"Any",act:"direct"};
+  document.getElementById("mtitle").firstChild.textContent=eid?"编辑条目":"新增条目";
+  document.getElementById("msub").textContent=(stageIdx===0?"阶段一 ":stageIdx===1?"阶段二 ":"阶段三 ")+
+    (eid?"（改完实时生效）":"（插入到列表末尾）");
+  fillModalDatalists(e);
+  document.getElementById("m-app").value = e.app==="Any"?"":e.app;
+  document.getElementById("m-dest").value = e.dest==="Any"?"":e.dest;
+  document.getElementById("m-port").value = e.port==="Any"?"":e.port;
+
+  document.getElementById("m-actrow").style.display=stageIdx===2?"":"none";
+  if(stageIdx===2)document.getElementById("m-act").innerHTML=
+    `<option value="direct"${e.act==="direct"?" selected":""}>直连</option>
+     <option value="reject"${e.act==="reject"?" selected":""}>拦截</option>`+
+    NODEGROUPS.map(n=>`<option value="${n.id}" ${n.id===e.act?"selected":""}>走 ${n.name}</option>`).join("");
+  document.getElementById("mhint").textContent=stageIdx===2?
+    "去向可为直连 / 拦截 / 某个节点组；条目顺序决定优先，第一条命中即生效。":
+    "白名单：命中＝继续，未命中＝直连；黑名单：命中＝拦截，未命中＝继续。字段留 Any＝不限。";
+  document.querySelector('[data-act="mdel"]').style.display=eid?"":"none";
+  document.getElementById("modal").classList.remove("hidden");
+}
+document.addEventListener("input",ev=>{
+  if(ev.target.id==="m-dest"||ev.target.id==="m-app") refreshPortDatalist();
+});
+/* 目的：域名原样；IP 用 a.b.c.d 或 a.b.c.d/24，裸地址按 /32 处理。 */
+function normDest(raw){
+  const v=(raw||"").trim();
+  if(!v||v==="Any") return "Any";
+  if(isIpOrCidr(v)) return v.includes("/")?v:v+"/32";
+  return v;
+}
+function isIpOrCidr(v){
+  const [ip,prefix]=v.split("/");
+  if(prefix!==undefined && !/^\d{1,2}$/.test(prefix)) return false;
+  if(prefix!==undefined && (+prefix>32)) return false;
+  const parts=ip.split(".");
+  if(parts.length!==4) return false;
+  return parts.every(p=>/^\d{1,3}$/.test(p)&&+p<=255);
+}
+function destOk(){
+  const v=document.getElementById("m-dest").value.trim();
+  if(!v) return true;
+  if(/^[\d.]+(\/\d{1,2})?$/.test(v)) return isIpOrCidr(v);
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(v);
+}
+document.addEventListener("input",ev=>{
+  if(ev.target.id!=="m-dest") return;
+  const ok=destOk();
+  ev.target.classList.toggle("bad",!ok);
+  document.getElementById("merr").textContent=ok?"":(isIpOrCidr(ev.target.value.trim())?"":"IP 需写成 a.b.c.d 或 a.b.c.d/24；域名不能含空格");
+});
+function closeModal(){document.getElementById("modal").classList.add("hidden");EDIT=null}
+function findEntry(stageIdx,id){return entsOf(group(),stageIdx).find(x=>x.id===id)}
+function saveModal(){
+  const arr=entsOf(group(),EDIT.stage);
+  if(!destOk()){document.getElementById("merr").textContent="目的格式不对：域名，或 a.b.c.d 或 a.b.c.d/24";return}
+  const v={app:document.getElementById("m-app").value||"Any",dest:normDest(document.getElementById("m-dest").value),
+    port:document.getElementById("m-port").value||"Any",region:"Any"};
+  if(EDIT.stage===2)v.act=document.getElementById("m-act").value;
+  if(EDIT.eid)Object.assign(findEntry(EDIT.stage,EDIT.eid),v);
+  else{const e=E(v.app,v.dest,v.port,v.region,v.act||"direct");arr.push(e);st(ACTIVE).e[e.id]={c:0,p:0,b:0}}
+  closeModal();renderLane();toast("条目已保存 · 实时生效，无需重启");
+}
+
+/* ================= toast ================= */
+function toast(msg,kind){
+  const d=document.createElement("div");d.className="toast"+(kind==="warn"?" warn":"");d.textContent=msg;
+  document.getElementById("toasts").append(d);
+  setTimeout(()=>{d.style.transition=".4s";d.style.opacity="0";setTimeout(()=>d.remove(),420)},2600);
+}
+
+/* ================= 事件 ================= */
+document.addEventListener("click",ev=>{
+  const t=ev.target.closest("[data-act]");if(!t)return;
+  const a=t.dataset.act,g=group();
+  if(a==="grp"){if(ACTIVE!==t.dataset.id){ACTIVE=t.dataset.id;renderRail();renderLane();renderOutlet();
+    toast("已切换到组「"+group().name+"」，判定立即按这组规则执行")}return}
+  if(a==="delgrp"){
+    const id=ev.target.dataset.id||ev.target.closest("[data-id]").dataset.id;
+    if(GROUPS.length<=1){toast("至少要保留一个组");return}
+    const i=GROUPS.findIndex(g=>g.id===id);if(i<0)return;
+    const name=GROUPS[i].name;GROUPS.splice(i,1);
+    if(ACTIVE===id) ACTIVE=GROUPS[0].id;
+    renderRail();renderLane();renderOutlet();renderFeed();toast(`已删除「${name}」`);
+    ev.stopPropagation();return}
+  if(a==="newgrp"){const src=group();
+    const c={id:"g"+(GROUPS.length+1)+Date.now().toString(36),name:"新策略组 "+(GROUPS.length+1),
+      note:"复制自「"+src.name+"」，按需修改",
+      s1:STAGE(src.s1.name,src.s1.mode,src.s1.miss,src.s1.entries.map(x=>({...x,id:"e"+(++EID)}))),
+      s2:STAGE(src.s2.name,src.s2.mode,src.s2.miss,src.s2.entries.map(x=>({...x,id:"e"+(++EID)}))),
+      s3:{def:src.s3.def,entries:src.s3.entries.map(x=>({...x,id:"e"+(++EID)}))}};
+    GROUPS.push(c);ACTIVE=c.id;renderRail();renderLane();renderOutlet();toast("已新建并激活「"+c.name+"」");return}
+  if(a==="mode"){const i=+t.dataset.st;stageOf(g,i).mode=t.dataset.v;renderLane();
+    toast(`${i===0?"阶段一":"阶段二"} 已改为${stageOf(g,i).mode}名单模式 · 计数按新规则继续累加`);return}
+  if(a==="add"){openModal(+t.dataset.st,null);return}
+  if(a==="edit"){openModal(+t.dataset.st,t.dataset.e);return}
+  if(a==="del"){const arr=entsOf(g,+t.dataset.st);
+    const i=arr.findIndex(x=>x.id===t.dataset.e);const rm=arr.splice(i,1)[0];delete st(ACTIVE).e[rm.id];
+    renderLane();toast("已删除条目「"+brief(rm)+"」，其累计计数一并移除");return}
+  if(a==="up"||a==="down"){const arr=entsOf(g,+t.dataset.st);
+    const i=arr.findIndex(x=>x.id===t.dataset.e),j=a==="up"?i-1:i+1;
+    if(j<0||j>=arr.length)return;[arr[i],arr[j]]=[arr[j],arr[i]];renderLane();
+    toast("顺序已调整：first-match 判定即时生效");return}
+  if(a==="pause"){running=!running;document.body.classList.toggle("paused",!running);
+    t.textContent=running?"暂停判定":"继续判定";toast(running?"判定已继续":"已暂停生成新连接（配置仍可编辑）");return}
+  if(a==="probeopen"){openProbe();return}
+  if(a==="probeclose"){closeProbe();return}
+  if(a==="fail"){const n=NODES.find(x=>x.id===t.dataset.n);n.alive=!n.alive;
+    if(!n.alive){n.hist.push(null);if(n.hist.length>18)n.hist.shift();
+      toast(n.name+" 已标记为故障：按各组回落规则重新选出口","warn")}
+    else{n.lat=n.base||n.lat;toast(n.name+" 已恢复")}
+    fallbackCheck();renderOutlet();if(probeOn)probeWindow();return}
+  if(a==="auto"){const ng=NODEGROUPS.find(x=>x.id===t.dataset.ng);ng.auto=!ng.auto;
+    if(!ng.auto)ng.active=(pick(ng)||{}).id;renderOutlet();
+    toast(`「${ng.name}」${ng.auto?"按优先级自动选节点":"固定为当前生效节点"}`);return}
+  if(a==="seteff"){const ng=NODEGROUPS.find(x=>x.id===t.dataset.ng);
+    if(ng.auto){ng.auto=false;toast(`「${ng.name}」已切为固定节点模式`)}
+    ng.active=t.dataset.n;ng.lastActive=t.dataset.n;ng.fbDone=false;renderOutlet();
+    toast(`「${ng.name}」生效节点 = ${NODES.find(n=>n.id===t.dataset.n).name}`);return}
+  if(a==="pu"||a==="pd"){const ng=NODEGROUPS.find(x=>x.id===t.dataset.ng),i=+t.dataset.i,
+    j=a==="pu"?i-1:i+1;if(j<0||j>2)return;[ng.prio[i],ng.prio[j]]=[ng.prio[j],ng.prio[i]];
+    const before=pick(ng);ng.lastAuto=(autoPick(ng)||{id:null}).id;renderOutlet();
+    const now=pick(ng);toast(`「${ng.name}」优先级 = ${ng.prio.map(p=>PRIO[p]).join(" › ")}${before&&now&&before.id!==now.id?"，生效节点变为 "+now.name:""}`);return}
+  if(a==="smart"){toast("智能路由为预留能力：按延时把目标自动放进 / 移出 VPN，定时复测；当前版本不启用","warn");return}
+  if(a==="msave"){saveModal();return}
+  if(a==="mcancel"){closeModal();return}
+  if(a==="mdel"){const arr=entsOf(g,EDIT.stage);
+    arr.splice(arr.findIndex(x=>x.id===EDIT.eid),1);delete st(ACTIVE).e[EDIT.eid];
+    closeModal();renderLane();toast("条目已删除");return}
+});
+document.addEventListener("click",ev=>{
+  const open=ev.target.closest('[data-act="ddopen"]');
+  if(open){ddOpen = ddOpen===open.dataset.ng ? null : open.dataset.ng; renderOutlet();
+    ev.stopPropagation(); return;}
+  const clear=ev.target.closest('[data-act="ccclear"]');
+  if(clear){const ng=NGBY(clear.dataset.ng);ng.ccFilter=[];ddOpen=null;renderOutlet();return;}
+  if(!ev.target.closest('.dd')&&ddOpen){ddOpen=null;renderOutlet();return;}
+  const chip=ev.target.closest('[data-act="cc"]');
+  if(chip){const ng=NGBY(chip.dataset.ng);const c=chip.dataset.cc;
+    ng.ccFilter.includes(c)?ng.ccFilter.splice(ng.ccFilter.indexOf(c),1):ng.ccFilter.push(c);
+    renderOutlet();toast(`${ng.name} 国家限定：${ng.ccFilter.join("、")||"不限"}`);}
+});
+document.addEventListener("change",ev=>{
+  const t=ev.target;if(!t.dataset.act)return;const a=t.dataset.act,g=group();
+  if(a==="def"){g.s3.def=t.value;renderLane();renderOutlet();
+    toast("默认处置已改为「"+destLabel(t.value)+"」")}
+  if(a==="cc"){const ng=NODEGROUPS.find(x=>x.id===t.dataset.ng);const c=t.dataset.cc;
+    ng.ccFilter.includes(c)?ng.ccFilter.splice(ng.ccFilter.indexOf(c),1):ng.ccFilter.push(c);
+    renderOutlet();toast(ng.name+" 国家限定："+(ng.ccFilter.join("、")||"不限"));return}
+  if(a==="ccq"){ccQuery[t.dataset.ng]=t.value;
+    const menu=t.closest(".ddmenu");const list=menu.querySelector(".ddlist");const ng=NGBY(t.dataset.ng);
+    list.innerHTML=COUNTRY_LIST.filter(c=>!t.value||c.includes(t.value))
+      .map(c=>`<label class="dditem"><input type="checkbox" data-act="cc" data-ng="${ng.id}" data-cc="${c}" ${ng.ccFilter.includes(c)?"checked":""}><span>${c}</span></label>`).join("")
+      || '<div class="dditem" style="color:var(--tx3)">没有匹配</div>';return}
+  if(a==="fb"){NODEGROUPS.find(x=>x.id===t.dataset.ng).fb=t.value;
+    toast("回落方式已改为「"+FB[t.value]+"」")}
+  if(a==="stname"){stageOf(g,+t.dataset.st).name=t.value}
+});
+document.getElementById("modal").addEventListener("click",ev=>{
+  if(ev.target.id==="modal")closeModal()});
+
+/* 探测窗口拖动 */
+(()=>{const w=document.getElementById("probeWin"),b=document.getElementById("probeBar");
+  let d=null;b.addEventListener("mousedown",e=>{if(e.target.tagName==="BUTTON")return;
+    const r=w.getBoundingClientRect();d={x:e.clientX-r.left,y:e.clientY-r.top};
+    w.style.transform="none";w.style.left=r.left+"px";w.style.top=r.top+"px"});
+  addEventListener("mousemove",e=>{if(!d)return;w.style.left=Math.max(0,e.clientX-d.x)+"px";
+    w.style.top=Math.max(0,e.clientY-d.y)+"px"});
+  addEventListener("mouseup",()=>d=null)})();
+
+/* ================= 启动：先播种一轮历史延时，再渲染 ================= */
+NODES.forEach(n=>{for(let i=0;i<12;i++){n.hist.push(Math.max(20,Math.round(n.lat+(Math.random()-.5)*n.jit*3)))}
+  n.ewma=Math.round(n.hist.reduce((a,b)=>a+b)/n.hist.length)});
+NODEGROUPS.forEach(ng=>{if(ng.auto)ng.lastAuto=(autoPick(ng)||{id:null}).id;ng.lastActive=ng.active});
+renderRail();renderLane();renderOutlet();
+for(let i=0;i<9;i++)runOne();
+toast("引擎已按激活组「"+group().name+"」接管全部流量");
+</script>
+</body>
+</html>

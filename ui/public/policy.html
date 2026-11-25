@@ -1,0 +1,2888 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartVPN · 判定通道</title>
+<style>
+:root{
+  --bg:#070A0F; --pn:#0F1621; --pn2:#0C1119; --ln:#1E2A38; --ln2:#2E3C4A;
+  --tx:#E4EAF1; --tx2:#B6C2CF; --tx3:#98A7B8;
+  --px:#4FD3BE; --di:#EFB44F; --rj:#F8817A; --se:#7FA9FF;
+  --mono:"Cascadia Mono",ui-monospace,Consolas,"SFMono-Regular","Courier New",monospace;
+  --sans:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;display:flex;flex-direction:column;background:
+    radial-gradient(1100px 620px at 12% -14%,#111d29 0%,rgba(17,29,41,0) 62%),
+    radial-gradient(900px 520px at 100% 100%,#131a1f 0%,rgba(19,26,31,0) 60%),var(--bg);
+  color:var(--tx);font:14px/1.55 var(--sans);-webkit-font-smoothing:antialiased;overflow:hidden}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer;background:none;border:0}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.mini{font-size:12px;color:var(--tx3)}
+.k-proxy{color:var(--px)} .k-direct{color:var(--di)} .k-reject{color:var(--rj)} .k-go{color:var(--se)}
+
+/* ---------- 顶栏 ---------- */
+header.bar{display:flex;align-items:center;gap:18px;padding:10px 18px 8px;border-bottom:1px solid var(--ln);
+  background:linear-gradient(180deg,rgba(20,30,40,.75),rgba(9,13,19,.35))}
+.brand{display:flex;align-items:baseline;gap:10px;white-space:nowrap}
+.brand b{font-size:16px;letter-spacing:.14em;font-weight:600}
+.brand em{font-style:normal;font-size:12px;color:var(--tx3);letter-spacing:.05em}
+.tun{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--px);
+  border:1px solid #1d3a37;background:#0d1b1d;padding:2px 8px;border-radius:2px}
+.tun i{width:6px;height:6px;border-radius:50%;background:var(--px);animation:beat 2.4s infinite}
+.tunwarn{font-size:11px;color:var(--di);border:1px solid #4a3a1a;background:#1c160a;
+  padding:1px 7px;border-radius:2px;max-width:34ch;overflow:hidden;text-overflow:ellipsis}
+@keyframes beat{0%,100%{opacity:.35}50%{opacity:1;box-shadow:0 0 8px var(--px)}}
+.grpchip{display:flex;align-items:center;gap:8px;padding:3px 10px;border:1px solid var(--ln2);border-radius:2px;
+  background:#0d141d;font-size:13px}
+.grpchip span{color:var(--tx3);font-size:12px}
+.hstats{display:flex;gap:2px;flex-wrap:wrap}
+.hact.main{margin-left:auto;display:flex;gap:8px}
+.hact.main .btn{min-width:74px}
+.hs{padding:2px 11px;border-left:1px solid var(--ln);display:flex;flex-direction:column;line-height:1.25}
+.hs i{font-style:normal;font-size:12px;color:var(--tx3);letter-spacing:.08em}
+.hs b{font-family:var(--mono);font-size:15px;font-weight:500}
+.hact{display:flex;gap:8px;align-items:center}
+.btn{border:1px solid var(--ln2);background:#111a24;padding:6px 12px;border-radius:2px;font-size:13px;
+  transition:.16s;color:var(--tx)}
+.btn:hover{background:#17222e;border-color:#37485a}
+.btn.pri{border-color:#1f4b45;background:#0e1e1f;color:var(--px)}
+.btn.pri:hover{background:#12282a}
+.btn.ghost{color:var(--tx3);border-style:dashed;background:none}
+.btn.sm{padding:3px 8px;font-size:12px}
+.btn[disabled]{opacity:.5;cursor:not-allowed}
+
+
+/* ---------- 主栅格 ---------- */
+main{flex:1;display:grid;min-height:0;
+  grid-template-columns:236px minmax(0,1fr) 372px;
+  grid-template-rows:minmax(0,1fr) 244px;
+  grid-template-areas:"rail lane outlet" "rail feed feed";gap:0}
+#rail{grid-area:rail;border-right:1px solid var(--ln);overflow:auto;padding:14px 12px 20px}
+#lane{grid-area:lane;position:relative;overflow:auto;padding:16px 18px 26px 44px;
+  background-image:linear-gradient(rgba(255,255,255,.021) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(255,255,255,.021) 1px,transparent 1px);
+  background-size:30px 30px}
+#outlet{grid-area:outlet;border-left:1px solid var(--ln);overflow:auto;padding:14px 14px 24px}
+#feed{grid-area:feed;border-top:1px solid var(--ln);display:flex;flex-direction:column;min-height:0;
+  background:rgba(8,12,17,.6);position:relative}
+#feedGrip{position:absolute;left:0;right:0;top:-3px;height:7px;cursor:ns-resize;z-index:3}
+#feedGrip:hover,#feedGrip.drag{background:rgba(127,169,255,.35)}
+body.resizing{cursor:ns-resize;user-select:none}
+.feedf{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tx3);white-space:nowrap}
+.feedf select{max-width:260px;background:#0b0d11;border:1px solid var(--ln2);color:var(--tx);
+  border-radius:3px;padding:3px 6px;font:inherit;font-size:12.5px}
+
+/* 流量轨道 */
+.spine{position:absolute;left:0;top:0;bottom:0;width:26px;border-right:1px dashed #223140;
+  overflow:hidden;pointer-events:none}
+.spine i{position:absolute;left:calc(50% - 2px);width:4px;height:4px;border-radius:50%;background:var(--px);
+  animation:flow 5.2s linear infinite}
+.spine i:nth-child(2){animation-delay:1.7s} .spine i:nth-child(3){animation-delay:3.4s}
+@keyframes flow{0%{top:-8px;opacity:0}5%{opacity:.9}90%{opacity:.9}100%{top:100%;opacity:0}}
+body.paused .spine i{display:none}
+
+/* ---------- 组轨 ---------- */
+h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font-weight:600}
+.gcard{border:1px solid var(--ln);background:var(--pn2);padding:9px 10px;margin-bottom:8px;border-radius:2px;
+  position:relative;transition:.16s}
+.gcard:hover{border-color:#33445a}
+.gcard{position:relative}
+.gcard .del{position:absolute;right:6px;bottom:6px;display:none;font-size:12px;padding:1px 7px;
+  background:#2a1717;border:1px solid #5b2b2b;color:#e08a8a;border-radius:3px;cursor:pointer}
+.gcard:hover .del{display:block}
+.gcard.on{border-color:#2a5a52;background:#0d181c;box-shadow:inset 2px 0 0 var(--px)}
+.gcard b{display:block;font-size:13.5px;font-weight:600}
+.gcard p{margin:3px 0 0;font-size:12px;color:var(--tx3);line-height:1.45}
+.gcard .tag{position:absolute;right:8px;top:8px;font-size:12px;letter-spacing:.1em;color:var(--px);display:none}
+.gcard.on .tag{display:block}
+/* 激活但没在看的组也要标出来：高亮是「查看中」，不是「激活」。 */
+.gcard.act:not(.on) .tag{display:block;color:var(--tx3)}
+.gcard .num{display:flex;gap:9px;margin-top:6px;font-family:var(--mono);font-size:12px;color:var(--tx3)}
+.legend{margin-top:18px;border-top:1px solid var(--ln);padding-top:12px;font-size:12px;color:var(--tx2)}
+.legend div{display:flex;align-items:center;gap:7px;margin-bottom:5px}
+.legend s{width:9px;height:9px;border-radius:2px;text-decoration:none;flex:none}
+/* ---------- 智能路由：阶段一之上的卡片 ---------- */
+/* 智能阶段在 Pipeline::eval 之前接管命中流，所以卡片放在阶段一上面；卡片本身
+   只显示引擎状态，写入走「配置」对话框，用偏冷的底色和左侧强调条跟下面可编辑
+   的阶段区分开。 */
+.smartcard{border-color:#2a4a5c;border-left:3px solid var(--px);
+  background:linear-gradient(180deg,#0b1a1f,#0b1218);margin:0 0 14px}
+.smartcard .sthd{border-bottom-color:#203a44}
+.smartcard .srow{display:flex;align-items:center;gap:9px;padding:6px 12px;flex-wrap:nowrap;
+  border-bottom:1px dotted #1a2b33}
+.smartcard .srow:last-child{border-bottom:0}
+/* 一行两栏：左栏是配置本身，右栏是引擎结论并靠右对齐。两边都不换行，
+   面板窄时先让名字和结论省略，绝不把一行拆成两行。 */
+.smartcard .sleft,.smartcard .sright{display:flex;align-items:center;gap:9px;min-width:0}
+.smartcard .sright{margin-left:auto;justify-content:flex-end;text-align:right;overflow:hidden}
+.smartcard .sleft .pill{flex:none}
+/* min-width:0 才有省略号：默认 min-width:auto 会让 note 撑到整段文字宽，
+   一行不缩反而溢出。右栏里 hosts 结论先让位，基线那段最后让位 ——
+   它的开头就是「当前」，14em 够显示当前值与倍率。 */
+.smartcard .sleft .note,.smartcard .sright .note{min-width:0;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.smartcard .sright .note{flex:0 1 auto}
+.smartcard .sright .note:not(.sbase){flex-shrink:3}
+.smartcard .sright .sbase{flex-shrink:1;min-width:14em}
+.smartcard .sname{font-family:var(--mono);font-size:12.5px;color:var(--tx);min-width:0;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.smartcard .snote{padding:7px 12px;font-size:12px;color:var(--tx3);border-top:1px solid #1a2b33;
+  line-height:1.5}
+#smartCard:empty{display:none}
+@keyframes smartflash{0%{box-shadow:0 0 0 2px rgba(79,211,190,.55)}100%{box-shadow:0 0 0 2px rgba(79,211,190,0)}}
+#smartCard.flash .smartcard{animation:smartflash .9s ease-out}
+
+/* ---------- 阶段带 ---------- */
+.stage{border:1px solid var(--ln);background:linear-gradient(180deg,#0f1722,#0c121a);border-radius:3px;
+  margin-bottom:6px}
+.sthd{display:flex;align-items:center;gap:12px;padding:9px 12px;border-bottom:1px solid var(--ln);flex-wrap:wrap}
+.stix{font-family:var(--mono);font-size:12px;letter-spacing:.14em;color:var(--tx3);border:1px solid var(--ln2);
+  padding:2px 7px;border-radius:2px;background:#0c1219}
+.stname{background:none;border:0;border-bottom:1px solid transparent;padding:1px 2px;font-size:14.5px;font-weight:600;
+  min-width:120px;flex:1}
+.stname:focus{outline:none;border-bottom-color:var(--se)}
+.seg{display:flex;border:1px solid var(--ln2);border-radius:2px;overflow:hidden}
+.seg button{padding:4px 11px;font-size:12.5px;color:var(--tx2);background:#0d141d}
+.seg button+button{border-left:1px solid var(--ln2)}
+.seg button.on{color:#0a1016;background:var(--se);font-weight:600}
+.seg button.on.wl{background:var(--px)}
+label.miss{font-size:12.5px;color:var(--tx2);display:flex;align-items:center;gap:6px}
+select{background:#0d141d;border:1px solid var(--ln2);border-radius:2px;padding:4px 6px;font-size:12.5px}
+select:focus{outline:none;border-color:var(--se)}
+.stflow{display:flex;align-items:center;gap:10px;padding:7px 12px;border-bottom:1px solid var(--ln)}
+/* The flow meter belongs on the same row: the header has the height for it and
+   a second row only wasted the right half of the panel. */
+.sthd .stflow{margin-left:auto;padding:0;border-bottom:0;flex:0 0 auto}
+.sthd .stflow .pbar{width:120px;min-width:80px;max-width:140px;flex:0 0 auto}
+.pbar{flex:1;height:6px;display:flex;background:#131c26;border-radius:1px;overflow:hidden;max-width:420px}
+.pbar s{text-decoration:none;height:100%;transition:width .5s}
+.pbar s.go{background:#2b5f79}.pbar s.px{background:#2f7d70}.pbar s.di{background:#8a6a30}.pbar s.rj{background:#8b3b39}
+.stcnt{font-family:var(--mono);font-size:12px;color:var(--tx2);display:flex;gap:14px}
+.stcnt s{text-decoration:none;text-align:right;min-width:62px}
+.stcnt s:first-child{min-width:74px}
+.stcnt b{color:var(--tx);font-weight:500;margin-left:7px}
+
+.ents{padding:2px 0}
+.erow{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:14px;
+  padding:6px 12px;border-bottom:1px dotted #1a2431;transition:.18s}
+.erow:last-child{border-bottom:0}
+.erow:hover{background:rgba(255,255,255,.028)}
+.erow.hl{background:#152230;box-shadow:inset 2px 0 0 var(--se)}
+.fields{display:flex;flex-wrap:wrap;gap:5px;align-items:center;min-width:0}
+.f{font-family:var(--mono);font-style:normal;font-size:12px;border:1px solid #24333f;background:#0b111a;padding:1.5px 6px;
+  border-radius:2px;color:var(--tx);white-space:nowrap}
+.f.app{color:var(--tx);border-color:#33445a}
+.f.any{color:var(--tx3);border-style:dashed;border-color:#33445a}
+.arw{color:var(--tx3);font-size:12px}
+.dest{font-size:13px;color:var(--tx)}
+.right{display:flex;align-items:center;gap:10px;justify-content:flex-end;white-space:nowrap}
+.hits{font-family:var(--mono);font-size:12px;color:var(--tx2);display:flex;gap:12px;white-space:nowrap}
+.hits s{text-decoration:none;text-align:right}
+.hits s:nth-child(1){min-width:46px}.hits s:nth-child(2){min-width:52px}.hits s:nth-child(3){min-width:66px}
+.hits u{text-decoration:none;color:var(--tx3);font-size:12px;margin-left:3px}
+.hits b{color:var(--tx);font-weight:500}
+.hits.na{color:var(--tx3)}
+.ops{display:flex;gap:2px}
+.ops button{min-width:22px;height:20px;padding:0 4px;border:1px solid #24333f;border-radius:2px;color:var(--tx3);
+  font-size:12px;background:#0d141d}
+.ops button:hover{color:var(--tx);border-color:#3a4c5e}
+.ops .hide{opacity:.35}
+.erow:hover .ops .hide{opacity:1}
+.ops button[data-act="del"]:hover{color:var(--rj);border-color:#5c2f2e}
+.stadd{padding:7px 12px;display:flex;align-items:center;gap:12px}
+.note{font-size:12px;color:var(--tx3)}
+
+/* 出口支路 */
+.dd{position:relative}
+.ddbtn{background:#0d141d;border:1px solid var(--ln2);color:var(--tx);border-radius:3px;padding:3px 9px;font:inherit;font-size:12px;cursor:pointer;max-width:190px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ddmenu{display:none;position:absolute;right:0;top:calc(100% + 4px);z-index:9;background:#131a23;border:1px solid var(--ln2);border-radius:5px;padding:6px;min-width:150px;box-shadow:0 10px 24px rgba(0,0,0,.5)}
+.ddmenu.open{display:block}
+.dditem{display:flex;gap:7px;align-items:center;padding:3px 4px;font-size:12px;cursor:pointer}
+.ddsearch{width:100%;background:#0b0d11;border:1px solid var(--ln2);color:var(--tx);border-radius:3px;padding:3px 6px;font:inherit;font-size:12px;margin-bottom:5px}
+.ddlist{max-height:190px;overflow:auto}
+.ddfoot{border-top:1px solid #223040;margin-top:4px;padding-top:5px;text-align:right}
+.exitWire{height:14px;margin:0 0 8px 22px;border-left:1px dashed #2f3a48;width:1px}
+.exit{display:flex;align-items:center;gap:10px;padding:5px 12px 5px 0;margin:0 0 12px;font-size:13px;
+  color:var(--tx2)}
+.exit .stub{width:44px;border-top:1px dashed currentColor;position:relative;flex:none;opacity:.7}
+.exit .stub::after{content:"";position:absolute;right:-1px;top:-4px;border:3.5px solid transparent;
+  border-left-color:currentColor}
+.exit b{font-family:var(--mono);font-weight:500;color:var(--tx)}
+.exit.k-direct{color:var(--di)} .exit.k-reject{color:var(--rj)}
+.defrow{border:1px solid var(--ln);border-top:2px solid #2b3a48;background:#0d141c;padding:9px 12px;
+  display:flex;align-items:center;gap:12px;border-radius:3px}
+
+/* ---------- 出口 / 节点 ---------- */
+.ng{border:1px solid var(--ln);background:var(--pn2);border-radius:3px;margin-bottom:12px}
+.ng.unused{opacity:.72}
+.ng>div.h{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--ln)}
+.ng>div.h b{font-size:13.5px}
+.pill{font-size:12px;border:1px solid var(--ln2);padding:1px 7px;border-radius:2px;color:var(--tx2)}
+.pill.on{color:var(--px);border-color:#245149;background:#0d1b1c}
+.pill.bad{color:#ffb4a2;border-color:#5a2a22;background:#1e1210}
+.eff{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--px)}
+.prio{display:flex;align-items:center;gap:6px;padding:7px 10px;border-bottom:1px dotted #24333f;font-size:12px}
+.prio .p{border:1px solid var(--ln2);background:#0d141d;padding:2px 7px;border-radius:2px;font-size:12px;
+  display:flex;align-items:center;gap:4px}
+.prio .p u{text-decoration:none;color:var(--tx2)}
+.prio .p button{font-size:12px}
+.fb{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px dotted #24333f;font-size:12px;
+  color:var(--tx2)}
+/* Collapsed groups keep only the header: the class existed but nothing hid the
+   body, so the button looked dead. */
+.ng.folded .nrow,.ng.folded .prio,.ng.folded .fb,.ng.folded .probenote{display:none}
+.nrow{display:grid;grid-template-columns:minmax(0,1fr) 74px;gap:6px;align-items:center;padding:5px 10px;
+  border-bottom:1px dotted #1E2A38;font-size:13px}
+.nrow:last-child{border-bottom:0}
+.nrow.eff{background:#0e1a1b}
+.nrow.start{box-shadow:inset 2px 0 0 #2a3a44}
+.nrow .nm{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden}
+.nrow .nm .dot{flex:none}
+/* The name must be the flexible part: with flex:none it overflowed the grid
+   cell and drew over the latency bar and the multiplier. */
+.nrow .nm span{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nrow .bl{margin-left:auto;flex:none;color:var(--tx2);font-size:12px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--px);flex:none}
+.dot.dead{background:var(--rj)}
+.nrow .lat{font-family:var(--mono);font-size:12px;color:var(--tx2);display:flex;align-items:center;gap:5px}
+.probenote{font-size:12px;color:var(--tx3);padding:6px 10px;border-top:1px solid var(--ln)}
+.bump{animation:bump .6s ease-out}
+@keyframes bump{0%{color:#fff;text-shadow:0 0 10px currentColor}100%{}}
+
+.frow.live{border-left:2px solid #22303d}
+.frow.live .out{color:var(--tx3)}
+
+/* ---------- 轨迹 ---------- */
+.feedhd{display:flex;align-items:center;gap:14px;padding:7px 16px;border-bottom:1px solid var(--ln);
+  font-size:13px;color:var(--tx2)}
+.feedhd b{font-size:14px;color:var(--tx);letter-spacing:.04em}
+.feedhd .grp{display:flex;gap:16px;font-size:12px;color:var(--tx3)}
+.feedhd .grp b{color:var(--tx2);font-weight:500;font-size:12px}
+#feedlist{flex:1;overflow:auto;padding:0 8px 10px}
+.frow{display:grid;grid-template-columns:70px minmax(0,1.5fr) minmax(0,2.5fr) 104px;gap:12px;align-items:center;
+  padding:5px 8px;border-bottom:1px dotted #1E2A38;font-size:13.5px;cursor:pointer;transition:.15s}
+.frow:hover{background:rgba(127,169,255,.08)}
+.frow .t{font-family:var(--mono);font-size:12px;color:var(--tx3)}
+.frow .c{font-family:var(--mono);font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx)}
+.frow .c em{font-style:normal;color:var(--tx3)}
+.chips{display:flex;gap:5px;flex-wrap:wrap}
+.chip{font-size:14px;border:1px solid #2b3a48;background:#0c1219;padding:1px 7px;border-radius:2px;color:var(--tx2);
+  white-space:nowrap}
+.chip.go{border-color:#31567a;color:#a8cbe8}
+.chip.proxy{border-color:#2c6159;color:var(--px)} .chip.direct{border-color:#6d5a2b;color:var(--di)}
+.chip.reject{border-color:#6d3937;color:var(--rj)}
+.frow .out{font-size:12.5px;text-align:right;font-family:var(--mono)}
+.frow.dead{opacity:.78}
+
+/* ---------- 探测窗口 ---------- */
+.win{position:fixed;z-index:40;width:640px;height:472px;left:50%;top:8%;transform:translateX(-50%);
+  background:#0a1017;border:1px solid #2b3a48;border-radius:4px;box-shadow:0 24px 60px -12px #000,0 0 0 1px rgba(0,0,0,.5);
+  display:flex;flex-direction:column;overflow:hidden}
+.win.hidden,.modal.hidden{display:none}
+.win .tb{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--ln);
+  background:#101923;cursor:grab}
+.win .tb b{font-size:13.5px}
+.sweep{width:14px;height:14px;border-radius:50%;border:1px solid #245149;position:relative;flex:none}
+.sweep::after{content:"";position:absolute;inset:-1px;border-radius:50%;
+  background:conic-gradient(var(--px) 0deg,transparent 110deg);animation:spin 1.3s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.win .tb .sp{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--tx3)}
+.win .tb button{border:1px solid var(--ln2);border-radius:2px;width:24px;height:22px;color:var(--tx2);background:#0d141d}
+.win .tb button:hover{color:var(--rj);border-color:#5c2f2e}
+.win .hd{display:grid;grid-template-columns:1.5fr 104px 150px 78px 62px;gap:10px;padding:6px 14px;font-size:12px;
+  color:var(--tx3);letter-spacing:.06em;border-bottom:1px solid var(--ln)}
+#wprobe{flex:1;overflow:auto;padding:2px 0}
+.prow{display:grid;grid-template-columns:1.5fr 104px 150px 78px 62px;gap:10px;align-items:center;padding:6px 14px;
+  border-bottom:1px dotted #1E2A38;font-size:13px}
+.prow .who span{font-family:var(--mono);font-size:12px;color:var(--tx3);margin-left:6px}
+.spark{display:flex;align-items:flex-end;gap:2px;height:26px}
+.spark s{flex:1;min-height:2px;background:#2f7d70;border-radius:1px;transition:height .4s ease-out,background .4s}
+.prow .now{font-family:var(--mono);font-size:15px;text-align:right;color:var(--tx)}
+.prow .now u{text-decoration:none;font-size:12px;color:var(--tx3)}
+.prow .jit{font-family:var(--mono);font-size:12px;color:var(--tx2);text-align:right}
+.prow button{border:1px solid var(--ln);border-radius:2px;padding:2px 7px;font-size:12px;color:var(--tx2);
+  background:#0d141d}
+.prow button:hover{color:var(--di);border-color:#4d4022}
+.prow.down{opacity:.78}
+.win .ft{padding:7px 14px;border-top:1px solid var(--ln);font-size:12px;color:var(--tx3);display:flex;gap:16px;
+  background:#0b1118}
+
+/* ---------- 条目编辑 ---------- */
+.modal{position:fixed;inset:0;z-index:50;background:rgba(4,7,11,.66);display:flex;align-items:center;
+  justify-content:center}
+.mbox{width:474px;background:#0d141d;border:1px solid #2b3a48;border-radius:4px;padding:0 0 14px;
+  box-shadow:0 24px 60px -12px #000}
+.mbox h3{margin:0;padding:12px 16px;border-bottom:1px solid var(--ln);font-size:14px;font-weight:600}
+.mbox h3 span{font-family:var(--mono);font-size:12px;color:var(--tx3);font-weight:400;margin-left:8px}
+.mrow{padding:9px 16px;display:grid;grid-template-columns:88px 1fr;gap:12px;align-items:center}
+.mrow label{font-size:13px;color:var(--tx2)}
+.mrow select{width:100%}
+
+.field2{display:flex;flex-direction:column;gap:6px}
+.field2 select{width:100%;background:#0b1119;color:var(--tx);border:1px solid var(--ln2);
+  border-radius:2px;padding:6px 8px;font-size:13px}
+.field2 input.manual{width:100%}
+.hidden{display:none!important}
+.combo{display:flex;gap:6px;align-items:center}
+.fsep{font-style:normal;color:var(--tx3);margin:0 4px}
+.combo input{flex:1}
+.combo input::-webkit-calendar-picker-indicator{display:none!important;-webkit-appearance:none}
+.combo input::-webkit-list-button{display:none!important}
+.caret{flex:none;width:26px;height:28px;border:1px solid var(--ln2);border-radius:2px;background:#0d141d;
+  color:var(--tx2);font-size:12px;line-height:1}
+.caret:hover{color:var(--tx);border-color:#3c4d5f}
+.mrow input{width:100%;background:#0b0d11;border:1px solid var(--ln2);color:var(--tx);
+  border-radius:3px;padding:6px 8px;font:inherit;font-size:13px}
+.mrow input:focus{outline:none;border-color:var(--px)}
+.mrow input::placeholder{color:#54606f}
+.mrow input.bad{border-color:var(--rj)}
+.mrow .err{grid-column:2;color:var(--rj);font-size:12px;margin-top:-4px}
+.mfoot{display:flex;gap:8px;padding:12px 16px 0;border-top:1px solid var(--ln);margin-top:6px}
+.mfoot .btn.danger{border-color:#4c2726;color:var(--rj)}
+.mfoot .sp{margin-left:auto}
+.hintline{padding:2px 16px 0;font-size:12px;color:var(--tx3);line-height:1.5}
+
+/* ---------- 智能路由配置对话框 ---------- */
+.smartbox{width:min(880px,92vw);height:min(680px,86vh);min-width:560px;min-height:360px;
+  max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);
+  display:flex;flex-direction:column;padding-bottom:0;overflow:hidden;resize:none;
+  position:relative;transform:translate(0,0)}
+.smartbox h3{cursor:grab;user-select:none;touch-action:none}
+.smartbox .sm-resize{position:absolute;right:0;bottom:0;width:18px;height:18px;cursor:nwse-resize;
+  z-index:3;touch-action:none}
+.smartbox .sm-resize::after{content:"";position:absolute;right:3px;bottom:3px;width:9px;height:9px;
+  border-right:2px solid var(--tx3);border-bottom:2px solid var(--tx3);opacity:.75}
+.smartbox h3:active{cursor:grabbing}
+.smartbox .smbody{overflow:hidden;min-height:0;padding-bottom:0;flex:1 1 auto;
+  display:flex;flex-direction:column}
+.smartbox .smlist{flex:1 1 auto;min-height:120px;overflow-y:auto;overscroll-behavior:contain;
+  border-top:1px solid var(--ln)}
+.smartbox .smlist .smrow{flex:none}
+.smartbox .mfoot{margin-top:0;padding:12px 16px 14px;align-items:center;flex:none}
+.smerr{margin:10px 16px 0;border:1px solid #5b2b2b;background:#211013;color:var(--rj);
+  border-radius:2px;padding:8px 10px;font-size:12.5px;line-height:1.5}
+.smerr b{display:block;font-weight:600;margin-bottom:3px}
+.smerr ul{margin:0;padding-left:18px}
+.smerr li+li{margin-top:2px}
+.smheadline{display:flex;align-items:baseline;gap:10px;padding:12px 16px 4px;
+  border-top:1px solid var(--ln);margin-top:8px}
+.smheadline b{font-size:13px;font-weight:600}
+.smheadline #sm-count{margin-left:auto}
+.smrow{display:grid;grid-template-columns:minmax(150px,1fr) 84px 78px 106px 96px;
+  gap:8px;align-items:center;padding:5px 16px}
+.smhead{padding-top:6px;padding-bottom:2px;font-size:11.5px;color:var(--tx3);letter-spacing:.06em}
+.smreq{display:none;grid-template-columns:1fr;gap:6px;padding:0 16px 8px 16px}
+.smreq.open{display:grid}
+.smreq input,.smreq textarea{width:100%;background:#0b0d11;border:1px solid var(--ln2);
+  color:var(--tx);border-radius:3px;padding:6px 7px;font:12.5px/1.45 var(--mono,monospace)}
+.smreq textarea{min-height:64px;resize:vertical}
+.smreq details summary{cursor:pointer;font-size:11.5px;color:var(--tx3);padding:2px 0}
+.smreq details[open] summary{color:var(--tx2)}
+.smrow .sm-domain,.smrow .sm-interval,.smrow select{width:100%;background:#0b0d11;
+  border:1px solid var(--ln2);color:var(--tx);border-radius:3px;padding:5px 7px;
+  font:inherit;font-size:13px;min-width:0}
+.smrow .sm-domain:focus,.smrow .sm-interval:focus,.smrow select:focus{outline:none;border-color:var(--px)}
+.smrow .sm-domain::placeholder{color:#54606f}
+.smrow .sm-remove{width:24px;height:24px;border:1px solid var(--ln);border-radius:2px;
+  color:var(--tx3);background:#0d141d;font-size:14px;line-height:1}
+.smrow .sm-remove:hover{color:var(--rj);border-color:#5c2f2e}
+.smrow .sm-actions{display:flex;align-items:center;justify-content:flex-end;gap:5px}
+.smrow .sm-test{height:24px;padding:0 7px;border:1px solid var(--ln);border-radius:2px;
+  background:#0d141d;color:var(--tx2);font-size:11.5px;line-height:1;white-space:nowrap}
+.smrow .sm-test:hover:not(:disabled){color:var(--px);border-color:var(--px)}
+.smrow .sm-test:disabled{color:var(--tx3);opacity:.6;cursor:default}
+.smtest{padding:0 16px 7px;font:11.5px/1.55 var(--mono,monospace);color:var(--tx2)}
+.smtest .smtest-line{display:flex;gap:8px;flex-wrap:wrap;align-items:baseline}
+.smtest .smtest-line.bad{color:var(--rj);font:12px/1.5 var(--sans,system-ui)}
+.smtest .smtest-details{margin-top:3px}
+.smtest summary{cursor:pointer;color:var(--tx3);font-size:11px;width:max-content;user-select:none}
+.smtest .smtest-fam{margin-top:4px;color:var(--tx3)}
+.smtest .smtest-cand{color:var(--tx2);white-space:pre-wrap;word-break:break-all}
+.smempty{padding:12px 16px;font-size:12.5px;color:var(--tx3)}
+.smadd{display:flex;align-items:center;gap:10px;padding:8px 16px 4px}
+
+/* toast */
+#toasts{position:fixed;right:18px;bottom:16px;z-index:60;display:flex;flex-direction:column;gap:6px;align-items:flex-end}
+.toast{background:#101c22;border:1px solid #2a4a45;border-left:2px solid var(--px);padding:7px 12px;font-size:13px;
+  border-radius:2px;animation:tin .22s ease-out;max-width:460px}
+.toast.warn{border-color:#5a4a24;border-left-color:var(--di);background:#1a1710}
+@keyframes tin{from{opacity:0;transform:translateY(8px)}}
+/* 引擎未接管时顶栏徽标降级 */
+.tun.off{color:var(--tx2);border-color:var(--ln2);background:#0d141d}
+.tun.off i{background:var(--tx2);animation:none;box-shadow:none}
+
+/* 读不到 / 写不回控制面时的错误条（只在出错时出现） */
+.subbar{display:flex;align-items:center;gap:8px;padding:6px 14px;border-bottom:1px solid var(--ln);
+  background:var(--bg2);font-size:12px;color:var(--tx3)}
+.subbar label{flex:none}
+.subbar input{flex:0 1 230px;min-width:120px;background:#0b1118;border:1px solid var(--ln);border-radius:6px;
+  color:var(--tx1);padding:4px 8px;font-family:var(--mono);font-size:12px}
+.subbar input:focus{outline:none;border-color:var(--px)}
+.subtraffic{font-family:var(--mono);font-size:12px;color:var(--tx2);white-space:nowrap;flex:0 0 auto}
+.subtraffic:empty{display:none}
+.subtraffic.low{color:var(--rj)}
+.subbar .substate{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx2)}
+#apibar{display:none;margin:0 0 12px;border:1px solid #5a4a24;border-left:2px solid var(--di);
+  background:#1a1710;color:var(--tx2);padding:8px 12px;border-radius:2px;font-size:13px;line-height:1.5}
+#apibar.show{display:block}
+#apibar b{color:var(--di);font-weight:600}
+
+html{color-scheme:dark}
+#rail,#lane,#outlet,#feedlist,#wprobe{scrollbar-color:#22303d #0b1118;scrollbar-width:thin}
+#rail::-webkit-scrollbar,#lane::-webkit-scrollbar,#outlet::-webkit-scrollbar,#feedlist::-webkit-scrollbar,#wprobe::-webkit-scrollbar{width:9px}
+#rail::-webkit-scrollbar-track,#lane::-webkit-scrollbar-track,#outlet::-webkit-scrollbar-track,
+#feedlist::-webkit-scrollbar-track,#wprobe::-webkit-scrollbar-track{background:#0b1118}
+#rail::-webkit-scrollbar-thumb,#lane::-webkit-scrollbar-thumb,#outlet::-webkit-scrollbar-thumb,
+#feedlist::-webkit-scrollbar-thumb,#wprobe::-webkit-scrollbar-thumb{background:#22303d;border-radius:4px}
+</style>
+</head>
+<body>
+
+<header class="bar">
+  <div class="brand"><b>SMARTVPN</b><em>TUN 全量接管 实时生效</em>
+    <span class="tun" id="tunBadge"><i></i><span id="tunText">连接控制面…</span></span>
+    <span class="tunwarn" id="v6Warn" hidden></span></div>
+  <div class="grpchip"><span>查看中</span><b id="gname">—</b><span class="gdiv">/</span>
+    <span>当前激活</span><b id="gact">—</b>
+    <button class="btn sm pri" data-act="actgrp" id="actBtn" hidden
+      title="把查看中的组设为激活组：会同时切换策略与智能路由">激活</button></div>
+  <div class="hstats">
+    <span class="hs"><i>连接</i><b data-stat="conns">0</b></span>
+    <span class="hs"><i>包</i><b data-stat="pkts">0</b></span>
+    <span class="hs"><i>字节</i><b data-stat="bytes">0</b></span>
+    <span class="hs"><i>走节点</i><b class="k-proxy" data-stat="k-proxy">0</b></span>
+    <span class="hs"><i>直连</i><b class="k-direct" data-stat="k-direct">0</b></span>
+    <span class="hs"><i>拦截</i><b class="k-reject" data-stat="k-reject">0</b></span>
+  </div>
+  <div class="hact">
+    <button class="btn sm" data-act="pause" id="pauseBtn">暂停刷新</button>
+    <button class="btn pri" data-act="probeopen">节点探测</button>
+  </div>
+  <div class="hact main">
+    <span class="subtraffic" id="subTraffic" title="订阅流量（来自服务商）"></span>
+    <button class="btn pri" data-act="apply" id="applyBtn" title="写入 policy.cfg 并让核心立即重新加载">应用</button>
+  </div>
+</header>
+<div class="subbar">
+  <label for="suburl">订阅</label>
+  <input id="suburl" type="password" autocomplete="off" spellcheck="false"
+         placeholder="粘贴订阅地址">
+  <button class="btn sm" data-act="subsave" title="保存到本机 subscription.url">保存</button>
+  <button class="btn sm pri" data-act="subfetch" title="立即向订阅地址要一次（10 分钟内只允许一次）">获取</button>
+  <span id="substate" class="substate">—</span>
+</div>
+
+
+
+<main>
+  <aside id="rail"></aside>
+  <section id="lane">
+    <div class="spine"><i></i><i></i><i></i></div>
+    <div id="apibar"></div>
+    <div id="laneIn"></div>
+  </section>
+  <aside id="outlet"></aside>
+  <section id="feed">
+    <div id="feedGrip" title="拖动调整这一栏的高度（双击恢复默认）"></div>
+    <div class="feedhd">
+      <label class="feedf">应用
+        <select id="feedApp" data-act="feedfilter"><option value="">全部应用</option></select></label>
+      <label class="feedf">目的
+        <select id="feedDest" data-act="feedfilter" title="「含子域」只影响这张列表的显示，不改变智能路由配置"><option value="">全部目的</option></select></label>
+      <span class="grp mono" id="feedn" style="margin-left:auto"></span>
+    </div>
+    <div id="feedlist"></div>
+  </section>
+</main>
+
+<div class="win hidden" id="probeWin">
+  <div class="tb" id="probeBar"><span class="sweep"></span><b>节点探测</b>
+    <span class="mini">按需运行 · 关闭即停止</span>
+    <span class="sp" id="probeRound">待启动</span>
+    <button data-act="probeclose">&times;</button></div>
+  <div class="hd"><span>节点 / 归属组</span><span>抖动 · EWMA</span><span>近 18 次采样</span>
+    <span style="text-align:right">当前延时</span><span style="text-align:right">本轮结果</span></div>
+  <div id="wprobe"></div>
+  <div class="ft"><span>探测由本机发起，只用于显示与选节点</span><span>不写入策略文件</span>
+    <span id="probeTail" style="margin-left:auto"></span></div>
+</div>
+
+<div class="modal hidden" id="modal">
+  <div class="mbox">
+    <h3 id="mtitle">新增条目<span id="msub"></span></h3>
+    <div class="mrow"><label>源应用</label>
+      <div class="field2"><select id="m-app"></select>
+        <input id="m-app-x" class="manual hidden" placeholder="手动输入应用名"></div></div>
+    <div class="mrow"><label>目的</label>
+      <div class="field2"><select id="m-dest"></select>
+        <input id="m-dest-x" class="manual hidden" placeholder="手动输入域名或 a.b.c.d/24"></div></div>
+    <div class="mrow"><label>国内地址</label>
+      <div class="field2"><label style="display:flex;align-items:center;gap:8px">
+        <input type="checkbox" id="m-cn" style="width:auto"> 只匹配中国大陆（GEOIP: CN）</label></div></div>
+    <div class="mrow"><label>目的端口</label>
+      <div class="field2"><select id="m-port"></select>
+        <input id="m-port-x" class="manual hidden" placeholder="手动输入端口"></div></div>
+    <div class="mrow"><label></label><span class="hint" id="mcand"></span></div>
+    <div class="mrow"><label></label><span class="err" id="merr"></span></div>
+    <div class="mrow" id="m-actrow"><label>命中后</label><select id="m-act"></select></div>
+    <div class="hintline" id="mhint"></div>
+    <div class="mfoot">
+      <button class="btn" data-act="msave">保存</button>
+      <button class="btn" data-act="mcancel">取消</button>
+      <button class="btn danger sp" data-act="mdel">删除该条目</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="smartModal">
+  <div class="mbox smartbox">
+    <h3>配置智能路由<span>写回 smart.json · 引擎自动热载</span></h3>
+    <div class="smbody">
+      <div class="smerr" id="sm-errors" hidden></div>
+      <div class="hintline">隧道状态的域名进入阶段三；由阶段三决定直连 / 节点组 / 拦截。</div>
+      <div class="mrow"><label for="sm-resolvers">解析来源（DNS）</label>
+        <div class="field2"><input id="sm-resolvers" type="text" autocomplete="off" spellcheck="false"
+            placeholder="10.0.0.1, 10.0.0.2（留空＝系统解析）">
+          <span class="mini">只接受 IPv4 / IPv6 字面地址，用逗号或空格分隔；留空时使用系统解析。</span></div></div>
+      <div class="smheadline"><b>监测域名</b><span class="mini" id="sm-count">0 / 64</span>
+        <span class="mini">最多 64 个域名</span></div>
+      <div class="smrow smhead" aria-hidden="true"><span>域名</span><span>方式</span>
+        <span>间隔(分)</span><span>选择</span><span></span></div>
+      <div class="smlist" id="sm-list">
+        <div id="sm-rows"></div>
+        <div class="smempty" id="sm-empty">尚未添加监测域名。</div>
+      </div>
+      <div class="smadd"><button class="btn sm" data-act="sm-add" id="sm-add">添加域名</button>
+        <span class="mini">最多 64 个域名；达到上限后按钮不可用</span></div>
+    </div>
+    <div class="mfoot">
+      <button class="btn pri" data-act="sm-save" id="sm-save">保存</button>
+      <button class="btn" data-act="sm-cancel">取消</button>
+      <span class="sp"></span>
+      <span class="mini">一行可填多个域名；只使用第一个做探测。<br>一行可填多个域名；HTTP 探测使用第一个域名，或你填写的自定义 URL（原样使用，不校验主机）。</span>
+    </div>
+    <div class="sm-resize" id="sm-resize" title="调整大小"></div>
+  </div>
+</div>
+
+<div class="modal hidden" id="actModal">
+  <div class="mbox">
+    <h3>激活组「<span id="actName"></span>」<span>POST /api/activate</span></h3>
+    <div class="hintline">将同时切换策略与智能路由；现有连接可能中断。</div>
+    <div class="mfoot">
+      <button class="btn pri" data-act="actyes">确认激活</button>
+      <button class="btn" data-act="actno">取消</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="grpModal">
+  <div class="mbox">
+    <h3>新建策略组<span>写 policy.cfg 与 smart.json · 不会自动激活</span></h3>
+    <div class="mrow"><label for="ng-name">组名</label>
+      <div class="field2"><input id="ng-name" type="text" autocomplete="off" spellcheck="false"
+          placeholder="策略文本里 group: 后面就是它"></div></div>
+    <div class="mrow"><label>初始内容</label>
+      <div class="field2">
+        <label><input type="radio" name="ngsrc" value="" checked style="width:auto"> 建空组</label>
+        <label><input type="radio" name="ngsrc" value="copy" style="width:auto">
+          复制当前查看组「<span id="ng-src"></span>」</label></div></div>
+    <div class="mrow"><label></label><span class="err" id="ng-err"></span></div>
+    <div class="mfoot">
+      <button class="btn pri" data-act="ngcreate">创建</button>
+      <button class="btn" data-act="ngcancel">取消</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+/* ================= 与本机控制面通信 ================= */
+/* 一次性令牌只从地址栏 hash 的 t= 取，读到立刻抹掉，之后只存在内存里。 */
+const TOKEN=(()=>{const m=location.hash.match(/[#&]t=([0-9a-f]+)/);return m?m[1]:""})();
+if(TOKEN)history.replaceState(null,"",location.pathname+location.search);
+
+async function api(path,opts){
+  const ctl=new AbortController();
+  // A smart test can spend 2s resolving + 5s ranking + 4s dialling per family;
+  // callers may extend the default with `opts.timeout`.
+  const limit=(opts&&Number.isFinite(opts.timeout))?opts.timeout:8000;
+  const timer=setTimeout(()=>ctl.abort(),limit);
+  const init=Object.assign({},opts,{signal:ctl.signal,headers:Object.assign(
+    {Authorization:"Bearer "+TOKEN},(opts&&opts.headers)||{})});
+  delete init.timeout;                            // UI-only knob, not RequestInit
+  let res;
+  try{
+    res=await fetch(path,init);
+  } finally { clearTimeout(timer); }
+  const raw=await res.text();
+  let body=null;
+  try{body=raw?JSON.parse(raw):null}
+  catch(e){body={error:raw.slice(0,180)}}
+  if(!res.ok){
+    const e=new Error((body&&body.error)||(path+" → HTTP "+res.status));
+    e.status=res.status;e.body=body;
+    if(body&&Array.isArray(body.problems))e.problems=body.problems;
+    throw e;
+  }
+  return body;
+}
+
+/* ================= 策略文本 ↔ 界面结构 ================= */
+/* 策略文件是唯一的真相：解析成「组 / 两个闸门 / 分流」，改完再序列化回去 PUT。 */
+let EID=0;
+const EN=(lines,act)=>({id:"e"+(++EID),lines,act:act||null});
+// ACTIVE 是策略文件里 `active:` 的那一行（服务端事实）；VIEW 是左轨上正在看的组。
+// 点左轨只换 VIEW，绝不写回 `active:`：看一个组不等于激活它。
+let GROUPS=[],ACTIVE="",VIEW="",MISS="direct",SAVED="";
+let NODEGROUPS=[],NODES=[];
+// 只给探测窗口画 sparkline；出口的延时与状态一律来自 /api/selection。
+const PROBE_HIST={};
+const COST="cost";                               // 后端 order 只认 "cost" / "latency" / 空数组
+let ddOpen=null; const ccQuery={};
+
+const group=()=>GROUPS.find(g=>g.id===VIEW)||GROUPS[0];
+const activeGroup=()=>GROUPS.find(g=>g.id===ACTIVE)||GROUPS[0];
+// /api/runtime 的条目、阶段与命中计数都是激活组那套管线的账：查看别的组时，
+// 把这些数字画到正在看的规则上就是假数字。
+const liveView=()=>VIEW===ACTIVE;
+const stageOf=(g,i)=>i===0?g.s1:g.s2;
+const entsOf=(g,i)=>i===2?g.s3.entries:stageOf(g,i).entries;
+const NGBY=i=>NODEGROUPS[i];
+const NGIDX=d=>+(d||"").slice(1);
+
+/* 处置：direct / block / T0|T1|T2（tunnel N，N 是节点组在接口数组里的下标） */
+const decOf=s=>{const v=String(s==null?"":s).trim();
+  if(v==="direct")return"direct";
+  if(v==="block")return"block";
+  const m=v.match(/^tunnel\s+(\d+)$/);
+  return m?"T"+m[1]:null};
+const decText=d=>d==="direct"?"direct":d==="block"?"block":"tunnel "+String(d).slice(1);
+const destKind=d=>d==="direct"?"direct":d==="block"?"reject":"proxy";
+const destLabel=d=>d==="direct"?"直连":d==="block"?"拦截":
+  "走 "+(NGBY(NGIDX(d))?NGBY(NGIDX(d)).name:"节点组 "+String(d).slice(1));
+
+/* 一条条目 = 策略文本里的一行 KIND: value（闸门条目不带 ->，分流条目带 -> 处置） */
+const kvOf=s=>{const c=s.indexOf(":");if(c<0)return null;
+  const kind=s.slice(0,c).trim().toUpperCase(),value=s.slice(c+1).trim();
+  return kind?{kind,value}:null};
+// `RAW` lines carry their own full text: a compound condition such as
+// "PROCESS: x + DST-PORT: 443" must not be prefixed again.
+const lineText=l=>l.kind==="RAW"?l.value:(l.value?`${l.kind}: ${l.value}`:`${l.kind}: `);
+const brief=e=>e.lines.map(l=>l.kind==="RAW"?l.value:(l.value?l.kind+" "+l.value:l.kind)).join("；")+(e.act?" → "+destLabel(e.act):"");
+function chipFor(l){
+  const v=l.value;
+  switch(l.kind){
+    case "RAW":return v.split(" + ").map(part=>{
+      const i=part.indexOf(":");
+      const k=i<0?part:part.slice(0,i).trim();
+      const val=i<0?"":part.slice(i+1).trim();
+      if(k==="PROCESS")return `<i class="f app">${esc(val)}</i>`;
+      if(k==="DST-PORT")return `<i class="f">端口 ${esc(val)}</i>`;
+      return `<i class="f">${esc(val||k)}</i>`;
+    }).join('<i class="fsep">+</i>');
+    case "ANY":return '<i class="f any">Any</i>';
+    case "PROCESS":return `<i class="f app">${esc(v)}</i>`;
+    case "DOMAIN-SUFFIX":case "IP-CIDR":return `<i class="f">${esc(v)}</i>`;
+    case "DST-PORT":return `<i class="f">端口 ${esc(v)}</i>`;
+    case "GEOIP":return `<i class="f">地区 ${esc(v)}</i>`;
+    default:return `<i class="f">${esc(l.kind+": "+v)}</i>`;
+  }
+}
+
+function parsePolicy(text){
+  const gs=[];let cur=null,gi=-1,active="",miss="direct";
+  for(const raw of String(text||"").split(/\r?\n/)){
+    const line=raw.trim();
+    if(!line||line.startsWith("#"))continue;
+    if(line.startsWith("group:")){
+      const name=line.slice(6).trim()||("组 "+(gs.length+1));
+      cur={id:name,name,s1:{name:"闸门",mode:"黑",entries:[]},
+        s2:{name:"闸门",mode:"黑",entries:[]},s3:{name:"分流",entries:[],def:"direct"}};
+      gs.push(cur);gi=-1;continue;
+    }
+    if(!cur){
+      if(line.startsWith("active:"))active=line.slice(7).trim();
+      else if(line.startsWith("miss:"))miss=decOf(line.slice(5))||"direct";
+      continue;
+    }
+    if(line.startsWith("[gate]")){gi++;const t=gi<=0?cur.s1:cur.s2;t.name=line.slice(6).trim();t.entries=[];continue}
+    if(line.startsWith("[decide]")){gi=9;cur.s3.name=line.slice(8).trim();cur.s3.entries=[];continue}
+    if(line.startsWith("default:")){if(cur.s3)cur.s3.def=line.slice(8).trim()||"block";continue}
+    if(line.startsWith("mode:")){if(gi<9){const t=gi<=0?cur.s1:cur.s2;t.mode=line.slice(5).trim()==="whitelist"?"白":"黑"}continue}
+    const arrow=line.indexOf("->");
+    if(gi===9){
+      if(arrow<0)continue;
+      const k=kvOf(line.slice(0,arrow).trim());if(!k)continue;
+      cur.s3.entries.push(EN([k],decOf(line.slice(arrow+2))||"block"));
+    }else{
+      if(arrow>=0)continue;                      // 闸门条目的去向由 mode 决定，文本里不写 ->
+      const k=kvOf(line);if(!k)continue;
+      (gi<=0?cur.s1:cur.s2).entries.push(EN([k],null));
+    }
+  }
+  if(!gs.length)throw new Error("策略文本里没有任何 group 段");
+  GROUPS=gs;MISS=miss;
+  ACTIVE=gs.some(g=>g.id===active)?active:gs[0].id;
+  // 加载时「查看中」跟着服务端激活组走；之后只有点左轨才换。组没了就退回激活组。
+  if(!gs.some(g=>g.id===VIEW))VIEW=ACTIVE;
+}
+
+function renderPolicy(){
+  // `active:` 写的是服务端那份激活组，不是正在看的组：查看不该改掉激活。
+  let out=`active: ${activeGroup().name}\nmiss: ${decText(MISS)}\n`;
+  for(const one of GROUPS){
+    out+=`\ngroup: ${one.name}\n`;
+    for(const s of [one.s1,one.s2]){
+      // No name is the normal case: the stage order already says which gate
+      // this is, and a stored name would invite the old 准入/拦截 mislabels.
+      out+=`[gate]${s.name?" "+s.name:""}\nmode: ${s.mode==="白"?"whitelist":"blacklist"}\n`;
+      for(const e of s.entries)for(const l of e.lines)out+=lineText(l)+"\n";
+    }
+    out+=`[decide] ${one.s3.name||"分流"}\ndefault: ${one.s3.def||"direct"}\n`;
+    for(const e of one.s3.entries)
+      for(const l of e.lines)out+=`${lineText(l)}${l.value?" ":""}-> ${decText(e.act||"block")}\n`;
+  }
+  return out;
+}
+
+/* 写回失败要整屏重来：三个区都按上一份服务端文本重画 */
+function renderAll(){renderRail();renderLane();renderOutlet()}
+/* 换「查看中」的组：只重画这一屏，一个字都不写回 —— 看一个组不等于激活它。
+   智能路由卡片跟着换：它读的是这份 profile，非激活组只有已存配置（live:false）。 */
+function setView(name){
+  if(VIEW===name||!GROUPS.some(g=>g.id===name))return;
+  VIEW=name;
+  // 先丢掉上一组那份读数：新组的卡片没回来之前，宁可空着也不把别的组的行画在这里。
+  SMART=null;SMART_LIVE=false;
+  renderRail();renderLane();renderOutlet();
+  pollSmart();                                  // 立刻换卡片，不另起轮询
+}
+/* 写回：串行排队，成功才认这份文本；失败（含 400 语法错）就回滚到上一份服务端文本。 */
+let chain=Promise.resolve();
+// The queue must survive a rejected link: `.then()` is skipped for rejections,
+// which would silently stop every later save.
+// 解析值就是这次写回的结局：true＝这份文本已经是服务端内容，false＝被拒或已作废。
+function commit(msg){const text=renderPolicy();chain=chain.catch(()=>{}).then(()=>push(text,msg));return chain}
+async function push(text,msg){
+  if(renderPolicy()!==text){toast("已放弃一次过期写入","warn");return false}
+  try{
+    await api("/api/policy",{method:"PUT",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({text})});
+    SAVED=text;hideErr(true);if(msg)toast(msg);
+    return true;
+  }catch(e){
+    parsePolicy(SAVED);renderAll();
+    showErr("写入被控制面拒绝（"+e.message+"）：策略文件没变，界面已回滚到服务端文本","write");
+    return false;
+  }
+}
+/* 组级操作（激活 / 新建 / 删除）改的是服务端那两份文件：整份读回，界面跟着换。
+   parsePolicy 会保住还存在的 VIEW；组没了就退回激活组。 */
+async function reloadPolicy(){
+  const pol=await api("/api/policy");
+  SAVED=pol.text||"";
+  parsePolicy(SAVED);
+  renderAll();
+}
+/* 单一入口：写文件并让核心重新装载；没有"只保存不生效"的中间态。 */
+async function applyPolicy(){
+  const btn=document.getElementById("applyBtn");
+  const text=renderPolicy();
+  btn.disabled=true;btn.textContent="装载中…";
+  try{
+    const r=await api("/api/reload",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({text})});
+    SAVED=text;hideErr(true);parsePolicy(text);renderAll();
+    toast(`已应用：组「${r.group}」${r.entries} 条规则 · 第 ${r.generation} 次装载 · ${r.tun?"接管中":"未接管"}`);
+  }catch(e){
+    showErr("应用被拒绝（"+e.message+"）：策略未生效","write");
+  }finally{
+    btn.disabled=false;btn.textContent="应用";
+  }
+}
+
+function commitGroups(msg){
+  // A group that means "every node" must stay an empty list on disk. Writing
+  // the expanded names back would freeze today's subscription into the file.
+  // `prefer` is only a tie-break; there is no "start node" field any more.
+  const body={version:2,groups:NODEGROUPS.map(g=>({id:g.id,members:g.all?[]:g.members,
+    order:g.order,only:g.only,on_fail:g.onFail,max_ms:g.maxMs|0,prefer:g.prefer||null}))};
+  chain=chain.then(async()=>{
+    try{
+      await api("/api/nodegroups",{method:"PUT",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(body)});
+      hideErr(true);if(msg)toast(msg);
+    }catch(e){
+      const v=await api("/api/nodegroups").catch(()=>null);
+      if(v)fillGroups(v);
+      renderOutlet();
+      showErr("节点组写入被拒绝（"+e.message+"）：界面已回滚","write");
+    }
+  });
+  return chain;
+}
+function fillGroups(v){
+  NODEGROUPS=((v&&v.groups)||[]).slice(0,3).map((g,i)=>({i,
+    id:g.id||"ABC"[i],name:"节点组 "+(g.id||"ABC"[i]),
+    members:g.members||[],                    // 磁盘上的原始值（空 = 全部节点）
+    resolvedMembers:g.resolved_members||g.members||[],
+    all:g.all!=null?!!g.all:(g.members||[]).length===0,
+    prefer:g.prefer||"",
+    warnings:Array.isArray(g.warnings)?g.warnings:[],
+    order:(g.order||[]).filter(o=>o===COST||o==="latency"),
+    only:g.only||[],onFail:g.on_fail||"next",
+    maxMs:(()=>{const v=Number(g.max_ms!=null?g.max_ms:g.maxMs);return Number.isFinite(v)&&v>0?v:500})()}));
+  if(NODEGROUPS.length<3)for(let i=NODEGROUPS.length;i<3;i++)
+    NODEGROUPS.push({i,id:"ABC"[i],name:"节点组 "+"ABC"[i],members:[],resolvedMembers:[],all:true,
+      prefer:"",warnings:[],order:[],only:[],onFail:"next",maxMs:500});
+}
+
+/* ================= 计数（全部来自 GET /api/runtime） ================= */
+let TUN_ON=false;   // set from /api/state; drives the "names need takeover" hints
+let NODES_REV=-1;   // engine revision of the installed subscription (for /api/nodes only)
+let RUN={tun:false,entries:{},stages:[],kinds:{},totals:{hits:0,packets:0,bytesIn:0,bytesOut:0},
+  unmatched:{hits:0,packets:0,bytesIn:0,bytesOut:0},smart_hits:{},traces:[]};
+const Z=()=>({conns:0,pkts:0,bytes:0,k:{"proxy":0,"direct":0,"reject":0},
+  s:[0,1].map(()=>({in:0,go:0,x:0})),d:{c:0,p:0,b:0}});
+let STATS=Z();
+let refreshOn=true;                              // 「暂停刷新」按钮：只停本页的轮询
+const cnt=key=>RUN.entries[key]||{hits:0,packets:0,bytesIn:0,bytesOut:0};
+const sum=o=>(o.bytesIn||0)+(o.bytesOut||0);
+const tbytes=t=>(t.bytesIn||0)+(t.bytesOut||0);
+
+/* stages: [{in,exit}] —— 引擎按阶段回报「到了多少 / 从这段走了多少」，继续数 = 到达 − 离开。
+   kinds: {tunnel,direct,block} 是三种去向的连接数；包和字节只有最近 40 条轨迹可加。 */
+function computeStats(){
+  const S=Z();
+  S.conns=RUN.totals.hits||0;S.pkts=RUN.totals.packets||0;S.bytes=sum(RUN.totals);
+  S.d={c:RUN.unmatched.hits||0,p:RUN.unmatched.packets||0,b:sum(RUN.unmatched)};
+  [0,1].forEach(i=>{const sg=RUN.stages[i]||{in:0,exit:0};
+    S.s[i].in=sg.in||0;S.s[i].x=sg.exit||0;S.s[i].go=Math.max(0,(sg.in||0)-(sg.exit||0))});
+  // 三种去向的连接数用引擎回报的 kinds（权威）；没有 kinds 时退回按最近 40 条轨迹数。
+  const KIND={proxy:"tunnel",direct:"direct",reject:"block"};
+  for(const one of ["proxy","direct","reject"])
+    S.k[one]=(RUN.kinds&&RUN.kinds[KIND[one]]!=null)?RUN.kinds[KIND[one]]
+      :RUN.traces.filter(t=>destKind(decOf(t.decision)||"block")===one).length;
+  STATS=S;
+}
+
+/* ================= 点一行标出命中条目 ================= */
+/* 引擎在每条轨迹里回报 refs:[[阶段,条目序号],…]（序号 null＝这阶段没命中），
+   直接拿来高亮通道里对应的条目行。 */
+function refsOf(t){
+  return (t.refs||[]).filter(r=>r&&r[1]!=null).map(r=>r[0]+":"+r[1]);
+}
+function dstParts(dst){
+  const s=String(dst||"");const m=s.match(/^(.*):(\d+)$/);
+  let host=m?m[1]:s;
+  // "[2408:...:1]:443" -> "2408:...:1"; rule syntax wants the bare literal.
+  if(host.startsWith("[")&&host.endsWith("]"))host=host.slice(1,-1);
+  return{host,port:m?+m[2]:null};
+}
+/* 步骤文字里的 Rust 调试名换成中文去向 */
+function prettyStep(s){
+  const text=String(s)
+    .replace(/Tunnel\((\d+)\)/g,(_,i)=>destLabel("T"+i))
+    .replace(/\bDirect\b/g,"直连").replace(/\bBlock\b/g,"拦截");
+  const k=/→\s*继续$/.test(text)?"go":/拦截/.test(text)?"reject":
+    /直连/.test(text)?"direct":/走 /.test(text)?"proxy":"go";
+  return{text,k};
+}
+
+
+/* ================= 格式化 ================= */
+const nf=n=>n.toLocaleString("en-US");
+const fs=b=>b<1024?b+" B":b<1048576?(b/1024).toFixed(1)+" KB":b<1073741824?(b/1048576).toFixed(1)+" MB":(b/1073741824).toFixed(2)+" GB";
+const hhmmss=d=>d.toTimeString().slice(0,8);
+const hhmm=m=>{const t=Math.abs(Math.trunc(Number(m)||0))%1440;
+  return String(Math.floor(t/60)).padStart(2,"0")+":"+String(t%60).padStart(2,"0")};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let errKind=null;                                // conn＝读不到控制面；write＝这次写入被拒
+function showErr(msg,kind){const b=document.getElementById("apibar");
+  b.innerHTML="<b>"+(kind==="write"?"这次写入被拒":"控制面没答上")+"</b>　"+esc(msg);
+  b.classList.add("show");errKind=kind||"conn"}
+function hideErr(force){if(!errKind)return;if(errKind==="write"&&!force)return;
+  document.getElementById("apibar").classList.remove("show");errKind=null}
+
+/* ================= 渲染：左轨 ================= */
+const railNote=g=>esc(`${g.s1.name}（${g.s1.mode}名单 ${g.s1.entries.length} 条）→ `+
+  `${g.s2.name}（${g.s2.mode}名单 ${g.s2.entries.length} 条）→ ${g.s3.name} ${g.s3.entries.length} 条`);
+function renderRail(){
+  document.getElementById("rail").innerHTML=`
+  <h4 class="sect">判定策略组</h4>
+  ${GROUPS.map(g=>`<div class="gcard ${g.id===VIEW?"on":""} ${g.id===ACTIVE?"act":""}" data-act="grp" data-id="${esc(g.id)}">
+    <span class="tag">${g.id===VIEW?(g.id===ACTIVE?"查看中 · 激活":"查看中"):"激活"}</span><b>${esc(g.name)}</b><p>${railNote(g)}</p>
+    <div class="num"><span>条目 ${(g.s1.entries.length+g.s2.entries.length+g.s3.entries.length)}</span>
+      <span>未命中走 ${esc(destLabel(MISS))}</span></div>
+    <button class="del" data-act="delgrp" data-id="${esc(g.id)}" title="删除该组">删除</button></div>`).join("")}
+  <button class="btn sm" data-act="newgrp" style="width:100%">＋ 新建组</button>
+  <div class="legend">
+    <h4 class="sect" style="margin-top:4px">处置配色</h4>
+    <div><s style="background:var(--px)"></s>走节点组出口</div>
+    <div><s style="background:var(--di)"></s>直接连接</div>
+    <div><s style="background:var(--rj)"></s>拦截</div>
+    <div><s style="background:#2b5f79"></s>继续进入下一阶段</div>
+  </div>`;
+  document.getElementById("gname").textContent=group().name;
+  document.getElementById("gact").textContent=activeGroup().name;
+  // 查看中的组不是激活组时，表头才出现「激活」：换组走确认弹窗，绝不静默切。
+  document.getElementById("actBtn").hidden=liveView();
+}
+
+/* ================= 渲染：通道 ================= */
+function entRow(e,i,stageIdx){
+  const key=stageIdx+":"+i;                     // 与 /api/runtime 的 entries["阶段:条目"] 对齐
+  const tail=stageIdx===2?`<span class="arw">→</span><span class="dest ${"k-"+destKind(e.act)}">${esc(destLabel(e.act))}</span>`
+    :`<span class="arw">→</span><span class="dest note">${stageIdx===0?"进阶段二":"进分流"}</span>`;
+  return `<div class="erow" data-eid="${key}">
+    <div class="fields">${e.lines.map(l=>chipFor(l)).join("")}${tail}</div>
+    <div class="right">${liveView()?`<span class="hits"><s><b data-stat="e|${key}|c">0</b><u>次</u></s><s><span data-stat="e|${key}|p">0</span><u>包</u></s><s><span data-stat="e|${key}|b">0</span></s></span>`
+      :`<span class="hits na" title="这个组不是当前激活组：条目计数只属于激活组，不能画到这里">—</span>`}
+      <span class="ops">
+        <button class="hide" data-act="up" data-e="${e.id}" data-st="${stageIdx}" title="上移一位">▲</button>
+        <button class="hide" data-act="down" data-e="${e.id}" data-st="${stageIdx}" title="下移一位">▼</button>
+        <button data-act="edit" data-e="${e.id}" data-st="${stageIdx}" title="编辑条目">编辑</button>
+        <button data-act="del" data-e="${e.id}" data-st="${stageIdx}" title="删除条目">&times;</button></span></div></div>`;
+}
+function stageBlock(idx){
+  const g=group(),sg=idx===0?g.s1:g.s2,S=STATS.s[idx],live=liveView();
+  const nm="阶段"+(idx+1);
+  const tot=Math.max(S.in,1);
+  const exitKind=destKind(MISS);                 // 统一处置是全局的：miss: 一行
+  return `<div class="stage">
+    <div class="sthd"><span class="stix">${nm}</span>
+      <div class="seg">
+        <button class="${sg.mode==="白"?"on wl":""}" data-act="mode" data-st="${idx}" data-v="白">白名单</button>
+        <button class="${sg.mode==="黑"?"on":""}" data-act="mode" data-st="${idx}" data-v="黑">黑名单</button></div>
+      <span class="mini mono">条目 ${sg.entries.length}</span>
+      <div class="stflow">
+        <div class="pbar">
+          <s class="go" style="width:${live&&S.in?S.go/tot*100:0}%"></s>
+          <s class="${exitKind}" style="width:${live&&S.in?S.x/tot*100:0}%"></s></div>
+        <div class="stcnt"><s>进入<b data-stat="s|${idx}|in">0</b></s><s class="k-go">继续<b data-stat="s|${idx}|go">0</b></s></div>
+      </div></div>
+    <div class="ents">${sg.entries.map((e,i)=>entRow(e,i,idx)).join("")||
+      '<div class="stadd"><span class="note">无条目：任何连接都在此阶段处置</span></div>'}</div>
+    <div class="stadd">${idx===2?'<button class="btn sm" data-act="preset-cn">＋ 国内直连 / 其余走节点</button>':""}
+      <button class="btn sm" data-act="add" data-st="${idx}">＋ 加条目</button>
+      <span class="note">${sg.mode==="白"?"命中＝进下一阶段":"命中＝离开本阶段"}</span></div>
+  </div>
+  <div class="exitWire"></div>`;
+}
+/* ================= 智能路由：流水线之上的卡片 ================= */
+/* 智能命中先于流水线求值：自由/强制族命中直接直连（三个阶段都不评估），隧道态命中
+   只走阶段三（闸门与 miss: 都不参与），两种都不改 policy.cfg。卡片只显示引擎当前的
+   托管结果；所有写入走「配置」对话框，由它读 /api/smart 后 PUT 整份 profile。
+   /api/smart 在旧引擎上不存在（404）→ SMART=null → 一个字都不渲染。 */
+let SMART=null;
+let SMART_LIVE=false;                           // 这份 SMART 是不是引擎正在跑的那组（有实时状态可显示）
+let SMARTSIG="";                                 // 2s 轮询：内容没变就不动 DOM
+let SMART_DLG_OPEN=false;                        // 只影响卡片上的「只读」徽标
+let SMART_DLG_SEQ=0;                             // 取消/重开时作废还在路上的读取
+let SMART_EDIT=null;                             // 对话框里的草稿，取消即丢
+const SMART_MAX_DOMAINS=64;
+const SMART_METHODS=["tcp","tls","http"];
+const SMART_STATES=["free","force_v4","force_v6","tunnel"];
+const SMART_STATE={free:["直连(自由)","k-direct"],force_v4:["强制 v4","k-go"],
+  force_v6:["强制 v6","k-go"],tunnel:["隧道","k-proxy"]};
+const SMART_METHOD={tcp:"TCP 建连",tls:"TLS 握手",http:"HTTP 请求"};
+function smartCard(){
+  if(!SMART)return "";
+  // 查看的不是激活组：这份答案只有已存配置（live:false），引擎的命中计数、
+  // hosts 结果与运行时状态一律不画 —— 那些是激活组的状态，不是这个组的。
+  const live=SMART_LIVE;
+  const ds=(Array.isArray(SMART.domains)?SMART.domains:[]).filter(d=>d&&d.domain);
+  const h=live?(SMART.hits||{}):{};
+  const num=v=>nf(Number(v)||0);
+  // 没有域名的流按基础策略走，引擎单独计数（/api/runtime 的 smart_hits）。只有真的
+  // 出现过才显示：老引擎没有这个字段，计数为 0 时提它只会增加噪音。
+  const unknown=live?(Number((RUN.smart_hits||{}).domain_unknown)||0):0;
+  // GET 的旧形状带 enabled；如果拿到的是完整 Smart（没有 enabled），有域名即视为启用。
+  // enabled 也是引擎发布的运行时字段：非激活组只按已存配置里有没有域名判断。
+  const enabled=(live&&SMART.enabled!==undefined)?!!SMART.enabled:ds.length>0;
+  // hosts 结果是引擎状态：写入错误和重试排期必须在抬头就可见，不能被任何一行
+  // 的「隧道」或一次成功写入盖掉。非激活组没有这份状态可显示。
+  const hosts=(live&&SMART.hosts&&typeof SMART.hosts==="object")?SMART.hosts:{};
+  const pins=Array.isArray(hosts.written_pins)?hosts.written_pins:[];
+  const skips=Array.isArray(hosts.skipped)?hosts.skipped:[];
+  const warns=Array.isArray(hosts.warnings)?hosts.warnings:[];
+  const conflicts=Array.isArray(hosts.conflicts)?hosts.conflicts:[];
+  const hostsErr=typeof hosts.error==="string"&&hosts.error?hosts.error:"";
+  const hostsPending=(typeof hosts.pending==="number"&&Number.isFinite(hosts.pending))?hosts.pending:null;
+  const head=`<div class="sthd"><span class="stix">智能路由</span>
+      <span class="stname" style="padding:0">${live?"监测域名（由引擎接管）":"监测域名（已存配置，引擎未接管）"}</span>
+      ${SMART_DLG_OPEN?'<span class="pill on">配置中</span>':'<span class="pill" id="smartRO">只读</span>'}
+      ${live?"":'<span class="pill" title="这个组不是当前激活组：只有已存配置，没有实时探测、hosts 写入与命中计数">未激活 · 仅存配置</span>'}
+      ${enabled?"":'<span class="pill">未启用</span>'}
+      ${hostsErr?`<span class="pill bad" title="托管 hosts 写入失败：${esc(hostsErr)}">hosts 失败: ${esc(hostsErr)}</span>`:""}
+      ${hostsPending!==null?'<span class="pill" title="失败的 hosts 写入已排期重试">hosts 待重试</span>':""}
+      <span class="mini mono" style="margin-left:auto">${ds.length} 个域名</span>
+      <button class="btn sm" data-act="smartcfg" title="添加/修改监测域名与解析来源">配置</button></div>`;
+  const nameEq=(v,name)=>typeof v==="string"&&v.toLowerCase()===name.toLowerCase();
+  const rows=ds.map(d=>{
+    const st=SMART_STATE[d.state]||[String(d.state||"未知"),""];
+    const method=SMART_METHOD[d.method]||String(d.method||"");
+    const iv=Number(d.interval_s)||0;
+    // 面板按分钟编辑，卡片也按分钟读；不是整分钟的（手改 JSON）才退回秒。
+    const every=iv?(iv%60?`每 ${iv}s`:`每 ${iv/60} 分钟`):"间隔未设";
+    // next_check_at 是引擎时钟上的毫秒数，不是墙钟：0 = 还没排期，其余也只报间隔，
+    // 不把它当几点几分显示。完整 Smart 里同义字段叫 next_check_ms。
+    const nextAt=Number(d.next_check_at!=null?d.next_check_at:d.next_check_ms)||0;
+    const when=nextAt>0?every:`${every} · 待调度`;
+    // 最近一次探测的两族结论与当前出口：没有样本就明说「尚未探测」，不画 0/0。
+    const last=(d.last&&typeof d.last==="object")?d.last:{};
+    const lab=v=>SMART_SAMPLE_ZH[v]||"";
+    const seen=[lab(last.v4),lab(last.v6)];
+    const samples=live?(seen[0]||seen[1]?`v4 ${seen[0]||"—"} / v6 ${seen[1]||"—"}`:"尚未探测")
+      :"未激活 · 无实时样本";
+    // 引擎选中的地址（probe.pin.ips[0]）与 hosts 写入是两条结论：pin 是探测
+    // 选出的地址，hosts 是写入托管文件的结果。隧道态也有 pin，只是不写 hosts。
+    const pinAddr=(live&&d.pin&&typeof d.pin==="object"&&Array.isArray(d.pin.ips)
+      &&typeof d.pin.ips[0]==="string"&&d.pin.ips[0])?d.pin.ips[0]:"";
+    // hosts 结果与探测地址都是引擎状态：/api/smart 的 hosts 可能缺失，不能假设非空。
+    // hosts 结论按名字汇报：跳过/警告/冲突可能落在这一行的任何一个名字上。
+    const names=[d.domain,...(Array.isArray(d.aliases)?d.aliases:[])]
+      .filter(n=>typeof n==="string"&&n);
+    const wrote=pins.find(p=>p&&nameEq(p.domain,d.domain));
+    const skipped=skips.find(p=>p&&names.some(n=>nameEq(p.domain,n)));
+    const warned=warns.find(p=>p&&names.some(n=>nameEq(p.domain,n)));
+    const conflicted=conflicts.some(n=>names.some(x=>nameEq(n,x)));
+    const pr=(d.probe&&typeof d.probe==="object")?d.probe:{};
+    const probeBits=[];
+    for(const fam of (live?["v4","v6"]:[])){
+      const f=pr[fam];
+      if(!f||typeof f!=="object")continue;
+      // absent/inconclusive/not_measured 都不是地址结论，绝不能显示 addr。
+      if(f.sample!=="fast"&&f.sample!=="slow")continue;
+      // ok=false 表示方法探测失败：地址可能只是 TCP 可达，不是可用出口。
+      if(f.ok!==true)continue;
+      if(typeof f.addr!=="string"||!f.addr)continue;
+      const ms=(typeof f.ms==="number"&&Number.isFinite(f.ms))?` ${Math.trunc(f.ms)}ms`:"";
+      probeBits.push(`${fam} ${f.addr}${ms}`);
+    }
+    // 先写选中地址，再逐条列出 hosts 结论与错误：任一成立都要画出来，
+    // 不能因为「隧道」或「已写入」提前返回而吞掉跳过原因/写入错误。
+    const hostBits=[];
+    if(pinAddr)hostBits.push(`选中 ${pinAddr}`);
+    if(wrote)hostBits.push(`hosts 钉住 ${wrote.ip||""}${warned?`（${warned.reason||"本轮测量失败"}）`:""}`);
+    if(conflicted)hostBits.push("未写入 hosts（冲突跳过）");
+    if(skipped)hostBits.push(`未写入 hosts（${skipped.reason||"原因未知"}）`);
+    if(hostsErr)hostBits.push(`未写入 hosts（${hostsErr}）`);
+    if(d.state==="tunnel")hostBits.push("隧道（出口由阶段三决定）");
+    else if(d.state==="free"&&probeBits.length&&!wrote&&!conflicted&&!skipped&&!hostsErr)
+      hostBits.push("探测最快："+probeBits.join(" / "));
+    // 只读基线行：当前本地分钟上的曲线值、本轮实测值与倍率、连续 breach 桶数
+    // （2 个就触发一次真实探测）。没有可编辑输入。
+    const bl=(live&&d.baseline&&typeof d.baseline==="object")?d.baseline:null;
+    let baselineLine="";
+    if(bl){
+      const value=(typeof bl.value_ms==="number"&&Number.isFinite(bl.value_ms))?bl.value_ms:800;
+      const initial=bl.initial===true;
+      const burst=Math.max(0,Math.min(2,Math.trunc(Number(bl.burst)||0)));
+      const sample=(typeof bl.sample_ms==="number"&&Number.isFinite(bl.sample_ms)&&bl.sample_ms>0)?bl.sample_ms:null;
+      // sample_ms 只有基线自己那一轮测量才有；引擎没测（或本轮没落盘）时，
+      // 「当前」退回本轮探测实测的那一族：优先 v4，其次 v6。两个都没有就
+      // 只报基线，不编一个当前值。
+      const famMs=fam=>{
+        const f=pr[fam];
+        if(!f||typeof f!=="object")return null;
+        if(f.sample!=="fast"&&f.sample!=="slow")return null;
+        if(f.ok!==true)return null;
+        return (typeof f.ms==="number"&&Number.isFinite(f.ms))?f.ms:null;
+      };
+      const current=sample!==null?sample:(famMs("v4")!==null?famMs("v4"):famMs("v6"));
+      // 「当前」排在最前：右栏窄到要省略时，先被吃掉的是基线/突发，
+      // 用户最关心的当前值与倍率不会被截掉。
+      const bits=[];
+      if(current!==null)
+        bits.push(`当前 ${Math.round(current)}ms（${(current/Math.max(1,value)).toFixed(1)}×）`);
+      bits.push(initial?`基线 ${Math.round(value)}ms（初始）`:`基线 ${hhmm(bl.minute)} ${Math.round(value)}ms`);
+      bits.push(`突发 ${burst}/2`);
+      if(bl.degraded===true)bits.push("持续异常");
+      baselineLine=`<span class="note mono sbase">${esc(bits.join(" · "))}</span>`;
+    }
+    // 一行放完：左边是「这条配置是什么」（名字、状态、方式、间隔、样本），
+    // 右边靠右对齐是「引擎现在把它放到哪」（选中地址/hosts 结论、基线曲线）。
+    return `<div class="srow">
+      <span class="sleft"><span class="sname">${esc(d.domain)}</span>
+        <span class="pill ${st[1]}">${esc(st[0])}</span>
+        ${d.manual?'<span class="pill on" title="手动固定：探测照常跑，只更新显示，不迁移">手动</span>':""}
+        <span class="note">${esc(method)} · ${esc(when)} · ${esc(samples)}</span></span>
+      <span class="sright">${hostBits.length?`<span class="note mono">${esc(hostBits.join(" · "))}</span>`:""}
+        ${baselineLine}</span></div>`;
+  }).join("");
+  const body=ds.length?rows:`<div class="srow"><span class="note">尚未添加监测域名</span></div>`;
+  // 命中计数是激活组的运行时账：非激活组没有这本账，只能说明这里只有配置。
+  const foot=live
+    ?`<div class="srow"><span class="note mono">命中 ${num(h.total)} · 直连 ${num(h.direct)} · 隧道 ${num(h.tunnel)}${
+      unknown?` · 无域名 ${num(unknown)}`:""}</span></div>`
+    :`<div class="srow"><span class="note mono">未激活：没有命中计数、探测结果与 hosts 写入</span></div>`;
+  return `<div class="stage smartcard">${head}${body}${foot}
+    <div class="snote">${live?"监测域名由智能路由接管，原有规则（含拦截）对它不再生效。"
+      :"这个组不是当前激活组：这里的域名只是存好的配置，正在跑的仍是激活组那份。"}</div></div>`;
+}
+/* 轮询只换这一张卡片：下面的阶段里可能有正在输入的名字/条目，不能整条通道重画。 */
+function renderSmartCard(){
+  const el=document.getElementById("smartCard");
+  if(!el)return;
+  const html=smartCard();
+  if(html===SMARTSIG)return;
+  SMARTSIG=html;el.innerHTML=html;
+}
+/* 卡片和对话框都跟着「查看中」的组走：读写一律带 ?group=VIEW。策略里有这个组但
+   smart.json 里还没槽位，服务端就答一份空 profile（live:false），第一次保存建槽位；
+   两个文件里都没有这个名字才是 400。 */
+const smartUrl=()=>VIEW?`/api/smart?group=${encodeURIComponent(VIEW)}`:"/api/smart";
+let SMART_SEQ=0;                                // 每次读取一个号：换组后旧答案一律作废
+async function pollSmart(){
+  const seq=++SMART_SEQ;                        // 慢响应不能盖掉换组后的卡片
+  let r=null;
+  try{ r=await api(smartUrl()) }catch(e){ r=null }   // 旧引擎/别的组没有这个路由：静默当没有
+  if(seq!==SMART_SEQ)return;                    // 期间已经换过组或又刷过一次：这份答案过期了
+  // 形状不认识（null、数组、没有 domains）就整张卡片不画：宁可空着也不猜。
+  SMART=(r&&typeof r==="object"&&!Array.isArray(r)&&Array.isArray(r.domains))?r:null;
+  // live 由服务端说（?group= 非激活组 → false）；旧引擎不给这个字段就自己比。
+  SMART_LIVE=!!SMART&&((typeof SMART.live==="boolean")?SMART.live:VIEW===ACTIVE);
+  renderSmartCard();
+}
+
+/* ---- 智能路由配置对话框：打开时读一次 /api/smart ---- */
+let SMART_SAVING=false;
+const smartPick=(v,d)=>typeof v==="number"&&Number.isFinite(v)?v:d;
+const SMART_SAMPLES=["fast","slow","absent","inconclusive","not_measured"];
+const SMART_SAMPLE_ZH={fast:"快",slow:"慢",absent:"无地址",inconclusive:"不可信",not_measured:"未测"};
+function smartNewDomain(){
+  return {domain:"",aliases:[],method:"tcp",request:"",auto_http:false,interval_s:600,
+    thresholds:{slow_ms:800,stall_pct:20,min_samples:3},state:"free",manual:false,
+    generation:0,state_since_ms:0,next_check_ms:0,pin:null,last:{v4:"absent",v6:"absent"}};
+}
+/* 一行多个名字：逗号/分号/空白（含全角）分隔，第一个才是探测目标。 */
+const SMART_NAME_SEP=/[\s,;，；]+/;
+function smartNames(value){
+  return String(value||"").split(SMART_NAME_SEP).map(n=>n.trim()).filter(Boolean);
+}
+function smartNamesText(d){
+  const names=[d.domain,...(Array.isArray(d.aliases)?d.aliases:[])];
+  return names.filter(n=>typeof n==="string"&&n).join(", ");
+}
+/* GET /api/smart 的两种形状都收：旧卡片只给展示字段，完整 Smart 给全部字段。
+   缺的字段补默认值；已有字段（阈值/固定地址/采样/代数）原样带回去，不丢状态。 */
+function smartDraftFrom(raw){
+  const src=(raw&&typeof raw==="object"&&!Array.isArray(raw))?raw:{};
+  const srcDomains=Array.isArray(src.domains)?src.domains:[];
+  const domains=[];
+  for(const d of srcDomains){
+    if(!d||typeof d!=="object")continue;
+    if(domains.length>=SMART_MAX_DOMAINS)break;
+    const th=(d.thresholds&&typeof d.thresholds==="object")?d.thresholds:{};
+    const last=(d.last&&typeof d.last==="object")?d.last:{};
+    domains.push({
+      domain: typeof d.domain==="string"?d.domain:"",
+      aliases: (Array.isArray(d.aliases)?d.aliases:[])
+        .filter(a=>typeof a==="string").map(a=>a.trim()).filter(Boolean),
+      method: SMART_METHODS.includes(d.method)?d.method:"tcp",
+      request: typeof d.request==="string"?d.request:"",
+      auto_http: d.auto_http===true,
+      interval_s: Math.max(60,Math.trunc(smartPick(d.interval_s,600))),
+      thresholds: {
+        slow_ms: smartPick(th.slow_ms,800),
+        stall_pct: smartPick(th.stall_pct,20),
+        min_samples: smartPick(th.min_samples,3)
+      },
+      state: SMART_STATES.includes(d.state)?d.state:"free",
+      manual: d.manual===true,
+      generation: Math.max(0,Math.trunc(smartPick(d.generation,0))),
+      state_since_ms: Math.max(0,Math.trunc(smartPick(d.state_since_ms,0))),
+      next_check_ms: Math.max(0,Math.trunc(smartPick(
+        d.next_check_ms!=null?d.next_check_ms:d.next_check_at,0))),
+      pin: d.pin&&typeof d.pin==="object"?d.pin:null,
+      last: {
+        v4: SMART_SAMPLES.includes(last.v4)?last.v4:"absent",
+        v6: SMART_SAMPLES.includes(last.v6)?last.v6:"absent"
+      }
+    });
+  }
+  return {
+    version: Number.isInteger(src.version)&&src.version>0?src.version:1,
+    resolvers: (Array.isArray(src.resolvers)?src.resolvers:[])
+      .filter(r=>typeof r==="string").map(r=>r.trim()).filter(Boolean),
+    domains
+  };
+}
+/* 保存失败时把服务端返回的 problems 逐条摆进对话框；不用 innerHTML 拼用户/服务端文本。 */
+function smartShowProblems(title,problems){
+  const box=document.getElementById("sm-errors");
+  box.replaceChildren();
+  const list=Array.isArray(problems)?problems.filter(p=>p!=null&&String(p).length):[];
+  if(!list.length){box.hidden=true;return}
+  const b=document.createElement("b");b.textContent=title;
+  const ul=document.createElement("ul");
+  for(const p of list){
+    const li=document.createElement("li");li.textContent=String(p);ul.append(li);
+  }
+  box.append(b,ul);box.hidden=false;
+  box.scrollIntoView({block:"nearest"});
+}
+function updateSmartRowsState(){
+  const rows=document.querySelectorAll("#sm-rows .smrow");
+  document.getElementById("sm-count").textContent=rows.length+" / "+SMART_MAX_DOMAINS;
+  document.getElementById("sm-empty").hidden=rows.length>0;
+  document.getElementById("sm-add").disabled=rows.length>=SMART_MAX_DOMAINS;
+}
+function smartSelect(values,labels,current,className){
+  const sel=document.createElement("select");sel.className=className;
+  for(const v of values){
+    const o=document.createElement("option");o.value=v;
+    o.textContent=(labels&&labels[v])||v;
+    if(v===current)o.selected=true;
+    sel.append(o);
+  }
+  return sel;
+}
+/* 存储的 request 是不是 URL；只有能解析成 http(s) 的才放进网址框。 */
+function smartUrlFromStored(request){
+  const text=(typeof request==="string"?request:"").trim();
+  if(!/^https?:\/\//i.test(text))return "";
+  try{new URL(text);return text}catch(e){return ""}
+}
+/* 网址 → 探测请求。空=默认 https://<域名>/；高级原文优先但两者不能并存；
+   网址原样作为探测目标；主机不要求等于行域名。 */
+function smartProbeRequest(urlRaw,rawReq,domain,method){
+  if(method!=="http")return {request:"",auto_http:false};
+  const raw=(rawReq||"").trim();
+  const text=(urlRaw||"").trim();
+  if(raw&&text)return {error:"网址和「高级」原始请求不能同时填"};
+  if(raw)return {request:raw,auto_http:false};
+  if(!text)return {request:"",auto_http:true};
+  let url=text;
+  if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)){
+    if(url.startsWith("/"))url="https://"+domain+url;
+    else if(url.startsWith("?"))url="https://"+domain+"/"+url;
+    else url="https://"+url;
+  }
+  let parsed;
+  try{parsed=new URL(url)}catch(e){return {error:"不是合法的网址："+text}}
+  if(parsed.protocol!=="http:"&&parsed.protocol!=="https:")
+    return {error:"协议只能是 http 或 https"};
+  if(parsed.username||parsed.password)return {error:"网址不能带用户名或密码"};
+  if(parsed.port==="0")return {error:"端口不能是 0"};
+  return {request:parsed.href,auto_http:true};
+}
+function appendSmartRow(d,focus){
+  const rows=document.getElementById("sm-rows");
+  if(rows.querySelectorAll(".smrow").length>=SMART_MAX_DOMAINS)return false;
+  const row=document.createElement("div");row.className="smrow";
+
+  const name=document.createElement("input");
+  name.type="text";name.className="sm-domain";name.value=smartNamesText(d);
+  name.placeholder="example.com, www.example.com";name.spellcheck=false;name.autocomplete="off";
+  name.setAttribute("aria-label","域名（可多个，仅第一个用于探测）");
+
+  const method=smartSelect(SMART_METHODS,null,d.method,"sm-method");
+  method.setAttribute("aria-label","探测方式");
+  const interval=document.createElement("input");
+  // 面板填的是分钟，字段仍是 interval_s（秒，最少 60）：显示分钟，保存时 ×60。
+  interval.type="number";interval.className="sm-interval";interval.min="1";
+  interval.step="1";interval.value=String(Math.max(1,Math.round((Number(d.interval_s)||0)/60)));
+  interval.setAttribute("aria-label","探测间隔（分钟，最少 1）");
+  // 一个下拉表达用户意图：自动＝让探测决定；强制 v4/v6/隧道＝把状态下死，
+  // 探测只更新显示。v6 只有在该族已被确认「无地址」时才禁选。
+  const choice=smartSelect(
+    ["auto","v4","v6","tunnel"],
+    {auto:"自动",v4:"强制 IPv4",v6:"强制 IPv6",tunnel:"隧道"},
+    !d.manual?"auto":d.state==="force_v4"?"v4":d.state==="force_v6"?"v6":d.state==="tunnel"?"tunnel":"auto",
+    "sm-choice",
+  );
+  choice.setAttribute("aria-label","自动由探测决定，或强制 IPv4/IPv6/隧道");
+  const last6=(d.last&&typeof d.last==="object")?d.last.v6:"";
+  const v6opt=[...choice.options].find(o=>o.value==="v6");
+  if(v6opt&&last6==="absent")v6opt.disabled=true;
+
+  const remove=document.createElement("button");
+  remove.type="button";remove.className="sm-remove";remove.dataset.act="sm-remove";
+  remove.title="删除该域名";remove.textContent="×";
+  // 只读探测：不保存、不改路由，结果就写在这行下面。
+  const runTest=document.createElement("button");
+  runTest.type="button";runTest.className="sm-test";runTest.dataset.act="sm-test";
+  runTest.title="立即双栈探测；不写入 smart.json，也不改变当前状态";
+  runTest.textContent="测试";
+  const actions=document.createElement("div");actions.className="sm-actions";
+  actions.append(runTest,remove);
+
+  // 对话框不编辑的字段挂在行上原样回传，保存不会丢阈值/采样/固定地址。
+  row._smart={
+    request: typeof d.request==="string"?d.request:"",
+    auto_http: d.auto_http===true,
+    thresholds: d.thresholds||{slow_ms:800,stall_pct:20,min_samples:3},
+    generation: smartPick(d.generation,0),
+    state_since_ms: smartPick(d.state_since_ms,0),
+    next_check_ms: smartPick(d.next_check_ms,0),
+    pin: d.pin&&typeof d.pin==="object"?d.pin:null,
+    last: d.last||{v4:"absent",v6:"absent"}
+  };
+  const reqWrap=document.createElement("div");
+  reqWrap.className="smreq";
+  // 标准 URL：协议、端口、路径、查询都按 URL 语义生效。
+  const urlBox=document.createElement("input");
+  urlBox.type="url";urlBox.className="sm-url";urlBox.spellcheck=false;urlBox.autocomplete="off";
+  urlBox.setAttribute("aria-label","探测网址（仅 HTTP）");
+  urlBox.value=smartUrlFromStored(d.request);
+  const raw=document.createElement("textarea");
+  raw.className="sm-raw";raw.spellcheck=false;
+  raw.placeholder="GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n";
+  raw.setAttribute("aria-label","原始探测请求（高级）");
+  raw.value=urlBox.value?"":(typeof d.request==="string"?d.request:"");
+  const adv=document.createElement("details");
+  const sum=document.createElement("summary");
+  sum.textContent="高级：直接写原始 HTTP 请求（填了它就不用上面的网址）";
+  adv.append(sum,raw);
+  reqWrap.append(urlBox,adv);
+  const syncReq=()=>{
+    const http=method.value==="http";
+    reqWrap.classList.toggle("open",http);
+    const first=smartNames(name.value)[0]||"example.com";
+    urlBox.placeholder="https://"+first+"/";
+  };
+  // 新行直接粘贴完整网址时，用 URL 主机填该行域名，省掉“先填域名再报错”。
+  const fillDomain=()=>{
+    const text=urlBox.value.trim();
+    if(!text||name.value.trim())return;
+    // A path or query alone has no host to derive; prefixing https:// would
+    // make the WHATWG parser read the first segment as a hostname.
+    if(text.startsWith("/")||text.startsWith("?"))return;
+    let url=text;
+    if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(url))url="https://"+url;
+    try{name.value=new URL(url).hostname.replace(/\.$/,"")}catch(e){}
+  };
+  urlBox.addEventListener("blur",fillDomain);
+  method.addEventListener("change",syncReq);
+  syncReq();
+
+  row.append(name,method,interval,choice,actions);
+  const testWrap=document.createElement("div");
+  testWrap.className="smtest";testWrap.hidden=true;
+  row._smUrl=urlBox;row._smRaw=raw;
+  row._smTest=runTest;row._smTestWrap=testWrap;
+  rows.append(row,testWrap,reqWrap);
+  updateSmartRowsState();
+  if(focus)name.focus();
+  return true;
+}
+/* ---- 「测试」：立即双栈探测，只画结果，不保存 ---- */
+function smartTestFamilyText(f){
+  const label=(f&&f.family==="v6")?"v6":"v4";
+  const sample=(f&&typeof f.sample==="string")?(SMART_SAMPLE_ZH[f.sample]||"不可信"):"不可信";
+  const bits=[label+" "+sample];
+  if(f&&typeof f.connect_ms==="number"&&Number.isFinite(f.connect_ms))
+    bits.push(Math.trunc(f.connect_ms)+"ms");
+  if(f&&typeof f.chosen==="string"&&f.chosen)bits.push(f.chosen);
+  return bits.join(" ");
+}
+function smartTestError(box,msg){
+  box.replaceChildren();box.hidden=false;
+  const line=document.createElement("div");line.className="smtest-line bad";
+  line.textContent=msg;
+  box.append(line);
+}
+/* 全部用 textContent：服务端/解析器文本永远不进 innerHTML。 */
+function smartTestRender(box,report){
+  const out=(report&&typeof report==="object"&&!Array.isArray(report))?report:null;
+  if(!out){smartTestError(box,"测试响应形状不认识");return}
+  box.replaceChildren();box.hidden=false;
+  const line=document.createElement("div");line.className="smtest-line";
+  const head=document.createElement("span");
+  // host 是引擎真正解析/拨号的名字：自定义 URL 时它不等于行域名。
+  const host=(typeof out.host==="string")?out.host:"";
+  const aim=(typeof out.port==="number"&&out.port>0)
+    ? "目标 "+(host?host+" ":"")+(out.tls?"TLS":"明文")+" :"+out.port
+    : "目标未拨号（"+(out.kind==="invalid"?"网址无效":out.kind||"未知")+"）"+(host?" "+host:"");
+  head.textContent=aim+" · "+smartTestFamilyText(out.v4)+" · "+smartTestFamilyText(out.v6);
+  line.append(head);
+  box.append(line);
+
+  // 展开态默认打开：关着的「详情」等于没有，用户点了测试就是要看候选表。
+  const detail=document.createElement("details");detail.className="smtest-details";detail.open=true;
+  const sum=document.createElement("summary");sum.textContent="详情（候选地址）";
+  detail.append(sum);
+  for(const f of [out.v4,out.v6]){
+    if(!f||typeof f!=="object")continue;
+    const fam=document.createElement("div");fam.className="smtest-fam";
+    fam.textContent=smartTestFamilyText(f)+
+      (typeof f.reason==="string"&&f.reason?" · "+f.reason:"");
+    detail.append(fam);
+    const candidates=Array.isArray(f.candidates)?f.candidates:[];
+    if(!candidates.length){
+      const none=document.createElement("div");none.className="smtest-cand";
+      none.textContent="无候选地址";detail.append(none);continue;
+    }
+    for(const c of candidates){
+      if(!c||typeof c!=="object")continue;
+      const item=document.createElement("div");item.className="smtest-cand";
+      const source=(typeof c.source==="string"&&c.source)?c.source:"系统";
+      const addr=typeof c.addr==="string"?c.addr:"?";
+      const ms=(typeof c.connect_ms==="number")?Math.trunc(c.connect_ms)+"ms":"-";
+      const picked=typeof f.chosen==="string"&&f.chosen===c.addr;
+      const ok=c.ok===true;
+      item.textContent=source+" → "+addr+" → "+ms+" → "+
+        (picked?"选中":(ok?"未选中":"未选中（失败）"));
+      detail.append(item);
+    }
+  }
+  box.append(detail);
+}
+async function startSmartRowTest(btn){
+  const row=btn.closest(".smrow");
+  if(!row||!row._smTestWrap)return;
+  const box=row._smTestWrap;
+  const nameEl=row.querySelector(".sm-domain");
+  const names=smartNames(nameEl?nameEl.value:"");
+  const domain=names[0]||"";
+  if(!domain){smartTestError(box,"请先填写域名");return}
+  const methodEl=row.querySelector(".sm-method");
+  const method=methodEl?methodEl.value:"tcp";
+  const probe=smartProbeRequest(
+    row._smUrl?row._smUrl.value:"",
+    row._smRaw?row._smRaw.value:"",
+    domain,
+    method,
+  );
+  if(probe.error){smartTestError(box,probe.error);return}
+  const request=probe.request;
+  const autoHttp=probe.auto_http;
+  const seq=SMART_DLG_SEQ;
+  btn.disabled=true;btn.textContent="测试中…";
+  box.hidden=false;box.replaceChildren();
+  const waiting=document.createElement("div");waiting.className="smtest-line";
+  waiting.textContent="测试中…";box.append(waiting);
+  try{
+    const report=await api("/api/smart/test",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({domain,method,request,auto_http:autoHttp}),
+      timeout:20000
+    });
+    if(seq===SMART_DLG_SEQ)smartTestRender(box,report);
+  }catch(e){
+    if(seq!==SMART_DLG_SEQ)return;
+    const problems=(e&&Array.isArray(e.problems))?e.problems.filter(Boolean):[];
+    const why=problems.length
+      ? problems.join("；")
+      : ((e&&e.name==="AbortError")
+        ? "控制面 20s 内没有回答（探测超时）"
+        : ((e&&e.message)||String(e)));
+    smartTestError(box,"测试失败："+why);
+  }finally{
+    if(seq===SMART_DLG_SEQ){btn.disabled=false;btn.textContent="测试"}
+  }
+}
+function resetSmartDialogUI(){
+  document.getElementById("sm-errors").hidden=true;
+  document.getElementById("sm-errors").replaceChildren();
+  document.getElementById("sm-resolvers").value="";
+  document.getElementById("sm-rows").replaceChildren();
+  document.getElementById("sm-empty").hidden=true;
+  document.getElementById("sm-count").textContent="读取中…";
+  document.getElementById("sm-add").disabled=true;
+  const save=document.getElementById("sm-save");
+  save.disabled=true;save.textContent="读取中…";
+}
+async function openSmartDialog(){
+  if(SMART_DLG_OPEN)return;
+  const seq=++SMART_DLG_SEQ;
+  SMART_DLG_OPEN=true;SMART_EDIT=null;SMART_SAVING=false;
+  SMARTSIG="";renderSmartCard();
+  resetSmartDialogUI();
+  document.getElementById("smartModal").classList.remove("hidden");
+
+  // 只在这里读一次；对话框开着的时候不新增轮询。读的就是正在看的那份 profile。
+  const sres=await api(smartUrl()).then(v=>({status:"fulfilled",value:v}))
+    .catch(reason=>({status:"rejected",reason}));
+  if(seq!==SMART_DLG_SEQ)return;                 // 用户已经取消/关了
+
+  const problems=[];
+  let raw=null;
+  const got=sres.status==="fulfilled"?sres.value:null;
+  const gotObj=got&&typeof got==="object"&&!Array.isArray(got)?got:null;
+  // New GET shape: smart = the exact file model to PUT; root domains carry live state.
+  // Old shape (no smart) is still accepted so an older engine can still be edited.
+  if(gotObj&&gotObj.smart&&typeof gotObj.smart==="object"&&Array.isArray(gotObj.smart.domains))
+    raw=gotObj.smart;
+  else if(gotObj&&Array.isArray(gotObj.domains))
+    raw=gotObj;
+  const smartOk=!!raw;
+  if(sres.status!=="fulfilled")
+    problems.push("读取智能路由配置失败："+((sres.reason&&sres.reason.message)||String(sres.reason)));
+  else if(!smartOk)
+    problems.push("读取智能路由配置失败："+(gotObj&&gotObj.smart_problem
+      ?gotObj.smart_problem:"/api/smart 的响应形状不认识"));
+  else if(gotObj&&gotObj.smart_problem)
+    problems.push("当前配置文件有问题："+gotObj.smart_problem+"；修好之前不能从这里保存");
+  const cfg=smartDraftFrom(raw);
+  SMART_EDIT=cfg;
+
+  document.getElementById("sm-resolvers").value=cfg.resolvers.join(", ");
+  for(const d of cfg.domains)appendSmartRow(d,false);
+  updateSmartRowsState();
+
+  const save=document.getElementById("sm-save");
+  // 读不到当前配置（或文件本身有问题）就不让存：否则会用默认值覆盖看不见的字段。
+  const blocked=!smartOk||!!(gotObj&&gotObj.smart_problem);
+  save.disabled=blocked;
+  save.textContent="保存";
+  if(problems.length)smartShowProblems("配置读取失败",problems);
+}
+function closeSmartDialog(){
+  SMART_DLG_SEQ++;
+  SMART_DLG_OPEN=false;SMART_EDIT=null;SMART_SAVING=false;
+  document.getElementById("smartModal").classList.add("hidden");
+  document.getElementById("sm-errors").hidden=true;
+  document.getElementById("sm-errors").replaceChildren();
+  document.getElementById("sm-rows").replaceChildren();
+  document.getElementById("sm-empty").hidden=false;
+  document.getElementById("sm-count").textContent="0 / "+SMART_MAX_DOMAINS;
+  document.getElementById("sm-add").disabled=true;
+  const save=document.getElementById("sm-save");
+  save.disabled=false;save.textContent="保存";
+  SMARTSIG="";renderSmartCard();
+}
+/* 对话框里能编辑的字段覆盖草稿；其余字段从行上带回去。返回完整的 Smart。 */
+function collectSmartDraft(live){
+  const liveBy=new Map();
+  // 键统一成「去空白、去末尾点、小写」：配置里的 FOO.com. 与运行时根条目的
+  // foo.com 必须命中同一条，否则实时状态会悄悄输给文件里的旧值。
+  const norm=v=>v.trim().replace(/\.$/,"").toLowerCase();
+  const feed=(arr)=>{
+    if(!Array.isArray(arr))return;
+    for(const d of arr){
+      if(!d||typeof d!=="object"||typeof d.domain!=="string")continue;
+      const key=norm(d.domain);
+      if(!key)continue;
+      const prev=liveBy.get(key)||{};
+      liveBy.set(key,{
+        state: typeof d.state==="string"?d.state:prev.state,
+        generation: typeof d.generation==="number"?d.generation:prev.generation,
+        pin: d.pin===undefined?prev.pin:(d.pin&&typeof d.pin==="object"?d.pin:null),
+        last: d.last&&typeof d.last==="object"?d.last:prev.last,
+      });
+    }
+  };
+  if(live&&typeof live==="object"){
+    // 先喂文件模型，再喂引擎实时根条目：同名键后者覆盖，实时状态永远赢。
+    if(live.smart&&typeof live.smart==="object")feed(live.smart.domains);
+    feed(live.domains);
+  }
+  const domains=[];
+  const localProblems=[];
+  for(const row of document.querySelectorAll("#sm-rows .smrow")){
+    const extra=row._smart||{};
+    const name=row.querySelector(".sm-domain");
+    const method=row.querySelector(".sm-method");
+    const interval=row.querySelector(".sm-interval");
+    const choice=row.querySelector(".sm-choice");
+    const picked=choice?choice.value:"auto";
+    // 输入是分钟：×60 写回 interval_s；不足 1 分钟按 1 分钟（60s 下限）收口。
+    let mins=Math.trunc(Number(interval.value));
+    if(!Number.isFinite(mins)||mins<1){mins=1;interval.value="1"}
+    const every=mins*60;
+    const names=smartNames(name.value);
+    const domain=names[0]||"";
+    if(!domain){
+      localProblems.push("（未命名域名）：请填写域名");
+      continue;
+    }
+    const probe=smartProbeRequest(
+      row._smUrl?row._smUrl.value:"",
+      row._smRaw?row._smRaw.value:"",
+      domain,
+      method.value,
+    );
+    if(probe.error){
+      localProblems.push(domain+"："+probe.error);
+      continue;
+    }
+    const request=probe.request;
+    const autoHttp=probe.auto_http;
+    // 自动：带回实时 state/generation（PUT 整份覆盖文件，省略会被 serde 默认成
+    // free/0）；强制：manual:true + 对应 state，pin 必须清空，由 planner 用新鲜
+    // 探测重新钉地址，避免另一族的陈旧 pin 越过保存边界。
+    const item={
+      domain,
+      aliases:names.slice(1),
+      method:method.value,
+      request,
+      auto_http:autoHttp,
+      interval_s:every,
+      thresholds: extra.thresholds||{slow_ms:800,stall_pct:20,min_samples:3},
+      manual:picked!=="auto",
+      state_since_ms: Math.max(0,Math.trunc(smartPick(extra.state_since_ms,0))),
+      next_check_ms: Math.max(0,Math.trunc(smartPick(extra.next_check_ms,0))),
+      pin: extra.pin==null?null:extra.pin,
+      last: extra.last||{v4:"absent",v6:"absent"}
+    };
+    if(picked!=="auto"){
+      item.state=picked==="v4"?"force_v4":picked==="v6"?"force_v6":"tunnel";
+      item.generation=Math.max(0,Math.trunc(smartPick(extra.generation,0)));
+      item.pin=null;
+    }else{
+      const liveEntry=liveBy.get(norm(item.domain));
+      item.state=(liveEntry&&typeof liveEntry.state==="string")
+        ? liveEntry.state
+        : (extra.state||"free");
+      item.generation=Math.max(0,Math.trunc(smartPick(
+        liveEntry&&liveEntry.generation, smartPick(extra.generation,0))));
+      // pin/last 优先用保存前那一刻的实时条目；实时没给才退回对话框草稿。
+      if(liveEntry&&liveEntry.pin!==undefined)item.pin=liveEntry.pin;
+      if(liveEntry&&liveEntry.last)item.last=liveEntry.last;
+    }
+    domains.push(item);
+  }
+  if(localProblems.length){
+    const err=new Error("本地校验未通过");
+    err.problems=localProblems;
+    throw err;
+  }
+  const resolvers=document.getElementById("sm-resolvers").value
+    .split(/[\s,]+/).map(r=>r.trim()).filter(Boolean);
+  return {
+    version: SMART_EDIT?SMART_EDIT.version:1,
+    resolvers,
+    domains
+  };
+}
+async function saveSmartDialog(){
+  if(!SMART_EDIT||SMART_SAVING)return;
+  SMART_SAVING=true;
+  const seq=SMART_DLG_SEQ;
+  const save=document.getElementById("sm-save");
+  save.disabled=true;save.textContent="保存中…";
+  smartShowProblems("",[]);
+  // 自动条目必须保留引擎此刻的 state/generation：PUT 会整份覆盖文件，拿旧值
+  // 保存等于把正在隧道的域名放行、并重置两次一致计数。保存前取一次实时快照。
+  // 快照读不到（或形状不认识）就中止：绝不退回去发对话框打开时的文件值。
+  let live=null;
+  try{ live=await api(smartUrl()); }catch(e){ live=null; }
+  if(!live||typeof live!=="object"||Array.isArray(live)||!Array.isArray(live.domains)){
+    if(seq!==SMART_DLG_SEQ)return;
+    SMART_SAVING=false;
+    smartShowProblems("保存已中止",["无法读取实时状态，未保存"]);
+    save.disabled=false;save.textContent="保存";
+    return;
+  }
+  let body;
+  try{ body=collectSmartDraft(live); }
+  catch(e){
+    if(seq===SMART_DLG_SEQ){
+      smartShowProblems("保存已中止（未写入）",(e&&Array.isArray(e.problems))?e.problems:[String(e&&e.message||e)]);
+      save.disabled=false;save.textContent="保存";
+    }
+    SMART_SAVING=false;
+    return;
+  }
+  try{
+    await api(smartUrl(),{method:"PUT",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(body)});
+    if(seq===SMART_DLG_SEQ)closeSmartDialog();
+    toast("智能路由已保存："+body.domains.length+" 个域名");
+    pollSmart();                                  // 立刻刷新卡片，不另起轮询
+  }catch(e){
+    if(seq!==SMART_DLG_SEQ)return;                // 保存途中被关掉/重开，旧错误不再落到新对话框
+    SMART_SAVING=false;
+    const list=Array.isArray(e.problems)&&e.problems.length?e.problems:[e.message||String(e)];
+    smartShowProblems(e.status===400?"保存被拒绝（未写入）":"保存失败",list);
+    save.disabled=false;save.textContent="保存";
+  }
+}
+
+function renderLane(){
+  const g=group(),DEF=g.s3.def||"direct",defKind=destKind(DEF);
+  const card=smartCard();
+  SMARTSIG=card;
+  document.getElementById("laneIn").innerHTML=
+    `<div id="smartCard">${card}</div>`+
+    stageBlock(0)+stageBlock(1)+`
+    <div class="stage" style="border-top:2px solid #2c3b49">
+      <div class="sthd"><span class="stix">阶段三</span>
+        <span class="stname" style="padding:0">访问列表（逐条 first-match）</span>
+        <span class="note">自上而下第一条命中决定去向；条目自带去向</span>
+        <span class="mini mono" style="margin-left:auto">条目 ${g.s3.entries.length}</span></div>
+      <div class="ents">${g.s3.entries.map((e,i)=>entRow(e,i,2)).join("")||
+        '<div class="stadd"><span class="note">无条目：全部走默认处置</span></div>'}</div>
+      <div class="stadd"><button class="btn sm" data-act="add" data-st="2">＋ 加条目</button>
+        <span class="note">用行右侧箭头调整顺序＝调整优先；只有第一条命中的作数</span></div>
+    </div>
+    <div class="defrow" id="hitrow"><span class="stix">命中</span>
+      <span>按条目各自去向 →</span>
+      <span id="hitdest" class="note"></span>
+      <span style="margin-left:auto;font-size:13px" class="note">已命中流量</span>
+      <span class="hits"><s><b data-stat="h|c">0</b><u>次</u></s><s><span data-stat="h|p">0</span><u>包</u></s><s><span data-stat="h|b">0</span></s></span></div>
+    <div class="defrow"><span class="stix">未命中</span>
+      <span>未通过 / 未命中 →</span>
+      <select data-act="def"><option value="direct" ${DEF==="direct"?"selected":""}>直连</option>
+        <option value="block" ${DEF==="block"?"selected":""}>拦截</option>
+        ${NODEGROUPS.map(n=>`<option value="T${n.i}" ${DEF==="T"+n.i?"selected":""}>走 ${esc(n.name)}</option>`).join("")}
+      </select>
+      <span class="k-${defKind}" style="margin-left:auto;font-size:13px">未命中流量</span>
+      <span class="hits"><s><b data-stat="d|c">0</b><u>次</u></s><s><span data-stat="d|p">0</span><u>包</u></s><s><span data-stat="d|b">0</span></s></span></div>`;
+  syncStats();
+  renderHitRow();
+}
+/* 「命中」行按分流阶段各条目的服务端计数汇总（entries["2:序号"]） */
+function renderHitRow(){
+  const el=document.getElementById("hitdest");
+  if(!liveView()){
+    // 分流条目的计数是激活组的账：查看别的组时这里没有可汇总的东西。
+    if(el) el.innerHTML='<span class="note">未激活组：命中计数只属于当前激活组</span>';
+    return;
+  }
+  const g=group();
+  const byKind={direct:{c:0,p:0,b:0},reject:{c:0,p:0,b:0}};
+  const groups={};
+  g.s3.entries.forEach((e,i)=>{
+    const o=cnt("2:"+i),k=destKind(e.act),b=sum(o);
+    const t=k==="proxy"?(groups[e.act]||(groups[e.act]={c:0,p:0,b:0})):byKind[k];
+    t.c+=o.hits;t.p+=o.packets;t.b+=b;
+  });
+  const tot={c:0,p:0,b:0};
+  const add=o=>{tot.c+=o.c;tot.p+=o.p;tot.b+=o.b};
+  add(byKind.direct);add(byKind.reject);Object.values(groups).forEach(add);
+  const parts=[];
+  if(byKind.direct.c) parts.push(`直连 ${byKind.direct.c}次`);
+  if(byKind.reject.c) parts.push(`拦截 ${byKind.reject.c}次`);
+  for(const [act,o] of Object.entries(groups))
+    if(o.c) parts.push(`${esc(NGBY(NGIDX(act))?NGBY(NGIDX(act)).name:"节点组 "+act.slice(1))} ${o.c}次`);
+  if(el) el.innerHTML=parts.length?parts.join("　"):"暂无命中";
+  setStat(document.querySelector('[data-stat="h|c"]'),nf(tot.c));
+  setStat(document.querySelector('[data-stat="h|p"]'),nf(tot.p));
+  setStat(document.querySelector('[data-stat="h|b"]'),fs(tot.b));
+}
+/* 出口一栏只渲染 GET /api/selection：rows 的顺序就是引擎的最终顺序，
+   selected 就是当前节点。这里不做任何排序，也不推导可用性。 */
+let SEL=null,SEL_PENDING=false;
+const NG_SEL=i=>SEL&&SEL.groups?SEL.groups[i]:null;
+const usedGroups=()=>{const g=group();return new Set(g?g.s3.entries.filter(e=>destKind(e.act)==="proxy").map(e=>e.act):[])};
+const shortName=n=>String(n).replace(/\s*\|.*$/,"");   // "hk-example-1 | ..." → "hk-example-1"
+const fmtLat=n=>n==null?"—":Math.round(n)+"ms";
+function outletStateText(sg){
+  if(!sg)return "等待引擎快照…";
+  if(sg.selected)return "生效（新连接） "+shortName(sg.selected);
+  if(sg.next_to_try)return "无可用节点 · 将先试 "+shortName(sg.next_to_try)+"（未生效）";
+  return "无可用节点";
+}
+function ccTags(){
+  const set=new Set();
+  for(const n of NODES)for(const tok of String(n.name).split(/[\s·|、,]+/))if(tok)set.add(tok);
+  for(const ng of NODEGROUPS)for(const c of ng.only)set.add(c);
+  return [...set].sort();
+}
+const FOLD={};   // group id -> collapsed?
+/* 出口栏里每个节点行都来自 selection 的这一行；节点状态文字也由引擎给。 */
+function stateTag(r){
+  if(r.state==="slow")return " · 超阈值";
+  if(r.state==="unverified")return " · 未测";
+  if(r.state==="parked")return " · 冷却";
+  if(r.state==="dead")return " · 失败";
+  return "";
+}
+function renderOutlet(){
+  const used=usedGroups();
+  document.getElementById("outlet").innerHTML=`<h4 class="sect">出口／节点组</h4>`+
+  NODEGROUPS.map(ng=>{
+    const key="T"+ng.i,sg=NG_SEL(ng.i),folded=!!FOLD[ng.id];
+    const rows=(sg&&sg.rows)||[];
+    const byCost=ng.order.includes(COST);
+    const waiting=!sg||(!sg.selected&&sg.basis==="none");
+    const count=rows.length||ng.resolvedMembers.length;
+    const warns=ng.warnings||[];
+    return `<div class="ng ${used.has(key)?"":"unused"} ${folded?"folded":""}" data-ng="${ng.i}">
+      <div class="h"><b>${esc(ng.name)}</b>${used.has(key)?"":'<span class="pill">未被引用</span>'}
+        <select class="pill" data-act="order" data-ng="${ng.i}" title="写 order：组内顺序 / 计费优先 / 延时优先（按实测延迟）">
+          <option value="" ${!ng.order.length?"selected":""}>组内顺序</option>
+          <option value="cost" ${byCost?"selected":""}>计费优先</option>
+          <option value="latency" ${ng.order.includes("latency")?"selected":""}>延时优先</option>
+        </select>
+        <span class="eff" ${waiting?'style="color:var(--di)"':""}>${esc(outletStateText(sg))}</span>
+        <button class="pill" data-act="ngfold" data-ng="${ng.i}" title="${folded?"展开":"折叠"}节点列表">${folded?"▸ "+count:"▾"}</button></div>
+      <div class="prio"><span class="mini">限定名称含</span>
+        <div class="dd" data-ng="${ng.i}">
+          <button class="ddbtn" data-act="ddopen" data-ng="${ng.i}">${ng.only.length?esc(ng.only.join("、")):"不限"} ▾</button>
+          <div class="ddmenu ${ddOpen===ng.i?"open":""}">
+            <input class="ddsearch" placeholder="输入筛选…" data-act="ccq" data-ng="${ng.i}" value="${esc(ccQuery[ng.i]||"")}">
+            <div class="ddlist">
+              ${ccTags().filter(c=>!ccQuery[ng.i]||c.includes(ccQuery[ng.i]))
+                .map(c=>`<label class="dditem"><input type="checkbox" data-act="cc" data-ng="${ng.i}" data-cc="${esc(c)}" ${ng.only.includes(c)?"checked":""}><span>${esc(c)}</span></label>`).join("")
+                || '<div class="dditem" style="color:var(--tx3)">没有可选：先导入订阅</div>'}
+            </div>
+            <div class="ddfoot"><button class="sm" data-act="ccclear" data-ng="${ng.i}">清空（不限）</button></div>
+          </div>
+        </div></div>
+      <div class="fb">超过该值视为不可用：排到最后，不选中 —
+        <input class="maxms" type="number" min="50" step="50" data-act="maxms" data-ng="${ng.i}"
+               value="${esc(String(Math.max(50,ng.maxMs||500)))}" title="与不通同待遇：超过阈值的节点排在可用节点之后，不会被选为当前（最低 50）"> ms</div>
+      ${warns.length?`<div class="prio"><span class="mini" style="color:var(--di)">${esc(warns.join("；"))}</span></div>`:""}
+      ${rows.map(r=>`<div class="nrow ${r.name===sg.selected?"eff":""}${r.name===sg.next_to_try&&!sg.selected?" start":""}" data-n="${esc(r.name)}" data-state="${r.state}">
+          <span class="nm"><i class="dot ${r.usable?"":"dead"}"></i><span>${esc(r.name)}</span>
+            <span class="bl">${r.multiplier}x${stateTag(r)}</span></span>
+          <span class="lat"><span data-lat="${esc(r.name)}">${fmtLat(r.latency_ms)}</span></span></div>`).join("")
+        ||'<div class="prio"><span class="mini">组内没有候选节点：订阅里还没有节点，或 members 都不在当前订阅</span></div>'}
+      <div class="probenote">${sg&&!sg.selected&&sg.basis==="none"?"探测中 · 首轮完成前不选定节点":probeNote()}</div>
+    </div>`}).join("");
+  refreshLatencyText();
+}
+
+/* ================= 统计写入 ================= */
+function setStat(el,v){if(el.textContent!==v){el.textContent=v;el.classList.remove("bump");void el.offsetWidth;
+  el.classList.add("bump")}}
+function syncStats(){
+  const S=STATS,live=liveView();
+  document.querySelectorAll("[data-stat]").forEach(el=>{
+    const[key,f,which]=el.dataset.stat.split("|");
+    let v=null;
+    // 条目/阶段/命中/未命中的计数都来自激活组那套管线：查看别的组时只留一个破折号。
+    if(!live&&(key==="e"||key==="s"||key==="d"||key==="h"))v="—";
+    else if(key==="conns")v=nf(S.conns); else if(key==="pkts")v=nf(S.pkts); else if(key==="bytes")v=fs(S.bytes);
+    else if(key==="k-proxy")v=nf(S.k.proxy); else if(key==="k-direct")v=nf(S.k.direct);
+    else if(key==="k-reject")v=nf(S.k.reject);
+    else if(key==="s"){const s=S.s[+f];v=which==="in"?nf(s.in):which==="go"?nf(s.go):nf(s.x);}
+    else if(key==="d")v=f==="c"?nf(S.d.c):f==="p"?nf(S.d.p):fs(S.d.b);
+    else if(key==="e"){const o=cnt(f);v=which==="c"?nf(o.hits):which==="p"?nf(o.packets):fs(sum(o));}
+    if(v!=null)setStat(el,v);
+  });
+  const fn=document.getElementById("feedn");
+  // In live mode the header belongs to renderLiveConnections (it carries the
+  // port distribution); do not fight it every second.
+  const h = feedMode==="live"
+    ? (fn.dataset.h || "")
+    : `<span>共 <b>${nf(S.conns)}</b> 条</span><span>未命中默认 <b>${nf(S.d.c)}</b> 条</span>
+       <span>本组 ${esc(group().name)}</span>`;
+  if(h && fn.dataset.h!==h){fn.dataset.h=h;fn.innerHTML=h}
+  const bars=document.querySelectorAll(".pbar");
+  [0,1].forEach(i=>{const s=S.s[i],b=bars[i];if(!b)return;const t=Math.max(s.in,1);
+    b.children[0].style.width=(live?s.go/t*100:0)+"%";
+    b.children[1].style.width=(live?s.x/t*100:0)+"%";});
+  renderHitRow();
+}
+
+/* ================= 订阅地址与获取（地址是隐私：只显示掩码） ================= */
+let SUB={has_url:false,url:null,state:"—",nodes:0};
+let subDirty=false;                       // the user is typing: never clobber the box
+const subInput=()=>document.getElementById("suburl");
+document.addEventListener("input",ev=>{if(ev.target&&ev.target.id==="suburl")subDirty=true});
+async function pollSub(){
+  try{
+    const v=await api("/api/subscription");
+    SUB=v||SUB;
+    const st=document.getElementById("substate");
+    const bits=[SUB.has_url?(SUB.url||"已保存"):"未设置地址",SUB.state||"—"];
+    if(SUB.nodes)bits.push(SUB.nodes+" 节点");
+    if(SUB.probes!=null)bits.push("探测 "+SUB.probes+" 轮");
+    const text=bits.join(" · ");
+    if(st.textContent!==text)st.textContent=text;
+    st.title=text;                       // 完整内容悬停可见，行内只截断
+    const box=subInput();
+    if(box&&!subDirty)box.placeholder=SUB.has_url?"已保存，粘贴新地址可更换":"粘贴订阅地址";
+    renderSubTraffic();
+  }catch(e){/* pollState reports control-plane failures */}
+}
+/* 第一行、应用按钮之前的流量读数：只显示服务商声明的配额，不猜。 */
+function renderSubTraffic(){
+  const el=document.getElementById("subTraffic");if(!el)return;
+  const t=SUB&&SUB.traffic?SUB.traffic:null;
+  if(!t||typeof t.total!=="number"||typeof t.left!=="number"||t.total<=0){
+    el.textContent="";el.title="";el.classList.remove("low");return;
+  }
+  const g=n=>(n/1024/1024/1024).toFixed(1)+"G";
+  const parts=["流量 "+g(t.left)+" / "+g(t.total)];
+  // Both facts are independent: a monthly reset day and the plan's expiry.
+  if(typeof t.reset_day==="number"&&t.reset_day>0)parts.push("每月"+t.reset_day+"日重置");
+  if(typeof t.expires_in_days==="number"&&t.expires_in_days>0)parts.push(t.expires_in_days+" 天到期");
+  const text=parts.join(" · ");
+  if(el.textContent!==text)el.textContent=text;
+  el.title=text;
+  el.classList.toggle("low",t.left/t.total<0.15);
+}
+async function saveSubUrl(){
+  const box=subInput();const v=(box.value||"").trim();
+  if(!v){toast("先粘贴订阅地址","warn");return}
+  try{
+    const r=await api("/api/subscription",{method:"PUT",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({url:v})});
+    box.value="";subDirty=false;
+    toast("订阅地址已保存（"+((r&&r.url)||"")+"）");
+    await pollSub();
+  }catch(e){showErr("保存订阅地址失败："+e.message,"write")}
+}
+async function fetchSub(){
+  try{
+    const r=await api("/api/subscription/refresh",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    if(!r||!r.ok){toast((r&&r.error)||"无法开始获取","warn");return}
+    toast("已开始获取订阅…");
+    // The engine only flips to 获取中… after it takes the source lock, and the
+    // scheduler can hold that lock across its own fetch: breaking on the first
+    // non-获取中 answer would exit before the refresh even started.
+    let seenRunning=false;
+    for(let i=0;i<40;i++){
+      await new Promise(x=>setTimeout(x,1500));
+      await pollSub();
+      const st=SUB.state||"";
+      if(/获取中/.test(st)){seenRunning=true;continue}
+      if(seenRunning||/已更新|获取失败|冷却中|没有 subscription/.test(st))break;
+    }
+    // A new subscription can rename every node; the group's member list was
+    // expanded by the server from the old names, so it has to come back too.
+    fillGroups(await api("/api/nodegroups"));
+    NODES=(await api("/api/nodes"))||[];
+    NODES_REV=-1;
+    await pollSelection();
+    renderOutlet();
+  }catch(e){showErr("获取订阅失败："+e.message,"write")}
+}
+
+/* ================= 选择快照（出口的唯一数据源） ================= */
+const jitOf=p=>{const h=((p&&p.hist)||[]).filter(v=>v!=null);
+  return h.length<2?"—":Math.round(Math.max(...h)-Math.min(...h))+"ms"};
+function typingInOutlet(){
+  const a=document.activeElement;
+  return !!(a&&a.closest&&a.closest("#outlet")&&
+    (a.tagName==="INPUT"||a.tagName==="TEXTAREA"||a.tagName==="SELECT"));
+}
+function refreshLatencyText(){
+  if(!SEL)return;
+  document.querySelectorAll("#outlet [data-lat]").forEach(el=>{
+    let row=null;
+    for(const g of SEL.groups||[])for(const r of g.rows||[])if(r.name===el.dataset.lat){row=r;break}
+    setStat(el,row?fmtLat(row.latency_ms):"—");
+  });
+}
+function probeNote(){return probeOn?"探测运行中：每 1.3s 向控制面要一轮结果；关窗即停":
+  "延时来自最近一次探测 "+probeAt+"　点右上「节点探测」按需复测"}
+/* revision 只在顺序/状态/可用性/当前节点变化时变；health_rev 只刷新延时文本。
+   用户正在出口栏输入时先挂起重画，避免把输入框冲掉。 */
+function applySelection(sel){
+  if(!sel||!Array.isArray(sel.groups))return;
+  const prev=SEL;SEL=sel;
+  if(!prev){renderOutlet();return}
+  if(sel.revision!==prev.revision){
+    if(typingInOutlet()){SEL_PENDING=true;return}
+    SEL_PENDING=false;renderOutlet();return;
+  }
+  if(sel.health_rev!==prev.health_rev)refreshLatencyText();
+}
+async function pollSelection(){
+  if(!refreshOn)return;
+  try{applySelection(await api("/api/selection"))}catch(e){/* pollState reports */}
+}
+
+/* ================= 轨迹（GET /api/runtime 的 traces） ================= */
+let feedSeq=0,newestSig=null;
+const tsig=t=>[t.at,t.app,t.dst,t.bytesIn,t.bytesOut,(t.steps||[]).join("|")].join("§");
+let feedMode="traces", liveSeen=new Set();
+/* Live view: the connection table is a snapshot, so rows are kept with the time
+   they were last seen, re-sorted every poll, and dropped once they go quiet.
+   That is what makes the list move instead of freezing after first paint. */
+let LIVE_MAP=new Map();
+let LAST_IO=new Map();      // pid -> bytes at the previous poll
+/* 底栏过滤：选项只来自已获取的连接行；空值＝不过滤（下拉第一行）。 */
+let FEED_APP="",FEED_DEST="";
+/* 「含子域」集合：小写化的目的值。只有当下拉里出现过它的子域时，一个主域名才带通配，
+   所以通配语义只作用于已观察到的值，不需要用户自己写星号。 */
+let FEED_WILD=new Set();
+function feedDestOf(c){return (c.name||dstParts(c.remote||"").host||"").toLowerCase()}
+// v 是不是某个当前观察目的的真后缀（点边界，不是字符串边界）：决定它标不标「含子域」
+function hasSubDest(dests,v){const lv=String(v).toLowerCase();return dests.some(o=>o.toLowerCase().endsWith("."+lv))}
+// 目的过滤谓词：名字精确相等，或（被标成含子域时）按点边界后缀相等。IP 只会走前一条。
+function feedDestMatch(host){
+  if(!FEED_DEST)return true;
+  const d=FEED_DEST.toLowerCase();
+  return host===d||(FEED_WILD.has(d)&&host.endsWith("."+d));
+}
+function syncFeedFilters(){
+  const apps=[...new Set([...LIVE_MAP.values()].map(c=>c.proc))].sort();
+  const dests=[...new Set([...LIVE_MAP.values()].map(c=>{const d=dstParts(c.remote||"").host||"";return c.name||d}))].sort();
+  // 先算通配再过滤：同一次渲染里新出现的子域立刻能被主域名匹配到。
+  FEED_WILD=new Set(dests.filter(v=>hasSubDest(dests,v)).map(v=>v.toLowerCase()));
+  const fill=(el,first,values,current,wild)=>{
+    const opts=[`<option value="">${first}</option>`].concat(
+      values.map(v=>`<option value="${esc(v)}"${v===current?" selected":""}>`
+        +`${esc(v)}${wild&&wild.has(v.toLowerCase())?"（含子域）":""}</option>`));
+    const html=opts.join("");
+    if(el._html!==html){el.innerHTML=html;el._html=html}
+  };
+  fill(document.getElementById("feedApp"),"全部应用",apps,FEED_APP,null);
+  // 选中的主域名可能比自己那一行活得久（行被淘汰、子域行还在）：只要还有行匹配就留在下拉里。
+  let keep=null;
+  if(FEED_DEST&&!dests.includes(FEED_DEST)){
+    // 它不再是观察值，但仍是当前某个观察目的的后缀 → 「含子域」标记照旧
+    if(hasSubDest(dests,FEED_DEST))FEED_WILD.add(FEED_DEST.toLowerCase());
+    if([...LIVE_MAP.values()].some(c=>feedDestMatch(feedDestOf(c))))keep=FEED_DEST;
+  }
+  fill(document.getElementById("feedDest"),"全部目的",keep?[...dests,keep].sort():dests,FEED_DEST,FEED_WILD);
+  if(FEED_APP&&!apps.includes(FEED_APP)){FEED_APP="";document.getElementById("feedApp").value=""}
+  if(FEED_DEST&&!dests.includes(FEED_DEST)&&!keep){FEED_DEST="";document.getElementById("feedDest").value=""}
+}
+async function renderLiveConnections(){
+  let rows=[];
+  try{ rows=await api("/api/connections"); }catch(e){ return; }
+  LIVE_CONNS=rows;
+  const list=document.getElementById("feedlist");
+  if(feedMode!=="live"){ feedMode="live"; LIVE_MAP=new Map(); list.innerHTML=""; }
+
+  const now=Date.now();
+  // Traffic per process since the previous poll: the only ordering signal the
+  // connection table can give us.
+  const rate=new Map();
+  for(const c of rows){
+    if(!c.io)continue;
+    const prev=LAST_IO.get(c.pid);
+    LAST_IO.set(c.pid, c.io);
+    if(prev!==undefined && c.io>=prev) rate.set(c.pid,(rate.get(c.pid)||0)+(c.io-prev));
+  }
+  const isLoop=host=>!host||/^(127\.|\[?::1\]?$|0\.0\.0\.0$)/.test(host)||host.startsWith("::1");
+  let loopCount=0;
+  for(const c of rows){
+    const remote=c.remote||"";
+    const host=dstParts(remote).host||"";
+    if(!host)continue;
+    if(isLoop(host)){ loopCount++; continue; }
+    const proc=(c.process||"（无进程名）").split(/[\\/]/).pop();
+    const key=proc+"|"+remote;
+    const prev=LIVE_MAP.get(key);
+    LIVE_MAP.set(key,{proc,remote,name:c.name||"",proto:c.proto||"tcp",state:c.state||"",
+      cn:!!c.cn, dialMs:(c.dial_ms==null?null:c.dial_ms), via:c.via||"", outcome:c.outcome||"",
+      lport:(c.local||"").replace(/^.*:/,""),
+      // A retained row keeps the time it was last actually seen, not the time
+      // of the poll that replayed it.
+      last:now-(c.age||0)*1000,fresh:!prev,
+      pid:c.pid, rate:(rate.get(c.pid)||0), age:c.age||0, closed:(c.age||0)>0});
+  }
+  // forget rows that have been gone for 10 seconds
+  // The server keeps closed flows for 30s; keep them here just as long.
+  for(const [k,v] of LIVE_MAP) if(now-v.last>35000) LIVE_MAP.delete(k);
+
+  // Busiest first; ties fall back to the most recently seen.
+  // One row per process: the OS table has no per-connection byte counters, so
+  // per-process throughput is the only honest "访问量"; grouping also stops a
+  // dozen identical HTTPS rows from crowding everything else out.
+  // One row per flow, like the prototype: 时间 | 进程 → 域名:端口 | 阶段/状态 | 去向.
+  // A process with several peers gets several rows; that is what the prototype
+  // showed and what makes the panel readable.
+  // Newest first, like the prototype's prepend. The per-process IO delta is
+  // not a per-flow number, so it is not shown here at all.
+  syncFeedFilters();
+  const ordered=[...LIVE_MAP.values()]
+    .filter(c=>(!FEED_APP||c.proc===FEED_APP)&&feedDestMatch(feedDestOf(c)))
+    .sort((a,b)=>b.last-a.last)
+    .slice(0,60);
+  // Decision per destination, from the engine's recent traces.
+  const TR=new Map();
+  for(const t of (RUN.traces||[])){ if(t&&t.dst&&!TR.has(t.dst)) TR.set(t.dst,t); }
+  const keepScroll=list.scrollTop;
+  list.innerHTML="";
+  for(const c of ordered){
+    const d=dstParts(c.remote);
+    let host=c.name||d.host||"?";
+    // "[2408:...:128]:80" — an IPv6 host needs brackets or the port is lost.
+    if(host.includes(":")&&!host.startsWith("["))host="["+host+"]";
+    const port=d.port==null?"":d.port;
+    const row=document.createElement("div");
+    row.className="frow live"+(c.closed?" dead":"");
+    const closedFor=Math.max(1,Math.round((Date.now()-c.last)/1000));
+    // Two separate facts: where the engine sent it (badge) and how it went
+    // (verdict). Mixing them made a failed direct dial read as "直连".
+    const tr=TR.get(c.remote);
+    const path=tr?(tr.decision==="block"?"拦截"
+      :String(tr.decision||"").startsWith("tunnel")?"走节点"
+      :"直连"):"";
+    const verdict =
+      c.outcome==="rejected" ? "已拦截"
+      : c.outcome==="dial_failed" ? "连接失败"
+      : c.outcome==="open" ? "传输中"
+      : c.outcome==="closed" ? "无响应"
+      : c.closed ? `已关闭 ${closedFor}s 前`
+      : "未判定";
+    row.innerHTML=`<span class="t">${hhmmss(new Date(c.last))}</span>
+      <span class="c">${esc(c.proc)}${c.proc==="smartvpn.exe"?' <em>本工具</em>':""} <em>→</em> ${esc(host)}<em>${port?":"+port:""}</em>${
+        c.name&&d.host?` <em>(${esc(d.host)})</em>`:""}${c.cn?` <em>CN</em>`:""}</span>
+      <span class="chips"><span class="chip">${esc(c.proto)} ${esc(c.state)}</span>
+        ${path?`<span class="chip ${path==="走节点"?"proxy":path==="拦截"?"reject":"direct"}">${esc(path)}</span>`:""}
+        ${c.dialMs!=null?`<span class="chip ${c.dialMs>800?"direct":""}">${c.dialMs} ms</span>`:""}
+        ${c.lport?`<span class="chip">本地 ${esc(c.lport)}</span>`:""}</span>
+      <span class="out">${verdict}</span>`;
+    list.appendChild(row);
+  }
+  list.scrollTop=keepScroll;
+  const ports={};
+  for(const c of LIVE_MAP.values()){const p=dstParts(c.remote).port; if(p&&Number(p)<49152) ports[p]=(ports[p]||0)+1;}
+  const dist=Object.entries(ports).sort((a,b)=>b[1]-a[1]).slice(0,4)
+    .map(([p,n])=>`${p}×${n}`).join(" · ");
+  const head=document.getElementById("feedn");
+  const named=[...LIVE_MAP.values()].filter(c=>c.name).length;
+  if(head)head.innerHTML=`<span>${RUN.tun?"已接管":"未接管"} · <b>${LIVE_MAP.size}</b> 条连接（近 10 秒，显示前 ${ordered.length} 条）</span>`+
+    `<span>端口 ${esc(dist)}</span>`+
+    `<span>域名 ${named>0?named+" 条已识别":"未识别（转发时从 TLS SNI 学到）"}</span>`;
+}
+
+function renderTraces(){
+  const ts=RUN.traces;
+  if(!ts.length)return;
+  // traces[0] 是最新的一条：定位上一轮的最新那条，它之前的都是新连接。
+  // 首次（或刷新后）没有基准，整批都当新连接画出来。
+  let start=ts.length;
+  if(newestSig){const i=ts.findIndex(t=>tsig(t)===newestSig);start=i<0?ts.length:i}
+  for(let i=start-1;i>=0;i--)addFeed(ts[i]);
+  newestSig=tsig(ts[0]);
+}
+function addFeed(t){
+  const list=document.getElementById("feedlist");
+  const dec=decOf(t.decision)||"block",k=destKind(dec),keys=refsOf(t);
+  const d=document.createElement("div");
+  d.className="frow"+(k==="reject"?" dead":"");
+  d.dataset.row=(t.at||"")+"_"+(++feedSeq);
+  d.innerHTML=`<span class="t">${esc(t.at||"")}</span>
+    <span class="c">${esc(t.app||"（无进程名）")} <em>→</em> ${esc(t.dst||"（无目的）")}</span>
+    <span class="chips">${(t.steps||[]).map(s=>{const p=prettyStep(s);
+      return `<span class="chip ${p.k}">${esc(p.text)}</span>`}).join("")}</span>
+    <span class="out k-${k}">${esc(destLabel(dec))} <em>·</em> ${fs(tbytes(t))}</span>`;
+  d.onclick=()=>{document.querySelectorAll(".erow.hl").forEach(x=>x.classList.remove("hl"));
+    keys.forEach(key=>{const el=document.querySelector(`.erow[data-eid="${key}"]`);if(el)el.classList.add("hl")});
+    document.querySelectorAll(".frow.hl").forEach(x=>x.classList.remove("hl"));d.classList.add("hl")};
+  list.prepend(d);
+  while(list.children.length>140)list.lastChild.remove();
+}
+
+/* ================= 探测（只画诊断窗口；选点仍由引擎快照决定） ================= */
+let probeOn=false,probeTimer=null,probeRound=0,probeAt="（未探测）",probeBusy=false;
+const probeTargets=()=>{const set=new Set();
+  NODES.forEach(n=>set.add(n.name));
+  if(SEL)for(const g of SEL.groups||[])for(const r of g.rows||[])set.add(r.name);
+  return [...set]};
+function groupOfNode(){const m={};
+  (SEL?SEL.groups:[]).forEach((g,gi)=>{(g.rows||[]).forEach(r=>{
+    (m[r.name]=m[r.name]||[]).push(NODEGROUPS[gi]?NODEGROUPS[gi].name:"节点组 "+(gi+1))})});
+  return m}
+function probeWindow(){
+  const ngOf=groupOfNode();
+  const names=probeTargets();
+  document.getElementById("wprobe").innerHTML=names.map(nm=>{const p=PROBE_HIST[nm]||{hist:[]};return `
+    <div class="prow ${p.ok===false?"down":""}" data-prow="${esc(nm)}">
+      <span class="who"><i class="dot ${p.ok===false?"dead":""}"></i> ${esc(nm)}
+        <span>${esc((ngOf[nm]||["—"]).join("/"))}</span></span>
+      <span class="jit"><span data-jit="${esc(nm)}">${jitOf(p)}</span> · <span data-ewma="${esc(nm)}">${p.ewma?Math.round(p.ewma)+"ms":"—"}</span></span>
+      <span class="spark" data-sp="${esc(nm)}">${Array.from({length:18},()=>'<s style="height:2px"></s>').join("")}</span>
+      <span class="now"><span data-pdlat="${esc(nm)}">${p.lat==null?"—":p.lat}</span><u>ms</u></span>
+      <span class="jit" data-pok="${esc(nm)}" style="text-align:right">${p.ok===undefined?"未测":p.ok?"通":"不通"}</span></div>`}).join("")
+    ||'<div class="prow"><span class="who">没有节点可测：当前订阅里没有节点</span></div>';
+  names.forEach(nm=>{const box=document.querySelector(`[data-sp="${CSS.escape(nm)}"]`),p=PROBE_HIST[nm];
+    if(box&&p)p.hist.forEach((v,i)=>{if(box.children[i])paint(box.children[i],v)})});
+}
+function paint(bar,v){if(v==null){bar.style.height="2px";bar.style.background="#1c2733";return}
+  bar.style.height=Math.max(2,Math.min(26,v/400*26))+"px";
+  bar.style.background=v<130?"#2f7d70":v<220?"#8a6a30":"#8b3b39"}
+function refreshProbeWindow(){
+  document.querySelectorAll("[data-sp]").forEach(box=>{const p=PROBE_HIST[box.dataset.sp];
+    [...box.children].forEach((b,i)=>paint(b,p&&p.hist[i]!=null?p.hist[i]:null))});
+  document.querySelectorAll("[data-pdlat]").forEach(el=>{const p=PROBE_HIST[el.dataset.pdlat];
+    el.textContent=p?(p.ok?(p.lat==null?"—":p.lat):"故障"):"—"});
+  document.querySelectorAll("[data-ewma]").forEach(el=>{const p=PROBE_HIST[el.dataset.ewma];
+    el.textContent=p&&p.ewma?Math.round(p.ewma)+"ms":"—"});
+  document.querySelectorAll("[data-jit]").forEach(el=>{el.textContent=jitOf(PROBE_HIST[el.dataset.jit])});
+  document.querySelectorAll("[data-pok]").forEach(el=>{const p=PROBE_HIST[el.dataset.pok];
+    el.textContent=p?(p.ok?"通":"不通"):"未测"});
+  document.querySelectorAll("[data-prow]").forEach(r=>{const p=PROBE_HIST[r.dataset.prow];
+    r.classList.toggle("down",!!p&&p.ok===false);
+    const dot=r.querySelector(".dot");if(dot)dot.className="dot "+(p&&p.ok===false?"dead":"")});
+}
+/* 一轮探测 = POST /api/probe；rows 只画诊断窗口，selection 才是出口。 */
+function applyProbeResult(resp,withHist){
+  if(!resp||typeof resp!=="object")return;
+  if(resp.stale)toast("探测结果已过期（订阅刚更新），本轮已丢弃","warn");
+  for(const r of (resp.rows||[])){
+    const p=PROBE_HIST[r.node]||(PROBE_HIST[r.node]={hist:[],lat:null,ewma:null});
+    p.ok=!!r.ok;p.lat=r.latency_ms==null?null:r.latency_ms;
+    if(p.ok&&p.lat!=null)p.ewma=p.ewma==null?p.lat:p.ewma*0.72+p.lat*0.28;else p.ewma=null;
+    if(withHist){p.hist.push(p.ok?p.lat:null);if(p.hist.length>18)p.hist.shift()}
+  }
+  if(withHist)refreshProbeWindow();
+  if(resp.selection)applySelection(resp.selection);
+}
+async function probeNow(ng){
+  try{
+    const body=ng?{group:ng.i}:{};
+    const resp=await api("/api/probe",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(body)});
+    applyProbeResult(resp,false);
+  }catch(e){showErr("探测失败："+e.message,"write")}
+}
+async function probeTick(){
+  if(probeBusy)return;                       // 一轮没回来就不发下一轮
+  probeBusy=true;
+  try{
+    const resp=await api("/api/probe",{method:"POST"});
+    probeRound++;
+    applyProbeResult(resp,true);
+    probeAt=hhmmss(new Date());
+    document.getElementById("probeRound").textContent="第 "+probeRound+" 轮 · "+probeAt;
+    hideErr();
+  }catch(e){
+    document.getElementById("probeRound").textContent="本轮探测失败";
+    showErr("POST /api/probe 失败："+e.message);
+  }
+  probeBusy=false;
+}
+function openProbe(){
+  if(probeOn)return;
+  probeOn=true;probeRound=0;
+  document.getElementById("probeWin").classList.remove("hidden");
+  probeWindow();document.getElementById("probeTail").textContent="共 "+probeTargets().length+" 个节点";
+  probeTick();probeTimer=setInterval(probeTick,1300);
+  if(!typingInOutlet())renderOutlet();
+}
+function closeProbe(){
+  probeOn=false;clearInterval(probeTimer);probeTimer=null;
+  document.getElementById("probeWin").classList.add("hidden");
+  if(!typingInOutlet())renderOutlet();
+  toast("探测已停止：延时只留在内存，不写入配置");
+}
+
+/* ================= 条目编辑 ================= */
+let EDIT=null;
+
+/* 下拉候选只来自真实判定过的连接（/api/runtime 的 traces）：应用 / 目的 / 端口。
+   本机是客户端，没有源地址、源端口这回事，所以弹窗里也不出现它们。 */
+/* Suggestions come from what this machine is actually doing: judged traces
+   when the engine runs, plus the live connection table either way. */
+let LIVE_CONNS=[];
+let SKIPPED_V6=0, SKIPPED_LOOP=0, SKIPPED_EPH=0;
+function observed(){
+  const rows=RUN.traces.map(t=>{const d=dstParts(t.dst);
+    return{app:t.app||"",dest:d.host,port:d.port==null?"":String(d.port)}});
+  for(const c of LIVE_CONNS){
+    const d=dstParts(c.remote||"");
+    // Loopback chatter is our own panel talking to itself; it never belongs in
+    // a routing rule. IPv6 stays: most browsing on this machine is v6, and
+    // dropping it made the lists look like they only ever saw port 443.
+    if(!d.host) continue;
+    if(/^(127\.|0\.0\.0\.0$|::1$)/.test(d.host)){ SKIPPED_LOOP++; continue; }
+    rows.push({app:(c.process||"").split(/[\\/]/).pop()||"",dest:c.name||d.host,
+      port:d.port==null?"":String(d.port)});
+  }
+  return rows;
+}
+const MANUAL="__manual__";
+function fillSelect(id, values, current){
+  const el=document.getElementById(id);
+  const list=[...new Set([...(current?[current]:[]), ...values])].filter(v=>v!==undefined);
+  el.innerHTML='<option value="">Any（不限）</option>'+
+    list.map(v=>`<option value="${esc(v)}"${v===current?" selected":""}>${esc(v)}</option>`).join("")+
+    `<option value="${MANUAL}">✎ 手动输入…</option>`;
+  if(current && !list.includes(current)) el.value=current;
+  const manual=document.getElementById(id+"-x");
+  if(current && !list.includes(current)){ el.classList.add("hidden"); manual.classList.remove("hidden"); manual.value=current; }
+  else { el.classList.remove("hidden"); manual.classList.add("hidden"); manual.value=""; }
+  el.onchange=()=>{
+    if(el.value===MANUAL){ el.classList.add("hidden"); manual.classList.remove("hidden"); manual.value=""; manual.focus(); }
+  };
+  manual.oninput=()=>{ /* free text is read on save */ };
+}
+function valueOf(id){
+  const sel=document.getElementById(id), man=document.getElementById(id+"-x");
+  if(sel.classList.contains("hidden")) return man.value.trim();
+  return sel.value===MANUAL ? man.value.trim() : sel.value;
+}
+function fillModalDatalists(seed){
+  SKIPPED_V6=0; SKIPPED_LOOP=0; SKIPPED_EPH=0;
+  const rows=observed();
+  const apps=[...new Set(rows.map(r=>r.app).filter(Boolean))].sort();
+  const app=valueOf("m-app");
+  let scoped=app?rows.filter(r=>r.app===app):rows;
+  if(scoped.length<2)scoped=rows;   // too narrow to be useful: offer everything
+  const dests=[...new Set(scoped.map(r=>normDest(r.dest)))].sort();
+  // A stored value that is not currently observed must survive: fillSelect
+  // switches that field to manual entry instead of blanking it.
+  const curApp=seed&&seed.app!==undefined?seed.app:valueOf("m-app");
+  const curDest=seed&&seed.dest!==undefined?seed.dest:valueOf("m-dest");
+  const curPort=seed&&seed.port!==undefined?seed.port:valueOf("m-port");
+  fillSelect("m-app", apps, curApp);
+  fillSelect("m-dest", dests, curDest);
+  fillSelect("m-port", portsFor(curDest, curApp), curPort);
+  const note=document.getElementById("mcand");
+  if(note){
+    const extra=[];
+    if(SKIPPED_LOOP)extra.push(`${SKIPPED_LOOP} 条回环不入规则`);
+    if(SKIPPED_EPH)extra.push(`${SKIPPED_EPH} 个临时端口（≥49152）未列出`);
+    note.textContent=`候选来自 ${rows.length} 条本机连接`+
+      (extra.length?`（另有 ${extra.join("，")}）`:"")+
+      (RUN.tun?"":"；域名字段需要接管后才能从 TLS SNI 学到，未接管时只能给 IP");
+  }
+}
+function portsFor(dest, app){
+  const bare=(dest||"").replace(/\/(32|128)$/,"");
+  const all=observed()
+    .filter(r=>!bare||r.dest===bare)
+    .filter(r=>!app||r.app===app)
+    .map(r=>r.port).filter(Boolean);
+  // 49152-65535 is the ephemeral range: a *remote* port there is the peer's
+  // client socket, not a service worth a rule. It is counted, not hidden.
+  const seen=all.filter(p=>Number(p)>0&&Number(p)<49152);
+  SKIPPED_EPH=new Set(all.filter(p=>Number(p)>=49152)).size;
+  // Only ports this machine actually used, ordered by how often they were used
+  // and capped: a LAN peer once left 90 one-shot ephemeral ports that would
+  // otherwise bury 80 and 443.
+  const freq=new Map();
+  for(const p of seen) freq.set(p,(freq.get(p)||0)+1);
+  return [...freq.entries()]
+    .sort((a,b)=>b[1]-a[1]||Number(a[0])-Number(b[0]))
+    .slice(0,12).map(([p])=>p);
+}
+const FORM_KINDS=["PROCESS","DOMAIN-SUFFIX","IP-CIDR","DST-PORT","GEOIP","ANY"];
+function entryForm(e){
+  // The file stores one line per entry: `KIND: value` where the value may
+  // itself carry ` + KIND: value` clauses. Rebuild the whole spec first, then
+  // read every clause back into the three fields.
+  const f={app:"",dest:"",port:"",cn:false};
+  for(const l of (e.lines||[])){
+    const spec=l.kind==="RAW"?(l.value||""):((l.value?`${l.kind}: ${l.value}`:l.kind)||"");
+    for(const clause of spec.split(" + ")){
+      const i=clause.indexOf(":");
+      if(i<0){ if(l.kind==="PROCESS")f.app=clause.trim(); continue; }
+      const k=clause.slice(0,i).trim(), val=clause.slice(i+1).trim();
+      if(k==="PROCESS")f.app=val;
+      else if(k==="DST-PORT")f.port=val;
+      else if(k==="DOMAIN-SUFFIX"||k==="IP-CIDR")f.dest=val;
+      else if(k==="GEOIP")f.cn=/^cn$/i.test(val);
+    }
+  }
+  return f;
+}
+function openModal(stageIdx,eid){
+  EDIT={stage:stageIdx,eid};
+  const e=eid?findEntry(stageIdx,eid):{lines:[{kind:"ANY",value:""}],act:"direct"};
+  const f=entryForm(e);
+  document.getElementById("mtitle").firstChild.textContent=eid?"编辑条目":"新增条目";
+  document.getElementById("msub").textContent=(stageIdx===0?"阶段一 ":stageIdx===1?"阶段二 ":"阶段三 ")+
+    (eid?"（写回策略文本即生效）":"（插到 ANY 兜底之前）");
+  fillModalDatalists();
+  fillModalDatalists(f);
+  document.getElementById("m-cn").checked=!!f.cn;
+  document.getElementById("merr").textContent="";
+  document.getElementById("m-dest").classList.remove("bad");
+
+  document.getElementById("m-actrow").style.display=stageIdx===2?"":"none";
+  if(stageIdx===2)document.getElementById("m-act").innerHTML=
+    `<option value="direct"${e.act==="direct"?" selected":""}>直连</option>
+     <option value="block"${e.act==="block"?" selected":""}>拦截</option>`+
+    NODEGROUPS.map(n=>`<option value="T${n.i}" ${n.i===NGIDX(e.act)?"selected":""}>走 ${esc(n.name)}</option>`).join("");
+  const odd=(e.lines||[]).filter(l=>!FORM_KINDS.includes(l.kind));
+  document.getElementById("mhint").textContent=(stageIdx===2?
+    "去向可为直连 / 拦截 / 某个节点组；条目顺序决定优先，第一条命中即生效。":
+    "白名单：命中＝继续，未命中＝走统一处置；黑名单：命中＝走统一处置，未命中＝继续。字段留空＝不限。")+
+    " 一行一条策略：三个字段都填会拆成三条条目（任一命中即算）。"+
+    (odd.length?"　这条还有表单放不下的条件（"+odd.map(l=>l.kind).join("、")+"），保存会被替换掉。":"");
+  document.querySelector('[data-act="mdel"]').style.display=eid?"":"none";
+  document.getElementById("modal").classList.remove("hidden");
+}
+document.addEventListener("change",ev=>{
+  const mm=ev.target.closest&&ev.target.closest('[data-act="maxms"]');
+  if(mm){
+    const ng=NGBY(+mm.dataset.ng);
+    const v=Math.max(50,parseInt(mm.value,10)||500);
+    mm.value=v; ng.maxMs=v; renderOutlet();
+    commitGroups(`「${ng.name}」阈值 = ${v} ms：超过即视为不可用`);
+    return;
+  }
+  // A <select> fires change, not click — the click delegation below never saw
+  // the order picker, so the choice was lost.
+  const sel=ev.target.closest&&ev.target.closest('[data-act="order"]');
+  if(!sel)return;
+  const ng=NGBY(+sel.dataset.ng);
+  ng.order=sel.value?[sel.value]:[];
+  // The picker is only configuration: the engine's next selection snapshot
+  // reorders the list, the panel never rewrites members or a start index.
+  renderOutlet();
+  commitGroups(`「${ng.name}」order = ${JSON.stringify(ng.order)}`);
+  if(sel.value==="latency"){
+    toast("正在探测，探测完成后按延时排序");
+    probeNow(ng);
+  }
+});
+document.addEventListener("input",ev=>{
+  // Choosing 手动输入 fires input AND change on a <select>. Rebuilding the
+  // picker here would immediately undo the switch and show the list again.
+  if(ev.target.id!=="m-app"&&ev.target.id!=="m-dest") return;
+  if(ev.target.value===MANUAL||ev.target.classList.contains("hidden")) return;
+  fillModalDatalists();
+});
+/* 目的：域名原样；IPv4 裸地址按 /32、裸 IPv6 按 /128。 */
+function ipKind(v){
+  const [ip,prefix]=(v||"").split("/");
+  if(!ip) return 0;
+  if(ip.includes(":")){
+    if(prefix!==undefined && (!/^\d{1,3}$/.test(prefix)||+prefix>128)) return 0;
+    if(!/^[0-9a-fA-F:]+$/.test(ip)) return 0;
+    if((ip.match(/::/g)||[]).length>1) return 0;
+    if((ip.match(/:/g)||[]).length<2) return 0;
+    return 6;
+  }
+  if(prefix!==undefined && !/^\d{1,2}$/.test(prefix)) return 0;
+  if(prefix!==undefined && (+prefix>32)) return 0;
+  const parts=ip.split(".");
+  if(parts.length!==4) return 0;
+  return parts.every(p=>/^\d{1,3}$/.test(p)&&+p<=255)?4:0;
+}
+function normDest(raw){
+  const v=(raw||"").trim().replace(/^\[|\]$/g,"");
+  if(!v||v==="Any") return "Any";
+  const k=ipKind(v);
+  if(k) return v.includes("/")?v:v+(k===6?"/128":"/32");
+  return v;
+}
+function isIpOrCidr(v){ return ipKind(v)!==0 }
+function destOk(){
+  const v=valueOf("m-dest");
+  if(!v) return true;
+  if(/^[\d.]+(\/\d{1,2})?$/.test(v) || (v.includes(":")&&!/^(\[[^\]]*\])?[a-zA-Z]/.test(v)))
+    return isIpOrCidr(v.replace(/^\[|\]$/g,""));
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(v);
+}
+document.addEventListener("input",ev=>{
+  // Manual mode moves the value into `-x`; validation must follow it there or
+  // a typed destination is never checked.
+  if(ev.target.id!=="m-dest"&&ev.target.id!=="m-dest-x") return;
+  const ok=destOk();
+  ev.target.classList.toggle("bad",!ok);
+  document.getElementById("merr").textContent=ok?"":(valueOf("m-dest").includes(":")
+    ?"IPv6 需写成 2001:db8::1 或 2001:db8::1/64；域名不能含空格"
+    :"IP 需写成 a.b.c.d 或 a.b.c.d/24；域名不能含空格");
+});
+function closeModal(){document.getElementById("modal").classList.add("hidden");EDIT=null}
+function findEntry(stageIdx,id){return entsOf(group(),stageIdx).find(x=>x.id===id)}
+function portOk(){const v=valueOf("m-port");
+  return !v||(/^\d+$/.test(v)&&+v>=1&&+v<=65535)}
+/* 一行策略只带一个条件：填了几个字段就写几行（任一命中即算）。 */
+function fieldsToLines(){
+  // One entry, one line: fields are AND-ed with " + ", never split into
+  // separate rules (that would turn AND into OR).
+  const parts=[];
+  const app=valueOf("m-app");
+  const dest=normDest(valueOf("m-dest"));
+  const port=valueOf("m-port");
+  if(app)parts.push(`PROCESS: ${app}`);
+  if(dest!=="Any")parts.push(`${isIpOrCidr(dest)?"IP-CIDR":"DOMAIN-SUFFIX"}: ${dest}`);
+  if(document.getElementById("m-cn").checked)parts.push("GEOIP: CN");
+  if(port)parts.push(`DST-PORT: ${port}`);
+  if(!parts.length)parts.push("ANY:");
+  return [{kind:"RAW", value:parts.join(" + ")}];
+}
+function saveModal(){
+  if(!EDIT) return;                 // a second click after closing must not throw
+  const wasEdit=!!EDIT.eid;
+  const wasStage=EDIT.stage;      // closeModal() nulls EDIT: capture everything first
+  if(!destOk()){document.getElementById("merr").textContent="目的格式不对：域名，或 a.b.c.d 或 a.b.c.d/24";return}
+  if(!portOk()){document.getElementById("merr").textContent="端口要写 1–65535 的整数";return}
+  const lines=fieldsToLines();
+  // 服务端会照原样收下带 -> 的值（这条条件就永远匹配不上了），这里直接挡住。
+  if(lines.some(l=>/->/.test(l.value||""))){
+    document.getElementById("merr").textContent="条件里不能写「->」：去向只在右侧「处置」那一栏选";return}
+  const arr=entsOf(group(),EDIT.stage);
+  // First match wins, so a new entry goes *before* a catch-all ANY; appending
+  // it after that line would make it unreachable.
+  let at;
+  if(EDIT.eid) at=arr.findIndex(x=>x.id===EDIT.eid);
+  else {
+    const isAnyLine=l=>l.kind==="ANY"||(l.kind==="RAW"&&/^\s*ANY\s*:/.test(l.value||""));
+    const catchAll=arr.findIndex(x=>(x.lines||[]).some(isAnyLine));
+    at=catchAll<0?arr.length:catchAll;
+  }
+  if(at<0){closeModal();return}
+  const act=EDIT.stage===2?(document.getElementById("m-act").value||"direct"):null;
+  const built=lines.map(l=>EN([l],act));
+  if(EDIT.eid) arr.splice(at,1,...built);   // replace the edited row
+  else arr.splice(at,0,...built);           // insert, never overwrite the catch-all
+  closeModal();renderLane();
+  commit(wasEdit?"条目已更新 · 引擎下一条连接按新文本判定"
+    :"条目已插入"+(wasStage===2?"（在 ANY 兜底之前，否则永远命中不到）":"")+" · 下一条连接即生效");
+}
+
+/* ================= toast ================= */
+function toast(msg,kind){
+  const d=document.createElement("div");d.className="toast"+(kind==="warn"?" warn":"");d.textContent=msg;
+  document.getElementById("toasts").append(d);
+  setTimeout(()=>{d.style.transition=".4s";d.style.opacity="0";setTimeout(()=>d.remove(),420)},2600);
+}
+
+/* 组级对话框：激活确认 + 新建组。取消 / 点遮罩都只是收起，不碰任何文件。 */
+let NG_SRC="";                                  // 「复制当前查看组」的源，开框时定格
+function closeActDlg(){document.getElementById("actModal").classList.add("hidden")}
+function closeGrpDlg(){document.getElementById("grpModal").classList.add("hidden")}
+
+/* ================= 事件 ================= */
+document.addEventListener("click",ev=>{
+  const t=ev.target.closest("[data-act]");if(!t)return;
+  const a=t.dataset.act,g=group();
+  if(a==="grp"){setView(t.dataset.id);return}
+  if(a==="delgrp"){
+    const id=ev.target.dataset.id||ev.target.closest("[data-id]").dataset.id;
+    if(GROUPS.length<=1){toast("至少要保留一个组","warn");return}
+    const victim=GROUPS.find(x=>x.id===id);if(!victim)return;
+    // 激活组是引擎正在跑的那一对（管线 + profile + hosts 记录）：后端也会拒，
+    // 这里先挡住，省一次往返。先激活别的组，再回来删。
+    if(id===ACTIVE){toast("「"+victim.name+"」是当前激活组：先激活别的组，再删除它","warn");return}
+    const name=victim.name;
+    chain=chain.catch(()=>{}).then(async()=>{
+      try{
+        await api("/api/groups?name="+encodeURIComponent(name),{method:"DELETE"});
+      }catch(e){showErr("删除组被拒绝（"+e.message+"）：组没变","write");return}
+      // 删除已经落盘：读回失败是另一回事，绝不能说成「删除被拒」。
+      try{
+        await reloadPolicy();
+        await pollSmart();                        // 删掉的组那份 profile 已经没了
+        hideErr(true);
+        toast("已删除组「"+name+"」：policy.cfg 与 smart.json 一并移除");
+      }catch(e){showErr("组已删除，但界面读回失败：请刷新页面再编辑","write");}
+    });
+    return}
+  if(a==="newgrp"){
+    NG_SRC=group().name;
+    document.getElementById("ng-src").textContent=NG_SRC;
+    document.getElementById("ng-name").value=(GROUPS.length+1)+" 号组";
+    document.getElementById("ng-err").textContent="";
+    document.querySelector('#grpModal input[name="ngsrc"][value=""]').checked=true;
+    document.getElementById("grpModal").classList.remove("hidden");
+    return}
+  if(a==="ngcancel"){closeGrpDlg();return}
+  if(a==="ngcreate"){
+    const nm=document.getElementById("ng-name").value.trim();
+    const err=document.getElementById("ng-err");
+    if(!nm){err.textContent="组名不能为空";return}
+    if(GROUPS.some(x=>x.name===nm)){err.textContent="已经有同名组";return}
+    const copy=document.querySelector('#grpModal input[name="ngsrc"]:checked').value==="copy";
+    const body={name:nm};if(copy)body.copy_from=NG_SRC;
+    const btn=document.querySelector('#grpModal [data-act="ngcreate"]');
+    btn.disabled=true;err.textContent="";
+    chain=chain.catch(()=>{}).then(async()=>{
+      try{
+        await api("/api/groups",{method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify(body)});
+      }catch(e){err.textContent="创建被拒绝："+e.message;return}
+      // 组已经落盘：读回失败不能谎称「创建被拒」——框留着，错误摆在眼前。
+      try{
+        await reloadPolicy();
+        // 新组只是草稿：ACTIVE 一个字都不动，把 VIEW 换过去，等用户按表头「激活」。
+        if(GROUPS.some(g=>g.id===nm))VIEW=nm;
+        renderAll();
+        await pollSmart();
+        hideErr(true);
+        closeGrpDlg();                            // 读回成功才收框
+        toast("已新建组「"+nm+"」"+(copy?"（复制自「"+NG_SRC+"」）":"（空组）")+"：尚未激活");
+      }catch(e){
+        err.textContent="组已创建，但界面读回失败：请刷新页面再编辑";
+        showErr("组已创建，但界面读回失败：请刷新页面再编辑","write");
+      }
+    }).finally(()=>{btn.disabled=false});
+    return}
+  if(a==="actgrp"){
+    if(liveView())return;
+    document.getElementById("actName").textContent=group().name;
+    document.getElementById("actModal").classList.remove("hidden");
+    return}
+  if(a==="actno"){closeActDlg();return}
+  if(a==="actyes"){
+    const name=VIEW;closeActDlg();
+    chain=chain.catch(()=>{}).then(async()=>{
+      try{
+        await api("/api/activate",{method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({group:name})});
+      }catch(e){showErr("激活被拒绝（"+e.message+"）：激活组没变","write");return}
+      // 切换已经落盘：读回失败只说明界面旧了，不是激活被拒。
+      try{
+        await reloadPolicy();
+        // 激活只挪 ACTIVE：「查看中」留在刚激活的组上，左轨不跳走。
+        if(GROUPS.some(g=>g.id===name))VIEW=name;
+        renderAll();
+        await pollSmart();
+        hideErr(true);
+        toast("已激活组「"+name+"」：策略与智能路由一并切换");
+      }catch(e){showErr("组已激活，但界面读回失败：请刷新页面再编辑","write");}
+    });
+    return}
+  if(a==="mode"){const i=+t.dataset.st;stageOf(g,i).mode=t.dataset.v;renderLane();
+    commit(`${i===0?"阶段一":"阶段二"} 已改为${stageOf(g,i).mode}名单模式`);return}
+  if(a==="preset-cn"){
+    const g=group();
+    const isAny=l=>l.kind==="ANY"||(l.kind==="RAW"&&/^\s*ANY\s*:/.test(l.value||""));
+    const has=g.s3.entries.some(e=>(e.lines||[]).some(l=>l.kind==="GEOIP"));
+    if(has){toast("已经有一条国内地址规则了","warn");return}
+    g.s3.entries.push(EN([{kind:"GEOIP",value:"CN"}],"direct"));
+    g.s3.entries.push(EN([{kind:"ANY",value:""}],"T0"));
+    g.s3.def="direct";
+    renderLane();commit("已加入国内直连、其余走第一个节点组");return}
+  if(a==="add"){openModal(+t.dataset.st,null);return}
+  if(a==="edit"){openModal(+t.dataset.st,t.dataset.e);return}
+  if(a==="del"){const arr=entsOf(g,+t.dataset.st);
+    const i=arr.findIndex(x=>x.id===t.dataset.e);const rm=arr.splice(i,1)[0];
+    renderLane();commit("已删除条目「"+brief(rm)+"」：后面的条目序号前移，计数跟着换行");return}
+  if(a==="up"||a==="down"){const arr=entsOf(g,+t.dataset.st);
+    const i=arr.findIndex(x=>x.id===t.dataset.e),j=a==="up"?i-1:i+1;
+    if(j<0||j>=arr.length)return;[arr[i],arr[j]]=[arr[j],arr[i]];renderLane();
+    commit("顺序已调整：first-match 判定即时生效");return}
+  if(a==="pause"){refreshOn=!refreshOn;document.body.classList.toggle("paused",!refreshOn);
+    t.textContent=refreshOn?"暂停刷新":"继续刷新";
+    toast(refreshOn?"计数与轨迹恢复两秒一刷":"已停止刷新：策略仍可编辑，改动照常写回");return}
+  if(a==="subsave"){saveSubUrl();return}
+  if(a==="subfetch"){fetchSub();return}
+  if(a==="probeopen"){openProbe();return}
+  if(a==="probeclose"){closeProbe();return}
+  if(a==="ngfold"){const id=NGBY(+t.dataset.ng).id;FOLD[id]=!FOLD[id];renderOutlet();return}
+  if(a==="smartcfg"){openSmartDialog();return}
+  if(a==="sm-add"){
+    if(!SMART_EDIT)return;
+    if(!appendSmartRow(smartNewDomain(),true))toast("最多 64 个域名","warn");
+    return}
+  if(a==="sm-remove"){
+    const row=t.closest(".smrow");
+    if(row&&row.parentElement&&row.parentElement.id==="sm-rows"){
+      // The request editor and the test result are siblings, not children:
+      // remove every trailing wrapper or it lingers after the row.
+      let next=row.nextElementSibling;
+      while(next&&(next.classList.contains("smreq")||next.classList.contains("smtest"))){
+        const after=next.nextElementSibling;next.remove();next=after;
+      }
+      row.remove();updateSmartRowsState()}
+    return}
+  if(a==="sm-test"){startSmartRowTest(t);return}
+  if(a==="sm-save"){saveSmartDialog();return}
+  if(a==="sm-cancel"){closeSmartDialog();return}
+  if(a==="apply"){applyPolicy();return}
+  if(a==="msave"){saveModal();return}
+  if(a==="mcancel"){closeModal();return}
+  if(a==="mdel"){const arr=entsOf(g,EDIT.stage);
+    arr.splice(arr.findIndex(x=>x.id===EDIT.eid),1);
+    closeModal();renderLane();commit("条目已删除");return}
+});
+document.addEventListener("click",ev=>{
+  const open=ev.target.closest('[data-act="ddopen"]');
+  if(open){const i=+open.dataset.ng;ddOpen=ddOpen===i?null:i;renderOutlet();
+    ev.stopPropagation();return}
+  const clear=ev.target.closest('[data-act="ccclear"]');
+  if(clear){const ng=NGBY(+clear.dataset.ng);ng.only=[];ddOpen=null;renderOutlet();
+    commitGroups(`「${ng.name}」only = []（不限名称）`);return}
+  if(!ev.target.closest('.dd')&&ddOpen!==null){ddOpen=null;renderOutlet();return}
+});
+document.addEventListener("change",ev=>{
+  const t=ev.target;if(!t.dataset.act)return;const a=t.dataset.act,g=group();
+  if(a==="feedfilter"){
+    FEED_APP=document.getElementById("feedApp").value||"";
+    FEED_DEST=document.getElementById("feedDest").value||"";
+    renderLiveConnections();return}
+  if(a==="def"){group().s3.def=decOf(t.value)||"direct";renderLane();
+    // This is the [decide] stage's default: — `miss:` only covers the gates.
+    commit("分流阶段的 default: 已改为「"+destLabel(group().s3.def)+"」");return}
+  if(a==="cc"){const ng=NGBY(+t.dataset.ng);const c=t.dataset.cc;
+    ng.only.includes(c)?ng.only.splice(ng.only.indexOf(c),1):ng.only.push(c);
+    renderOutlet();commitGroups(`「${ng.name}」only = ${JSON.stringify(ng.only)}`);return}
+  if(a==="ccq"){ccQuery[+t.dataset.ng]=t.value;
+    const menu=t.closest(".ddmenu");const list=menu.querySelector(".ddlist");const ng=NGBY(+t.dataset.ng);
+    list.innerHTML=ccTags().filter(c=>!t.value||c.includes(t.value))
+      .map(c=>`<label class="dditem"><input type="checkbox" data-act="cc" data-ng="${ng.i}" data-cc="${esc(c)}" ${ng.only.includes(c)?"checked":""}><span>${esc(c)}</span></label>`).join("")
+      || '<div class="dditem" style="color:var(--tx3)">没有匹配</div>';return}
+});
+document.getElementById("modal").addEventListener("click",ev=>{
+  if(ev.target.id==="modal")closeModal()});
+document.getElementById("smartModal").addEventListener("click",ev=>{
+  if(ev.target.id==="smartModal")closeSmartDialog()});
+document.getElementById("actModal").addEventListener("click",ev=>{
+  if(ev.target.id==="actModal")closeActDlg()});
+document.getElementById("grpModal").addEventListener("click",ev=>{
+  if(ev.target.id==="grpModal")closeGrpDlg()});
+document.addEventListener("keydown",ev=>{
+  if(ev.key==="Escape"&&SMART_DLG_OPEN)closeSmartDialog()});
+
+/* 探测窗口拖动 */
+(()=>{const w=document.getElementById("probeWin"),b=document.getElementById("probeBar");
+  let d=null;b.addEventListener("mousedown",e=>{if(e.target.tagName==="BUTTON")return;
+    const r=w.getBoundingClientRect();d={x:e.clientX-r.left,y:e.clientY-r.top};
+    w.style.transform="none";w.style.left=r.left+"px";w.style.top=r.top+"px"});
+  addEventListener("mousemove",e=>{if(!d)return;w.style.left=Math.max(0,e.clientX-d.x)+"px";
+    w.style.top=Math.max(0,e.clientY-d.y)+"px"});
+  addEventListener("mouseup",()=>d=null)})();
+
+/* ================= 启动：读控制面 → 渲染 → 每 2s 刷计数与轨迹 ================= */
+/* /api/selection 决定出口顺序与当前节点；/api/nodes 只是节点目录（名称、端点、证据状态）。 */
+async function pollRuntime(){
+  if(!refreshOn)return;
+  try{
+    const r=await api("/api/runtime");
+    RUN={entries:r.entries||{},stages:r.stages||[],kinds:r.kinds||{},totals:r.totals||{},
+      unmatched:r.unmatched||{},smart_hits:r.smart_hits||{},traces:r.traces||[]};
+    computeStats();syncStats();hideErr();
+    // One list, always. The engine's traces enrich the rows instead of
+    // replacing them: swapping renderers lost process and latency.
+    renderLiveConnections();
+  }catch(e){showErr("GET /api/runtime 失败："+e.message)}
+  // 同一轮 2s 轮询里带上智能路由：它有自己的一张卡片，失败不影响上面的计数。
+  await pollSmart();
+}
+async function pollState(){
+  try{
+    const s=await api("/api/state");
+    const b=document.getElementById("tunBadge");
+    b.classList.toggle("off",!s.tun);
+    const note=(s.tun_note||"").trim();
+    TUN_ON=!!s.tun;RUN.tun=TUN_ON;
+    // /api/nodes is only the node catalogue now (names, server, per-node
+    // state); the outlet order comes from /api/selection.
+    if(s.nodes_rev!=null && s.nodes_rev!==NODES_REV && !typingInOutlet()){
+      NODES_REV=s.nodes_rev;
+      NODES=(await api("/api/nodes"))||[];
+    }
+    await pollSelection();
+    // A material revision that arrived while the user was typing is rendered
+    // once the input is no longer focused, using the latest snapshot.
+    if(SEL_PENDING&&!typingInOutlet()){SEL_PENDING=false;renderOutlet();}
+    const ipv6=s.ipv6||{};
+    const v6up=ipv6.up===true;
+    const v6note=(ipv6.note||"").trim();
+    if(s.tun){
+      document.getElementById("tunText").textContent=v6up
+        ? "引擎运行中 · IPv4+IPv6 全量接管"
+        : "引擎运行中 · 仅 IPv4";
+      document.getElementById("tunBadge").title=v6up
+        ? "IPv4 与 IPv6 全量接管，均按规则分流"
+        : "IPv6 未接管"+(v6note?("："+v6note):"")+"；IPv6 按原路直出，不受本策略约束";
+    }else{
+      document.getElementById("tunText").textContent=
+        note.includes("管理员")?"需要管理员才能接管":"未接管";
+      document.getElementById("tunBadge").title=note
+        ? ("接管没起来："+note)
+        : "引擎未接管：这里只显示本机连接";
+    }
+    // One line, next to the badge: the user must see that IPv6 is not
+    // captured even though the engine reports "running".
+    const v6w=document.getElementById("v6Warn");
+    // Only meaningful while the engine claims to be capturing: with TUN down,
+    // "IPv6 not captured" is the expected state, not a warning.
+    if(s.tun&&!v6up&&v6note){
+      v6w.hidden=false;
+      v6w.textContent="IPv6 未接管："+v6note;
+      v6w.title="IPv6 未接管："+v6note;
+    }else{
+      v6w.hidden=true;v6w.textContent="";v6w.title="";
+    }
+    hideErr();
+  }catch(e){showErr("GET /api/state 失败："+e.message)}
+}
+/* 底栏高度：拖动上边缘；双击恢复默认；高度记在 localStorage。 */
+const FEED_DEFAULT=244;
+function applyFeedHeight(h){
+  const main=document.querySelector("main");if(!main)return;
+  const max=Math.max(220,window.innerHeight-260);
+  h=Math.max(120,Math.min(max,h));
+  main.style.gridTemplateRows=`minmax(0,1fr) ${Math.round(h)}px`;
+  try{localStorage.setItem("sv.feedH",String(Math.round(h)))}catch(e){}
+}
+(function initFeedResize(){
+  try{const v=Number(localStorage.getItem("sv.feedH"));if(Number.isFinite(v)&&v>0)applyFeedHeight(v)}catch(e){}
+  const grip=document.getElementById("feedGrip"),feed=document.getElementById("feed");
+  if(!grip||!feed)return;
+  let startY=0,startH=0,dragging=false;
+  const down=ev=>{
+    dragging=true;startY=ev.clientY;startH=feed.getBoundingClientRect().height;
+    grip.classList.add("drag");document.body.classList.add("resizing");
+    grip.setPointerCapture&&grip.setPointerCapture(ev.pointerId);
+    ev.preventDefault();
+  };
+  const move=ev=>{if(!dragging)return;applyFeedHeight(startH-(ev.clientY-startY))};
+  const up=()=>{dragging=false;grip.classList.remove("drag");document.body.classList.remove("resizing")};
+  grip.addEventListener("pointerdown",down);
+  grip.addEventListener("pointermove",move);
+  grip.addEventListener("pointerup",up);
+  grip.addEventListener("pointercancel",up);
+  grip.addEventListener("dblclick",()=>applyFeedHeight(FEED_DEFAULT));
+  window.addEventListener("resize",()=>{if(dragging)return;
+    try{const v=Number(localStorage.getItem("sv.feedH"));if(Number.isFinite(v)&&v>0)applyFeedHeight(v)}catch(e){}});
+})();
+async function boot(){
+  if(!TOKEN){showErr("地址栏里没有 t= 令牌：请从托盘或命令行给出的链接打开");return}
+  try{
+    const pol=await api("/api/policy");
+    SAVED=pol.text||"";
+    parsePolicy(SAVED);
+    fillGroups(await api("/api/nodegroups"));
+    NODES=(await api("/api/nodes"))||[];
+    applySelection(await api("/api/selection"));
+    renderRail();renderLane();renderOutlet();
+    await pollRuntime();await pollState();await pollSub();
+    setInterval(pollRuntime,2000);
+    setInterval(pollState,2000);
+    setInterval(pollSub,2000);
+    toast("策略来自 "+(pol.path||"本机控制面")+(pol.seeded?"（首次生成，已写入默认策略）":""));
+  }catch(e){
+    showErr("读不到控制面："+e.message+"（页面不会用假数据顶替）");
+  }
+}
+/* The smart dialog is a normal window: drag its title bar, resize from the
+   native bottom-right handle, and keep the domain list as the only scroller. */
+function installSmartWindowDrag(){
+  const modal=document.getElementById("smartModal");
+  const box=modal&&modal.querySelector(".smartbox");
+  const head=box&&box.querySelector("h3");
+  if(!box||!head)return;
+  let drag=null;
+  head.addEventListener("pointerdown",ev=>{
+    if(ev.button!==0||ev.target.closest("button"))return;
+    const r=box.getBoundingClientRect();
+    drag={x:ev.clientX,y:ev.clientY,left:r.left,top:r.top};
+    head.setPointerCapture(ev.pointerId);
+    ev.preventDefault();
+  });
+  head.addEventListener("pointermove",ev=>{
+    if(!drag)return;
+    const left=Math.min(Math.max(drag.left+ev.clientX-drag.x,0),Math.max(0,innerWidth-box.offsetWidth-8));
+    const top=Math.min(Math.max(drag.top+ev.clientY-drag.y,0),Math.max(0,innerHeight-box.offsetHeight-8));
+    const baseLeft=(innerWidth-box.offsetWidth)/2;
+    const baseTop=(innerHeight-box.offsetHeight)/2;
+    box._dragX=left-baseLeft;box._dragY=top-baseTop;
+    box.style.transform=`translate(${box._dragX}px,${box._dragY}px)`;
+  });
+  const end=()=>{drag=null};
+  head.addEventListener("pointerup",end);
+  head.addEventListener("pointercancel",end);
+}
+function installSmartWindowResize(){
+  const box=document.querySelector("#smartModal .smartbox");
+  const grip=document.querySelector("#sm-resize");
+  if(!box||!grip)return;
+  let resize=null;
+  grip.addEventListener("pointerdown",ev=>{
+    if(ev.button!==0)return;
+    resize={x:ev.clientX,y:ev.clientY,w:box.offsetWidth,h:box.offsetHeight};
+    grip.setPointerCapture(ev.pointerId);
+    ev.preventDefault();ev.stopPropagation();
+  });
+  grip.addEventListener("pointermove",ev=>{
+    if(!resize)return;
+    const boxRect=box.getBoundingClientRect();
+    const maxW=Math.max(560,innerWidth-boxRect.left-8);
+    const maxH=Math.max(360,innerHeight-boxRect.top-8);
+    const w=Math.min(Math.max(resize.w+ev.clientX-resize.x,560),maxW);
+    const h=Math.min(Math.max(resize.h+ev.clientY-resize.y,360),maxH);
+    box.style.width=w+"px";box.style.height=h+"px";
+    const baseLeft=(innerWidth-w)/2, baseTop=(innerHeight-h)/2;
+    box._dragX=boxRect.left-baseLeft;box._dragY=boxRect.top-baseTop;
+    box.style.transform=`translate(${box._dragX}px,${box._dragY}px)`;
+  });
+  const end=()=>{resize=null};
+  grip.addEventListener("pointerup",end);
+  grip.addEventListener("pointercancel",end);
+}
+installSmartWindowDrag();
+installSmartWindowResize();
+boot();
+</script>
+</body>
+</html>

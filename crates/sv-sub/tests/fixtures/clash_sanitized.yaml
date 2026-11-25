@@ -1,0 +1,33 @@
+port: 7890
+mode: Rule
+proxies:
+ - {name: hk-example-1 | tier-a | 2x, server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+ - {name: hk-example-2 | tier-b | 3x, server: 203.0.113.10, port: 36002, type: trojan, password: FAKE-node-password-2, sni: v.douyinvod.com, skip-cert-verify: true}
+ - {name: tr-example-3 | tier-c | 0x, server: 203.0.113.11, port: 28162, type: trojan, password: FAKE-node-password-3, sni: www.icloud.com, skip-cert-verify: true}
+ - {name: ----- 账号信息 -----, server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+ - {name: "登录账号: user@example.com", server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+ - {name: "豪华套餐: 剩余123天", server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+ - {name: "🏳️‍🌈 流量重置: 每月1日 200G，剩余120.0G", server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+ - {name: "电报: https://t.me/example_group", server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+ - {name: "邮箱: kefu@example.com", server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+ - {name: "官网: example.org", server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+ - {name: "🏳️‍🌈 时间: 2026-11-20 08:00:00", server: 203.0.113.10, port: 36001, type: trojan, password: FAKE-node-password-1, sni: v.qq.com, skip-cert-verify: true}
+proxy-groups:
+ - name: 🚀 节点选择
+   type: select
+   proxies:
+    - hk-example-1 | tier-a | 2x
+    - hk-example-2 | tier-b | 3x
+    - tr-example-3 | tier-c | 0x
+    - ----- 账号信息 -----
+ - name: 🤖 OpenAI
+   type: select
+   proxies:
+    - 🚀 节点选择
+    - DIRECT
+    - REJECT
+    - hk-example-1 | tier-a | 2x
+rules:
+ - DOMAIN-SUFFIX,openai.com,🤖 OpenAI
+ - GEOIP,CN,🎯 全球直连
+ - MATCH,🐟 漏网之鱼

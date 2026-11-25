@@ -1,0 +1,18 @@
+[package]
+name = "sv-out"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2 = { workspace = true }
+tokio = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+webpki-roots = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio = { workspace = true, features = ["full"] }

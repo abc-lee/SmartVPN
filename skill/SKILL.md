@@ -1,0 +1,715 @@
+---
+name: smartvpn
+description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
+metadata:
+  version: "0.4.0"
+  draft: true
+---
+
+# SmartVPN
+
+## Overview
+
+SmartVPN is a whole-machine **TUN router**, not a proxy. Every flow is captured at
+the IP layer and decided by an ordered rules pipeline; the pipeline's third stage
+(the decide stage, 阶段三) picks which node group a tunneled flow dials. A separate
+**smart routing** layer probes individual domains and, when needed, pins the best
+address in the **hosts file**. Smart routing owns no node group: a domain in
+`tunnel` state hands the flow to stage 3, which answers direct / node group /
+block. Each **policy group** owns its own smart profile; exactly one group (the
+active one) is live, and only its profile is probed, published to hosts and
+consulted for decisions.
+
+Core principle: the engine is the single source of truth. The panel only renders
+engine state; an agent must do the same. Read state, explain it, then change
+config through the API and re-read to confirm.
+
+## Mental model (needed to advise, not just operate)
+
+Decision order for a new flow:
+
+1. **Smart hit?** If the destination IP is in the learned domain→IP table, or the
+   TLS SNI matches a configured smart domain, the smart entry decides — and the
+   two gates never run for a hit:
+   - `free` / `force_v4` / `force_v6` → **direct**; no stage is evaluated at all
+     (the family choice rides on the hosts pin).
+   - `tunnel` → **stage 3 only**: the decide stage's own entries and `default:`
+     answer direct / `tunnel N` / block. The gates and `miss:` are never consulted
+     (`crates/sv-rules/src/pipeline.rs:199-215`, `crates/sv-net/src/relay.rs:4048-4076`).
+2. **Gate 1**, then **Gate 2** (whitelist or blacklist, first matching entry) —
+   only for a smart miss.
+3. **Decide stage**: first matching entry wins; no match uses `default:`.
+
+Facts that explain most user questions:
+
+- **A policy group is a scenario profile, and viewing is not activating.** Use one
+  group per working context (office, home, travel): each stores its own three-stage
+  policy plus its own smart profile (`smart.json` v2 `profiles[]`, keyed by the exact
+  policy group name). Activating a group switches the whole scenario — policy and
+  smart routing — in one confirmed action; subscription and node groups stay global.
+  Selecting a group in the panel only changes what is *shown and edited*; the live pair
+  (pipeline + smart profile) changes only through `POST /api/activate {group}`.
+  Inactive profiles keep their config but get no scheduled probes, no hits, no pins
+  and no hosts records.
+- **A hosts pin is not a routing decision.** The pin only changes what the
+  *application* resolves; the decision still comes from the smart state
+  (`free`/`force_*` → direct, `tunnel` → stage 3) or the rules pipeline. A
+  `tunnel`-state row never gets a pin at all — stage 3 owns its exit — so "this
+  tunnel domain is missing from hosts" is normal, not a sync failure
+  (`crates/sv-net/src/hosts_sync.rs:99,213`).
+- **A proxy decision with nothing to dial is direct.** When stage 3 answers
+  `tunnel N` — from a smart tunnel hit or from the ordinary pipeline — the relay
+  checks the live node list before dialling: no subscription nodes, a group index
+  that does not exist, or an empty dial order for that group (every node parked,
+  or its `members`/`only` match no subscription node — parked is the only state
+  the order drops) sends the flow out **directly**. The trace gains
+  `选定的组没有可拨节点 → 直连` and the flow is counted as direct, not tunnel
+  (`crates/sv-net/src/relay.rs:4098-4141`, `crates/sv-net/src/select.rs:410-423`).
+- **Probe method changes what the number means.** `probe.v4/v6.ms` is measured
+  around the whole method: `tcp` = connect only, `tls` = connect + handshake,
+  `http` = connect + handshake + full request/response (server processing
+  included). Compare a probe only with a probe of the same method. For the
+  latency the user's traffic actually sees, use `/api/connections` `dial_ms`
+  or `/api/runtime` traces (`dial_ms` per flow); never present an HTTP probe
+  number as proof that the user's direct traffic is slow. On a **direct** row,
+  `dial_ms` is the relay's TCP connect to the destination — the same thing a
+  `tcp` probe measures, so those two numbers are comparable; on a `node` row it
+  is the node handshake and they are not.
+
+- Smart entries match **exact hostnames**. `app.example.com` does not cover
+  `api.app.example.com`; matching is exact for the row's `domain` and every
+  `aliases` name; wildcards and implicit subdomains do not match. hosts has no
+  wildcards, and DNS cannot enumerate a zone (verified: random subdomain →
+  NXDOMAIN, AXFR refused).
+- When a smart row is in a direct state (`free`/`force_v4`/`force_v6`), it may
+  write `IP <exact-host>` into the managed hosts block. That only fixes the
+  **application's** lookup; the engine probes with the configured resolvers, so a
+  polluted resolver can still pin a bad IP.
+- A pinned address has no port: the URL port only affects probing, not routing.
+- Node selection is derived, never remembered: `selected` = first usable row
+  (state `alive`, latency ≤ the group's `max_ms`). A node slower than `max_ms`
+  is `slow`: never selected, but it sorts **right after the alive block** —
+  ahead of unverified/dead/parked — and is the dial fallback (`next_to_try`)
+  when nothing is selected (`crates/sv-net/src/select.rs:68-76,283-315`).
+- Each smart domain has a latency **baseline** (a small piecewise curve, starts
+  at 800 ms and converges). It is **global per domain**: the same domain in two
+  groups reuses one curve, there are no per-group baselines. Two consecutive
+  5-minute buckets above `max(150ms, baseline×1.5)`, or a failure, trigger one
+  real probe. This only decides *when to probe*; the probe result's `fast/slow`
+  label still uses `thresholds.slow_ms`.
+- `manual: true` pins the **state** (direct/tunnel/family). Probing still runs
+  and refreshes `pin`/latency for that state (a manual tunnel is the exception:
+  it does not probe).
+- Diagnose with what exists: there is no `/api/dns` or `/api/hosts`. Pollution
+  is inferred from the probe (`ok`, `addr` inside the provider's announced
+  range) plus the managed `hosts` block reported by `/api/smart`, not from raw
+  resolver answers.
+- Subscription cache is refetched when older than one hour; the manual refresh
+  button is asynchronous and obeys that same one-hour gate
+  (`crates/sv-sub/src/source.rs:20,144-150`; `crates/sv-cli/src/main.rs:2484-2488`).
+  See Subscription.
+
+## Connect
+
+```powershell
+$e = Get-Content "$env:ProgramData\SmartVPN\engine.json" | ConvertFrom-Json
+$H = @{ Authorization = "Bearer $($e.token)" }
+Invoke-RestMethod "http://127.0.0.1:$($e.port)/api/state" -Headers $H
+```
+
+Scripts do not need `Origin`; the `Host` header must be `127.0.0.1:<port>`.
+401 → re-read `engine.json` (restart rotates nothing now, but a stale file is
+common). 403 → wrong `Host`/`Origin`.
+
+## Data shapes (don't guess these)
+
+`GET /api/smart` (no query) reads the **active group's** profile; `?group=X` reads
+group X's profile — `live:true` with the full overlay when X **is** the group the
+engine routes, `live:false` (stored config only) for an inactive one. Root:
+`{version, resolvers, domains[] (live),
+smart:{version,resolvers,domains[]}, group, live, enabled, hits, passive, hosts}`.
+There is **no `group_id` anywhere**: smart routing owns no node group, the read
+never emits the key, and a PUT that carries one is accepted with the key dropped
+(`crates/sv-control/src/lib.rs:1393-1397`).
+`group` is the policy group this answer belongs to (`null` when nothing is active);
+`live` says whether the engine is routing it. Only when `live:true` do `domains[]`
+carry the engine's live `state/pin/last/baseline/probe` and do `hits`/`passive`
+mean anything — an inactive profile reads back as stored config, and the root
+`hosts` block always reports the last sync of the **active** profile, never a
+stored one.
+`smart_problem` (a string) appears **only** when `smart.json` cannot be read or the
+requested profile exists but fails validation — that is why the config looks empty;
+fix the file, do not "re-add" domains. A group with no profile slot is an empty
+profile (`domains:[]`, no problem), not an error.
+`hosts` is the managed-block report: `{applied, written, written_pins:[{domain,ip}],
+conflicts, error, pending, skipped:[{domain,reason}], warnings:[{domain,reason}]}`
+— use `written_pins` (not `written`) to say which names are pinned, and quote
+`warnings`/`skipped` before claiming a pin is in effect
+(`crates/sv-control/src/lib.rs:691-822`).
+
+Each smart entry:
+
+| Field | Meaning |
+| --- | --- |
+| `aliases` | additional exact hostnames sharing this row's probe, state and pin; the first `domain` is the only name probed |
+| `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): the three direct states short-circuit the flow, `tunnel` hands it to stage 3 |
+| `manual` | `true` = user pinned this state; what probes still run depends on it (matrix below) |
+| `probe` | `{at_ms, v4:{addr,ms,ok,sample}, v6:{...}}`; `sample` ∈ `fast/slow/absent/inconclusive/not_measured` |
+| `pin` | `{family, ips[], source, at_ms, target}` — what the managed hosts block writes; `target` is the resolution name the pin was measured for (empty = legacy pin measured for the row's own name) |
+| `baseline` | always `{value_ms, minute, initial, burst, degraded}`; `sample_ms`/`ratio` appear only when the latest round produced a sample (absence is not an error) |
+| `thresholds` | `{slow_ms, stall_pct, min_samples}`. `slow_ms` still labels a **probe sample** fast/slow (default 800); the `baseline` only decides when an extra probe is triggered. Do not mix the two in an explanation. |
+
+State × manual (this is the part an agent must get right before switching a domain):
+
+| `state` | `manual` | Who decided | Probing |
+| --- | --- | --- | --- |
+| `free` | `false` | classifier | on, both families, may move state |
+| `force_v4` / `force_v6` | `false` | **classifier** | on, both families, may move state (that is how it recovers) |
+| `tunnel` | `false` | classifier | on, both families, may move state |
+| `free` | `true` | user | on, both families, **never moves the state** |
+| `force_v4` / `force_v6` | `true` | user | on, **only that family**, no vote |
+| `tunnel` | `true` | user | **off entirely** |
+
+`probe_scope`/`probing_enabled` are keyed on `manual`, not on the derived state
+(`crates/sv-net/src/probe.rs:101-114`), and `manual:true` blocks every
+classifier move (`crates/sv-smart/src/model.rs:287-291`). A forced family with
+`manual:false` is therefore **normal engine output, not an invalid combination**
+— the write path accepts it (`crates/sv-smart/src/validate.rs:180-181`, test
+`smart_put_accepts_an_automatic_forced_family` in `crates/sv-control/src/lib.rs:3408-3431`).
+
+So "make it use the tunnel" has two different meanings: `manual:true` + `tunnel`
+stops probing for that domain; `manual:false` + `tunnel` keeps probing and can
+leave the tunnel again. Say which one you are applying. Either way `tunnel` only
+hands the flow to **stage 3**: which node group it dials comes from that policy
+group's `[decide]` rules (`-> tunnel N`), not from smart routing — smart owns no
+node group — and if that group has nothing to dial the flow goes direct. A
+`tunnel` row also stops appearing in the managed hosts block.
+
+`/api/connections` rows always carry `age/conns/io/local/remote/proto/state/pid`
+and always carry `process` — as a full path **or `null`** (kernel rows,
+short-lived flows), never omitted. `cn`, `name`, `via`, `dial_ms`, `outcome`,
+`ttfb_ms` are the ones that are **omitted** when unknown (flows not yet decided;
+`cn` only when the remote address parses) — `crates/sv-cli/src/main.rs:459-468,540-563`.
+`via` ∈ `direct` | `node` | `reject` (`crates/sv-net/src/relay.rs:1967,2133,2225`).
+A missing `via`
+does not mean direct: read `/api/runtime`'s `decision`/`traces` for that.
+`process` is a full path and may be `null` — not a bug. `io` is a
+**per-process cumulative** counter, so several rows share one number; rank
+processes, not rows.
+
+`/api/selection` root: `{revision, nodes_rev, health_rev, groups_rev, phase, groups[]}`
+— **`phase` is at the root, not per group** (`crates/sv-net/src/select.rs:487-494`).
+Each group: `{id, index, order, max_ms, basis(none|partial|measured), selected,
+next_to_try, reason, rows[]}`; each row
+`{name, state, usable, latency_ms, multiplier, rank, reason}`. `selected` is a name or
+`null`. Order is the group's mode key: `cost` = (multiplier, latency), so a
+3x node with lower latency still ranks behind a 2x node. A group's `reason` is
+non-null **only when it has no rows at all** (`select.rs:327-335`); otherwise
+explain a null `selected` from root `phase`, `basis`, and `next_to_try`.
+
+`/api/nodes` (GET, array): `{name, server, port, multiplier, state, latency_ms,
+groups:[{id,state,usable}]}` (`select.rs:425-446`, route `crates/sv-control/src/lib.rs:183`).
+This is the only place to read **exact node names** before writing
+`nodegroups.members`.
+
+`/api/runtime` (diagnostics): `kinds {direct,tunnel,block}`, `totals`,
+`unmatched`, `entries` (per rule hit counts), `stages`, `live` bytes,
+`smart_hits {total,direct,tunnel,domain_unknown}`, and a 200-row `traces` ring
+(`at`, `app`, `dst`, `refs`, `steps`, `decision`, `smart`, and **`bytesIn`/`bytesOut`**
+— there is no `bytes` key, `crates/sv-cli/src/main.rs:933-945`). `domain_unknown` counts
+flows where smart routing is active but **no name could be learned at all**:
+no entry in the learned domain→IP table and the ClientHello/Host peek produced
+nothing (IP literal, non-HTTP protocol). Ordinary unmanaged domains that do have
+a name are not counted. There is **no uptime field**: counters reset on restart, so a zero
+needs corroboration from `run.log` or `probe.at_ms`. The API is UTF-8; set the
+console encoding (`[Console]::OutputEncoding=[Text.Encoding]::UTF8`) before
+printing Chinese `steps`, or they look like mojibake.
+For a smart hit the first `steps` line is `智能路由: 命中 <domain> → 直连(自由|强制 v4|强制 v6)`
+or `智能路由: 命中 <domain> → 交给阶段三` (`crates/sv-net/src/smart.rs:499-521`). A
+tunnel-state hit then shows only stage 3 — `阶段三`, then
+`<decide name>: 命中 <entry> → Tunnel(N)` or `<decide name>: 未命中 → 默认 <decision>`
+(`crates/sv-rules/src/pipeline.rs:199-215`) — never a gate line, and a degraded
+tunnel ends with `选定的组没有可拨节点 → 直连` with `decision` and `smart` both
+reading Direct (`crates/sv-net/src/relay.rs:4098-4113`).
+
+Baseline history (breach windows, segments, `egress_fp`, `short.ewma_ms`) is not
+in the API; it lives in `%ProgramData%\SmartVPN\smart-baseline.json`, readable
+without the engine. The file is **global**: one curve per domain across every
+group, never pruned to the active profile (memory holds at most the active
+profile's ≤64 curves and merges on write). Use it only when a burst verdict needs
+the raw counters.
+
+## Diagnose first
+
+| Symptom | First call | What to look for |
+| --- | --- | --- |
+| "VPN not working" | `/api/state` | `tun=false` + `tun_note` says why; `ipv6.up`; `next_refresh_s` |
+| "Wrong/current node" | `/api/selection` | `selected`; compare with `rows[0]`; `state`, `usable`, `reason` |
+| "Slow site" | `/api/smart` + `/api/connections` | entry `state`/`manual`, probe **method**, `probe.v4/v6` (`ms`, `sample`), `baseline.value_ms`; the user's real path from `connections.dial_ms`/traces; `hosts.error/pending` |
+| "I configured that domain, why is nothing pinned" | `GET /api/smart` | `group`/`live`: the domain may live in another group's profile — `GET /api/smart?group=X` for that inactive group answers `live:false` with no probes. A `tunnel`-state row also never writes a pin: stage 3 owns its exit |
+| "Domain is `tunnel` but flows still go direct" | `/api/runtime` + `/api/selection` | the trace's stage-3 line and `选定的组没有可拨节点 → 直连`: no subscription nodes, a `tunnel N` index with no such group, every node in that group parked, or its `members`/`only` match no subscription node — the dial order drops only parked nodes, so slow/dead/unverified are still dialable; `selected`/`phase`/`basis` say why |
+| "Where is traffic going" | `/api/connections` | `process`, `name`, `via` (`direct`/`node`/`reject` **or absent = unknown**), `io` |
+| "Which rule caught it" | `/api/runtime` | `traces[].steps`, `decision`, `refs` |
+| "Quota/expiry" | `/api/state` + `/api/subscription` | `rx_dropped` (frames the capture path dropped), then `traffic.left/total/reset_day/expires_in_days` |
+| "New connections hang, existing ones work" | `/api/state` | `syn_dropped` (new-flow SYNs refused at the 512-flow gate **before** netstack, one log line/second); `rx_dropped` non-zero instead means the stack could not keep up |
+| "Network died after the app was closed" | `Get-NetRoute` + `smartvpn repair` | half-default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) still on a SmartVPN adapter; `repair` works with no engine running and creates no TUN |
+
+Reading `/api/connections`: `process` may be `null` for short-lived or kernel
+rows; that is not evidence of a bug. `io` is a per-process counter, not per flow.
+
+## Safe change workflow
+
+Read → show the exact diff to the user → write → read again.
+
+| Goal | Call |
+| --- | --- |
+| Send a domain through stage 3 (keep probing) | `GET /api/smart`, set `state:"tunnel"`, `manual:false`, `PUT /api/smart` — stage 3 then answers direct / node group / block |
+| Pin a domain to stage 3 (stop probing) | same, `state:"tunnel"`, `manual:true` — say out loud that probing stops |
+| Choose which node group a tunneled domain dials | the policy's `[decide]` rules (`-> tunnel N`), not smart: `GET /api/policy` → edit → `POST /api/reload` |
+| Force one family (direct) | `state:"force_v4"`/`"force_v6"`, `manual:true` to pin it; `manual:false` is also legal (an automatic forced family keeps probing both families and can recover) |
+| Return to automatic | `state:"free"`, `manual:false` |
+| Add a smart domain | append to `domains[]` (≤64), `interval_s ≥ 60` seconds — the panel edits **minutes** (default 10 = 600) |
+| Remove a domain / stop smart routing | drop it from `domains[]`; an **empty list** is what turns the feature off (`crates/sv-net/src/smart.rs:65-72`) |
+| Edit another group's smart profile (without activating) | `GET`/`PUT /api/smart?group=X` — X must be named by `policy.cfg` or `smart.json`; writing a stored profile never makes it live |
+| Change rules (write + apply) | `POST /api/reload` with the full policy text |
+| Save rules without applying yet | `PUT /api/policy {text}` (`crates/sv-control/src/lib.rs:414-429`) |
+| Switch the active policy group | `POST /api/activate {group}` — the **only** activation path; 400 on an unknown group or an unusable target profile, 404 with no policy file |
+| Create a group (empty or copied) | `POST /api/groups {name, copy_from?}` — writes `policy.cfg` + `smart.json`, never moves `active:` |
+| Delete a group | `DELETE /api/groups?name=X` — removes the group and its profile (an orphan profile with no group is removed the same way); the **active** group is refused; 404 only when neither half exists |
+| Node group order/threshold | `GET`/`PUT /api/nodegroups` (group key is `id`: A/B/C) |
+| Exact node names for `members` | `GET /api/nodes` |
+| Probe one domain now | `POST /api/smart/test` |
+| Probe nodes now | `POST /api/probe` |
+| Quit | `POST /api/quit` — explicit user confirmation only |
+
+`PUT /api/smart` replaces **one profile slot** (the scoped group's); every other
+profile in `smart.json` is copied through byte-for-value. Within the slot,
+preserve fields you did not mean to change (`thresholds`, `last`, `pin`,
+`generation`, `state_since_ms`, `next_check_ms`), and see the write prerequisites
+under Smart routing — a fresh `GET` body does **not** round-trip.
+
+`POST /api/activate` switches policy **and** smart routing together and may
+interrupt live connections; treat it like `/api/quit` — state what will change and
+get the user's confirmation first.
+
+## Common tasks
+
+Top talkers (group first: `io` repeats on every row of the same process):
+
+```powershell
+$c = Invoke-RestMethod "http://127.0.0.1:$($e.port)/api/connections" -Headers $H
+$c | Group-Object pid,process | Sort-Object { ($_.Group | Select-Object -First 1).io } -Descending |
+     Select-Object -First 5 @{n='process';e={ $_.Name }}, @{n='io';e={ ($_.Group | Select-Object -First 1).io }}
+```
+
+Explain the current node:
+
+```powershell
+$s = Invoke-RestMethod "http://127.0.0.1:$($e.port)/api/selection" -Headers $H
+$s.groups[0].selected
+$s.groups[0].rows | Select-Object -First 5 name,state,usable,latency_ms,multiplier,reason
+```
+
+If `selected` is `null`, say why from the root `phase`, the group's `basis`/
+`reason`, and the rows (`no alive node`, `all above max_ms`, `probing`); name
+`next_to_try` as the fallback the relay would dial. Never invent a node.
+
+## Configuration reference (everything the panel can change)
+
+The panel is a thin client over these payloads; an agent can do all of it.
+
+### Policy (`GET`/`PUT /api/policy`, `POST /api/reload`, `POST /api/activate`)
+
+`GET /api/policy` → `{path,text,seeded}`. `PUT /api/policy {text}` parses then
+writes (no reload step); `POST /api/reload {text}` writes **and** installs —
+`text` is optional there, so `POST /api/reload {}` re-applies the file as it is
+(`crates/sv-control/src/lib.rs:406-445`). Neither may move `active:`: submitted
+text whose `active:` names a different group than the live one is a 400 that names
+`POST /api/activate`. The old name-only activation endpoint is retired — it answers
+**410** and points at `/api/activate`.
+
+`POST /api/activate {group}` is the only path that changes which group the engine
+runs. One config-lock region writes the new `active:` and swaps the routing pair
+(pipeline + smart profile) together, then recomputes hosts from the new profile:
+the old group's managed hosts records disappear. 200 →
+`{"ok":true,"active":"B","epoch":N}`; 400 on an unknown group, an unusable target
+profile, or a failure before the swap (the previous policy text is written back);
+404 with no policy file. A group with no `smart.json` slot activates with smart
+routing off, which is not an error.
+
+```text
+active: Work              # which named group is in force
+miss: direct              # gate-miss outcome: direct | block | tunnel N
+
+group: Work
+[gate] gate-one           # exactly two [gate] per group
+mode: whitelist           # whitelist: hit→continue, miss→miss:
+PROCESS: chrome.exe       # gate entries are conditions only
+[gate] gate-two
+mode: blacklist           # blacklist: hit→miss:, miss→continue
+DOMAIN-SUFFIX: ads.example
+[decide] split
+GEOIP: CN -> direct
+ANY: -> tunnel 0          # 0 = index in /api/nodegroups.groups
+default: direct           # no decide entry matched: direct | block | tunnel N
+```
+
+- Conditions are ANDed with ` + `; **repeating the same kind is an OR**
+  (`DST-PORT: 443 + DST-PORT: 8443` matches either) — `pipeline.rs:261-270`
+  collects into one list, `crates/sv-rules/src/lib.rs:180-235` requires each
+  non-empty kind. Kinds: `ANY`, `GEOIP` (CN only, IPv4 and IPv6), `DST-PORT: 443`,
+  `DOMAIN-SUFFIX: example.com`, `PROCESS: chrome.exe`, `IP-CIDR: 10.0.0.0/8`.
+- Decisions (`miss:`, `default:`, `-> ...`): `direct`, `block`, `tunnel N`
+  (N is the **index** in `/api/nodegroups.groups`, not the group id — `tunnel A`
+  is a 400 `bad tunnel group`, `pipeline.rs:209-222`, `policy.rs:141-151`).
+  A `tunnel N` with nothing to dial (no subscription nodes, or that group's dial
+  order is empty) degrades to **direct** at flow time — the same rule a smart
+  tunnel hit follows, because a smart hit is decided by this stage alone.
+- A group needs exactly two `[gate]` and one `[decide]`; `exit:` is rejected
+  (`pipeline.rs:326-352`).
+- **An empty gate is not in effect**: the flow continues, `miss:` is *not*
+  applied. Clearing a whitelist does not block everything (`pipeline.rs:88-95`).
+- Multiple `group:` sections are allowed; `active:` picks one by name, and a name
+  that matches nothing **silently falls back to the first group** (`policy.rs:169-171`)
+  — switch groups with `POST /api/activate` instead of editing the line, and never
+  duplicate a group name (parse and save both refuse it).
+- On 400 nothing was written (both write paths parse first).
+
+### Group profiles (`POST`/`DELETE /api/groups`)
+
+A policy group is two documents: its stage set in `policy.cfg` and its smart
+profile slot in `smart.json`. `POST /api/groups {"name":"C","copy_from":"Work"}`
+creates both; `copy_from` omitted (or blank) builds an empty group.
+
+- 200 → `{"ok":true,"group":"C","copy_from":…,"active":false}` — the new group is
+  **never** activated. 400: a blank or control-character name, a name already used
+  by a policy group **or** a `smart.json` profile, an unknown `copy_from`, a
+  profile that fails validation; 404: no policy file; 500: a write failed and the
+  `smart.json` bytes were restored first. Every refusal writes nothing.
+- **Copy semantics.** Policy: both gates (mode + entries), the decide stage
+  **including its `default:`**, and the file's `miss`. Smart: `resolvers`,
+  and per domain `aliases`, `method`, `request`, `interval_s`,
+  `thresholds` (`auto_http` is re-derived from the request string). Runtime state
+  is **reset**, not copied: `state:"free"`, `manual:false`, `pin:null`, `last`
+  back to `absent/absent`, `generation:0`, `state_since_ms:0`, `next_check_ms:0`.
+  Baselines are not copied — they are global per domain and shared anyway.
+  Subscription and node groups are never copied.
+- **Empty group:** gates with no entries, a decide stage with no entries and
+  `default: direct`, profile `{resolvers:[], domains:[]}` — no domains means no
+  smart routing for that group, which is a legal state, not a missing file.
+- `DELETE /api/groups?name=X` removes the policy group **and** its profile slot.
+  The **active** group is refused (400, the message names `POST /api/activate`):
+  activate another group first. A name the policy has no group for but `smart.json`
+  still has a slot for (an orphan left by a half-finished create or a hand-edited
+  policy) is deletable too: the slot goes and the call succeeds — that delete is the
+  only way to free such a name, because `POST /api/groups` refuses it while the slot
+  exists. 404 only when neither half names it. Renaming a group is not supported —
+  the name is the profile's identity.
+
+### Node groups (`GET`/`PUT /api/nodegroups`)
+
+`PUT` requires **exactly three group objects** — a one-group body is a 400
+(`crates/sv-control/src/lib.rs:561-589`). Send all three every time:
+
+```json
+{"version":2,"groups":[
+  {"id":"A","members":[],"only":[],"order":["cost"],"max_ms":500,"on_fail":"next","prefer":null},
+  {"id":"B","members":["🇯🇵 JP 01"],"only":[],"order":["latency"],"max_ms":300,"on_fail":"next","prefer":null},
+  {"id":"C","members":[],"only":["IEPL"],"order":[],"max_ms":500,"on_fail":"next","prefer":null}
+]}
+```
+
+- `id` is how the panel API and the CLI address a group (`POST /api/probe
+  {"group":"A"}` accepts id **or** numeric index); policy `tunnel N` uses the
+  array index, so `id` never appears in a policy file. Smart routing references
+  neither — it owns no node group.
+- `members: []` = every node; otherwise **exact node names** from `GET /api/nodes`
+  (a name not in the subscription is reported in `warnings`, not rejected).
+- `GET` emits `all: true` when `members` is empty, and `PUT` with `"all": true`
+  **clears `members`** (`lib.rs:618-622`). A GET→edit→PUT round-trip must send
+  `members` (never `all`) for a group that has an explicit list, or the list is
+  silently replaced by "every node".
+- `prefer` is a tie-break only; **omitting it clears it** (`lib.rs:630`,
+  `groups.rs:119-137`) — the panel always sends it back (`ui/public/policy.html:724-725`).
+- `only` is a **case-sensitive substring** filter on node names (`groups.rs:168-170`).
+- `order`: `[]` (config order), `["cost"]`, `["latency"]`; unknown keys are dropped
+  with a warning, `cost` wins if both are present (`groups.rs:85-107`).
+- `max_ms` is an availability gate (above it ⇒ `slow`, never selected); `0` means
+  500, the floor is 50 (`groups.rs:114-118`). `on_fail` only `next`.
+- Response also carries `resolved_members`/`warnings`.
+
+### Smart routing (`GET`/`PUT /api/smart`, `?group=`)
+
+`smart.json` is **v2**: one profile per policy group, keyed by the exact group name.
+
+```json
+{"version":2,"profiles":[
+  {"group":"Work","resolvers":["114.114.114.114"],
+   "domains":[{"domain":"github.com","method":"http",
+               "request":"https://github.com/",
+               "interval_s":600,"state":"free","manual":false}]}
+]}
+```
+
+A `group_id` key left over from a pre-stage-3 file is read, ignored, and dropped
+on the next write; the profile has no node-group field any more.
+
+- Only the profile named by `policy.cfg`'s `active:` is probed, published to hosts
+  and consulted for decisions. The others are stored bytes: a hand-broken
+  **inactive** profile is preserved and cannot disable routing or quarantine the
+  file; only a broken **root** JSON moves the file to `smart.json.bad` (smart off),
+  and an invalid **active** profile turns smart off while the file stays.
+- **v1 migration** happens once at startup: a `version:1` file becomes the profile
+  of the group `active:` names. A missing policy is seeded first (under the
+  seeded default group name) and the migration goes into that seeded name. A
+  policy that exists but cannot be read
+  (permissions, bad bytes) **or** reads but does not parse means **no group is
+  guessed** — the v1 file is left alone, nothing is quarantined, and smart routing
+  stays off until the policy is fixed. Every other group starts with no slot, which
+  means empty smart routing, not a missing file.
+- `GET /api/smart` (no query) reads the active profile; `?group=X` reads X's
+  profile — `live:true` (with probe/hits overlay) when X is the routed group,
+  `live:false` (stored config only) for an inactive one. A name in neither
+  `policy.cfg` nor `smart.json` is a 400; a policy group with no slot reads as an
+  empty profile.
+- `PUT /api/smart` takes **one profile payload** `{group, resolvers,
+  domains}` — not the file. No query writes the active profile (400 when nothing
+  is active); `?group=X` writes X's slot, creating it when X is a real policy
+  group. A payload without `group` belongs to the group the request is scoped to;
+  a stray `version` is ignored — the store's version is not the caller's business.
+  Writing a stored profile never makes it live.
+
+**Write prerequisites** (`prepare_for_write`, `crates/sv-smart/src/validate.rs:185-238`):
+- There is no node-group field to get wrong: a stray `group_id` in the payload is
+  accepted and dropped, and the written slot omits it
+  (`crates/sv-control/src/lib.rs:1393-1397`). Which group a `tunnel`-state domain
+  dials is decided by that policy group's stage 3 at flow time.
+- `resolvers` entries must be literal `IP` or `IP:port` (a hostname is a 400);
+  empty means "use the system resolver".
+- `domain` is an **exact hostname**, written bare (not a URL, not `host:port`);
+  uniqueness is across **all** names of all rows (`domain` plus `aliases`), not
+  just `domain`; ≤64 entries per profile. `interval_s` is **seconds**: `≥ 60` (1 minute),
+  and a missing value defaults to `600` (10 minutes) — the panel's column is minutes.
+- An empty `domains[]` is valid and **turns smart routing off for that group**
+  (`smart.rs:65-72`).
+- `method`: `tcp` | `tls` | `http`; `state`/`manual` per the matrix above.
+- PUT replaces that one slot; every other profile keeps its bytes. Within the
+  slot, read first and preserve `thresholds`, `pin`, `last`, `generation`,
+  `state_since_ms`, `next_check_ms`.
+- `GET /api/smart` returns a wrapper `{smart, domains, hosts, group, live, …}`;
+  **PUT the inner `smart` object**. The wrapper also deserializes (no
+  `deny_unknown_fields`), but it drops the engine-owned
+  `probe`/`baseline`/`next_check_at` and discards `hits`/`passive`/`hosts`, so it
+  is the lossy choice, not a 400.
+- `POST /api/smart/test {domain,method,request}` probes once (no write) through
+  the **active** profile's resolvers — it takes no group — and runs the same
+  strict validation; the cheap way to check a `request` before a PUT
+  (`lib.rs:887-949`).
+
+`request` mode is decided by the **string**, never by the submitted `auto_http`,
+which the write path recomputes and ignores (`validate.rs:207-228`):
+- empty or an `http(s)` URL → URL mode: scheme http/https, **no userinfo**, port ≠ 0;
+  a custom URL's host may differ from the entry `domain` — it is resolved and
+  dialled verbatim, and the row name is what hosts publishes (`validate.rs:419-438`).
+- otherwise → template mode: must start `GET `/`HEAD `, no body (no non-zero
+  `Content-Length`, no `Transfer-Encoding`), origin-form target (no absolute URI),
+  and a `Host:` header equal to the entry domain or containing `{host}`
+  (`validate.rs:440-490`). ≤ 8192 bytes.
+- `method` ≠ `http` clears `request` and `auto_http`.
+
+### Several domains on one row (aliases)
+
+- One row is probed once: `domain` (the first name). `aliases` are not probed,
+  not scheduled on their own, and do not switch family on their own.
+- The row's state (automatic / force v4 / force v6 / tunnel) and its hosts
+  address apply to `domain` and to every `aliases` name at the same time.
+- The managed hosts block writes every name on this row to the same IP — except
+  a `tunnel`-state row, which writes none at all (stage 3 decides its exit). DNS
+  allows this override, but **it is only valid when those names really point at
+  the same set of addresses**.
+- A custom HTTP probe URL is used verbatim: its host is not required to equal the
+  row's domain and is never rewritten. Probing, latency measurement and the hosts
+  pin all use the address the URL host resolves to.
+- Whitespace, commas and semicolons all separate multiple names; the first is the
+  probed name.
+
+**Measure before adding** (do not trust the configuration alone):
+
+1. Actually resolve A and AAAA for every name and compare the address sets and
+   address families: `Resolve-DnsName <name> -Type A,AAAA` (or an equivalent
+   Agent tool).
+2. Require every name to have a usable address in the same address family; if the
+   sets clearly differ, **do not merge them into one row** — keep separate rows,
+   or have the user confirm.
+3. Verify the candidate address is reachable with a real connection; if needed,
+   run `POST /api/smart/test` first, which only tests the first name.
+4. After saving, confirm that `hosts.written_pins` from `GET /api/smart` covers
+   every name, and that the relay hits the same state for an alias.
+
+### Baseline and resolvers
+
+The baseline is **the measured direct-connect curve for that domain on this
+machine**, not a fixed threshold:
+
+- It starts as a flat 800 ms line; it only eats direct dials from `tcp` probes
+  and `connect_ms`/`dial_ms` from direct flows (the connect_ms of a `tls`/`http`
+  probe does not enter the curve), and tunnel handshakes never do.
+- The curve learns from every successful sample with α=0.05, clamped to
+  50–4000 ms; the current value = the curve's value at that moment.
+- One bucket every 5 minutes; inside a bucket a short EWMA (α=0.4) is compared
+  against the current curve; the slow verdict = `max(150ms, curve × 1.5)`.
+- Two consecutive buckets over the threshold, or a failure → one real probe is
+  triggered; the probe result goes to the two-vote state machine and never
+  changes routing by itself (an automatic row still switches state after two
+  consecutive votes).
+- So "700 ms right from the start" is not hardcoded — it is that domain's
+  measured baseline on this line; a new domain starts from 800 ms.
+- **Baselines are shared globally per domain, not per group**:
+  `smart-baseline.json` keeps one curve per domain, and the same domain in
+  several group profiles reuses that one curve; the group only decides which
+  domains are loaded into memory (≤64 curves). The file keeps the curves of every
+  group, merges on write and is never pruned to the active group. Copying a group
+  does not copy baselines either. The cost: a bad curve learned on one egress is
+  reused by other groups — latency is a property of the domain/line, not of the
+  policy group.
+
+Configure 2–3 **IPv4** DNS servers from different providers (for example
+223.5.5.5, 1.1.1.1, 8.8.8.8); `resolvers` is **one set per group profile**, and
+whichever group is active uses its own set. IPv6 resolvers are skipped on a fixed
+egress.
+
+How it works: the engine **queries every IPv4 resolver in parallel**, merges
+candidates per address family, speed-tests the **first 4** of each family, then
+takes the best; it is not "return the first answer" like a system resolver.
+Several independent providers reduce single-point failure and the impact of a
+single polluted DNS at the same time.
+
+### Egress queueing / stalled full-size transfers
+
+The engine offers a **one-packet diagnostic**, not a throughput test: `POST /api/smart/packet-test {url, timeout_ms?}` resolves and dials the URL through the pinned direct path, sends the request, consumes the response head, then waits for the **first body data** and stops immediately (read buffer capped at 1500 bytes; fewer than 1500 still counts as success). The deadline starts before DNS and covers resolve + dial + TLS + request + head + first body; on timeout the report has `stalled: true` and names the phase (`resolve`/`dial`/`tls`/`head`/`body`). HEAD/204/304/`Content-Length: 0` or EOF before body is not a valid test (`reason: "no body"`). The diagnostic never writes smart state, pins, baselines, windows or hosts.
+
+The engine does **not** measure sustained throughput and does not fix gateway filtering. The Agent must supply a free, long-response URL (for example a provider's `/v1/models`) or run its own large-transfer test. ICMP does not pass through content filtering, so a ping is not evidence. One returned packet means the queue is moving at that moment, not that sustained transfer is healthy.
+
+- Small requests fine but a full-size real request that never comes back → the
+  filtering queue; small requests fail too → check the local stack and the node
+  first. Never use ICMP to judge content filtering; use a do-not-fragment ping only
+  when path MTU is suspected on its own.
+- This is a path/gateway problem, not a smart-routing defect; do not promise the
+  program fixes it or routes around it automatically.
+- Once a faster path is found, land it one of two ways, and tell the user out loud
+  that a manual hosts entry is never updated automatically:
+  1. Preferred: set that row to **force IPv4 / force IPv6** in smart routing (for
+     OpenDesign pick IPv4, because the IPv6 Unicom gateway is too slow); probing and
+     hosts are maintained by the engine.
+  2. Or add `IP <domain>` by hand **outside the managed hosts block**. The engine
+     detects a user record with the same name and skips it (never overwrites), but
+     that entry is fixed, never refreshed by probes, and the user must maintain it;
+     run `ipconfig /flushdns` afterwards.
+     - Never edit the managed block itself: the next probe overwrites it.
+
+### Subscription
+
+- `GET /api/subscription` → `{has_url,url(masked),state,nodes,probes,traffic{left,total,reset_day,expires_in_days}}`;
+  `url` is **masked** (the address carries the account token), so never PUT what you
+  read back; `traffic` is `null` until a subscription has loaded
+  (`crates/sv-cli/src/main.rs:1190-1227`). `state` is a human-readable Chinese
+  string (fetching…, updated: N nodes, cooling down: N seconds before the next
+  fetch is allowed) — read it to learn what the last refresh did.
+- `PUT /api/subscription {"url":"https://…"}` saves the address; it must start
+  `http://` or `https://` (`main.rs:1229-1233`), and saving **resets the fetch gate**
+  (`main.rs:1240-1247`). Nothing is fetched by the PUT itself.
+- `POST /api/subscription/refresh` is **asynchronous**: it only raises a flag and
+  answers `{ok:true}` immediately (`main.rs:1177-1188`); the loop then honours the
+  same one-hour success gate as the automatic path — after a success the next fetch
+  is `now + 1h`, so a click inside that window reports a cooling-down message and
+  hits no network
+  (`main.rs:2484-2488`, `crates/sv-sub/src/source.rs:144-150`, `http.rs:95-99`).
+  There is no 10-minute manual floor on this path. Poll `GET /api/subscription`
+  `state` for the result; with no saved URL the call returns `{ok:false,error}`.
+
+### Node probe
+
+`POST /api/probe` body: `{}` (all), `{"group":"A"}` (id **or** numeric index,
+`select.rs:393-401`), `{"only":["IEPL"]}`, or `{"names":["…"]}`. Returns
+`{rows,stale,revision,selection}`; it never changes config.
+
+`{}`, `group` and `only` **skip parked (cooling-down) nodes**; only `names` forces
+a measurement of them, so re-testing a node that just failed needs `names`
+(`select.rs:700-727`, `main.rs:1047-1053`). An unknown `group` is a 400 whose
+message says there is no such node group; a group that resolves to no nodes
+returns empty rows, not a full round (`crates/sv-control/src/lib.rs:988-1008`).
+
+### Panel-only (no API, no config effect)
+
+The panel's pause-refresh control, the feed's app/destination filters, folding a
+group, dragging the feed height, and the rail's **viewing** selection (`VIEW`) —
+which group the panel is showing is view state; the server only knows `active:`.
+A rail click changes
+nothing, so never assume a viewed group is live: read `live` from `/api/smart`.
+Do not try to script these; they are view state.
+
+## Common mistakes
+
+- Editing the config files directly: the engine **does** hot-reload them
+  (policy ~1 s, nodegroups ~2 s, smart ~2 s — `crates/sv-net/src/relay.rs:1240-1265`,
+  `relay.rs:1315-1337`, `crates/sv-cli/src/main.rs:1493-1515`), but there is **no
+  validation**: a broken policy silently keeps the previous one; a broken
+  **root** of `smart.json` is renamed to `smart.json.bad` with smart routing turned
+  off, while a broken **inactive profile** is preserved untouched and a broken
+  **active profile** only turns smart off (`main.rs:1428-1452`). Use the API, which
+  reports every problem before writing.
+- `PUT /api/nodegroups` with one group (400), or GET→edit→PUT that sends
+  `"all":true` / omits `prefer` and silently wipes a member list or a tie-break.
+- `GET /api/smart` → append a domain → `PUT`: the body is **one profile**
+  (`{group, resolvers, domains}`), not the file; a no-query save needs an
+  active group, `?group=X` needs X named by `policy.cfg` or `smart.json`, and a
+  stray `group_id` is accepted and dropped — it is not a node-group setting any
+  more.
+- Assuming a domain configured in another group is being probed or pinned: only the
+  active group's profile runs. `GET /api/smart?group=X` answers `live:false` for an
+  inactive X (no probe samples, hits, or hosts of its own); the same route answers
+  `live:true` when X is the routed group.
+- Trying to switch groups by editing `active:` (`PUT /api/policy` / `POST
+  /api/reload` → 400) or by calling the retired name-only activation endpoint
+  (410); `POST /api/activate {group}` is the only path.
+- Deleting a group with `DELETE /api/groups?name=` while it is active (400), or
+  expecting a rename to carry its profile (renaming is not supported).
+- Assuming a smart entry covers subdomains.
+- Reporting "node X is current" from `/api/state` (it only has `selection_rev`).
+- Thinking a smart `tunnel` row names a node group: smart owns none. The row only
+  hands the flow to stage 3; the group comes from that policy group's
+  `-> tunnel N` rules, and with nothing to dial the flow goes direct.
+- Expecting a `tunnel`-state row to show up in `hosts.written_pins`: it never
+  writes a pin.
+- Reporting five rows with the same `io` as five busy connections (it is one
+  process counter).
+- Treating a missing `via` as "direct": it means the flow has no decision
+  recorded yet; check `/api/runtime` traces before concluding.
+- Saying "baseline burst" from `sample: slow` alone; `slow` is the legacy 800 ms
+  label. Check `baseline.burst/degraded` and the baseline file.
+- Treating `process=null` rows as broken.
+- Changing `max_ms` expecting a re-sort only: it changes availability, so the
+  selected node can move.
+- Calling `/api/quit`, `POST /api/activate`, or `DELETE /api/groups` without
+  confirmation — activation interrupts live connections, and a delete removes a
+  group's rules **and** its smart profile.
+
+## Safety
+
+- Loopback only; never expose or tunnel the control port.
+- Never print the token into chat, issues or commits.
+- Same-machine processes can read `engine.json`; treat the token as local-only
+  capability, not a secret from the machine.
+- Recovery for a wedged or force-killed engine is `smartvpn repair` — never
+  `taskkill /IM smartvpn.exe`. `repair` identifies the stalled engine by the pid
+  in `engine.json` **and** its image path before ending it, and refuses to kill
+  anything it cannot prove is ours. "Wedged" is decided by sending a real request
+  to the control port: a port that accepts but never answers is stalled, a port
+  that answers any status is alive.
+- A force-killed process runs no teardown, so its half-default routes can linger
+  until a reboot — but those routes are volatile (`route add` without `-p`, v6
+  `store=active`), so a reboot clears them by itself; the only persistent
+  artifact is the managed hosts block, cleaned at the next engine start or by
+  `repair`. `repair` is the manual emergency tool for a wedged engine when the
+  user does not want to reboot; there is no boot-time task and none should be
+  registered.
