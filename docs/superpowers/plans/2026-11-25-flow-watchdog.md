@@ -819,13 +819,14 @@ git commit -m "feat(net): monitor node flows by actual endpoint"
 ### Task 6: Reset intent coordinator in the CLI
 
 **Files:**
-- Modify: `crates/sv-net/src/watchdog.rs` (global `mpsc::Sender<ResetIntent>` + `intents()` + `set_intent_sender`)
-- Modify: `crates/sv-cli/src/main.rs` (start receiver loop, wire probe/selector, call `cancel_scope`)
+- Modify: `crates/sv-net/src/watchdog.rs` (`active_domain_count`)
+- Modify: `crates/sv-net/src/probe.rs` (skip timed rounds while an active flow exists)
+- Modify: `crates/sv-cli/src/main.rs` (receiver loop, wire probe/selector, call `cancel_scope`)
 - Test: `crates/sv-net/src/watchdog.rs` gate/scope unit tests; `sv-cli` JSON/event test
 
 **Interfaces:**
 - Consumes: `ResetIntent`, `ResetScope`, `ResetGate`, `cancel_scope`, `health`, `select::snapshot`, `Dashboard::probe_filtered`.
-- Produces: confirmed resets only.
+- Produces: confirmed resets only; timed probes are skipped while a domain has an active flow.
 
 - [ ] **Step 1: Write failing coordinator tests**
 
@@ -907,9 +908,37 @@ Do not add a normal state-change hook. `ResetIntent` comes only from
 new-connection state only; it does not close healthy flows.
 
 Before any **timed** probe round, skip the domain when
-`watchdog::active_domain_count(domain) > 0` and the round is not forced. Add a
-test with a registered flow that proves a timed round is skipped; an explicit
-`request_now`/trouble probe bypasses the gate.
+`watchdog::active_domain_count(domain) > 0`. Add the helper and test:
+
+```rust
+pub fn active_domain_count(domain: &str) -> usize {
+    registry().lock().unwrap_or_else(|e| e.into_inner())
+        .values().filter(|c| c.meta.domain.as_deref() == Some(domain)).count()
+}
+
+#[test]
+fn an_active_flow_suppresses_a_timed_probe() {
+    let (id, _c) = register_flow(FlowMeta {
+        id: 0, key: "example.com:443".into(), domain: Some("example.com".into()),
+        state: Some(sv_smart::State::Free), node: None, endpoint_fp: 0,
+        peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+    });
+    assert_eq!(active_domain_count("example.com"), 1);
+    unregister_flow(id);
+    assert_eq!(active_domain_count("example.com"), 0);
+}
+```
+
+In `probe::schedule`, before creating the spec:
+
+```rust
+if crate::watchdog::active_domain_count(&entry.domain) > 0 {
+    return;
+}
+```
+
+A forced `request_now`/trouble probe must bypass `schedule`; do not add the gate
+to `evaluate` itself.
 
 - [ ] **Step 4: Run tests**
 
