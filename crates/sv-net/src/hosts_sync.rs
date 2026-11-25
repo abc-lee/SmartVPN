@@ -29,8 +29,10 @@ const INVALID_NAME: &str = "域名不合法";
 /// A transient failure (failed dial or method probe) is not evidence that the
 /// record is wrong: keep the last address and report the round as degraded.
 const MEASURE_FAILED: &str = "本轮测量失败，保留上次地址";
-/// Every candidate address failed to connect: the previous address is dead.
-const ADDRESS_DEAD: &str = "本轮所有候选地址都无法建连，已移除旧地址";
+/// No candidate completed a TCP connection. That is a failed round, not proof
+/// that the previous address is dead: keep it until an absence or a successful
+/// replacement is measured.
+const DIAL_FAILED: &str = "本轮无法建连，保留上次地址";
 
 fn skip(plan: &mut Plan, domain: &str, reason: &str) {
     plan.skipped.push(SkippedPin {
@@ -222,14 +224,10 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
             if sides.iter().all(|side| side.sample == Sample::Absent) {
                 return None;
             }
-            // Every candidate failed to connect: the old address was just
-            // proven dead, so do not resurrect it.
+            // Nothing connected this round. The candidates are not the
+            // persisted pin, so this is not proof the pin is dead: keep it.
             if sides.iter().any(|side| side.dial_failed()) {
-                plan.warnings.push(PinWarning {
-                    domain: domain.domain.clone(),
-                    reason: ADDRESS_DEAD.to_string(),
-                });
-                return None;
+                return keep_previous(plan, domain, DIAL_FAILED);
             }
             if sides.iter().any(|side| side.method_failed()) {
                 return keep_previous(plan, domain, MEASURE_FAILED);
@@ -254,14 +252,10 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
                 // A real "no such address" is the end of the road for this
                 // family; the stale pin must not resurrect it.
                 Sample::Absent => None,
-                // Nothing completed a TCP connection: the address was just
-                // proven dead, so the stale pin must not resurrect it either.
+                // Nothing completed a TCP connection: the round failed, but
+                // the persisted pin was not the address that failed. Keep it.
                 Sample::Slow if side.addr.is_none() => {
-                    plan.warnings.push(PinWarning {
-                        domain: domain.domain.clone(),
-                        reason: ADDRESS_DEAD.to_string(),
-                    });
-                    None
+                    keep_previous(plan, domain, DIAL_FAILED)
                 }
                 // TCP answered but the method failed: keep the previous
                 // address, and mark the round degraded.
@@ -708,18 +702,17 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_round_without_an_address_skips_and_warns() {
-        // Nothing completed a TCP connection: the previous address was just
-        // proven dead, so it must not be reused.
+    fn a_slow_round_without_an_address_keeps_the_previous_pin() {
+        // No candidate connected, but that says nothing about the persisted
+        // pin: a transient dial failure must not drop a working record.
         let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
         let plan = plan(Some(&smart), |_| {
             Some(probe((Sample::Slow, None, None), (Sample::NotMeasured, None, None)))
         });
-        assert!(plan.requests.is_empty(), "a dead address must not be written");
-        assert_eq!(plan.skipped[0].reason, "无可用地址");
+        assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
+        assert!(plan.skipped.is_empty());
         assert_eq!(plan.warnings.len(), 1);
-        assert_eq!(plan.warnings[0].domain, "example.com");
-        assert!(plan.warnings[0].reason.contains("无法建连"));
+        assert!(plan.warnings[0].reason.contains("保留上次地址"));
     }
 
     #[test]
@@ -737,14 +730,25 @@ mod tests {
     }
 
     #[test]
-    fn free_skips_when_a_family_proved_its_address_dead() {
+    fn free_keeps_the_pin_when_a_family_could_not_connect() {
         let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Slow, None, None), (Sample::Inconclusive, None, None)))
+        });
+        assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
+        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(plan.warnings[0].reason.contains("保留上次地址"));
+    }
+
+    #[test]
+    fn a_failed_round_without_a_previous_pin_has_no_address() {
+        let smart = snapshot(vec![domain(State::Free, false, None)]);
         let plan = plan(Some(&smart), |_| {
             Some(probe((Sample::Slow, None, None), (Sample::Inconclusive, None, None)))
         });
         assert!(plan.requests.is_empty());
         assert_eq!(plan.skipped[0].reason, "无可用地址");
-        assert_eq!(plan.warnings.len(), 1);
     }
 
     #[test]
