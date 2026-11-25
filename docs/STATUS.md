@@ -1,8 +1,8 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前版本：v0.2.3（2026-11-25，已发布）**。修复 `install` 任务注册：从 `/TR` 改为 XML，避开引号与 261 字符限制；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.3>。
+> **当前版本：v0.2.4（2026-11-25，已发布）**。`install` 现在同时注册引擎开机任务和当前用户托盘启动项；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.4>。
 >
-> 最新状态见文末「二十三、v0.2.3 发布：install 任务注册」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「二十四、v0.2.4 发布：托盘随开机启动」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-25
 
@@ -892,3 +892,20 @@ target\release\smartvpn.exe repair
   ProgramData 数据。
 - 已发布 `v0.2.3`：tag `cc2849d`，zip SHA256 `65f7563f…`；下载的
   `latest.json` 已用内置公钥验签。
+
+## 二十四、v0.2.4 发布：托盘随开机启动（2026-11-25）
+
+- 问题：`install` 只注册 `SmartVPN Engine`（SYSTEM、无窗口 `serve --tun`），
+  不创建托盘启动项；开机后引擎在跑，但桌面没有托盘。
+- 修复：`install` 现在按顺序执行：
+  1. 停掉已发布引擎；
+  2. 注册 `SmartVPN Engine` 开机任务；
+  3. 等 `engine.json` 可连；
+  4. 写当前用户启动目录 `SmartVPN.lnk`；
+  5. 通过 Explorer 以当前用户启动托盘。
+- `install --uninstall` 同时删除引擎任务和托盘启动项。
+- 托盘和引擎仍是同一个 `smartvpn.exe`：Session 0 跑引擎，Session 1 无参数跑托盘。
+- 打包脚本改用 .NET SHA256，避免本机 PowerShell 缺少 `Get-FileHash`。
+- 验证：`smartvpn install` 输出 `engine: ready` / `tray: ...`，任务与启动项均存在；
+  引擎 `0.2.4`、`tun:true`，托盘 PID 在 Session 1。
+- 发布：tag `6660380`，zip SHA256 `2054076b…`，下载 manifest 已验签。
