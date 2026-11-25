@@ -2575,9 +2575,11 @@ mod imp {
                                                 chosen.name
                                             ));
                                         }
-                                        if a == 0 && b == 0 && !stopped {
-                                            // Connected but nothing moved: the
-                                            // node answered and then failed.
+                                        if super::node_blames_endpoint(&outcome, a, b) {
+                                            // Connected, closed cleanly, and
+                                            // nothing moved: the node answered
+                                            // and then failed. A copy error or a
+                                            // watchdog stop never reaches here.
                                             crate::health::note_fail(&chosen.name, token);
                                             crate::health::bump_trouble_for(&chosen.name);
                                         }
@@ -4581,6 +4583,23 @@ fn node_meta(
     }
 }
 
+/// Whether a node flow's ending is evidence about the **endpoint**. Only a copy
+/// that finished cleanly and moved nothing is: the node answered the tunnel and
+/// then went silent. A copy error is not evidence — a client that resets before
+/// sending a byte surfaces as the same broken pipe — and a watchdog stop is not
+/// either, because turning a stall into a node verdict is the coordinator's job
+/// and it confirms with a probe first. The byte counts are the live counters,
+/// not the copy's tuple: a stop has no tuple of its own.
+fn node_blames_endpoint(
+    outcome: &crate::watchdog::CopyOutcome,
+    from_client: u64,
+    to_client: u64,
+) -> bool {
+    from_client == 0
+        && to_client == 0
+        && matches!(outcome, crate::watchdog::CopyOutcome::Done(Ok(_)))
+}
+
 #[cfg(test)]
 mod direct_threshold_tests {
     #[test]
@@ -4591,6 +4610,47 @@ mod direct_threshold_tests {
     #[test]
     fn smart_direct_uses_the_baseline_floor() {
         assert!(super::direct_threshold(Some("example.com")) >= 150);
+    }
+}
+
+#[cfg(test)]
+mod node_blames_endpoint_tests {
+    use super::node_blames_endpoint;
+    use crate::watchdog::{CopyOutcome, Trigger};
+
+    /// The rule that regressed: any zero-byte ending blamed the node, so a
+    /// client that reset before sending a byte — the same broken pipe the copy
+    /// reports — parked a healthy node. Only a copy that finished cleanly and
+    /// moved nothing is the endpoint's failure.
+    #[test]
+    fn only_a_clean_zero_byte_copy_blames_the_node() {
+        assert!(node_blames_endpoint(&CopyOutcome::Done(Ok((0, 0))), 0, 0));
+    }
+
+    #[test]
+    fn a_copy_error_is_not_the_endpoints_fault() {
+        let reset = CopyOutcome::Done(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert!(!node_blames_endpoint(&reset, 0, 0));
+    }
+
+    #[test]
+    fn a_watchdog_stop_is_not_the_endpoints_fault_either() {
+        // The coordinator confirms with a probe before anything is parked.
+        assert!(!node_blames_endpoint(
+            &CopyOutcome::Stopped(Trigger::ResetRequested),
+            0,
+            0
+        ));
+    }
+
+    #[test]
+    fn a_flow_that_carried_bytes_is_never_blamed() {
+        // The bytes are the live counters, not the copy's tuple: a stop has no
+        // tuple, and the two can disagree by a partial write.
+        assert!(!node_blames_endpoint(&CopyOutcome::Done(Ok((0, 0))), 9, 0));
+        assert!(!node_blames_endpoint(&CopyOutcome::Done(Ok((0, 0))), 0, 9));
     }
 }
 
