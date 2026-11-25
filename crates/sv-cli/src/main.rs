@@ -9,6 +9,7 @@ use sv_out::{Endpoint, Target};
 use sv_probe::{NodeHealth, ProbeOutcome};
 mod skill;
 mod tray;
+mod update;
 
 use sv_sub::http::{refresh, HttpFetcher, RefreshOutcome};
 use sv_sub::source::{RefreshPolicy, Source};
@@ -2410,6 +2411,7 @@ async fn serve(
         eprintln!("another SmartVPN engine is already running; this instance will exit");
         return Ok(());
     }
+    update::spawn();
     // Smart routing: repaired, installed and rebuilt in one order. `repair`
     // first, because a dead run's routes/records must be gone before this run
     // writes; `sync_now` last, so the managed block exists from the persisted

@@ -17,6 +17,7 @@ sv-netinfo = { path = "../sv-netinfo" }
 sv-net = { path = "../sv-net" }
 sv-rules = { path = "../sv-rules" }
 sv-smart = { path = "../sv-smart" }
+sv-update = { path = "../sv-update" }
 
 sv-control = { path = "../sv-control" }
 tokio = { workspace = true }

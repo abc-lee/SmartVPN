@@ -1768,6 +1768,7 @@ dependencies = [
  "sv-rules",
  "sv-smart",
  "sv-sub",
+ "sv-update",
  "tokio",
  "tracing",
  "tracing-subscriber",
