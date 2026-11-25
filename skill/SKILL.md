@@ -72,6 +72,8 @@ Facts that explain most user questions:
   **direct** row, `dial_ms` is the relay's TCP connect to the destination — the
   same quantity as `probe.ms`; on a **node** row it is the node handshake and the
   two are not comparable. HTTP server processing time never appears in `ms`.
+  A complete HTTP response proves the path only for non-5xx status: 5xx is a
+  failed service and counts as probe failure; 401/403/404 still prove the path.
 
 - Smart entries match **exact hostnames**. `app.example.com` does not cover
   `api.app.example.com`; matching is exact for the row's `domain` and every

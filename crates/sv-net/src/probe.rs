@@ -1595,6 +1595,19 @@ mod imp {
                 v6: v6_probe.clone(),
             },
         );
+        // `probe.ms` is the TCP connect time for every method, so it is the
+        // same quantity as a direct flow's dial_ms; TLS/HTTP only change the
+        // success verdict, not the number fed to the adaptive baseline.
+        if !spec.domain.is_empty() {
+            let minute = crate::local_minute();
+            for probe in [&v4_probe, &v6_probe] {
+                if probe.ok {
+                    if let Some(ms) = probe.ms {
+                        crate::smart::note_probe_latency(&spec.domain, now, minute, ms);
+                    }
+                }
+            }
+        }
         if let Some(updated) = update_live(
             &spec,
             v4_sample,
@@ -2289,7 +2302,7 @@ mod imp {
 
     /// Reads until a complete response head arrives. Shared by the TLS and the
     /// plaintext path so the two cannot drift.
-    async fn exchange<S>(stream: &mut S, request: &[u8]) -> io::Result<()>
+    pub(super) async fn exchange<S>(stream: &mut S, request: &[u8]) -> io::Result<()>
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin,
     {
@@ -2303,8 +2316,13 @@ mod imp {
             let read = stream.read(&mut chunk).await?;
             if read == 0 {
                 // A server may close right after the head (HEAD, 204, a
-                // zero-length page). A complete head is still an answer.
-                return if response_head_len(&buf).is_some() {
+                // zero-length page). A complete head is still an answer, but a
+                // 5xx is the service failing, not a working path.
+                if let Some(head_end) = response_head_len(&buf) {
+                    let code = status_code(&buf[..head_end]).unwrap_or(0);
+                    if (500..600).contains(&code) {
+                        return Err(io::Error::other(format!("HTTP {code}")));
+                    }
                     Ok(())
                 } else {
                     Err(io::Error::new(
@@ -2315,12 +2333,15 @@ mod imp {
             }
             buf.extend_from_slice(&chunk[..read]);
             if let Some(head_end) = response_head_len(&buf) {
-                // The probe stops at the first body byte: any valid status,
-                // including 401/403/404, proves the path works.
+                let code = status_code(&buf[..head_end]).unwrap_or(0);
+                if (500..600).contains(&code) {
+                    return Err(io::Error::other(format!("HTTP {code}")));
+                }
+                // The probe stops at the first body byte: any other valid
+                // status, including 401/403/404, proves the path works.
                 if buf.len() > head_end {
                     return Ok(());
                 }
-                let code = status_code(&buf).unwrap_or(0);
                 if head_only || code == 204 || code == 304 || content_length_zero(&buf[..head_end])
                 {
                     return Ok(());
@@ -3901,5 +3922,15 @@ mod packet_tests {
         )
         .unwrap();
         assert_eq!(stored_after, stored_before, "stored fields must not move");
+    }
+    #[tokio::test]
+    async fn a_5xx_response_is_not_a_healthy_probe() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        server
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let err = super::imp::exchange(&mut client, GET).await.unwrap_err();
+        assert!(err.to_string().contains("503"), "{err}");
     }
 }

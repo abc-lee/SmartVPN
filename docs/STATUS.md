@@ -793,12 +793,12 @@ target\release\smartvpn.exe repair
 
 ### 已交付
 
-- Git 私有仓库 `abc-lee/SmartVPN`；远端 master 通过 GitHub API 更新到 `c7f73b5`（README 主页/许可证/截图）。
+- Git 私有仓库 `abc-lee/SmartVPN`；远端 master 通过 GitHub API 持续更新（README 主页、许可证、截图、图标与本次代码）。
 - `v0.2.0` Release：tag `751872c`，资产 zip、sha256、`latest.json`、`latest.json.sig`；远端重新下载验签通过。
 - 自动更新：24h 检查签名 manifest、验签、SHA256、白名单解包、`pending.json`；下次启动自改名 `smartvpn_old.exe`，替换 exe/dll，健康门要求 `pid + version + tun:true`，失败回滚；三次失败清 pending。
 - 真机验收：修复后的 0.2.0 applier 在缺失 `wintun.dll` 的目录完成替换；`wintun.dll` 被安装、pending 清除、旧 exe 下次启动清理。
 - 面板：`/api/state.version` 与顶栏 `v0.2.0`；当前引擎 0.2.0，`tun:true`。
-- Skill：源码 `0.5.2`；已安装文件仍是 `0.5.0`，下次构建启动时同步，无备份。
+- Skill：源码与已安装文件均为 `0.6.0`，无备份。
 - README：主页化，MIT badge + `LICENSE`、主面板截图、智能路由截图、Mermaid 流程图、快速开始/自动更新/Skill/API/限制。
 
 ### hosts 语义修正
@@ -822,4 +822,5 @@ target\release\smartvpn.exe repair
 - 自动隧道每 60 秒重探普通路径，成功一次立即切回；手动隧道仍不自动迁移。
 - UI 只保留 TLS/HTTP；`probe.ms` 仍是 TCP 建连时间，method 只决定成功判定。
 - 新增图标资源 `assets/icons/`（16–1024 PNG、exe/tray ICO、macOS iconset）与 `docs/ICONS.md`，尚未接入 exe/tray。
-- 当前源码 HEAD `b166aef`；尚未重新打包/发布，运行中的 0.2.0 仍是旧逻辑。
+- 基线恢复：所有 method 的成功探测都用 `connect_ms` 喂基线；HTTP 5xx 视为探测失败。
+- 当前源码 HEAD `13e049c`；运行中的 0.2.0 是本地开发构建，已含 TLS-only/一次探测切换；正式 Release 资产仍是旧的两票/TCP 逻辑，尚未重打包。
