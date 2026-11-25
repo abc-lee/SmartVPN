@@ -4,6 +4,7 @@ param(
     [string]$OutputDir = "dist",
     [string]$Repo = "abc-lee/SmartVPN",
     [string]$SignKey = "$env:USERPROFILE\.smartvpn-release\ed25519.secret",
+    [string]$Commit = "",
     [switch]$SkipBuild
 )
 
@@ -22,7 +23,7 @@ if ($dirty) {
     throw "working tree is not clean; commit or stash before packaging:`n$dirty"
 }
 
-$commit = (git rev-parse --short=12 HEAD).Trim()
+$commit = if ($Commit) { $Commit } else { (git rev-parse --short=12 HEAD).Trim() }
 $builtAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
 $target = "win-x64"
 $baseName = "SmartVPN-v$Version-$target"
