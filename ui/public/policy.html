@@ -1418,27 +1418,24 @@ function smartTestRender(box,report){
     fam.textContent=smartTestFamilyText(f)+
       (typeof f.reason==="string"&&f.reason?" · "+f.reason:"");
     detail.append(fam);
-    const candidates=Array.isArray(f.candidates)?f.candidates:[];
-    if(!candidates.length){
+    const attempts=Array.isArray(f.attempts)?f.attempts:[];
+    if(!attempts.length){
       const none=document.createElement("div");none.className="smtest-cand";
-      none.textContent="无候选地址";detail.append(none);continue;
+      none.textContent="没有已测候选";detail.append(none);continue;
     }
-    for(const c of candidates){
-      if(!c||typeof c!=="object")continue;
+    for(const a of attempts){
+      if(!a||typeof a!=="object")continue;
       const item=document.createElement("div");item.className="smtest-cand";
-      const source=(typeof c.source==="string"&&c.source)?c.source:"系统";
-      const addr=typeof c.addr==="string"?c.addr:"?";
-      const ms=(typeof c.connect_ms==="number")?Math.trunc(c.connect_ms)+"ms":"-";
-      const picked=typeof f.chosen==="string"&&f.chosen===c.addr;
-      const tcpOk=c.ok===true;
-      const tried=(Array.isArray(f.attempts)?f.attempts:[]).find(a=>a&&a.addr===addr);
-      const methodFailed=!!tried&&tried.ok!==true;
-      const verdict=picked&&f.method_ok===true
-        ? "选中 · TLS/HTTP 通过"
-        : (picked?"选中 · TLS/HTTP 失败"
-          : (methodFailed?"试过 · TLS/HTTP 失败"
-            : (tcpOk?"TCP 可连 · 未测方法":"TCP 失败")));
-      item.textContent=source+" → "+addr+" → "+ms+" → "+verdict;
+      const source=(typeof a.source==="string"&&a.source)?a.source:"系统";
+      const addr=typeof a.addr==="string"?a.addr:"?";
+      const ms=(typeof a.tcp_ms==="number"?"TCP "+Math.trunc(a.tcp_ms)+"ms":"TCP —")
+        +" / "+(typeof a.method_ms==="number"?"方法 "+Math.trunc(a.method_ms)+"ms":"方法 —");
+      const status=!a.tested
+        ? (a.reason||"未测/取消")
+        : (a.ok
+          ? (a.accepted?"通过 · 选中":"通过 · 超阈值")
+          : ("失败"+(a.reason?" · "+a.reason:"")));
+      item.textContent=source+" → "+addr+" → "+status+" → "+ms;
       detail.append(item);
     }
   }

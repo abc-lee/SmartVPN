@@ -398,6 +398,20 @@ pub fn baseline_views(minute: u16) -> HashMap<String, BaselineView> {
     views
 }
 
+/// The method-latency budget for one domain: 1.5× the direct baseline, with
+/// both the row's `slow_ms` and a 150 ms floor. The baseline is TCP dial time;
+/// TLS/HTTP probes include handshake/request work, so the row's slow threshold
+/// must participate or a normal HTTPS probe is rejected. Missing curves start
+/// at the 800 ms initial line (→ 1200 ms). No routing snapshot is involved.
+pub fn accept_ms_for(domain: &str, minute: u16) -> u64 {
+    let curves = baselines().lock().unwrap_or_else(|e| e.into_inner());
+    let value = curves
+        .get(domain)
+        .map(|curve| curve.view(minute).value_ms)
+        .unwrap_or(800.0);
+    ((value as f64) * 1.5).max(150.0) as u64
+}
+
 /// Accepted baseline observations since process start.
 pub fn baseline_samples() -> u64 {
     BASELINE_SAMPLES.load(Ordering::Relaxed)

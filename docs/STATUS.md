@@ -824,6 +824,7 @@ target\release\smartvpn.exe repair
 - UI 只保留 TLS/HTTP；`probe.ms` 是 TLS/HTTP 完整方法往返时间，不用于直连基线。
 - 图标资源 `assets/icons/` 已生成；托盘已按 DPI 加载内置 `smartvpn-tray.ico`（有单测）；exe 文件图标尚未接入（本机无 rc.exe/Windows SDK）。
 - 基线只从真实直连流量学习；`probe.ms` 是 TLS/HTTP 往返时间，不喂基线；HTTP 5xx 视为探测失败。
-- 多候选回退：TCP 排名前 4，逐个做 TLS/HTTP，第一个成功才选中；报告输出 `method_ok/chosen/attempts`，手动测试仍只读。
+- 候选全部并发跑 TLS/HTTP，不设 4/16 上限；判定用同一次探测的 `tcp_ms` 对比直连基线 `max(150ms, 基线×1.5)`，`method_ms` 只判服务成功/4 秒超时。第一个方法成功即判定并取消其余。
+- 真机：`opencode.ai` 的 `tcp_ms=213`、`method_ms=612`、`accepted=true`；GitHub 该轮三候选全部方法超时，正确判失败。报告输出 `tcp_ms/method_ms/method_ok/ok/attempts`，手动测试只读。
 - 保存竞态：live profile 的 PUT 写完后立即用文件状态重装并 bump epoch，在飞探测的结果会被丢弃。
 - 当前源码 HEAD `7a7659c`；运行中的 0.2.1 dev 构建已含 TLS-only/一次探测切换/多候选回退；已发布的 v0.2.1 资产早于多候选回退，需下一版重打包。

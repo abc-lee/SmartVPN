@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
 metadata:
-  version: "0.6.0"
+  version: "0.6.1"
   draft: true
 ---
 
@@ -65,13 +65,17 @@ Facts that explain most user questions:
   the order drops) sends the flow out **directly**. The trace gains
   `选定的组没有可拨节点 → 直连` and the flow is counted as direct, not tunnel
   (`crates/sv-net/src/relay.rs:4098-4141`, `crates/sv-net/src/select.rs:410-423`).
-- **`probe.v4/v6.ms` covers the whole method, not just TCP connect.** `tls` =
-  connect + TLS handshake; `http` = connect + handshake + full request/response
-  (server processing included). There is no TCP-only probe: a 443 port that
-  accepts SYNs but drops TLS is not reachable. Do not compare this number with a
-  direct row's `dial_ms` (TCP connect) or a node row's handshake. A complete HTTP
-  response proves the path only for non-5xx status: 5xx is a failed service and
-  counts as probe failure; 401/403/404 still prove the path.
+- **Routing uses TCP latency; TLS/HTTP latency is only a service check.**
+  Routing chooses by network latency, so it compares `tcp_ms` (TCP connect) with
+  the direct baseline: `accept_ms = max(150ms, baseline × 1.5)`. The full TLS/HTTP
+  time (`method_ms`) includes handshake and server response — it is reference
+  only and never feeds the baseline. The exception this design must catch is the
+  firewall's content-filtering queue, which TCP cannot see: if the TLS/HTTP
+  method does not return within its 4s budget, the candidate is unusable even when
+  TCP connected quickly. A method success with `tcp_ms > accept_ms` is also not
+  selected. Do not compare `method_ms` with a direct row's `dial_ms`. A complete
+  HTTP response proves the path only for non-5xx status: 5xx is a failed service
+  and counts as probe failure; 401/403/404 still prove the path.
 
 - Smart entries match **exact hostnames**. `app.example.com` does not cover
   `api.app.example.com`; matching is exact for the row's `domain` and every
@@ -594,11 +598,15 @@ whichever group is active uses its own set. IPv6 resolvers are skipped on a fixe
 egress.
 
 How it works: the engine **queries every IPv4 resolver in parallel**, merges
-candidates per address family, TCP-ranks the first four of each family, then
-**walks that ranking and runs the configured TLS/HTTP method on each candidate**
-until one succeeds. A fast TCP connect that drops TLS is not "available"; the
-report's `method_ok`, `chosen` and `attempts` show which address was actually
-accepted and which ones were tried and failed. The manual `/api/smart/test` is
+candidates per address family and **runs the configured TLS/HTTP method on every
+candidate concurrently**. The first method success is evaluated by its **TCP
+connect time** (`tcp_ms`) against `max(150ms, direct baseline × 1.5)`: within
+budget it is chosen and the rest are cancelled; over budget the round fails and
+the rest are cancelled too. The full TLS/HTTP time (`method_ms`) only proves the
+method succeeded; it never feeds the direct baseline. A fast
+TCP connect that drops TLS is not "available"; the report's `method_ok`, `ok`,
+`chosen` and `attempts` show which address was accepted, which method-succeeded
+but was over budget, and which failed or was cancelled. The manual `/api/smart/test` is
 read-only: it reports this evidence but never changes state, pins or hosts.
 Several independent providers reduce single-point failure and the impact of a
 single polluted DNS at the same time.

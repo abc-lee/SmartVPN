@@ -260,9 +260,17 @@ pub fn precondition_reason(takeover_up: bool, egress_if: u32) -> Option<&'static
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MethodAttempt {
     pub addr: String,
+    pub source: String,
+    /// Whether the TLS/HTTP method itself passed.
     pub ok: bool,
+    /// Whether this result was accepted for routing (method passed and within accept_ms).
+    pub accepted: bool,
+    /// False when the round ended before this candidate finished or was cancelled.
+    pub tested: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub connect_ms: Option<u64>,
+    pub tcp_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -278,7 +286,10 @@ pub struct FamilyTest {
     pub chosen: Option<String>,
     /// Whether the TLS/HTTP method passed on that address.
     pub method_ok: bool,
+    /// TCP connect time of the accepted/chosen address.
     pub connect_ms: Option<u64>,
+    /// Full TLS/HTTP method time of the accepted/chosen address.
+    pub method_ms: Option<u64>,
     pub candidates: Vec<crate::resolve::Candidate>,
     /// Every candidate whose TLS/HTTP method was attempted, in order.
     pub attempts: Vec<MethodAttempt>,
@@ -317,6 +328,7 @@ pub fn family_test(
     connect_ms: Option<u64>,
     candidates: Vec<crate::resolve::Candidate>,
     attempts: Vec<MethodAttempt>,
+    method_ms: Option<u64>,
     reason: Option<String>,
 ) -> FamilyTest {
     FamilyTest {
@@ -327,6 +339,7 @@ pub fn family_test(
         connect_ms,
         candidates,
         attempts,
+        method_ms,
         reason,
     }
 }
@@ -1347,6 +1360,7 @@ mod imp {
     /// while the probes are in flight is re-read at apply time; the identity
     /// captured here (`profile` + `epoch`) decides whether the result is still
     /// current, and the entry's own generation catches a row the user edited.
+    #[derive(Clone)]
     pub(crate) struct ProbeSpec {
         pub(crate) domain: String,
         pub(crate) method: Method,
@@ -2026,6 +2040,11 @@ mod imp {
     }
 
     fn frame_family(family: Family, outcome: FamilyOutcome) -> FamilyTest {
+        let method_ms = outcome
+            .attempts
+            .iter()
+            .find(|attempt| attempt.accepted)
+            .and_then(|attempt| attempt.method_ms);
         super::family_test(
             family,
             outcome.sample,
@@ -2034,6 +2053,7 @@ mod imp {
             outcome.connect_ms,
             outcome.candidates,
             outcome.attempts,
+            method_ms,
             outcome.reason,
         )
     }
@@ -2155,134 +2175,205 @@ mod imp {
                 }
             },
         };
-        // Reuse the resolver's own candidate ranking instead of inventing a
-        // second resolver: reachable candidates first, then connect time.
         let port = spec.target.port;
-        let report =
-            crate::resolve::rank(port, cap_candidates(resolved.addrs), if_index).await;
-        let usable: Vec<_> = report.iter().filter(|candidate| candidate.ok).cloned().collect();
-        if usable.is_empty() {
-            if report.is_empty() {
-                // Ranking itself timed out before a verdict: untrustworthy,
-                // not evidence that the address is dead. A literal of the other
-                // family has no address in this family at all: that is Absent.
-                let (sample, reason) = empty_outcome;
-                return FamilyAttempt {
-                    outcome: FamilyOutcome {
-                        sample,
-                        dialed: None,
-                        ok: false,
-                        connect_ms: None,
-                        candidates: report,
-                        attempts: Vec::new(),
-                        reason: Some(reason.to_string()),
-                    },
-                    dial_failed: false,
-                    dial_ok: false,
-                };
-            }
-            // Every candidate completed and failed to connect: that is a real
-            // path failure.
+        let accept_ms = accept_ms_for(&spec.domain);
+        let candidates = resolved.addrs;
+        if candidates.is_empty() {
+            let (sample, reason) = empty_outcome;
             return FamilyAttempt {
                 outcome: FamilyOutcome {
-                    sample: Sample::Slow,
+                    sample,
                     dialed: None,
                     ok: false,
                     connect_ms: None,
-                    candidates: report,
+                    candidates: Vec::new(),
                     attempts: Vec::new(),
-                    reason: Some("所有候选地址都无法建连".to_string()),
+                    reason: Some(reason.to_string()),
                 },
-                dial_failed: true,
+                dial_failed: false,
                 dial_ok: false,
             };
         }
 
-        // TCP reachability is only the first gate. Walk the ranked candidates
-        // and let TLS/HTTP decide: a fast TCP handshake that drops TLS must not
-        // hide a later candidate that actually works.
-        let mut attempts = Vec::new();
-        let mut last_failure: Option<(std::net::IpAddr, u64)> = None;
-        for candidate in usable.into_iter().take(MAX_METHOD_CANDIDATES) {
-            let addr = SocketAddr::new(candidate.addr, port);
-            let started = Instant::now();
-            let success = probe_method(spec, addr, if_index).await;
-            let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            attempt_record(&mut attempts, candidate.addr, success, elapsed);
-            if crate::egress_if() != if_index
-                || precondition_sample(crate::takeover_up(), if_index).is_some()
-            {
-                return FamilyAttempt {
-                    outcome: FamilyOutcome {
-                        sample: Sample::Inconclusive,
-                        dialed: None,
-                        ok: false,
-                        connect_ms: None,
-                        candidates: report,
-                        attempts,
-                        reason: Some("探测途中接管或出口网卡变化，结果不可信".to_string()),
-                    },
-                    dial_failed: false,
-                    dial_ok: false,
-                };
+        // No TCP pre-ranking. Every DNS candidate runs the configured method
+        // concurrently; the first method success decides against accept_ms.
+        let mut attempts: Vec<MethodAttempt> = candidates
+            .iter()
+            .map(|candidate| MethodAttempt {
+                addr: candidate.addr.to_string(),
+                source: candidate.source.clone(),
+                ok: false,
+                accepted: false,
+                tested: false,
+                tcp_ms: None,
+                method_ms: None,
+                reason: None,
+            })
+            .collect();
+        let shared = std::sync::Arc::new(spec.clone());
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, candidate) in candidates.iter().cloned().enumerate() {
+            let spec = std::sync::Arc::clone(&shared);
+            set.spawn(async move {
+                let addr = SocketAddr::new(candidate.addr, port);
+                let started = Instant::now();
+                let (ok, tcp_ms) = probe_method(&spec, addr, if_index).await;
+                let total_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                (idx, ok, tcp_ms, total_ms)
+            });
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut accepted: Option<(std::net::IpAddr, u64, u64)> = None;
+        let mut timed_out = false;
+        while !set.is_empty() {
+            let joined = match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(joined)) => joined,
+                Ok(None) => break,
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
+            };
+            let Ok((idx, ok, tcp_ms, total_ms)) = joined else {
+                continue;
+            };
+            let Some(attempt) = attempts.get_mut(idx) else {
+                continue;
+            };
+            attempt.tested = true;
+            attempt.ok = ok;
+            attempt.tcp_ms = tcp_ms;
+            attempt.method_ms = Some(total_ms);
+            if !ok {
+                attempt.reason = Some("TLS/HTTP 方法失败".to_string());
+                continue;
             }
-            if success {
-                return FamilyAttempt {
-                    outcome: FamilyOutcome {
-                        sample: timed_sample(true, elapsed, spec.slow_ms),
-                        dialed: Some(candidate.addr),
-                        ok: true,
-                        connect_ms: Some(elapsed),
-                        candidates: report,
-                        attempts,
-                        reason: None,
-                    },
-                    dial_failed: false,
-                    dial_ok: true,
-                };
+
+            // A success arrived. Drain every result already ready in this
+            // batch and choose the fastest success; two ready successes must
+            // not depend on JoinSet polling order.
+            let mut ready = vec![(idx, tcp_ms.unwrap_or(u64::MAX), total_ms)];
+            while let Some(joined) = set.try_join_next() {
+                if let Ok((idx, ok, tcp_ms, total_ms)) = joined {
+                    if let Some(attempt) = attempts.get_mut(idx) {
+                        attempt.tested = true;
+                        attempt.ok = ok;
+                        attempt.tcp_ms = tcp_ms;
+                        attempt.method_ms = Some(total_ms);
+                        if !ok {
+                            attempt.reason = Some("TLS/HTTP 方法失败".to_string());
+                        }
+                    }
+                    if ok {
+                        ready.push((idx, tcp_ms.unwrap_or(u64::MAX), total_ms));
+                    }
+                }
             }
-            last_failure = Some((candidate.addr, elapsed));
+            let (best_idx, best_tcp, best_total) = ready
+                .into_iter()
+                .min_by_key(|(_, tcp, _)| *tcp)
+                .unwrap_or((idx, tcp_ms.unwrap_or(u64::MAX), total_ms));
+            if best_tcp <= accept_ms {
+                attempts[best_idx].accepted = true;
+                accepted = Some((candidates[best_idx].addr, best_tcp, best_total));
+            } else {
+                attempts[best_idx].reason = Some(format!(
+                    "方法成功但 TCP {}ms 超过基线阈值 {}ms",
+                    best_tcp, accept_ms
+                ));
+            }
+            break;
         }
 
-        let (_, elapsed) = last_failure.unwrap_or((std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0));
+        set.abort_all();
+        while set.join_next().await.is_some() {}
+        mark_unfinished(&mut attempts, timed_out);
+
+        if crate::egress_if() != if_index
+            || precondition_sample(crate::takeover_up(), if_index).is_some()
+        {
+            return FamilyAttempt {
+                outcome: FamilyOutcome {
+                    sample: Sample::Inconclusive,
+                    dialed: None,
+                    ok: false,
+                    connect_ms: None,
+                    candidates: Vec::new(),
+                    attempts,
+                    reason: Some("探测途中接管或出口网卡变化，结果不可信".to_string()),
+                },
+                dial_failed: false,
+                dial_ok: false,
+            };
+        }
+        if let Some((addr, tcp_ms, _total_ms)) = accepted {
+            return FamilyAttempt {
+                outcome: FamilyOutcome {
+                    sample: Sample::Fast,
+                    dialed: Some(addr),
+                    ok: true,
+                    connect_ms: Some(tcp_ms),
+                    candidates: Vec::new(),
+                    attempts,
+                    reason: None,
+                },
+                dial_failed: false,
+                dial_ok: true,
+            };
+        }
         FamilyAttempt {
             outcome: FamilyOutcome {
                 sample: Sample::Slow,
                 dialed: None,
                 ok: false,
-                connect_ms: Some(elapsed),
-                candidates: report,
+                connect_ms: attempts.iter().filter_map(|a| a.tcp_ms).max(),
+                candidates: Vec::new(),
                 attempts,
-                reason: Some("TCP 可连，但 TLS/HTTP 方法均失败".to_string()),
+                reason: Some("没有候选在基线阈值内通过 TLS/HTTP".to_string()),
             },
             dial_failed: false,
             dial_ok: false,
         }
     }
 
-    fn attempt_record(
-        attempts: &mut Vec<MethodAttempt>,
-        addr: std::net::IpAddr,
-        ok: bool,
-        connect_ms: u64,
-    ) {
-        attempts.push(MethodAttempt {
-            addr: addr.to_string(),
-            ok,
-            connect_ms: Some(connect_ms),
-            reason: if ok {
-                None
-            } else {
-                Some("TLS/HTTP 方法失败".to_string())
-            },
-        });
+    fn accept_ms_for(domain: &str) -> u64 {
+        crate::smart::accept_ms_for(domain, crate::local_minute() as u16)
     }
 
-    async fn probe_method(spec: &ProbeSpec, addr: SocketAddr, if_index: u32) -> bool {
+    pub(super) fn mark_unfinished(attempts: &mut [MethodAttempt], timed_out: bool) {
+        for attempt in attempts {
+            if attempt.tested {
+                continue;
+            }
+            attempt.tcp_ms = None;
+            attempt.method_ms = None;
+            if timed_out {
+                attempt.tested = true;
+                attempt.reason = Some("方法超时".to_string());
+            } else {
+                attempt.tested = false;
+                attempt.reason = Some("第一个成功已判定，取消".to_string());
+            }
+        }
+    }
+
+    async fn probe_method(
+        spec: &ProbeSpec,
+        addr: SocketAddr,
+        if_index: u32,
+    ) -> (bool, Option<u64>) {
         let budget = dial_budget();
+        let connect_started = Instant::now();
+        let tcp = match connect_pinned(if_index, addr, budget).await {
+            Ok(tcp) => tcp,
+            Err(_) => return (false, None),
+        };
+        let tcp_ms = connect_started
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let _ = tcp.set_nodelay(true);
         let attempt = async {
-            let tcp = connect_pinned(if_index, addr, budget).await?;
-            let _ = tcp.set_nodelay(true);
             match spec.method {
                 Method::Tls => {
                     let _tls = tls_handshake(tcp, &spec.target.host).await?;
@@ -2294,9 +2385,10 @@ mod imp {
                 }
             }
         };
-        tokio::time::timeout(budget, attempt)
+        let ok = tokio::time::timeout(budget, attempt)
             .await
-            .is_ok_and(|result| result.is_ok())
+            .is_ok_and(|result| result.is_ok());
+        (ok, Some(tcp_ms))
     }
 
     fn dial_budget() -> Duration {
@@ -2944,6 +3036,30 @@ mod tests {
         assert_eq!(min_gap_ms(300), 270_000);
     }
 
+#[test]
+    fn cancellation_is_not_a_failure_but_deadline_is() {
+        let make = || MethodAttempt {
+            addr: "203.0.113.9".into(),
+            source: "223.5.5.5".into(),
+            ok: false,
+            accepted: false,
+            tested: false,
+            tcp_ms: None,
+            method_ms: None,
+            reason: None,
+        };
+        let mut cancelled = vec![make()];
+        super::imp::mark_unfinished(&mut cancelled, false);
+        assert!(!cancelled[0].tested, "a cancelled candidate was not tested");
+        assert!(cancelled[0].reason.as_deref().unwrap_or("").contains("取消"));
+
+        let mut timed_out = vec![make()];
+        super::imp::mark_unfinished(&mut timed_out, true);
+        assert!(timed_out[0].tested, "a deadline miss is a tested failure");
+        assert_eq!(timed_out[0].reason.as_deref(), Some("方法超时"));
+    }
+
+
     #[test]
     fn sample_mapping_is_strict_at_the_threshold() {
         assert_eq!(timed_sample(true, 800, 800), Sample::Fast);
@@ -3004,6 +3120,7 @@ mod tests {
             vec![candidate.clone()],
             Vec::new(),
             None,
+            None,
         ))
         .expect("serialize");
         assert_eq!(fast["family"], "v4");
@@ -3031,6 +3148,7 @@ mod tests {
             vec![candidate],
             Vec::new(),
             None,
+            None,
         ))
         .expect("serialize");
         assert_eq!(slow["sample"], "slow");
@@ -3045,6 +3163,7 @@ mod tests {
             None,
             Vec::new(),
             Vec::new(),
+            None,
             Some("no address in the requested family".into()),
         ))
         .expect("serialize");
