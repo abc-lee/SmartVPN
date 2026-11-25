@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
 metadata:
-  version: "0.6.1"
+  version: "0.6.2"
   draft: true
 ---
 
@@ -376,7 +376,14 @@ default: direct           # no decide entry matched: direct | block | tunnel N
   (`DST-PORT: 443 + DST-PORT: 8443` matches either) — `pipeline.rs:261-270`
   collects into one list, `crates/sv-rules/src/lib.rs:180-235` requires each
   non-empty kind. Kinds: `ANY`, `GEOIP` (CN only, IPv4 and IPv6), `DST-PORT: 443`,
-  `DOMAIN-SUFFIX: example.com`, `PROCESS: chrome.exe`, `IP-CIDR: 10.0.0.0/8`.
+  `DOMAIN: example.com`, `DOMAIN-SUFFIX: example.com`, `PROCESS: chrome.exe`,
+  `IP-CIDR: 10.0.0.0/8`.
+- `DOMAIN:` is exact unless it contains `*` or `?`, then it is a glob.
+  `DOMAIN-SUFFIX:` still matches the apex and subdomains unless it contains a
+  wildcard, then it is a glob. `DOMAIN: *.example.com` matches
+  `a.example.com` but not `example.com` or `evil-example.com`; a plain
+  `DOMAIN-SUFFIX: example.com` matches both the apex and subdomains. Both gate
+  stages and the decide stage use the same parser.
 - Decisions (`miss:`, `default:`, `-> ...`): `direct`, `block`, `tunnel N`
   (N is the **index** in `/api/nodegroups.groups`, not the group id — `tunnel A`
   is a 400 `bad tunnel group`, `pipeline.rs:209-222`, `policy.rs:141-151`).
