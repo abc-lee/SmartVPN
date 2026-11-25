@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前版本：v0.2.2（2026-11-25，待发布）**。自动更新、Ed25519 签名 manifest、面板版本号、Skill 同步、TLS/HTTP 探测、候选并发与一次探测切换已交付；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.2>。
+> **当前版本：v0.2.2（2026-11-25，已发布）**。自动更新、Ed25519 签名 manifest、面板版本号、Skill 同步、TLS/HTTP 探测、候选并发与一次探测切换已交付；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.2>。
 >
 > 最新状态见文末「二十一、v0.2.1 发布与自动更新」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
@@ -828,4 +828,4 @@ target\release\smartvpn.exe repair
 - 真机：`opencode.ai` 的 `tcp_ms=213`、`method_ms=612`、`accepted=true`；GitHub 该轮三候选全部方法超时，正确判失败。报告输出 `tcp_ms/method_ms/method_ok/ok/attempts`，手动测试只读。
 - 保存竞态：live profile 的 PUT 写完后立即用文件状态重装并 bump epoch，在飞探测的结果会被丢弃。
 - 当前源码已含：DNS 候选全部并发跑 TLS/HTTP、用 TCP `tcp_ms` 对比直连基线、`method_ms` 只判服务成功/4 秒超时、失败候选明确标注。
-- 已发布的 v0.2.1 资产早于这版探测改造，需 0.2.2 重打包。
+- v0.2.2 已从远端 `56ff405` 重打包并发布：zip、sha256、`latest.json`、`latest.json.sig` 均远程验签通过。
