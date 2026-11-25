@@ -2571,6 +2571,176 @@ fn claim_single_instance() -> bool {
 /// a cap, from their own `--max-mb`.
 const ENGINE_RELAY_CAP_MB: Option<u64> = None;
 
+/// Does this probe round prove the tunnel works through some node **other**
+/// than the one that stalled? The stalled flow's own node is not its own
+/// witness: it reported the stall, and a round in which it is the only working
+/// node says nothing about the leg being broken. A discarded (`stale`) round has
+/// no rows at all, so it confirms nothing either.
+fn node_confirms_other(round: &Value, failed: &str) -> bool {
+    round["rows"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["ok"].as_bool() == Some(true) && row["node"].as_str() != Some(failed)
+        })
+    })
+}
+
+/// Has the route a stalled smart flow was opened under actually gone away?
+/// Either the name's state moved (the probe the coordinator asked for did its
+/// job) or the profile/epoch pair that owns the row moved. `now_state` is
+/// `None` when the name is no longer managed at all, which is also a move: the
+/// route the flow was opened under does not exist any more.
+fn smart_route_moved(
+    state: sv_smart::State,
+    profile: &str,
+    epoch: u64,
+    now_state: Option<sv_smart::State>,
+    now_profile: &str,
+    now_epoch: u64,
+) -> bool {
+    now_state != Some(state) || now_profile != profile || now_epoch != epoch
+}
+
+/// How long a smart confirmation may wait for the prompted probe to land. A
+/// fixed sleep would either decide before the probe finished or outlast it, so
+/// the coordinator polls the model instead and stops at the first tick that
+/// shows the route moved.
+const SMART_CONFIRM_BUDGET: Duration = Duration::from_secs(10);
+const SMART_CONFIRM_POLL: Duration = Duration::from_millis(250);
+
+/// Installs the flow registry's intent channel and starts the coordinator that
+/// turns an accusation into a verdict. Must run before `run_relay`: a flow that
+/// starts first has no channel and can only report itself unhealthy.
+///
+/// Every pass is **confirm → `ready` → cancel → `commit`**. An independent
+/// measurement first (another node working, or the smart route having moved),
+/// then the gate read without consuming it, then only the flows the watchdog
+/// actually blamed, and the cooldown is spent only if something was really
+/// closed. Target intents are logged and never reset anything: no target canary
+/// exists, so an IP-only stall has nothing to confirm against.
+fn spawn_reset_coordinator(engine: Arc<EngineState>) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
+    sv_net::watchdog::set_intent_sender(tx);
+    tokio::spawn(async move {
+        let gate = sv_net::watchdog::ResetGate::default();
+        while let Some(intent) = rx.recv().await {
+            match intent {
+                sv_net::watchdog::ResetIntent::Node(scope) => {
+                    let sv_net::watchdog::ResetScope::Node { ref node, .. } = scope else {
+                        continue;
+                    };
+                    // The node name, not its endpoint: the fingerprint moves
+                    // when the node's address does, and the cooldown exists to
+                    // bound how often one node may be reset.
+                    let key = format!("node:{node}");
+                    let dash = engine.clone();
+                    let failed = node.clone();
+                    // A routine round, on a blocking task: it dials every
+                    // unparked node, so it is the engine's own answer to "is the
+                    // tunnel up at all?". The coordinator must not block the
+                    // runtime on it.
+                    let round = tokio::task::spawn_blocking(move || {
+                        dash.probe_filtered(&[], &[], false)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if !node_confirms_other(&round, &failed) {
+                        tracing::info!(
+                            "watchdog: node {node} stalled, but no other node proved working; no reset"
+                        );
+                        continue;
+                    }
+                    if !gate.ready(&key, Instant::now()) {
+                        tracing::info!(
+                            "watchdog: node {node} confirmed, but its reset is still inside the cooldown"
+                        );
+                        continue;
+                    }
+                    // The scope as the flow reported it: node + fingerprint +
+                    // peer, intersected with the flow's own domain/state when it
+                    // has one, so a neighbour multiplexed onto the same endpoint
+                    // survives.
+                    let n = sv_net::watchdog::cancel_unhealthy_scope(
+                        &scope,
+                        sv_net::watchdog::RESET_CAP,
+                    );
+                    if n > 0 {
+                        gate.commit(&key, Instant::now());
+                    }
+                    tracing::info!("watchdog: node {node} confirmed: closed {n} stalled flow(s)");
+                }
+                sv_net::watchdog::ResetIntent::Smart(scope) => {
+                    let sv_net::watchdog::ResetScope::Smart {
+                        ref domain,
+                        state,
+                        ref profile,
+                        epoch,
+                    } = scope
+                    else {
+                        continue;
+                    };
+                    // Profile + domain: the epoch moves on every install, so a
+                    // gate keyed on it would never hold.
+                    let key = format!("smart:{profile}:{domain}");
+                    // The prompt channel, not `request_now`: a state change is
+                    // not a passive trigger and must not wait out the backoff.
+                    sv_net::probe::request_prompt(domain);
+                    let deadline = Instant::now() + SMART_CONFIRM_BUDGET;
+                    let moved = loop {
+                        let smart = sv_net::smart_snapshot();
+                        let now_state = smart
+                            .as_deref()
+                            .and_then(|s| s.domains.iter().find(|d| d.domain == *domain))
+                            .map(|d| d.state);
+                        let routing = sv_net::routing_snapshot();
+                        if smart_route_moved(
+                            state,
+                            profile,
+                            epoch,
+                            now_state,
+                            &routing.profile,
+                            routing.epoch,
+                        ) {
+                            break true;
+                        }
+                        if Instant::now() >= deadline {
+                            break false;
+                        }
+                        tokio::time::sleep(SMART_CONFIRM_POLL).await;
+                    };
+                    if !moved {
+                        tracing::info!(
+                            "watchdog: smart {domain}: no state or route change in {}s; no reset",
+                            SMART_CONFIRM_BUDGET.as_secs()
+                        );
+                        continue;
+                    }
+                    if !gate.ready(&key, Instant::now()) {
+                        tracing::info!(
+                            "watchdog: smart {domain} confirmed, but its reset is still inside the cooldown"
+                        );
+                        continue;
+                    }
+                    let n = sv_net::watchdog::cancel_unhealthy_scope(
+                        &scope,
+                        sv_net::watchdog::RESET_CAP,
+                    );
+                    if n > 0 {
+                        gate.commit(&key, Instant::now());
+                    }
+                    tracing::info!("watchdog: smart {domain} route moved: closed {n} stalled flow(s)");
+                }
+                sv_net::watchdog::ResetIntent::Target(scope) => {
+                    // Deferred until a target canary exists: nothing here can
+                    // tell a dead destination from an app that simply stopped
+                    // talking, so the stall is reported and the flow is left
+                    // alone.
+                    tracing::info!("watchdog: target-only stall {scope:?}; no reset (no target canary)");
+                }
+            }
+        }
+    });
+}
+
 async fn serve(
     url: Option<String>,
     idle: u64,
@@ -3074,6 +3244,10 @@ async fn serve(
     let tun_finished = if tun {
         engine.running.store(true, std::sync::atomic::Ordering::Relaxed);
         *engine.tun_note.lock().expect("tun_note poisoned") = String::new();
+        // The channel goes in before the relay can start a flow: a flow that
+        // opens with no channel installed still runs its watchdog and still
+        // reports itself unhealthy, but it has nobody to ask for a reset.
+        spawn_reset_coordinator(engine.clone());
         let running = engine.clone();
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Armed before the relay can even start: a takeover that hangs while
@@ -5226,6 +5400,78 @@ mod tests {
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<BootTrigger>"));
         assert!(!xml.contains("2>&1"), "raw shell operators must be escaped");
+    }
+
+    // ---- Task 6: the reset coordinator's two confirmations ----
+
+    #[test]
+    fn a_node_reset_needs_a_different_node_to_work() {
+        // The stalled node is not believed on its own flow's word: another node
+        // has to prove the tunnel is up before its flows are closed.
+        let round = json!({"rows": [
+            {"node": "hk", "latency_ms": null, "ok": false},
+            {"node": "jp", "latency_ms": 88.0, "ok": true},
+        ]});
+        assert!(node_confirms_other(&round, "hk"));
+        assert!(!node_confirms_other(&round, "jp"), "the failed node is not its own witness");
+        let alone = json!({"rows": [{"node": "hk", "latency_ms": 12.0, "ok": true}]});
+        assert!(!node_confirms_other(&alone, "hk"), "the stalled node working again proves nothing");
+        assert!(!node_confirms_other(&json!({"stale": true}), "hk"), "a discarded round confirms nothing");
+    }
+
+    #[test]
+    fn a_smart_reset_needs_the_route_to_have_moved() {
+        // The prompt probe only counts once the route the stalled flow was
+        // opened under is gone: a new state, or a new profile/epoch pair.
+        use sv_smart::State;
+        assert!(!smart_route_moved(State::Free, "A", 7, Some(State::Free), "A", 7), "nothing moved");
+        assert!(smart_route_moved(State::Free, "A", 7, Some(State::Tunnel), "A", 7), "state moved");
+        assert!(smart_route_moved(State::Free, "A", 7, Some(State::Free), "B", 7), "profile moved");
+        assert!(smart_route_moved(State::Free, "A", 7, Some(State::Free), "A", 8), "epoch moved");
+        assert!(smart_route_moved(State::Free, "A", 7, None, "A", 7), "the name stopped being managed");
+    }
+
+    #[tokio::test]
+    async fn a_smart_reset_never_touches_another_profile_or_epoch() {
+        // The scope names the route the flow was opened under. Three stalled
+        // flows on one domain must not all pay for one profile's state change.
+        use sv_net::watchdog::{register_flow, unregister_flow, ResetScope, FlowMeta};
+        let scope = ResetScope::Smart {
+            domain: "reset-gate.example".into(),
+            state: sv_smart::State::Free,
+            profile: "A".into(),
+            epoch: 7,
+        };
+        let meta = |profile: &str, epoch: u64| FlowMeta {
+            id: 0, key: "reset-gate.example:443".into(),
+            domain: Some("reset-gate.example".into()),
+            state: Some(sv_smart::State::Free),
+            profile: profile.into(), epoch,
+            node: None, endpoint_fp: 0, peer: None,
+            target: "203.0.113.9:443".parse().unwrap(), via: "direct",
+        };
+        let (id_a, a) = register_flow(meta("A", 7));
+        let (id_b, b) = register_flow(meta("B", 7));
+        let (id_c, c) = register_flow(meta("A", 6));
+        for ctl in [&a, &b, &c] {
+            ctl.mark_unhealthy();
+        }
+
+        assert_eq!(
+            sv_net::watchdog::cancel_unhealthy_scope(&scope, sv_net::watchdog::RESET_CAP),
+            1,
+            "only the flow on the scope's own profile and epoch is closed"
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(50), a.cancelled()).await.is_ok());
+        for ctl in [&b, &c] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "another profile's or another epoch's flow survives"
+            );
+        }
+        for id in [id_a, id_b, id_c] {
+            unregister_flow(id);
+        }
     }
 }
 

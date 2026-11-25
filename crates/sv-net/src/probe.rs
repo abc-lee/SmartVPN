@@ -129,6 +129,15 @@ pub fn probing_enabled(domain: &Domain) -> bool {
     !(domain.manual && domain.state == sv_smart::State::Tunnel)
 }
 
+/// Whether the **timed** round must skip `domain`: it already has a healthy live
+/// flow, and traffic that is actually moving is better evidence than a synthetic
+/// probe. Only the timed loop asks. A prompt (a state or manual change), a
+/// passive `Slow` trigger and a forced round are all cases where the flow is the
+/// thing being questioned, so they go ahead whatever the registry holds.
+pub fn timed_probe_suppressed(domain: &str) -> bool {
+    crate::watchdog::active_domain_count(domain) > 0
+}
+
 /// Never probe one domain more often than this, whatever `interval_s` says.
 pub const MIN_GAP_MS: u64 = 60_000;
 /// At most this many domain probes run at once.
@@ -1503,6 +1512,13 @@ mod imp {
                     continue;
                 }
                 if in_flight.contains(&entry.domain) {
+                    continue;
+                }
+                // The timed round only: a domain whose own traffic is moving is
+                // already measured, better than a synthetic probe can do. The
+                // prompt and passive paths above never consult this gate, and
+                // `schedule` stays gate-free so a forced round still runs.
+                if timed_probe_suppressed(&entry.domain) {
                     continue;
                 }
                 if !is_due(
@@ -3046,6 +3062,55 @@ mod tests {
         assert!(is_due(100_000, 100_000, Some(40_000), tunnel.retry_interval_s()));
         assert_eq!(min_gap_ms(60), 60_000, "the floor wins over 54 s");
         assert_eq!(min_gap_ms(300), 270_000);
+    }
+
+    #[test]
+    fn a_healthy_flow_suppresses_a_timed_round() {
+        // Real traffic that is moving is stronger evidence than a synthetic
+        // probe, so the timed loop stands down while the domain has one.
+        let (id, _c) = crate::watchdog::register_flow(gate_meta("timed-gate-a.example"));
+        assert!(timed_probe_suppressed("timed-gate-a.example"));
+        crate::watchdog::unregister_flow(id);
+        assert!(!timed_probe_suppressed("timed-gate-a.example"), "no flow, no suppression");
+    }
+
+    #[test]
+    fn a_breached_flow_does_not_suppress_a_timed_round() {
+        // The flow that just stalled is the reason to probe, not evidence that
+        // the route is fine.
+        let (id, c) = crate::watchdog::register_flow(gate_meta("timed-gate-b.example"));
+        c.mark_unhealthy();
+        assert!(!timed_probe_suppressed("timed-gate-b.example"));
+        crate::watchdog::unregister_flow(id);
+    }
+
+    #[test]
+    fn a_healthy_flow_does_not_hold_back_a_prompted_probe() {
+        // The gate belongs to the timed loop only. A state or manual change is
+        // a prompt: the flow that is running is exactly what the user changed
+        // the route for, so suppressing the probe would hide the answer.
+        let name = "timed-gate-c.example";
+        let (id, _c) = crate::watchdog::register_flow(gate_meta(name));
+        let mut smart = Smart::default();
+        smart.domains.push(Domain::new(name));
+        let mut slots = CONCURRENCY;
+        prompt().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+        assert_eq!(
+            drain_prompts(&smart, &HashSet::new(), &mut slots),
+            vec![name.to_string()],
+            "the prompt path never consults the active-flow gate"
+        );
+        crate::watchdog::unregister_flow(id);
+    }
+
+    /// A direct flow on one domain: the shape the probe gate reads.
+    fn gate_meta(domain: &str) -> crate::watchdog::FlowMeta {
+        crate::watchdog::FlowMeta {
+            id: 0, key: domain.into(), domain: Some(domain.into()),
+            state: Some(State::Free), profile: "A".into(), epoch: 1,
+            node: None, endpoint_fp: 0, peer: None,
+            target: "203.0.113.9:443".parse().unwrap(), via: "direct",
+        }
     }
 
     #[test]

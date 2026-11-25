@@ -253,13 +253,37 @@ pub struct ResetGate {
 }
 
 impl ResetGate {
-    /// Allows a reset for `key`, then backs off 60s, 120s, 240s and 300s.
-    pub fn allow(&self, key: &str, now: Instant) -> bool {
-        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    /// The wait after `streak` resets have already happened: 60 s, 120 s,
+    /// 240 s, then capped at 300 s.
+    fn backoff(streak: u32) -> Duration {
+        Duration::from_secs((60u64 << streak.saturating_sub(1).min(3)).min(300))
+    }
+
+    /// Would a reset for `key` be allowed at `now`? Read-only on purpose: the
+    /// coordinator confirms with a probe first, and a confirmation that failed
+    /// must not spend the cooldown of a reset that never happened.
+    pub fn ready(&self, key: &str, now: Instant) -> bool {
+        let m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (last, streak) = m.get(key).copied().unwrap_or((now, 0));
-        let wait = Duration::from_secs((60u64 << streak.saturating_sub(1).min(3)).min(300));
-        if streak > 0 && now.duration_since(last) < wait { return false; }
+        streak == 0 || now.duration_since(last) >= Self::backoff(streak)
+    }
+
+    /// Records that a reset really ran, and moves the backoff ladder on.
+    pub fn commit(&self, key: &str, now: Instant) {
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, streak) = m.get(key).copied().unwrap_or((now, 0));
         m.insert(key.to_string(), (now, streak.saturating_add(1)));
+    }
+
+    /// Allows a reset for `key`, then backs off 60s, 120s, 240s and 300s.
+    /// The check-and-record pair the coordinator splits into [`Self::ready`]
+    /// plus [`Self::commit`], because a reset it decided against must leave the
+    /// gate exactly where it was.
+    pub fn allow(&self, key: &str, now: Instant) -> bool {
+        if !self.ready(key, now) {
+            return false;
+        }
+        self.commit(key, now);
         true
     }
 }
@@ -316,6 +340,23 @@ pub fn cancel_scope(scope: &ResetScope, cap: usize) -> usize {
     let hits: Vec<Arc<FlowControl>> = registry()
         .lock().unwrap_or_else(|e| e.into_inner())
         .values().filter(|c| c.meta.matches(scope)).cloned().collect();
+    let n = hits.len().min(cap);
+    for c in hits.into_iter().take(n) { c.cancel(); }
+    n
+}
+
+/// Cancels at most `cap` **unhealthy** flows in `scope` and reports how many
+/// were told. A reset is a reaction to a breach, so a flow the watchdog never
+/// blamed is not in the blast radius even when it matches the scope: it is
+/// carrying traffic fine, and closing it would be the outage this whole path
+/// exists to avoid. The cap still applies, so one stalled route cannot take the
+/// tunnel down at once.
+pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| !c.is_healthy() && c.meta.matches(scope))
+        .cloned().collect();
     let n = hits.len().min(cap);
     for c in hits.into_iter().take(n) { c.cancel(); }
     n
@@ -744,6 +785,26 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_confirmation_does_not_consume_the_cooldown() {
+        // The coordinator probes first and only then closes flows. A round that
+        // found no working alternative must leave the gate exactly where it was:
+        // `allow` would burn the slot and push the next real chance out by 60 s.
+        let now = Instant::now();
+        let g = ResetGate::default();
+        assert!(g.ready("n:hk", now));
+        assert!(g.ready("n:hk", now + Duration::from_secs(1)),
+            "ready() must not record anything");
+        // A reset that really happened advances the streak, same ladder as
+        // `allow`: 60 s, then 120 s.
+        g.commit("n:hk", now);
+        assert!(!g.ready("n:hk", now + Duration::from_secs(59)));
+        assert!(g.ready("n:hk", now + Duration::from_secs(60)));
+        g.commit("n:hk", now + Duration::from_secs(60));
+        assert!(!g.ready("n:hk", now + Duration::from_secs(179)));
+        assert!(g.ready("n:hk", now + Duration::from_secs(180)));
+    }
+
+    #[test]
     fn register_flow_assigns_its_own_id() {
         let (id1, c1) = register_flow(node_meta(9001, "hk"));
         let (id2, c2) = register_flow(node_meta(9001, "hk"));
@@ -811,6 +872,41 @@ mod tests {
             }
         }
         assert_eq!(survivors, 8, "the cap must leave the rest of the flows running");
+        assert!(tokio::time::timeout(Duration::from_millis(10), stray.cancelled()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_unhealthy_scope_spares_healthy_flows_and_honours_the_cap() {
+        // A reset is a reaction to a breach. Flows in the same scope that the
+        // watchdog never blamed are still carrying traffic fine, so they must
+        // survive; the cap still bounds how many the pass may close.
+        let mut healthy = Vec::new();
+        for _ in 0..4 {
+            healthy.push(register_flow(node_meta(9020, "hk")).1);
+        }
+        let mut breached = Vec::new();
+        for _ in 0..(RESET_CAP + 5) {
+            let c = register_flow(node_meta(9020, "hk")).1;
+            c.mark_unhealthy();
+            breached.push(c);
+        }
+        let stray = register_flow(node_meta(9020, "jp")).1;
+
+        assert_eq!(cancel_unhealthy_scope(&node_scope(9020, "hk"), RESET_CAP), RESET_CAP);
+
+        for c in &healthy {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), c.cancelled()).await.is_err(),
+                "a healthy flow inside the scope must not be closed"
+            );
+        }
+        let mut survivors = 0;
+        for c in &breached {
+            if tokio::time::timeout(Duration::from_millis(10), c.cancelled()).await.is_err() {
+                survivors += 1;
+            }
+        }
+        assert_eq!(survivors, 5, "the cap must leave the rest of the stalled flows running");
         assert!(tokio::time::timeout(Duration::from_millis(10), stray.cancelled()).await.is_err());
     }
 
