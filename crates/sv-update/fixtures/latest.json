@@ -1,0 +1,15 @@
+{
+  "product": "SmartVPN",
+  "version": "0.1.0",
+  "tag": "v0.1.0",
+  "commit": "9ee4e93268c6",
+  "published_at": "2026-11-25T05:47:32Z",
+  "assets": {
+    "win-x64": {
+      "name": "SmartVPN-v0.1.0-win-x64.zip",
+      "url": "https://github.com/abc-lee/SmartVPN/releases/download/v0.1.0/SmartVPN-v0.1.0-win-x64.zip",
+      "sha256": "c5b4ca42f9f39c99ae1d3952999f60311258259523d104571e5d70f592458d51",
+      "size": 4699201
+    }
+  }
+}

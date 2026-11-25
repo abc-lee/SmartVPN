@@ -1,0 +1,3 @@
+# The Ed25519 fixture is signed over exact bytes; never let checkout rewrite it.
+crates/sv-update/fixtures/latest.json -text
+crates/sv-update/fixtures/latest.json.sig -text

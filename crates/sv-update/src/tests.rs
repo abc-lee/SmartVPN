@@ -1,3 +1,5 @@
+mod staging;
+
 use super::*;
 
 fn manifest(version: &str, tag: &str, sha256: &str) -> String {
@@ -104,4 +106,25 @@ fn the_compiled_release_key_is_a_valid_ed25519_key() {
     let bytes = STANDARD.decode(PUBLIC_KEY_B64.trim()).expect("base64");
     let bytes: [u8; 32] = bytes.try_into().expect("32-byte public key");
     ed25519_dalek::VerifyingKey::from_bytes(&bytes).expect("valid ed25519 key");
+}
+
+#[test]
+fn an_asset_target_cannot_escape_the_updates_directory() {
+    let (secret, public) = keypair();
+    let body = manifest("0.1.0", "v0.1.0", &"ab".repeat(32)).replace("\"win-x64\"", "\"../evil\"");
+    let sig = sign_bytes(body.as_bytes(), &secret).unwrap();
+
+    let err = verify_and_parse(body.as_bytes(), &sig, &public).unwrap_err();
+
+    assert!(matches!(err, Error::AssetName));
+}
+
+#[test]
+fn the_embedded_release_key_verifies_a_real_manifest() {
+    let body = include_bytes!("../fixtures/latest.json");
+    let signature = include_str!("../fixtures/latest.json.sig");
+
+    let manifest = verify(body, signature.trim()).expect("embedded release key verifies");
+
+    assert_eq!(manifest.version, "0.1.0");
 }

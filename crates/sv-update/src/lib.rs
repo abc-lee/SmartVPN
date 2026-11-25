@@ -3,6 +3,7 @@
 //! version string.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -58,6 +59,45 @@ pub enum Error {
     Hash,
     #[error("asset size is zero or above the {MAX_ASSET_SIZE}-byte limit")]
     Size,
+    #[error("update version {version:?} is not a usable directory name")]
+    StagedVersion { version: String },
+    #[error("package is {actual} bytes, the manifest promised {expected}")]
+    PackageSize { expected: u64, actual: u64 },
+    #[error("package bytes do not match the signed sha256")]
+    PackageHash,
+    #[error("package archive is not a readable zip: {0}")]
+    Zip(String),
+    #[error("archive entry {name:?} is not a safe relative path")]
+    EntryPath { name: String },
+    #[error(
+        "archive entry {name:?} is not one of the fixed package paths spelled exactly (case counts)"
+    )]
+    NotAllowed { name: String },
+    #[error("archive entry {name:?} is not a regular file")]
+    NotAFile { name: String },
+    #[error("the archive names the same path twice")]
+    DuplicateEntry,
+    #[error("archive entry {name:?} is encrypted")]
+    Encrypted { name: String },
+    #[error("package is missing {name}")]
+    MissingEntry { name: String },
+    #[error("archive entry {name:?} unpacks past the {limit}-byte per-entry limit")]
+    EntryTooLarge { name: String, limit: u64 },
+    #[error("package unpacks past the {limit}-byte total limit")]
+    TotalTooLarge { limit: u64 },
+    #[error("VERSION.json does not name this product and version")]
+    VersionMismatch,
+    #[error("pending marker names {staged_dir:?}, not updates/{version}/package")]
+    PendingPath { version: String, staged_dir: String },
+    #[error("staged file {path} no longer matches the pending marker")]
+    PendingHash { path: PathBuf },
+    #[error("io error while {context} {path}: {source}")]
+    Io {
+        context: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Verify the exact bytes of `latest.json` with the compiled-in release key,
@@ -150,6 +190,12 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
     }
     for (target, asset) in &manifest.assets {
         if target.is_empty()
+            || target == "."
+            || target == ".."
+            || target.contains(['/', '\\', ':'])
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             || asset.name.is_empty()
             || asset.name == "."
             || asset.name == ".."
@@ -166,6 +212,8 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
     }
     Ok(())
 }
+
+pub mod staging;
 
 #[cfg(test)]
 mod tests;
