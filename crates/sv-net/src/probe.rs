@@ -1595,20 +1595,6 @@ mod imp {
                 v6: v6_probe.clone(),
             },
         );
-        // Source A for the adaptive baseline: only a `tcp` probe measures the
-        // same thing as a direct flow's dial_ms (a TCP connect). `tls`/`http`
-        // probes add a handshake and a request round trip; feeding those would
-        // inflate the curve and hide the bursts the baseline exists for.
-        if !spec.domain.is_empty() && spec.method == Method::Tcp {
-            let minute = crate::local_minute();
-            for probe in [&v4_probe, &v6_probe] {
-                if probe.ok {
-                    if let Some(ms) = probe.ms {
-                        crate::smart::note_probe_latency(&spec.domain, now, minute, ms);
-                    }
-                }
-            }
-        }
         if let Some(updated) = update_live(
             &spec,
             v4_sample,
@@ -1655,10 +1641,10 @@ mod imp {
         let routing = crate::routing::routing_snapshot();
         let spec = ProbeSpec {
             domain: domain.to_string(),
-            method: Method::Tcp,
+            method: Method::Tls,
             request: String::new(),
             auto_http: false,
-            target: target_of(domain, "", Method::Tcp),
+            target: target_of(domain, "", Method::Tls),
             resolvers: Vec::new(),
             slow_ms: 900,
             generation: 0,
@@ -1755,8 +1741,6 @@ mod imp {
                     return;
                 }
                 touched = true;
-                entry.next_check_ms =
-                    now_ms.saturating_add(jittered_interval_ms(entry.interval_s, jitter));
                 let transitioned = if votes {
                     entry.apply(v4, v6, now_ms).is_some()
                 } else {
@@ -1765,6 +1749,8 @@ mod imp {
                     merge_manual_last(&mut entry.last, v4, v6);
                     false
                 };
+                entry.next_check_ms =
+                    now_ms.saturating_add(jittered_interval_ms(entry.retry_interval_s(), jitter));
                 // A round with no measurement must not erase a previous
                 // record; only a tunnel state actively clears its pin.
                 let pin_before = entry.pin.clone();
@@ -2226,14 +2212,13 @@ mod imp {
             let tcp = connect_pinned(if_index, addr, budget).await?;
             let _ = tcp.set_nodelay(true);
             match spec.method {
-                Method::Tcp => Ok::<(), io::Error>(()),
                 Method::Tls => {
                     let _tls = tls_handshake(tcp, &spec.target.host).await?;
-                    Ok(())
+                    Ok::<(), io::Error>(())
                 }
                 Method::Http => {
                     http_roundtrip(tcp, spec).await?;
-                    Ok(())
+                    Ok::<(), io::Error>(())
                 }
             }
         };
@@ -2625,7 +2610,7 @@ mod tests {
         },
         {
           "domain": "other.example",
-          "method": "tcp",
+          "method": "tls",
           "interval_s": 60
         }
       ],
@@ -2660,7 +2645,7 @@ mod tests {
         },
         {
           "domain": "other.example",
-          "method": "tcp",
+          "method": "tls",
           "interval_s": 60
         }
       ]
@@ -3053,7 +3038,7 @@ mod tests {
         let default = target_of("example.com", "", Method::Http);
         assert_eq!(resolve_name("example.com", &default), "example.com");
 
-        let tcp = target_of("example.com", "https://m.example.com/x", Method::Tcp);
+        let tcp = target_of("example.com", "https://m.example.com/x", Method::Tls);
         assert_eq!(resolve_name("example.com", &tcp), "example.com");
     }
 
@@ -3103,7 +3088,7 @@ mod tests {
 
     #[test]
     fn a_non_http_method_ignores_a_url_request() {
-        let target = target_of("example.com", "https://example.com:8443/x", Method::Tcp);
+        let target = target_of("example.com", "https://example.com:8443/x", Method::Tls);
         assert_eq!(target.kind, Kind::Template);
         assert!(target.tls);
         assert_eq!(target.port, 443);
@@ -3268,10 +3253,10 @@ mod tests {
 
         let spec = super::imp::ProbeSpec {
             domain: "example.com".to_string(),
-            method: Method::Tcp,
+            method: Method::Tls,
             request: String::new(),
             auto_http: false,
-            target: target_of("example.com", "", Method::Tcp),
+            target: target_of("example.com", "", Method::Tls),
             resolvers: Vec::new(),
             slow_ms: 800,
             generation: 0,
@@ -3461,10 +3446,10 @@ mod tests {
 
         let spec = super::imp::ProbeSpec {
             domain: "pin-persist.example".to_string(),
-            method: Method::Tcp,
+            method: Method::Tls,
             request: String::new(),
             auto_http: false,
-            target: target_of("pin-persist.example", "", Method::Tcp),
+            target: target_of("pin-persist.example", "", Method::Tls),
             resolvers: Vec::new(),
             slow_ms: 800,
             generation: 0,
@@ -3512,10 +3497,10 @@ mod tests {
 
         let spec = super::imp::ProbeSpec {
             domain: name.to_string(),
-            method: Method::Tcp,
+            method: Method::Tls,
             request: String::new(),
             auto_http: false,
-            target: target_of(name, "", Method::Tcp),
+            target: target_of(name, "", Method::Tls),
             resolvers: Vec::new(),
             slow_ms: 800,
             generation: 0,
@@ -3722,12 +3707,11 @@ mod tests {
         }
         write_profile(&path, "A", &model);
 
-        // Two consecutive slow evaluations commit tunnel at 121 s.
+        // One failed evaluation commits tunnel immediately.
         let mut live = profile_of(&path, "A");
         let entry = &mut live.domains[0];
-        assert_eq!(entry.apply(Sample::Slow, Sample::Slow, 61_000), None);
         assert_eq!(
-            entry.apply(Sample::Slow, Sample::Slow, 121_000),
+            entry.apply(Sample::Slow, Sample::Slow, 61_000),
             Some(State::Tunnel)
         );
         entry.generation = entry.generation.saturating_add(1);
@@ -3738,24 +3722,21 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let reloaded = profile_of(&path, "A");
         assert_eq!(reloaded.domains[0].state, State::Tunnel);
-        assert_eq!(reloaded.domains[0].state_since_ms, 121_000);
+        assert_eq!(reloaded.domains[0].state_since_ms, 61_000);
         assert_eq!(
             profile_of(&path, "B").domains[0].state,
             State::Tunnel,
             "the other profile never moved"
         );
 
-        // In the pre-reload memory one fast evaluation is the second vote and
-        // would commit free.
+        // One successful evaluation returns to direct, before and after a
+        // reload: there is no streak to carry.
         let mut memory = reloaded.domains[0].clone();
-        assert_eq!(memory.apply(Sample::Fast, Sample::Fast, 181_000), None);
         assert_eq!(
-            memory.apply(Sample::Fast, Sample::Fast, 181_001),
+            memory.apply(Sample::Fast, Sample::Fast, 181_000),
             Some(State::Free)
         );
 
-        // After a reload the streak starts at zero: the same one evaluation is
-        // only the first vote again.
         let mut installed = sv_smart::SmartFile::from_json(&text)
             .unwrap()
             .profile_smart("A")
@@ -3763,11 +3744,6 @@ mod tests {
         let installed_entry = &mut installed.domains[0];
         assert_eq!(
             installed_entry.apply(Sample::Fast, Sample::Fast, 181_001),
-            None,
-            "a reload must restart the two-evaluation streak"
-        );
-        assert_eq!(
-            installed_entry.apply(Sample::Fast, Sample::Fast, 181_002),
             Some(State::Free)
         );
         cleanup(&path);

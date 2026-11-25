@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
 metadata:
-  version: "0.5.2"
+  version: "0.6.0"
   draft: true
 ---
 
@@ -65,16 +65,13 @@ Facts that explain most user questions:
   the order drops) sends the flow out **directly**. The trace gains
   `选定的组没有可拨节点 → 直连` and the flow is counted as direct, not tunnel
   (`crates/sv-net/src/relay.rs:4098-4141`, `crates/sv-net/src/select.rs:410-423`).
-- **Probe method changes what the number means.** `probe.v4/v6.ms` is measured
-  around the whole method: `tcp` = connect only, `tls` = connect + handshake,
-  `http` = connect + handshake + full request/response (server processing
-  included). Compare a probe only with a probe of the same method. For the
-  latency the user's traffic actually sees, use `/api/connections` `dial_ms`
-  or `/api/runtime` traces (`dial_ms` per flow); never present an HTTP probe
-  number as proof that the user's direct traffic is slow. On a **direct** row,
-  `dial_ms` is the relay's TCP connect to the destination — the same thing a
-  `tcp` probe measures, so those two numbers are comparable; on a `node` row it
-  is the node handshake and they are not.
+- **`probe.v4/v6.ms` is always the TCP connect time, not the whole method.**
+  `method` decides what counts as success: `tls` = connect + TLS handshake,
+  `http` = connect + handshake + full request/response. There is no TCP-only
+  probe: a 443 port that accepts SYNs but drops TLS is not reachable. On a
+  **direct** row, `dial_ms` is the relay's TCP connect to the destination — the
+  same quantity as `probe.ms`; on a **node** row it is the node handshake and the
+  two are not comparable. HTTP server processing time never appears in `ms`.
 
 - Smart entries match **exact hostnames**. `app.example.com` does not cover
   `api.app.example.com`; matching is exact for the row's `domain` and every
@@ -509,7 +506,7 @@ on the next write; the profile has no node-group field any more.
   and a missing value defaults to `600` (10 minutes) — the panel's column is minutes.
 - An empty `domains[]` is valid and **turns smart routing off for that group**
   (`smart.rs:65-72`).
-- `method`: `tcp` | `tls` | `http`; `state`/`manual` per the matrix above.
+- `method`: `tls` | `http`; `state`/`manual` per the matrix above. `tls` is the default; `http` is for a custom request/template.
 - PUT replaces that one slot; every other profile keeps its bytes. Within the
   slot, read first and preserve `thresholds`, `pin`, `last`, `generation`,
   `state_since_ms`, `next_check_ms`.
@@ -568,17 +565,17 @@ which the write path recomputes and ignores (`validate.rs:207-228`):
 The baseline is **the measured direct-connect curve for that domain on this
 machine**, not a fixed threshold:
 
-- It starts as a flat 800 ms line; it only eats direct dials from `tcp` probes
-  and `connect_ms`/`dial_ms` from direct flows (the connect_ms of a `tls`/`http`
-  probe does not enter the curve), and tunnel handshakes never do.
+- It starts as a flat 800 ms line; it learns only from direct-flow
+  `connect_ms`/`dial_ms` — probe handshakes never enter the curve, and tunnel
+  handshakes never do.
 - The curve learns from every successful sample with α=0.05, clamped to
   50–4000 ms; the current value = the curve's value at that moment.
 - One bucket every 5 minutes; inside a bucket a short EWMA (α=0.4) is compared
   against the current curve; the slow verdict = `max(150ms, curve × 1.5)`.
 - Two consecutive buckets over the threshold, or a failure → one real probe is
-  triggered; the probe result goes to the two-vote state machine and never
-  changes routing by itself (an automatic row still switches state after two
-  consecutive votes).
+  triggered. In an automatic row the probe result switches immediately: one
+  failed probe → `tunnel`, one successful probe → `free`. An automatic tunnel
+  re-probes the direct path every 60 seconds; manual states never auto-migrate.
 - So "700 ms right from the start" is not hardcoded — it is that domain's
   measured baseline on this line; a new domain starts from 800 ms.
 - **Baselines are shared globally per domain, not per group**:

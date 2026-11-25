@@ -287,19 +287,24 @@ mod tests {
     /// A round captured from the live routing, exactly as the scheduler fills it.
     fn spec_for(domain: &str) -> ProbeSpec {
         let routing = routing_snapshot();
+        let entry = routing
+            .smart
+            .domains
+            .iter()
+            .find(|entry| entry.domain == domain);
         ProbeSpec {
             domain: domain.to_string(),
-            method: Method::Tcp,
+            method: Method::Tls,
             request: String::new(),
             auto_http: false,
-            target: crate::probe::target_of(domain, "", Method::Tcp),
+            target: crate::probe::target_of(domain, "", Method::Tls),
             resolvers: Vec::new(),
             slow_ms: 800,
-            generation: 0,
+            generation: entry.map(|entry| entry.generation).unwrap_or(0),
             profile: routing.profile.clone(),
             epoch: routing.epoch,
-            state: State::Free,
-            manual: false,
+            state: entry.map(|entry| entry.state).unwrap_or(State::Free),
+            manual: entry.map(|entry| entry.manual).unwrap_or(false),
         }
     }
 
@@ -357,42 +362,32 @@ mod tests {
     }
 
     #[test]
-    fn hysteresis_carries_inside_one_profile_and_not_across_profiles() {
+    fn one_automatic_vote_moves_each_profile_independently() {
         let _lock = lock();
         let name = "carry.example";
 
-        // Profile A: the first slow round only opens a streak.
         install("A", &[name]);
         let first = spec_for(name);
         assert_eq!(
             update_live(&first, Sample::Slow, Sample::Slow, slow_probes(), 1_000, 0, true)
                 .map(|entry| entry.state),
-            Some(State::Free),
-            "one vote is not a transition"
-        );
-
-        // The same profile reloaded (the watcher path after the engine wrote a
-        // pin): the streak survives, so the second vote commits. The clock only
-        // has to clear the 60 s residency rule, which compares the model's own
-        // millisecond values.
-        install("A", &[name]);
-        let second = spec_for(name);
-        let moved = update_live(&second, Sample::Slow, Sample::Slow, slow_probes(), 200_000, 0, true);
-        assert_eq!(
-            moved.map(|entry| entry.state),
             Some(State::Tunnel),
-            "the pending vote must carry inside the same profile"
+            "one failed probe moves directly to the tunnel"
         );
-
-        // Another profile with the same domain name: A's votes are not B's.
-        install("B", &[name]);
-        let foreign = spec_for(name);
-        assert_eq!(routing_snapshot().profile, "B");
         assert_eq!(
-            update_live(&foreign, Sample::Slow, Sample::Slow, slow_probes(), 400_000, 0, true)
+            update_live(&spec_for(name), Sample::Fast, Sample::Fast, ok_probes(), 2_000, 0, true)
                 .map(|entry| entry.state),
             Some(State::Free),
-            "a fresh profile starts with no streak from another group"
+            "one successful probe moves back to direct"
+        );
+
+        // Another profile starts from its own state, not A's.
+        install("B", &[name]);
+        assert_eq!(routing_snapshot().profile, "B");
+        assert_eq!(
+            update_live(&spec_for(name), Sample::Slow, Sample::Slow, slow_probes(), 3_000, 0, true)
+                .map(|entry| entry.state),
+            Some(State::Tunnel)
         );
         install("", &[]);
     }

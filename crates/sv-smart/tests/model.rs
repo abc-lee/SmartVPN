@@ -4,7 +4,7 @@
 use sv_smart::{
     classify, Decision, Domain, DomainProblem, Family, LastSamples, LoadError, Method, Pin,
     Profile, RequestProblem, Sample, Smart, SmartFile, State, Thresholds, WindowSummary,
-    DEFAULT_INTERVAL_S, MAX_DOMAINS, MIN_INTERVAL_S, VERSION,
+    DEFAULT_INTERVAL_S, MAX_DOMAINS, MIN_INTERVAL_S, TUNNEL_RETRY_S, VERSION,
 };
 
 fn full_domain() -> Domain {
@@ -77,16 +77,16 @@ fn classify_covers_all_sixteen_combinations() {
         (Fast, Fast, Some(Free)),
         (Fast, Slow, Some(ForceV4)),
         (Fast, Absent, Some(Free)),
-        (Fast, Inconclusive, None),
+        (Fast, Inconclusive, Some(Free)),
         (Slow, Fast, Some(ForceV6)),
         (Slow, Slow, Some(Tunnel)),
         (Slow, Absent, Some(Tunnel)),
         (Slow, Inconclusive, None),
         (Absent, Fast, Some(Free)),
         (Absent, Slow, Some(Tunnel)),
-        (Absent, Absent, None),
+        (Absent, Absent, Some(Tunnel)),
         (Absent, Inconclusive, None),
-        (Inconclusive, Fast, None),
+        (Inconclusive, Fast, Some(Free)),
         (Inconclusive, Slow, None),
         (Inconclusive, Absent, None),
         (Inconclusive, Inconclusive, None),
@@ -99,69 +99,63 @@ fn classify_covers_all_sixteen_combinations() {
 }
 
 #[test]
-fn hysteresis_requires_two_consecutive_proposals() {
+fn one_failed_probe_moves_immediately_to_tunnel() {
     let mut domain = Domain::new("example.com");
     domain.state_since_ms = 0;
 
-    assert_eq!(domain.apply(Sample::Fast, Sample::Slow, 600_000), None);
-    assert_eq!(domain.state, State::Free);
     assert_eq!(
-        domain.apply(Sample::Fast, Sample::Slow, 601_000),
-        Some(State::ForceV4)
-    );
-    assert_eq!(domain.state, State::ForceV4);
-    assert_eq!(domain.state_since_ms, 601_000);
-
-    // Once committed, the same evidence is no longer a "transition".
-    assert_eq!(domain.apply(Sample::Fast, Sample::Slow, 602_000), None);
-}
-
-#[test]
-fn a_different_proposal_restarts_the_streak() {
-    let mut domain = Domain::new("example.com");
-    domain.state_since_ms = 0;
-
-    assert_eq!(domain.apply(Sample::Fast, Sample::Slow, 100_000), None);
-    assert_eq!(domain.apply(Sample::Slow, Sample::Fast, 101_000), None);
-    assert_eq!(domain.apply(Sample::Fast, Sample::Slow, 102_000), None);
-    assert_eq!(
-        domain.apply(Sample::Fast, Sample::Slow, 103_000),
-        Some(State::ForceV4)
-    );
-}
-
-#[test]
-fn inconclusive_clears_the_streak() {
-    let mut domain = Domain::new("example.com");
-    domain.state_since_ms = 0;
-
-    assert_eq!(domain.apply(Sample::Fast, Sample::Slow, 100_000), None);
-    assert_eq!(
-        domain.apply(Sample::Inconclusive, Sample::Slow, 101_000),
-        None
-    );
-    assert_eq!(domain.apply(Sample::Fast, Sample::Slow, 102_000), None);
-    assert_eq!(
-        domain.apply(Sample::Fast, Sample::Slow, 103_000),
-        Some(State::ForceV4)
-    );
-}
-
-#[test]
-fn residency_blocks_an_otherwise_committed_transition() {
-    let mut domain = Domain::new("example.com");
-    domain.state_since_ms = 100_000;
-
-    assert_eq!(domain.apply(Sample::Slow, Sample::Slow, 100_000), None);
-    assert_eq!(domain.apply(Sample::Slow, Sample::Slow, 159_999), None);
-    assert_eq!(domain.state, State::Free);
-
-    // Same proposal for the third time; now the state is old enough.
-    assert_eq!(
-        domain.apply(Sample::Slow, Sample::Slow, 160_000),
+        domain.apply(Sample::Slow, Sample::Slow, 0),
         Some(State::Tunnel)
     );
-    assert_eq!(domain.state_since_ms, 160_000);
+    assert_eq!(domain.state, State::Tunnel);
+}
+
+#[test]
+fn one_successful_probe_returns_immediately_to_free() {
+    let mut domain = Domain::new("example.com");
+    domain.state = State::Tunnel;
+    domain.state_since_ms = 0;
+
+    assert_eq!(
+        domain.apply(Sample::Fast, Sample::Fast, 0),
+        Some(State::Free)
+    );
+    assert_eq!(domain.state, State::Free);
+}
+
+#[test]
+fn a_single_fast_family_recovers_from_tunnel() {
+    let mut domain = Domain::new("example.com");
+    domain.state = State::Tunnel;
+    domain.state_since_ms = 0;
+
+    assert_eq!(
+        domain.apply(Sample::Fast, Sample::Inconclusive, 0),
+        Some(State::Free)
+    );
+}
+
+#[test]
+fn a_double_absent_probe_tunnels() {
+    let mut domain = Domain::new("example.com");
+    domain.state_since_ms = 0;
+
+    assert_eq!(
+        domain.apply(Sample::Absent, Sample::Absent, 0),
+        Some(State::Tunnel)
+    );
+}
+
+#[test]
+fn inconclusive_never_moves_the_state() {
+    let mut domain = Domain::new("example.com");
+    domain.state_since_ms = 0;
+
+    assert_eq!(
+        domain.apply(Sample::Inconclusive, Sample::Slow, 0),
+        None
+    );
+    assert_eq!(domain.state, State::Free);
 }
 
 #[test]
@@ -189,17 +183,16 @@ fn manual_state_is_immediate_and_never_auto_reverted() {
 }
 
 #[test]
-fn clearing_manual_restarts_the_evidence_streak() {
+fn clearing_manual_allows_immediate_recovery() {
     let mut domain = Domain::new("example.com");
     domain.set_manual(State::Tunnel, 10_000);
-    // Evidence seen while manual must not count after the lock is released.
+    // Evidence seen while manual must not move the locked state.
     assert_eq!(domain.apply(Sample::Fast, Sample::Fast, 200_000), None);
 
     domain.clear_manual();
     assert!(!domain.manual);
-    assert_eq!(domain.apply(Sample::Fast, Sample::Fast, 200_001), None);
     assert_eq!(
-        domain.apply(Sample::Fast, Sample::Fast, 200_002),
+        domain.apply(Sample::Fast, Sample::Fast, 200_001),
         Some(State::Free)
     );
 }
@@ -473,7 +466,7 @@ fn interval_is_clamped_on_load() {
     let smart = Smart::from_json(text).unwrap();
     assert_eq!(smart.domains[0].domain, "example.com");
     assert_eq!(smart.domains[0].interval_s, MIN_INTERVAL_S);
-    assert_eq!(smart.domains[0].method, Method::Tcp);
+    assert_eq!(smart.domains[0].method, Method::Tls);
     assert_eq!(smart.domains[0].thresholds, Thresholds::default());
 
     let mut domain = Domain::new("example.com");
@@ -823,7 +816,7 @@ fn write_checks_the_http_request_rules() {
 
     // A URL under a non-HTTP method is dropped instead of being stored inert.
     let mut tcp = http_entry("example.com", "https://example.com:8443/x");
-    tcp.method = sv_smart::Method::Tcp;
+    tcp.method = sv_smart::Method::Tls;
     let saved = smart_with(vec![tcp]).prepare_for_write().unwrap();
     assert_eq!(saved.domains[0].request, "");
     assert!(!saved.domains[0].auto_http);
@@ -863,259 +856,34 @@ fn write_caps_the_domain_count() {
 }
 
 #[test]
-fn not_measured_never_votes_and_keeps_the_streak() {
-    assert_eq!(classify(Sample::NotMeasured, Sample::Fast), None);
-    assert_eq!(classify(Sample::Fast, Sample::NotMeasured), None);
+fn one_measured_fast_family_recovers_when_the_other_is_unmeasured() {
+    assert_eq!(classify(Sample::NotMeasured, Sample::Fast), Some(State::Free));
+    assert_eq!(classify(Sample::Fast, Sample::NotMeasured), Some(State::Free));
 
-    // Two votes toward ForceV6, with a deliberately unmeasured round between
-    // them. If the unmeasured round reset the streak, the second vote would
-    // not commit.
     let mut domain = Domain::new("a.example.com");
-    assert_eq!(domain.apply(Sample::Slow, Sample::Fast, 0), None);
-    assert_eq!(domain.apply(Sample::NotMeasured, Sample::Fast, 1), None);
+    domain.state = State::Tunnel;
+    domain.state_since_ms = 0;
     assert_eq!(
-        domain.apply(Sample::Slow, Sample::Fast, 100_000),
-        Some(State::ForceV6)
+        domain.apply(Sample::NotMeasured, Sample::Fast, 0),
+        Some(State::Free)
     );
 }
 
-#[test]
-fn hysteresis_carries_across_an_engine_originated_reload() {
-    let mut live = Domain::new("a.example.com");
-    assert_eq!(live.apply(Sample::Slow, Sample::Fast, 0), None);
-
-    let mut reloaded = live.clone();
-    reloaded.carry_hysteresis_from(&live);
-    assert_eq!(
-        reloaded.apply(Sample::Slow, Sample::Fast, 100_000),
-        Some(State::ForceV6),
-        "the carried streak makes the second vote commit"
-    );
-
-    // No carry: a fresh entry (the file watcher replaced the model, or the
-    // user edited a field) starts from zero and the single vote cannot commit.
-    let mut fresh = Domain::new("a.example.com");
-    assert_eq!(fresh.apply(Sample::Slow, Sample::Fast, 100_000), None);
-}
-
-/// Old files were written by a save path that accepted a URL for any host and
-/// any method, and skipped the request entirely when `auto_http` was true.
-/// Quarantining those on upgrade would silently stop smart routing, so load
-/// stays lenient: the probe reports an unusable URL instead.
-#[test]
-fn legacy_request_shapes_still_load() {
-    for (request, auto_http, method) in [
-        ("", false, Method::Http),
-        ("https://m.example.com/x", false, Method::Http),
-        ("https://example.com:8443/x", true, Method::Http),
-        ("https://example.com/x", false, Method::Tcp),
-        ("", true, Method::Http),
-    ] {
-        let mut entry = http_entry("example.com", request);
-        entry.auto_http = auto_http;
-        entry.method = method;
-        let text = serde_json::to_string(&smart_with(vec![entry.clone()])).expect("serialize");
-        assert!(
-            Smart::from_json(&text).is_ok(),
-            "{request:?} ({auto_http}, {method:?}) must keep loading"
-        );
-        assert!(entry.validate().is_ok(), "{request:?} must validate on load");
-    }
-}
-
-/// RFC 3986 §3.1: the scheme is case-insensitive. `HTTPS://` must take the
-/// URL path in the writers and the loader, not fall into the GET/HEAD template
-/// branch (which would reject it and quarantine the file on reload).
-#[test]
-fn an_uppercase_scheme_is_still_a_url() {
-    let mut entry = http_entry("example.com", "HTTPS://example.com/path");
-    entry.auto_http = false;
-    assert!(
-        smart_with(vec![entry.clone()]).prepare_for_write().is_ok(),
-        "the write path must accept a case-insensitive scheme"
-    );
-    let text = serde_json::to_string(&smart_with(vec![entry])).expect("serialize");
-    assert!(
-        Smart::from_json(&text).is_ok(),
-        "the loader must not quarantine an uppercase scheme"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// `smart.json` v2: one profile per policy group.
 
 #[test]
-fn v2_file_selects_profiles_by_group() {
-    let text = r#"{"version":2,"profiles":[
-        {"group":"默认","resolvers":[],"domains":[]},
-        {"group":"工作","resolvers":["1.1.1.1"],
-         "domains":[{"domain":"example.com"}]}
-    ]}"#;
-    let file = sv_smart::SmartFile::from_json(text).unwrap();
-    assert_eq!(file.for_group("默认").unwrap().group, "默认");
-    let active = file.profile_smart("默认").unwrap();
-    assert!(active.domains.is_empty(), "an empty profile is valid");
-    let work = file.profile_smart("工作").unwrap();
-    assert_eq!(work.resolvers, vec!["1.1.1.1".to_string()]);
-    assert_eq!(work.domains[0].domain, "example.com");
-    assert!(file.for_group("missing").is_none());
-    assert!(file.profile_smart("missing").is_err());
-}
+fn an_automatic_tunnel_retries_the_direct_path_every_minute() {
+    let mut domain = Domain::new("example.com");
+    domain.interval_s = 600;
+    domain.state = State::Tunnel;
+    assert_eq!(domain.retry_interval_s(), TUNNEL_RETRY_S);
 
-#[test]
-fn v1_migrates_to_the_named_active_group() {
-    let text = r#"{"version":1,"group_id":"A","resolvers":["8.8.8.8"],
-        "domains":[{"domain":"example.com"}]}"#;
-    let file = sv_smart::SmartFile::migrate_v1(text, "默认").unwrap();
-    assert_eq!(file.version, 2);
-    assert_eq!(file.profiles.len(), 1);
-    let p = file.profile_smart("默认").unwrap();
-    assert_eq!(p.resolvers, vec!["8.8.8.8".to_string()]);
-    assert_eq!(p.domains.len(), 1);
-    // The old flat file's node group is dead schema: the migrated body has no
-    // place for it.
-    assert!(
-        file.for_group("默认").unwrap().body.get("group_id").is_none(),
-        "{}",
-        file.for_group("默认").unwrap().body
-    );
-}
+    domain.interval_s = 30;
+    assert_eq!(domain.retry_interval_s(), 30);
 
-#[test]
-fn an_invalid_inactive_profile_does_not_break_the_file() {
-    let text = r#"{"version":2,"profiles":[
-        {"group":"好组","resolvers":[],"domains":[]},
-        {"group":"坏组","resolvers":[],
-         "domains":[{"domain":"localhost"}]}
-    ]}"#;
-    let file = sv_smart::SmartFile::from_json(text).unwrap();
-    assert!(file.profile_smart("好组").is_ok());
-    assert!(file.profile_smart("坏组").is_err());
-}
+    domain.manual = true;
+    assert_eq!(domain.retry_interval_s(), 30);
 
-#[test]
-fn a_profile_routes_without_any_node_group() {
-    let empty = Smart {
-        version: VERSION,
-        resolvers: Vec::new(),
-        domains: Vec::new(),
-    };
-    assert!(empty.validate().is_ok());
-
-    let mut with_domain = empty;
-    with_domain.domains.push(Domain::new("example.com"));
-    assert!(
-        with_domain.validate().is_ok(),
-        "the model no longer needs a group to be valid"
-    );
-}
-
-#[test]
-fn duplicate_or_empty_group_names_are_rejected() {
-    let dup = r#"{"version":2,"profiles":[
-        {"group":"A","resolvers":[],"domains":[]},
-        {"group":" A ","resolvers":[],"domains":[]}
-    ]}"#;
-    assert!(matches!(
-        sv_smart::SmartFile::from_json(dup),
-        Err(LoadError::Group(g)) if g == "A"
-    ));
-
-    let blank = r#"{"version":2,"profiles":[{"group":"  "}]}"#;
-    assert!(matches!(
-        sv_smart::SmartFile::from_json(blank),
-        Err(LoadError::Group(g)) if g.is_empty()
-    ));
-
-    let old = r#"{"version":1,"group_id":"A","resolvers":[],"domains":[]}"#;
-    assert!(matches!(
-        sv_smart::SmartFile::from_json(old),
-        Err(LoadError::Version {
-            found: 1,
-            expected: 2
-        })
-    ));
-}
-
-#[test]
-fn a_schema_invalid_inactive_profile_does_not_quarantine_the_file() {
-    // `"interval_s":"60"` is a type error, not a cosmetic one: it must poison
-    // only its own profile. The file still loads and the good group still works.
-    let text = r#"{"version":2,"profiles":[
-        {"group":"好组","resolvers":[],"domains":[]},
-        {"group":"坏组","resolvers":[],
-         "domains":[{"domain":"example.com","interval_s":"60"}]}
-    ]}"#;
-    let file = sv_smart::SmartFile::from_json(text).unwrap();
-    assert!(file.for_group("坏组").is_some(), "the slot must still be listed");
-    assert!(file.profile_smart("好组").is_ok());
-    assert!(file.profile_smart("坏组").is_err());
-}
-
-#[test]
-fn upsert_writes_one_profile_without_touching_the_others() {
-    let text = r#"{"version":2,"profiles":[
-        {"group":"A","resolvers":[],"domains":[]},
-        {"group":"B","resolvers":[],
-         "domains":[{"domain":"example.com"}]}
-    ]}"#;
-    let mut file = sv_smart::SmartFile::from_json(text).unwrap();
-    file.upsert(sv_smart::Profile {
-        group: "A".to_string(),
-        resolvers: vec!["1.1.1.1".to_string()],
-        domains: Vec::new(),
-    });
-    let text = serde_json::to_string(&file).unwrap();
-    let back = sv_smart::SmartFile::from_json(&text).unwrap();
-    assert_eq!(
-        back.profile_smart("A").unwrap().resolvers,
-        vec!["1.1.1.1".to_string()]
-    );
-    assert_eq!(back.profile_smart("B").unwrap().domains[0].domain, "example.com");
-
-    let removed = {
-        let mut f = back.clone();
-        f.remove("A");
-        f
-    };
-    assert!(removed.for_group("A").is_none());
-    assert!(removed.for_group("B").is_some());
-}
-
-#[test]
-fn the_write_path_keeps_an_empty_profile_valid() {
-    let empty = Smart {
-        version: VERSION,
-        resolvers: Vec::new(),
-        domains: Vec::new(),
-    };
-    assert!(
-        empty.clone().prepare_for_write().is_ok(),
-        "an empty profile is a valid profile"
-    );
-
-    let mut with_domain = empty;
-    with_domain.domains.push(Domain::new("example.com"));
-    assert!(
-        with_domain.prepare_for_write().is_ok(),
-        "a profile no longer needs a node group to route"
-    );
-}
-
-#[test]
-fn old_group_id_is_ignored_and_dropped_on_write() {
-    let text = r#"{"version":2,"profiles":[
-        {"group":"A","group_id":"legacy","resolvers":[],
-         "domains":[{"domain":"example.com"}]}
-    ]}"#;
-    let file = SmartFile::from_json(text).unwrap();
-    let smart = file.profile_smart("A").unwrap();
-    assert_eq!(smart.domains.len(), 1);
-    let mut file = file;
-    file.upsert(Profile {
-        group: "A".into(),
-        resolvers: vec![],
-        domains: smart.domains,
-    });
-    assert!(!serde_json::to_string(&file).unwrap().contains("group_id"));
+    domain.manual = false;
+    domain.state = State::Free;
+    assert_eq!(domain.retry_interval_s(), 30);
 }

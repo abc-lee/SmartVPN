@@ -813,3 +813,13 @@ target\release\smartvpn.exe repair
 - 90s 健康窗口对首次 TUN 适配器创建/杀软扫描的余量未长期验证。
 - SYSTEM 登录任务跳过用户 Skill 目录；由用户态托盘同步。
 - 本地 public 仓库与 API 提交的远端历史不同步；后续推送前先对齐远端 master。
+
+### v0.2.0 后的智能路由修正（未发布）
+
+- 探测方式删除 `tcp`：默认 `tls`，保留 `http` 自定义 URL/模板；旧 `tcp` 配置不兼容，当前机器已改为 tls/http。
+- 自动挡一次探测结果即切换：一次失败 → `tunnel`；一次成功 → `free`；不再需要 2 票/60 秒驻留。
+- `Absent/Absent` 计入失败；`Inconclusive` 仍不投票；单族可用时走对应 force 族，不隧道。
+- 自动隧道每 60 秒重探普通路径，成功一次立即切回；手动隧道仍不自动迁移。
+- UI 只保留 TLS/HTTP；`probe.ms` 仍是 TCP 建连时间，method 只决定成功判定。
+- 新增图标资源 `assets/icons/`（16–1024 PNG、exe/tray ICO、macOS iconset）与 `docs/ICONS.md`，尚未接入 exe/tray。
+- 当前源码 HEAD `b166aef`；尚未重新打包/发布，运行中的 0.2.0 仍是旧逻辑。

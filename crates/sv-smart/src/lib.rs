@@ -20,7 +20,7 @@ pub use hosts::{block, clear, conflicts, merge, validate_names, Entry, END_MARKE
 pub use model::{
     classify, Decision, Domain, Family, LastSamples, Method, Pin, Profile, ProfileSlot, Sample,
     Smart, SmartFile, State, Thresholds, WindowSummary, CONSECUTIVE_EVALS, DEFAULT_INTERVAL_S,
-    FILE_VERSION, MAX_DOMAINS, MIN_INTERVAL_S, MIN_RESIDENCY_MS, VERSION,
+    FILE_VERSION, MAX_DOMAINS, MIN_INTERVAL_S, MIN_RESIDENCY_MS, TUNNEL_RETRY_S, VERSION,
 };
 pub use validate::{is_http_url, validate_http_request, DomainProblem, LoadError, RequestProblem};
 pub use window::{Observation, Outcome, Window};

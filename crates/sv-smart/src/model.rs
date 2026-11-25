@@ -17,18 +17,21 @@ pub const MAX_DOMAINS: usize = 64;
 /// A shorter interval would turn periodic probing into a traffic generator.
 pub const MIN_INTERVAL_S: u64 = 60;
 
+/// While an automatic row is in the tunnel, re-check the direct path this often
+/// so recovery is noticed in about a minute, not after the user interval.
+pub const TUNNEL_RETRY_S: u64 = 60;
+
 /// What a domain gets when `smart.json` omits `interval_s`: ten minutes, the
 /// number the panel pre-fills for a new row. It is a default, not a floor —
 /// `MIN_INTERVAL_S` still rejects (and clamps on load) anything shorter.
 pub const DEFAULT_INTERVAL_S: u64 = 600;
 
-/// Two consecutive evaluations must agree before the state machine moves.
-pub const CONSECUTIVE_EVALS: u8 = 2;
+/// A single probe result is enough to move the state in automatic mode.
+pub const CONSECUTIVE_EVALS: u8 = 1;
 
-/// The current state must have existed this long before it may change.
-/// Without it a short bad patch could bounce a domain between tunnel and
-/// direct, paying a new dial (and a new DNS lookup) every time.
-pub const MIN_RESIDENCY_MS: u64 = 60_000;
+/// Automatic failover is intentionally immediate; a bad patch moves the domain
+/// to the tunnel on the first failed probe, and the first success moves it back.
+pub const MIN_RESIDENCY_MS: u64 = 0;
 
 /// `smart.json` as a whole.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +210,7 @@ impl Domain {
         Domain {
             domain: domain.into(),
             aliases: Vec::new(),
-            method: Method::Tcp,
+            method: Method::Tls,
             request: String::new(),
             auto_http: false,
             interval_s: DEFAULT_INTERVAL_S,
@@ -266,6 +269,16 @@ impl Domain {
     /// the read-only card but never move the state. Manual moves go through
     /// [`set_manual`](Domain::set_manual), per the panel's "probes only update
     /// the display" rule.
+    /// The next probe delay: automatic tunnel rows retry quickly; every other
+    /// row keeps the user's interval.
+    pub fn retry_interval_s(&self) -> u64 {
+        if self.state == State::Tunnel && !self.manual {
+            self.interval_s.min(TUNNEL_RETRY_S)
+        } else {
+            self.interval_s
+        }
+    }
+
     pub fn apply(&mut self, v4: Sample, v6: Sample, now_ms: u64) -> Option<State> {
         // A family we chose not to measure is not evidence: keep the two-vote
         // streak instead of resetting it (a manual forced family measures only
@@ -353,14 +366,13 @@ impl Default for Domain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
-    Tcp,
     Tls,
     Http,
 }
 
 impl Default for Method {
     fn default() -> Self {
-        Method::Tcp
+        Method::Tls
     }
 }
 
@@ -547,17 +559,19 @@ pub fn classify(v4: Sample, v6: Sample) -> Option<State> {
         (Fast, Fast) => Some(State::Free),
         (Fast, Slow) => Some(State::ForceV4),
         (Fast, Absent) => Some(State::Free),
-        (Fast, Inconclusive) => None,
+        (Fast, Inconclusive) => Some(State::Free),
         (Slow, Fast) => Some(State::ForceV6),
         (Slow, Slow) => Some(State::Tunnel),
         (Slow, Absent) => Some(State::Tunnel),
         (Slow, Inconclusive) => None,
         (Absent, Fast) => Some(State::Free),
         (Absent, Slow) => Some(State::Tunnel),
-        (Absent, Absent) => None,
+        (Absent, Absent) => Some(State::Tunnel),
         (Absent, Inconclusive) => None,
+        (Fast, NotMeasured) => Some(State::Free),
+        (NotMeasured, Fast) => Some(State::Free),
         (NotMeasured, _) | (_, NotMeasured) => None,
-        (Inconclusive, Fast) => None,
+        (Inconclusive, Fast) => Some(State::Free),
         (Inconclusive, Slow) => None,
         (Inconclusive, Absent) => None,
         (Inconclusive, Inconclusive) => None,

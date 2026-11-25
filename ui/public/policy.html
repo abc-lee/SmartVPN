@@ -989,11 +989,11 @@ let SMART_DLG_OPEN=false;                        // 只影响卡片上的「只�
 let SMART_DLG_SEQ=0;                             // 取消/重开时作废还在路上的读取
 let SMART_EDIT=null;                             // 对话框里的草稿，取消即丢
 const SMART_MAX_DOMAINS=64;
-const SMART_METHODS=["tcp","tls","http"];
+const SMART_METHODS=["tls","http"];
 const SMART_STATES=["free","force_v4","force_v6","tunnel"];
 const SMART_STATE={free:["直连(自由)","k-direct"],force_v4:["强制 v4","k-go"],
   force_v6:["强制 v6","k-go"],tunnel:["隧道","k-proxy"]};
-const SMART_METHOD={tcp:"TCP 建连",tls:"TLS 握手",http:"HTTP 请求"};
+const SMART_METHOD={tls:"TLS 握手",http:"HTTP 请求"};
 function smartCard(){
   if(!SMART)return "";
   // 查看的不是激活组：这份答案只有已存配置（live:false），引擎的命中计数、
@@ -1160,7 +1160,7 @@ const smartPick=(v,d)=>typeof v==="number"&&Number.isFinite(v)?v:d;
 const SMART_SAMPLES=["fast","slow","absent","inconclusive","not_measured"];
 const SMART_SAMPLE_ZH={fast:"快",slow:"慢",absent:"无地址",inconclusive:"不可信",not_measured:"未测"};
 function smartNewDomain(){
-  return {domain:"",aliases:[],method:"tcp",request:"",auto_http:false,interval_s:600,
+  return {domain:"",aliases:[],method:"tls",request:"",auto_http:false,interval_s:600,
     thresholds:{slow_ms:800,stall_pct:20,min_samples:3},state:"free",manual:false,
     generation:0,state_since_ms:0,next_check_ms:0,pin:null,last:{v4:"absent",v6:"absent"}};
 }
@@ -1188,7 +1188,7 @@ function smartDraftFrom(raw){
       domain: typeof d.domain==="string"?d.domain:"",
       aliases: (Array.isArray(d.aliases)?d.aliases:[])
         .filter(a=>typeof a==="string").map(a=>a.trim()).filter(Boolean),
-      method: SMART_METHODS.includes(d.method)?d.method:"tcp",
+      method: SMART_METHODS.includes(d.method)?d.method:"tls",
       request: typeof d.request==="string"?d.request:"",
       auto_http: d.auto_http===true,
       interval_s: Math.max(60,Math.trunc(smartPick(d.interval_s,600))),
@@ -1447,7 +1447,7 @@ async function startSmartRowTest(btn){
   const domain=names[0]||"";
   if(!domain){smartTestError(box,"请先填写域名");return}
   const methodEl=row.querySelector(".sm-method");
-  const method=methodEl?methodEl.value:"tcp";
+  const method=methodEl?methodEl.value:"tls";
   const probe=smartProbeRequest(
     row._smUrl?row._smUrl.value:"",
     row._smRaw?row._smRaw.value:"",

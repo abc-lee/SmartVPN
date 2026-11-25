@@ -1613,14 +1613,13 @@ async fn smart_test(body: Result<Json<Value>, JsonRejection>) -> Response {
         .trim()
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let method = match body.get("method").and_then(Value::as_str).unwrap_or("tcp") {
-        "tcp" => sv_smart::Method::Tcp,
+    let method = match body.get("method").and_then(Value::as_str).unwrap_or("tls") {
         "tls" => sv_smart::Method::Tls,
         "http" => sv_smart::Method::Http,
         other => {
             return smart_problems(
                 StatusCode::BAD_REQUEST,
-                vec![format!("method 只能是 tcp / tls / http，收到 {other:?}")],
+                vec![format!("method 只能是 tls / http，收到 {other:?}")],
             )
         }
     };
@@ -3772,7 +3771,7 @@ ANY:  -> tunnel 1
                 "resolvers": ["223.5.5.5"],
                 "domains": [{
                     "domain": "example.com",
-                    "method": "tcp",
+                    "method": "tls",
                     "interval_s": 300,
                     "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
                 }]
@@ -3905,7 +3904,7 @@ ANY:  -> tunnel 1
                 "resolvers": ["223.5.5.5"],
                 "domains": [{
                     "domain": "example.com",
-                    "method": "tcp",
+                    "method": "tls",
                     "interval_s": 300,
                     "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
                 }]
