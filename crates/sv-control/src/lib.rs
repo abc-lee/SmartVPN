@@ -1545,7 +1545,7 @@ async fn smart_put(
     };
     let domains = profile.domains.len();
     let written = sv_model::config_lock::with_config_lock(
-        || -> Result<Option<sv_smart::Smart>, (StatusCode, Vec<String>)> {
+        || -> Result<(), (StatusCode, Vec<String>)> {
             let mut file = match read_smart_file() {
                 Ok(file) => file,
                 Err(problem) => return Err((StatusCode::INTERNAL_SERVER_ERROR, vec![problem])),
@@ -1556,28 +1556,17 @@ async fn smart_put(
             file.upsert(profile.clone());
             write_smart_file(&file)
                 .map_err(|problem| (StatusCode::INTERNAL_SERVER_ERROR, vec![problem]))?;
-            if live {
-                // Install the bytes we just wrote, including the engine-owned
-                // state the panel sent back. This bumps the routing epoch and
-                // makes any probe already in flight drop its result instead of
-                // overwriting the user's fresh save.
-                Ok(file.profile_smart(&group).ok())
-            } else {
-                Ok(None)
-            }
+            Ok(())
         },
     );
-    let stored = match written {
-        Ok(stored) => stored,
-        Err((status, problems)) => return smart_problems(status, problems),
-    };
-    if let Some(stored) = stored {
-        if active_group().as_deref() == Some(group.as_str()) {
-            sv_net::install_routing(sv_net::RoutingUpdate::Smart {
-                profile: &group,
-                smart: std::sync::Arc::new(stored),
-            });
-        }
+    if let Err((status, problems)) = written {
+        return smart_problems(status, problems);
+    }
+    if live {
+        // The file is the source of truth; the watcher reloads it. Bumping the
+        // epoch here makes a probe already in flight drop its result instead of
+        // overwriting the user's fresh save.
+        sv_net::routing::invalidate_probes();
     }
     tracing::info!("smart PUT accepted for profile {group:?} ({domains} domains)");
     (

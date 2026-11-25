@@ -1430,9 +1430,15 @@ function smartTestRender(box,report){
       const addr=typeof c.addr==="string"?c.addr:"?";
       const ms=(typeof c.connect_ms==="number")?Math.trunc(c.connect_ms)+"ms":"-";
       const picked=typeof f.chosen==="string"&&f.chosen===c.addr;
-      const ok=c.ok===true;
-      item.textContent=source+" → "+addr+" → "+ms+" → "+
-        (picked?"选中":(ok?"未选中":"未选中（失败）"));
+      const tcpOk=c.ok===true;
+      const tried=(Array.isArray(f.attempts)?f.attempts:[]).find(a=>a&&a.addr===addr);
+      const methodFailed=!!tried&&tried.ok!==true;
+      const verdict=picked&&f.method_ok===true
+        ? "选中 · TLS/HTTP 通过"
+        : (picked?"选中 · TLS/HTTP 失败"
+          : (methodFailed?"试过 · TLS/HTTP 失败"
+            : (tcpOk?"TCP 可连 · 未测方法":"TCP 失败")));
+      item.textContent=source+" → "+addr+" → "+ms+" → "+verdict;
       detail.append(item);
     }
   }

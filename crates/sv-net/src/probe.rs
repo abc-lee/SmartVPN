@@ -138,6 +138,8 @@ pub const CONCURRENCY: usize = 4;
 pub const MAX_RANKED_CANDIDATES: usize = 4;
 
 /// Truncates a family's resolved addresses to [`MAX_RANKED_CANDIDATES`].
+const MAX_METHOD_CANDIDATES: usize = 4;
+
 fn cap_candidates<T>(mut candidates: Vec<T>) -> Vec<T> {
     candidates.truncate(MAX_RANKED_CANDIDATES);
     candidates
@@ -254,6 +256,17 @@ pub fn precondition_reason(takeover_up: bool, egress_if: u32) -> Option<&'static
     }
 }
 
+/// One TCP-reachable candidate and what the TLS/HTTP method did on it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MethodAttempt {
+    pub addr: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// What one address family measured for a manual test. `chosen` is the address
 /// that was actually dialled; `candidates` is the complete ranking, including
 /// entries that failed to connect.
@@ -261,9 +274,14 @@ pub fn precondition_reason(takeover_up: bool, egress_if: u32) -> Option<&'static
 pub struct FamilyTest {
     pub family: String,
     pub sample: Sample,
+    /// The address actually dialled, successful or not.
     pub chosen: Option<String>,
+    /// Whether the TLS/HTTP method passed on that address.
+    pub method_ok: bool,
     pub connect_ms: Option<u64>,
     pub candidates: Vec<crate::resolve::Candidate>,
+    /// Every candidate whose TLS/HTTP method was attempted, in order.
+    pub attempts: Vec<MethodAttempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -295,16 +313,20 @@ pub fn family_test(
     family: crate::resolve::Family,
     sample: Sample,
     chosen: Option<std::net::IpAddr>,
+    method_ok: bool,
     connect_ms: Option<u64>,
     candidates: Vec<crate::resolve::Candidate>,
+    attempts: Vec<MethodAttempt>,
     reason: Option<String>,
 ) -> FamilyTest {
     FamilyTest {
         family: family.as_str().to_string(),
         sample,
         chosen: chosen.map(|addr| addr.to_string()),
+        method_ok,
         connect_ms,
         candidates,
+        attempts,
         reason,
     }
 }
@@ -1300,6 +1322,7 @@ mod imp {
         ok: bool,
         connect_ms: Option<u64>,
         candidates: Vec<crate::resolve::Candidate>,
+        attempts: Vec<MethodAttempt>,
         reason: Option<String>,
     }
 
@@ -1314,6 +1337,7 @@ mod imp {
                 ok: false,
                 connect_ms: None,
                 candidates: Vec::new(),
+                attempts: Vec::new(),
                 reason: None,
             }
         }
@@ -2002,13 +2026,14 @@ mod imp {
     }
 
     fn frame_family(family: Family, outcome: FamilyOutcome) -> FamilyTest {
-        let chosen = if outcome.ok { outcome.dialed } else { None };
         super::family_test(
             family,
             outcome.sample,
-            chosen,
+            outcome.dialed,
+            outcome.ok,
             outcome.connect_ms,
             outcome.candidates,
+            outcome.attempts,
             outcome.reason,
         )
     }
@@ -2064,6 +2089,7 @@ mod imp {
                 ok: false,
                 connect_ms: None,
                 candidates: Vec::new(),
+                attempts: Vec::new(),
                 reason: precondition_reason(takeover, if_index).map(str::to_string),
             };
         }
@@ -2089,6 +2115,7 @@ mod imp {
                     ok: false,
                     connect_ms: None,
                     candidates: Vec::new(),
+                    attempts: Vec::new(),
                     reason: Some(format!("URL 无效：{why}")),
                 },
                 dial_failed: false,
@@ -2119,6 +2146,7 @@ mod imp {
                             ok: false,
                             connect_ms: None,
                             candidates: Vec::new(),
+                            attempts: Vec::new(),
                             reason: Some(err.to_string()),
                         },
                         dial_failed: false,
@@ -2132,7 +2160,8 @@ mod imp {
         let port = spec.target.port;
         let report =
             crate::resolve::rank(port, cap_candidates(resolved.addrs), if_index).await;
-        let Some(best) = report.iter().find(|candidate| candidate.ok).cloned() else {
+        let usable: Vec<_> = report.iter().filter(|candidate| candidate.ok).cloned().collect();
+        if usable.is_empty() {
             if report.is_empty() {
                 // Ranking itself timed out before a verdict: untrustworthy,
                 // not evidence that the address is dead. A literal of the other
@@ -2145,6 +2174,7 @@ mod imp {
                         ok: false,
                         connect_ms: None,
                         candidates: report,
+                        attempts: Vec::new(),
                         reason: Some(reason.to_string()),
                     },
                     dial_failed: false,
@@ -2160,50 +2190,92 @@ mod imp {
                     ok: false,
                     connect_ms: None,
                     candidates: report,
+                    attempts: Vec::new(),
                     reason: Some("所有候选地址都无法建连".to_string()),
                 },
                 dial_failed: true,
                 dial_ok: false,
             };
-        };
-        let addr = SocketAddr::new(best.addr, port);
-        let started = Instant::now();
-        let success = probe_method(spec, addr, if_index).await;
-        // A teardown or a re-takeover while the probe was in flight makes the
-        // measurement untrustworthy: it must not vote.
-        if crate::egress_if() != if_index
-            || precondition_sample(crate::takeover_up(), if_index).is_some()
-        {
-            return FamilyAttempt {
-                outcome: FamilyOutcome {
-                    sample: Sample::Inconclusive,
-                    dialed: None,
-                    ok: false,
-                    connect_ms: None,
-                    candidates: report,
-                    reason: Some("探测途中接管或出口网卡变化，结果不可信".to_string()),
-                },
-                dial_failed: false,
-                dial_ok: false,
-            };
         }
-        let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+
+        // TCP reachability is only the first gate. Walk the ranked candidates
+        // and let TLS/HTTP decide: a fast TCP handshake that drops TLS must not
+        // hide a later candidate that actually works.
+        let mut attempts = Vec::new();
+        let mut last_failure: Option<(std::net::IpAddr, u64)> = None;
+        for candidate in usable.into_iter().take(MAX_METHOD_CANDIDATES) {
+            let addr = SocketAddr::new(candidate.addr, port);
+            let started = Instant::now();
+            let success = probe_method(spec, addr, if_index).await;
+            let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            attempt_record(&mut attempts, candidate.addr, success, elapsed);
+            if crate::egress_if() != if_index
+                || precondition_sample(crate::takeover_up(), if_index).is_some()
+            {
+                return FamilyAttempt {
+                    outcome: FamilyOutcome {
+                        sample: Sample::Inconclusive,
+                        dialed: None,
+                        ok: false,
+                        connect_ms: None,
+                        candidates: report,
+                        attempts,
+                        reason: Some("探测途中接管或出口网卡变化，结果不可信".to_string()),
+                    },
+                    dial_failed: false,
+                    dial_ok: false,
+                };
+            }
+            if success {
+                return FamilyAttempt {
+                    outcome: FamilyOutcome {
+                        sample: timed_sample(true, elapsed, spec.slow_ms),
+                        dialed: Some(candidate.addr),
+                        ok: true,
+                        connect_ms: Some(elapsed),
+                        candidates: report,
+                        attempts,
+                        reason: None,
+                    },
+                    dial_failed: false,
+                    dial_ok: true,
+                };
+            }
+            last_failure = Some((candidate.addr, elapsed));
+        }
+
+        let (_, elapsed) = last_failure.unwrap_or((std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0));
         FamilyAttempt {
             outcome: FamilyOutcome {
-                sample: timed_sample(success, elapsed, spec.slow_ms),
-                dialed: Some(best.addr),
-                ok: success,
+                sample: Sample::Slow,
+                dialed: None,
+                ok: false,
                 connect_ms: Some(elapsed),
                 candidates: report,
-                reason: if success {
-                    None
-                } else {
-                    Some("建连后方法探测失败".to_string())
-                },
+                attempts,
+                reason: Some("TCP 可连，但 TLS/HTTP 方法均失败".to_string()),
             },
-            dial_failed: !success,
-            dial_ok: success,
+            dial_failed: false,
+            dial_ok: false,
         }
+    }
+
+    fn attempt_record(
+        attempts: &mut Vec<MethodAttempt>,
+        addr: std::net::IpAddr,
+        ok: bool,
+        connect_ms: u64,
+    ) {
+        attempts.push(MethodAttempt {
+            addr: addr.to_string(),
+            ok,
+            connect_ms: Some(connect_ms),
+            reason: if ok {
+                None
+            } else {
+                Some("TLS/HTTP 方法失败".to_string())
+            },
+        });
     }
 
     async fn probe_method(spec: &ProbeSpec, addr: SocketAddr, if_index: u32) -> bool {
@@ -2351,6 +2423,7 @@ mod imp {
                     ok: sample == Sample::Fast,
                     connect_ms: None,
                     candidates: Vec::new(),
+                    attempts: Vec::new(),
                     reason: None,
                 },
                 dial_failed: sample == Sample::Slow,
@@ -2482,6 +2555,7 @@ mod imp {
                 crate::resolve::Family::V4,
                 Sample::Inconclusive,
                 None,
+                false,
                 None,
                 Vec::new(),
                 reason.clone(),
@@ -2490,6 +2564,7 @@ mod imp {
                 crate::resolve::Family::V6,
                 Sample::Inconclusive,
                 None,
+                false,
                 None,
                 Vec::new(),
                 reason,
@@ -2924,14 +2999,17 @@ mod tests {
             Family::V4,
             timed_sample(true, 12, 800),
             Some(addr),
+            true,
             Some(12),
             vec![candidate.clone()],
+            Vec::new(),
             None,
         ))
         .expect("serialize");
         assert_eq!(fast["family"], "v4");
         assert_eq!(fast["sample"], "fast");
         assert_eq!(fast["chosen"], "203.0.113.7");
+        assert_eq!(fast["method_ok"], true);
         assert_eq!(fast["connect_ms"], 12);
         assert_eq!(
             fast["candidates"][0],
@@ -2948,25 +3026,31 @@ mod tests {
             Family::V4,
             timed_sample(true, 4_001, 800),
             Some(addr),
+            true,
             Some(4_001),
             vec![candidate],
+            Vec::new(),
             None,
         ))
         .expect("serialize");
         assert_eq!(slow["sample"], "slow");
+        assert_eq!(slow["method_ok"], true);
         assert_eq!(slow["connect_ms"], 4_001);
 
         let absent = serde_json::to_value(family_test(
             Family::V6,
             Sample::Absent,
             None,
+            false,
             None,
+            Vec::new(),
             Vec::new(),
             Some("no address in the requested family".into()),
         ))
         .expect("serialize");
         assert_eq!(absent["family"], "v6");
         assert_eq!(absent["sample"], "absent");
+        assert_eq!(absent["method_ok"], false);
         assert!(absent["chosen"].is_null());
         assert_eq!(absent["candidates"], serde_json::json!([]));
         assert_eq!(absent["reason"], "no address in the requested family");

@@ -129,6 +129,23 @@ pub fn install_routing(update: RoutingUpdate<'_>) -> u64 {
     epoch
 }
 
+/// Invalidate probes already in flight without replacing the smart snapshot.
+/// The model is unchanged; only the routing epoch moves, so `update_live` drops
+/// a result measured against the previous configuration. A save from the
+/// control plane uses this before the watcher reloads the file.
+pub fn invalidate_probes() -> u64 {
+    let mut guard = slot().write().unwrap_or_else(|e| e.into_inner());
+    let epoch = guard.epoch.saturating_add(1);
+    let next = Arc::new(RoutingSnapshot {
+        epoch,
+        profile: guard.profile.clone(),
+        smart: Arc::clone(&guard.smart),
+        pipeline: Arc::clone(&guard.pipeline),
+    });
+    *guard = next;
+    epoch
+}
+
 /// The model half of an install, run under the slot write lock: the profile name
 /// is trimmed, and the two-vote hysteresis is carried across the change unless
 /// the very same model is being re-installed under the very same name.

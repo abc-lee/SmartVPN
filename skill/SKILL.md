@@ -594,8 +594,12 @@ whichever group is active uses its own set. IPv6 resolvers are skipped on a fixe
 egress.
 
 How it works: the engine **queries every IPv4 resolver in parallel**, merges
-candidates per address family, speed-tests the **first 4** of each family, then
-takes the best; it is not "return the first answer" like a system resolver.
+candidates per address family, TCP-ranks the first four of each family, then
+**walks that ranking and runs the configured TLS/HTTP method on each candidate**
+until one succeeds. A fast TCP connect that drops TLS is not "available"; the
+report's `method_ok`, `chosen` and `attempts` show which address was actually
+accepted and which ones were tried and failed. The manual `/api/smart/test` is
+read-only: it reports this evidence but never changes state, pins or hosts.
 Several independent providers reduce single-point failure and the impact of a
 single polluted DNS at the same time.
 
