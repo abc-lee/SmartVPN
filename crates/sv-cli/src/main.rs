@@ -123,6 +123,27 @@ enum Cmd {
     },
 }
 
+/// A double-clicked console-subsystem exe gets its own console window. Hide it
+/// only when this process is the sole owner; when launched from an existing
+/// terminal the console belongs to the parent and must stay visible.
+#[cfg(windows)]
+fn hide_own_console() {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let mut pids = [0u32; 2];
+        if GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 {
+            let window = GetConsoleWindow();
+            if !window.is_null() {
+                ShowWindow(window, SW_HIDE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_own_console() {}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // wintun logs an ERROR when `Adapter::open` misses before we create the
@@ -185,6 +206,7 @@ async fn main() -> Result<()> {
                 return serve(None, 0, true, false, true, 0, None).await;
             }
             skill::sync_current_user();
+            hide_own_console();
             // The tray is a thin client when an elevated engine published
             // itself: reuse that panel instead of starting a second, powerless
             // one that would show IPs only.

@@ -256,6 +256,20 @@ fn decision_of(s: &str, n: usize) -> Result<Decision, String> {
     }
 }
 
+/// `DOMAIN` is exact unless the value carries `*`/`?`; `DOMAIN-SUFFIX` is a
+/// boundary-aware suffix unless it carries a wildcard. The glob variant is what
+/// lets a gate say `DOMAIN: *.example.com` without inventing a new condition.
+fn domain_match(value: &str, suffix: bool) -> crate::DomainMatch {
+    let value = value.trim().to_ascii_lowercase();
+    if value.contains('*') || value.contains('?') {
+        crate::DomainMatch::Glob(value)
+    } else if suffix {
+        crate::DomainMatch::Suffix(value)
+    } else {
+        crate::DomainMatch::Exact(value)
+    }
+}
+
 /// One clause of an entry: `KIND: value`.
 fn merge_conditions(out: &mut Conditions, kind: &str, value: &str, n: usize) -> Result<(), String> {
     let kind = kind.trim().to_ascii_uppercase();
@@ -269,9 +283,8 @@ fn merge_conditions(out: &mut Conditions, kind: &str, value: &str, n: usize) -> 
                 .map_err(|_| format!("line {n}: bad port"))?;
             out.dst_port.push(crate::PortRange { start: p, end: p });
         }
-        "DOMAIN-SUFFIX" => out
-            .domain
-            .push(crate::DomainMatch::Suffix(value.trim().to_ascii_lowercase())),
+        "DOMAIN" => out.domain.push(domain_match(value, false)),
+        "DOMAIN-SUFFIX" => out.domain.push(domain_match(value, true)),
         "PROCESS" => out
             .app
             .push(crate::AppMatch::Name(value.trim().to_ascii_lowercase())),
@@ -784,6 +797,71 @@ default: direct
 mode: blacklist
 default: direct
 ").is_err());
+    }
+}
+
+#[cfg(test)]
+mod domain_wildcard_tests {
+    use super::*;
+
+    fn policy_in_gate(stage: usize, gate_line: &str) -> Pipeline {
+        let text = if stage == 1 {
+            format!(
+                "[gate] 准入\nmode: whitelist\n{gate_line}\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nmiss: direct\n"
+            )
+        } else {
+            format!(
+                "[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: whitelist\n{gate_line}\n[decide] 分流\nmiss: direct\n"
+            )
+        };
+        parse(&text).expect("parses")
+    }
+
+    #[test]
+    fn a_domain_glob_in_gate_one_matches_subdomains_only() {
+        let p = policy_in_gate(1, "DOMAIN: *.example.com");
+        assert!(p.domain_rule_matches("a.example.com"));
+        assert!(p.domain_rule_matches("a.b.example.com"));
+        assert!(!p.domain_rule_matches("example.com"));
+        assert!(!p.domain_rule_matches("evil-example.com"));
+    }
+
+    #[test]
+    fn a_domain_glob_in_gate_two_matches_the_same_way() {
+        let p = policy_in_gate(2, "DOMAIN: *.example.com");
+        assert!(p.domain_rule_matches("a.example.com"));
+        assert!(!p.domain_rule_matches("example.com"));
+        assert!(!p.domain_rule_matches("evil-example.com"));
+    }
+
+    #[test]
+    fn a_suffix_without_a_wildcard_still_matches_apex_and_subdomains() {
+        let p = policy_in_gate(1, "DOMAIN-SUFFIX: example.com");
+        assert!(p.domain_rule_matches("example.com"));
+        assert!(p.domain_rule_matches("a.example.com"));
+        assert!(!p.domain_rule_matches("evil-example.com"));
+    }
+
+    #[test]
+    fn a_suffix_can_carry_a_wildcard() {
+        let p = policy_in_gate(1, "DOMAIN-SUFFIX: *.example.com");
+        assert!(p.domain_rule_matches("a.example.com"));
+        assert!(!p.domain_rule_matches("example.com"));
+        assert!(!p.domain_rule_matches("evil-example.com"));
+    }
+
+    #[test]
+    fn a_plain_domain_is_still_exact() {
+        let p = policy_in_gate(1, "DOMAIN: example.com");
+        assert!(p.domain_rule_matches("example.com"));
+        assert!(!p.domain_rule_matches("a.example.com"));
+    }
+
+    #[test]
+    fn the_openai_wildcard_does_not_hit_the_lookalike() {
+        let p = policy_in_gate(2, "DOMAIN: *.openai.com");
+        assert!(p.domain_rule_matches("api.openai.com"));
+        assert!(!p.domain_rule_matches("evil-openai.com"));
     }
 }
 
