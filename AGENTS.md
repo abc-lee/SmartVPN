@@ -43,12 +43,12 @@ the latest STATUS section.
   `crates/sv-control/ui-dist/policy.html` with `node ui/build.mjs`.
 - Agent Skill: `skill/SKILL.md`, compiled into the binary and copied to the
   per-user Agent directory at startup.
-- Release tooling: `scripts/package-release.ps1` and `crates/sv-update`.
+- Release tooling: `scripts/` and `crates/sv-update`; the host-specific build/sign command is recorded in `.agent-local/AGENTS.md`.
 - Design/release docs: `docs/`.
 
 ## 4. Build and test
 
-```powershell
+```sh
 cargo test --workspace
 cargo build --release -p sv-cli
 ```
@@ -59,7 +59,7 @@ cargo build --release -p sv-cli
   rewrites unrelated files.
 - Panel changes:
 
-```powershell
+```sh
 cd ui
 node build.mjs
 cd ..
@@ -70,7 +70,7 @@ Never hand-edit `crates/sv-control/ui-dist/policy.html`.
 
 ## 5. Architecture (short)
 
-- TUN/Wintun full takeover, IPv4 + IPv6; router, not a proxy.
+- TUN full takeover, IPv4 + IPv6 (Wintun on Windows, utun on macOS); router, not a proxy.
 - Three-stage first-match pipeline; policy groups are scenario profiles.
 - Smart routing: exact hostnames; automatic / force v4 / force v6 / tunnel.
 - Probe: DNS candidates all run the chosen TLS/HTTP method concurrently. The
