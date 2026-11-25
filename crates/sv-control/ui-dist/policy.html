@@ -2117,12 +2117,17 @@ async function renderLiveConnections(){
     const path=tr?(tr.decision==="block"?"拦截"
       :String(tr.decision||"").startsWith("tunnel")?"走节点"
       :"直连"):"";
+    // The engine's flow record outranks the OS table: a flow the watchdog
+    // stopped ended for a reason, and that reason is the whole point of the row.
+    const reset=`已重置 · ${RESET_LABEL[c.resetReason]||esc(c.resetReason||"看门狗")}`;
     const verdict =
       c.outcome==="rejected" ? "已拦截"
       : c.outcome==="dial_failed" ? "连接失败"
-      // The engine's flow record outranks the OS table: a flow the watchdog
-      // reset ended for a reason, and that reason is the whole point of the row.
-      : c.flowState==="stopped" ? `已重置 · ${RESET_LABEL[c.resetReason]||esc(c.resetReason||"看门狗")}`
+      : c.flowState==="stopped" ? reset
+      // 停滞：看门狗判定这条流不再前进，但还没换到能恢复它的那一步。它既不是
+      // 「传输中」（没有字节在走），也不是「已重置」（流还活着）。带 reset_reason
+      // 时按重置的措辞走，因为那已经是引擎采取过动作的证据。
+      : c.flowState==="stalled" ? (c.resetReason?reset:"停滞 · 等待重探/切换")
       : c.flowState==="open" ? "传输中"
       : c.flowState==="ok" ? (c.closed?`已收尾 · 关闭 ${closedFor}s 前`:"已收尾")
       : c.outcome==="open" ? "传输中"
