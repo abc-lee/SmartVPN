@@ -537,10 +537,14 @@ fn conn_json(c: &sv_netinfo::Conn) -> Value {
 /// The engine's own record of what it measured for this destination. The three
 /// TCP_INFO numbers travel together or not at all: `rtt_ms == None` means no
 /// sample was ever read, and a zero retransmit count from that same absence
-/// would read as "clean link". `flow_state` and `reset_reason` are separate:
-/// they say what the watchdog concluded, sample or no sample.
+/// would read as "clean link". `dial_ms` follows the same rule: a row the
+/// sampler opened, or a flow the policy rejected, never dialled anything, and a
+/// `0` there would render as a fast handshake. `flow_state` and `reset_reason`
+/// are separate: they say what the watchdog concluded, sample or no sample.
 fn flow_json(row: &mut Value, f: &sv_net::flows::FlowStat) {
-    row["dial_ms"] = json!(f.dial_ms);
+    if let Some(d) = f.dial_ms {
+        row["dial_ms"] = json!(d);
+    }
     row["via"] = json!(f.via);
     row["outcome"] = json!(f.outcome);
     if let Some(t) = f.ttfb_ms {
@@ -2642,6 +2646,7 @@ const SMART_CONFIRM_POLL: Duration = Duration::from_millis(250);
 /// actually blamed, and the cooldown is spent only if something was really
 /// closed. Target intents are logged and never reset anything: no target canary
 /// exists, so an IP-only stall has nothing to confirm against.
+#[cfg(windows)]
 fn spawn_reset_coordinator(engine: Arc<EngineState>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
     sv_net::watchdog::set_intent_sender(tx);
@@ -2765,6 +2770,12 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
         }
     });
 }
+
+/// The flow registry and the watchdog that feeds it are Windows-only (the
+/// sampler is `TCP_INFO_v0`), so off Windows there is nothing to coordinate: no
+/// flow can report itself unhealthy, and no reset is ever asked for.
+#[cfg(not(windows))]
+fn spawn_reset_coordinator(_engine: Arc<EngineState>) {}
 
 async fn serve(
     url: Option<String>,
@@ -5330,11 +5341,12 @@ mod tests {
         flow_json(
             &mut row,
             &sv_net::flows::FlowStat {
-                dial_ms: 40, via: "node", ttfb_ms: Some(90), outcome: "stopped", at,
+                dial_ms: Some(40), via: "node", ttfb_ms: Some(90), outcome: "stopped", at,
                 rtt_ms: Some(183), retrans: 7, in_flight: 4096,
                 last_activity: at, state: "stopped", reset_reason: Some("in-flight-stall"),
             },
         );
+        assert_eq!(row["dial_ms"].as_u64(), Some(40), "a measured dial is a chip");
         assert_eq!((row["via"].as_str(), row["flow_state"].as_str()), (Some("node"), Some("stopped")));
         assert_eq!(row["rtt_ms"].as_u64(), Some(183));
         assert_eq!(row["retrans"].as_u64(), Some(7));
@@ -5348,7 +5360,7 @@ mod tests {
         flow_json(
             &mut open,
             &sv_net::flows::FlowStat {
-                dial_ms: 12, via: "direct", ttfb_ms: None, outcome: "open", at,
+                dial_ms: Some(12), via: "direct", ttfb_ms: None, outcome: "open", at,
                 rtt_ms: None, retrans: 0, in_flight: 0,
                 last_activity: at, state: "open", reset_reason: None,
             },
@@ -5357,6 +5369,30 @@ mod tests {
         for k in ["rtt_ms", "retrans", "in_flight", "ttfb_ms", "reset_reason"] {
             assert!(open.get(k).is_none(), "{k} was never measured, so it must be absent: {open}");
         }
+    }
+
+    /// The dial chip is a millisecond, and `0 ms` reads as a fast handshake. A
+    /// row the sampler opened for itself — or a flow the policy rejected before
+    /// a socket existed — never dialled anything, so the row must not carry a
+    /// dial at all.
+    #[test]
+    fn flow_json_omits_a_dial_that_was_never_measured() {
+        use std::time::Instant;
+        let at = Instant::now();
+        let mut row = json!({"remote": "203.0.113.13:443"});
+        flow_json(
+            &mut row,
+            &sv_net::flows::FlowStat {
+                dial_ms: None, via: "node", ttfb_ms: None, outcome: "open", at,
+                rtt_ms: Some(9), retrans: 0, in_flight: 512,
+                last_activity: at, state: "open", reset_reason: None,
+            },
+        );
+        assert!(
+            row.get("dial_ms").is_none(),
+            "no dial was measured, so the panel gets no chip: {row}",
+        );
+        assert_eq!(row["via"].as_str(), Some("node"), "the leg it sampled is still known");
     }
 
     /// `smartvpn repair` with no engine running: the sweep runs immediately,
@@ -5497,11 +5533,12 @@ mod tests {
         assert!(smart_route_moved(State::Free, "A", 7, None, "A", 7), "the name stopped being managed");
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn a_smart_reset_never_touches_another_profile_or_epoch() {
         // The scope names the route the flow was opened under. Three stalled
         // flows on one domain must not all pay for one profile's state change.
-        use sv_net::watchdog::{register_flow, unregister_flow, ResetScope, FlowMeta};
+        use sv_net::watchdog::{register_flow, ResetScope, FlowMeta};
         let scope = ResetScope::Smart {
             domain: "reset-gate.example".into(),
             state: sv_smart::State::Free,
@@ -5516,9 +5553,9 @@ mod tests {
             node: None, endpoint_fp: 0, peer: None,
             target: "203.0.113.9:443".parse().unwrap(), via: "direct",
         };
-        let (id_a, a) = register_flow(meta("A", 7));
-        let (id_b, b) = register_flow(meta("B", 7));
-        let (id_c, c) = register_flow(meta("A", 6));
+        let (_guard_a, a) = register_flow(meta("A", 7));
+        let (_guard_b, b) = register_flow(meta("B", 7));
+        let (_guard_c, c) = register_flow(meta("A", 6));
         for ctl in [&a, &b, &c] {
             ctl.mark_unhealthy();
         }
@@ -5534,9 +5571,6 @@ mod tests {
                 tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
                 "another profile's or another epoch's flow survives"
             );
-        }
-        for id in [id_a, id_b, id_c] {
-            unregister_flow(id);
         }
     }
 }

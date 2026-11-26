@@ -308,8 +308,25 @@ fn registry() -> &'static Mutex<HashMap<u64, Arc<FlowControl>>> {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Registers one open flow and returns its id plus its cancellation handle.
-pub fn register_flow(mut meta: FlowMeta) -> (u64, Arc<FlowControl>) {
+/// The flow's turn in the registry. Dropping it takes the flow out, so the
+/// registration cannot outlive the scope that opened it — not on an early
+/// return, not on a panic, not on a `?` three levels up. The relay holds one for
+/// the whole flow, up to and including the finalize that writes the flow record.
+///
+/// A plain id, so it is `Send`: the relay task moves between threads across its
+/// await points.
+pub struct FlowGuard(u64);
+
+impl Drop for FlowGuard {
+    fn drop(&mut self) {
+        unregister_flow(self.0);
+    }
+}
+
+/// Registers one open flow and returns its registry guard plus its cancellation
+/// handle. The guard is the registration's lifetime: keep it in the flow's scope
+/// until the flow is finalized, and never unregister by hand.
+pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
     let id = NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed);
     meta.id = id;
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -317,10 +334,10 @@ pub fn register_flow(mut meta: FlowMeta) -> (u64, Arc<FlowControl>) {
         meta, cancel_tx, _cancel_rx: cancel_rx, healthy: AtomicBool::new(true),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
-    (id, c)
+    (FlowGuard(id), c)
 }
 
-pub fn unregister_flow(id: u64) {
+fn unregister_flow(id: u64) {
     registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
@@ -483,6 +500,7 @@ where
                     sample.map_or(0, |s| s.bytes_retrans),
                     sample.map_or(0, |s| s.bytes_in_flight),
                     if control.is_healthy() { "open" } else { "stalled" },
+                    control.meta.via,
                     now,
                 );
             }
@@ -826,28 +844,89 @@ mod tests {
 
     #[test]
     fn register_flow_assigns_its_own_id() {
-        let (id1, c1) = register_flow(node_meta(9001, "hk"));
-        let (id2, c2) = register_flow(node_meta(9001, "hk"));
-        assert_ne!(id1, id2);
-        assert_eq!(c1.meta.id, id1);
-        assert_eq!(c2.meta.id, id2);
-        unregister_flow(id1);
-        unregister_flow(id2);
+        let (g1, c1) = register_flow(node_meta(9001, "hk"));
+        let (g2, c2) = register_flow(node_meta(9001, "hk"));
+        assert_ne!(g1.0, g2.0);
+        assert_eq!(c1.meta.id, g1.0);
+        assert_eq!(c2.meta.id, g2.0);
+        drop((g1, g2));
         assert_eq!(cancel_scope(&node_scope(9001, "hk"), RESET_CAP), 0);
+    }
+
+    /// The registry must not outlive the flow it describes. Every explicit
+    /// `unregister_flow` sat at the end of a long relay arm, so an early return
+    /// or a panic left a dead flow in the table forever: its domain kept
+    /// counting as healthy and the timed probe loop stood down for a socket
+    /// that no longer existed.
+    #[test]
+    fn dropping_the_flow_guard_unregisters_the_flow() {
+        let (guard, _control) = register_flow(direct_meta(Some("guard-drop.example")));
+        assert_eq!(active_domain_count("guard-drop.example"), 1);
+        drop(guard);
+        assert_eq!(
+            active_domain_count("guard-drop.example"),
+            0,
+            "the registry must let go the moment the flow's scope ends",
+        );
+    }
+
+    /// A flow whose scope ends by returning early still unregisters: nothing at
+    /// the end of the block runs, and nothing has to.
+    #[test]
+    fn a_flow_is_unregistered_when_its_scope_returns_early() {
+        fn dial_failed(domain: &str) -> bool {
+            let (_guard, control) = register_flow(direct_meta(Some(domain)));
+            // The copy never started; the arm bails out here.
+            control.is_healthy()
+        }
+        assert!(dial_failed("guard-early.example"));
+        assert_eq!(
+            active_domain_count("guard-early.example"),
+            0,
+            "an early return must not leave the flow registered",
+        );
+    }
+
+    /// The same guarantee under an unwinding panic — the case no explicit
+    /// `unregister_flow` call could ever cover.
+    #[test]
+    fn a_flow_is_unregistered_when_its_scope_panics() {
+        let domain = "guard-panic.example";
+        let quiet = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let unwound = std::panic::catch_unwind(|| {
+            let (_guard, _control) = register_flow(direct_meta(Some(domain)));
+            assert_eq!(active_domain_count(domain), 1, "registered while the scope runs");
+            panic!("the flow task died mid-transfer");
+        });
+        std::panic::set_hook(quiet);
+        assert!(unwound.is_err(), "the fixture must actually panic");
+        assert_eq!(
+            active_domain_count(domain),
+            0,
+            "a panicked flow scope must still leave the registry",
+        );
+    }
+
+    /// The guard is held across the relay task's await points, so it has to be
+    /// `Send`; a `!Send` guard would make the whole relay future unsendable.
+    #[test]
+    fn the_flow_guard_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<FlowGuard>();
     }
 
     #[test]
     fn active_domain_count_ignores_unhealthy_flows() {
         // A stalled flow is evidence for a probe, not evidence against one: the
         // probe gate must not be held shut by a flow that just breached.
-        let (id, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
+        let (_guard, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
             domain: Some("example.com".into()), state: None, profile: "A".into(), epoch: 1,
             node: None, endpoint_fp: 0, peer: None,
             target: "1.1.1.1:443".parse().unwrap(), via: "direct" });
         assert_eq!(active_domain_count("example.com"), 1);
         c.mark_unhealthy();
         assert_eq!(active_domain_count("example.com"), 0);
-        unregister_flow(id);
     }
 
     #[tokio::test]
@@ -855,15 +934,14 @@ mod tests {
         // No receiver exists yet, so a bare `send` would be refused by the
         // channel and the flag would never stick; the retained receiver is
         // what makes cancel() observable to a later cancelled().
-        let (id, c) = register_flow(node_meta(9002, "hk"));
+        let (_guard, c) = register_flow(node_meta(9002, "hk"));
         c.cancel();
         assert!(tokio::time::timeout(Duration::from_millis(50), c.cancelled()).await.is_ok());
-        unregister_flow(id);
     }
 
     #[tokio::test]
     async fn cancel_wakes_a_waiter_that_is_already_waiting() {
-        let (id, c) = register_flow(node_meta(9003, "hk"));
+        let (_guard, c) = register_flow(node_meta(9003, "hk"));
         let (tx, mut rx) = mpsc::channel::<()>(1);
         let waiter = {
             let c = c.clone();
@@ -873,16 +951,18 @@ mod tests {
         c.cancel();
         assert!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.is_ok());
         waiter.abort();
-        unregister_flow(id);
     }
 
     #[tokio::test]
     async fn cancel_scope_stops_matching_flows_up_to_the_cap() {
         let mut kept = Vec::new();
+        let mut guards = Vec::new();
         for _ in 0..(RESET_CAP + 8) {
-            kept.push(register_flow(node_meta(9004, "hk")).1);
+            let (guard, c) = register_flow(node_meta(9004, "hk"));
+            guards.push(guard);
+            kept.push(c);
         }
-        let stray = register_flow(node_meta(9004, "jp")).1;
+        let (_stray_guard, stray) = register_flow(node_meta(9004, "jp"));
         assert_eq!(cancel_scope(&node_scope(9004, "hk"), RESET_CAP), RESET_CAP);
 
         let mut survivors = 0;
@@ -901,16 +981,20 @@ mod tests {
         // watchdog never blamed are still carrying traffic fine, so they must
         // survive; the cap still bounds how many the pass may close.
         let mut healthy = Vec::new();
+        let mut guards = Vec::new();
         for _ in 0..4 {
-            healthy.push(register_flow(node_meta(9020, "hk")).1);
+            let (guard, c) = register_flow(node_meta(9020, "hk"));
+            guards.push(guard);
+            healthy.push(c);
         }
         let mut breached = Vec::new();
         for _ in 0..(RESET_CAP + 5) {
-            let c = register_flow(node_meta(9020, "hk")).1;
+            let (guard, c) = register_flow(node_meta(9020, "hk"));
+            guards.push(guard);
             c.mark_unhealthy();
             breached.push(c);
         }
-        let stray = register_flow(node_meta(9020, "jp")).1;
+        let (_stray_guard, stray) = register_flow(node_meta(9020, "jp"));
 
         assert_eq!(cancel_unhealthy_scope(&node_scope(9020, "hk"), RESET_CAP), RESET_CAP);
 
@@ -934,7 +1018,7 @@ mod tests {
     async fn guarded_copy_returns_when_the_transfer_ends() {
         let (mut client, mut client_peer) = tokio::io::duplex(64);
         let (mut upstream, mut upstream_peer) = tokio::io::duplex(64);
-        let (id, control) = register_flow(node_meta(9005, "hk"));
+        let (_guard, control) = register_flow(node_meta(9005, "hk"));
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
         let healthy = FixedSource::new(sample(10_000, 0, 0, 0));
 
@@ -965,7 +1049,6 @@ mod tests {
         }
         assert!(rx.try_recv().is_err(), "a healthy flow must not emit an intent");
         assert!(control.is_healthy(), "a finished copy must not mark the flow unhealthy");
-        unregister_flow(id);
     }
 
     #[tokio::test]
@@ -980,7 +1063,7 @@ mod tests {
 
         let (mut client, _client_peer) = tokio::io::duplex(64);
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
-        let (id, control) = register_flow(node_meta(9006, "hk"));
+        let (_guard, control) = register_flow(node_meta(9006, "hk"));
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
         let source = FixedSource::new(stuck);
 
@@ -1019,7 +1102,6 @@ mod tests {
         // only get the RTT/in-flight numbers back through `last_sample`.
         let s = w.last_sample().expect("the copy keeps the last TCP_INFO sample");
         assert_eq!((s.rtt_us, s.bytes_in_flight), (10_000, 8192));
-        unregister_flow(id);
     }
 
     #[tokio::test]
@@ -1034,7 +1116,7 @@ mod tests {
 
         let (mut client, _client_peer) = tokio::io::duplex(64);
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
-        let (id, control) = register_flow(node_meta(9007, "hk"));
+        let (_guard, control) = register_flow(node_meta(9007, "hk"));
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(1);
         let foreign = ResetIntent::Target(ResetScope::Target("198.51.100.9:443".parse().unwrap()));
         tx.try_send(foreign.clone()).expect("the channel starts empty");
@@ -1071,7 +1153,6 @@ mod tests {
             Err(_) => panic!("cancel must reach a copy with a full intent channel"),
             Ok(other) => panic!("cancel must stop the copy, got {other:?}"),
         }
-        unregister_flow(id);
     }
 
     #[tokio::test]
@@ -1085,7 +1166,7 @@ mod tests {
 
         let (mut client, _client_peer) = tokio::io::duplex(64);
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
-        let (id, control) = register_flow(direct_meta(Some("b.example")));
+        let (_guard, control) = register_flow(direct_meta(Some("b.example")));
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
         let live = Arc::new(LiveBytes::default());
         live.from_client.store(10, Ordering::Relaxed);
@@ -1121,7 +1202,6 @@ mod tests {
             other => panic!("cancel must stop the copy, got {other:?}"),
         }
         assert!(w.last_sample().is_none(), "a source that cannot sample records nothing");
-        unregister_flow(id);
     }
 
     // ---- Task 4 fix: the intent channel is optional, the sample survives ----
@@ -1142,7 +1222,7 @@ mod tests {
         // `set_intent_sender` has not run.
         let (mut client, mut client_peer) = tokio::io::duplex(64);
         let (mut upstream, mut upstream_peer) = tokio::io::duplex(64);
-        let (id, control) = register_flow(node_meta(9008, "hk"));
+        let (_guard, control) = register_flow(node_meta(9008, "hk"));
         let healthy = FixedSource::new(sample(10_000, 0, 0, 0));
 
         let feed = tokio::spawn(async move {
@@ -1169,7 +1249,6 @@ mod tests {
             other => panic!("a missing channel must not end the copy early: {other:?}"),
         }
         assert!(control.is_healthy(), "a finished copy must not mark the flow unhealthy");
-        unregister_flow(id);
     }
 
     #[tokio::test]
@@ -1185,7 +1264,7 @@ mod tests {
 
         let (mut client, _client_peer) = tokio::io::duplex(64);
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
-        let (id, control) = register_flow(node_meta(9009, "hk"));
+        let (_guard, control) = register_flow(node_meta(9009, "hk"));
         let source = FixedSource::new(stuck);
 
         let outcome = {
@@ -1209,7 +1288,6 @@ mod tests {
             other => panic!("cancel must stop the copy, got {other:?}"),
         }
         assert!(w.last_sample().is_some(), "the sample the breach was judged on is kept");
-        unregister_flow(id);
     }
 
     #[test]

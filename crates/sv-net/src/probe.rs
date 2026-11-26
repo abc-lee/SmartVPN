@@ -134,8 +134,16 @@ pub fn probing_enabled(domain: &Domain) -> bool {
 /// probe. Only the timed loop asks. A prompt (a state or manual change), a
 /// passive `Slow` trigger and a forced round are all cases where the flow is the
 /// thing being questioned, so they go ahead whatever the registry holds.
+#[cfg(windows)]
 pub fn timed_probe_suppressed(domain: &str) -> bool {
     crate::watchdog::active_domain_count(domain) > 0
+}
+
+/// No flow registry off Windows (the watchdog is built on the Windows
+/// `TCP_INFO_v0` sampler), so no live flow can hold a timed round back.
+#[cfg(not(windows))]
+pub fn timed_probe_suppressed(_: &str) -> bool {
+    false
 }
 
 /// Never probe one domain more often than this, whatever `interval_s` says.
@@ -3064,26 +3072,28 @@ mod tests {
         assert_eq!(min_gap_ms(300), 270_000);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_healthy_flow_suppresses_a_timed_round() {
         // Real traffic that is moving is stronger evidence than a synthetic
         // probe, so the timed loop stands down while the domain has one.
-        let (id, _c) = crate::watchdog::register_flow(gate_meta("timed-gate-a.example"));
+        let (guard, _c) = crate::watchdog::register_flow(gate_meta("timed-gate-a.example"));
         assert!(timed_probe_suppressed("timed-gate-a.example"));
-        crate::watchdog::unregister_flow(id);
+        drop(guard);
         assert!(!timed_probe_suppressed("timed-gate-a.example"), "no flow, no suppression");
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_breached_flow_does_not_suppress_a_timed_round() {
         // The flow that just stalled is the reason to probe, not evidence that
         // the route is fine.
-        let (id, c) = crate::watchdog::register_flow(gate_meta("timed-gate-b.example"));
+        let (_guard, c) = crate::watchdog::register_flow(gate_meta("timed-gate-b.example"));
         c.mark_unhealthy();
         assert!(!timed_probe_suppressed("timed-gate-b.example"));
-        crate::watchdog::unregister_flow(id);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_healthy_flow_does_not_hold_back_a_prompted_probe() {
         // The gate belongs to the timed loop only. A state or manual change is
@@ -3092,7 +3102,7 @@ mod tests {
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "timed-gate-c.example";
         clear_prompt(name);
-        let (id, _c) = crate::watchdog::register_flow(gate_meta(name));
+        let (_guard, _c) = crate::watchdog::register_flow(gate_meta(name));
         let mut smart = Smart::default();
         smart.domains.push(Domain::new(name));
         let mut slots = CONCURRENCY;
@@ -3103,10 +3113,10 @@ mod tests {
             "the prompt path never consults the active-flow gate"
         );
         assert_eq!(prompt_count(name), 0, "the drain consumed the request");
-        crate::watchdog::unregister_flow(id);
     }
 
     /// A direct flow on one domain: the shape the probe gate reads.
+    #[cfg(windows)]
     fn gate_meta(domain: &str) -> crate::watchdog::FlowMeta {
         crate::watchdog::FlowMeta {
             id: 0, key: domain.into(), domain: Some(domain.into()),

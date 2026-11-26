@@ -2061,6 +2061,11 @@ async function renderLiveConnections(){
     const key=proc+"|"+remote;
     const prev=LIVE_MAP.get(key);
     LIVE_MAP.set(key,{proc,remote,name:c.name||"",proto:c.proto||"tcp",state:c.state||"",
+      // The dial cost, or null when nothing dialled here: a row the sampler
+      // opened for itself, or a flow the policy rejected before a socket
+      // existed. The engine omits the key instead of sending 0, and the chip
+      // below renders a number only when it was given one — "0 ms" would read
+      // as a fast handshake, not as "never measured".
       cn:!!c.cn, dialMs:(c.dial_ms==null?null:c.dial_ms), via:c.via||"", outcome:c.outcome||"",
       // The watchdog's TCP_INFO sample of the leg we terminate. The engine
       // sends none of these three until a sample exists, so "not measured"

@@ -14,7 +14,10 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct FlowStat {
-    pub dial_ms: u32,
+    /// How long the dial took, or `None` when nothing dialled here: a row the
+    /// sampler opened for a leg it never dialled, or a flow the policy rejected
+    /// before a socket existed. A zero is a measured fast dial, never a blank.
+    pub dial_ms: Option<u32>,
     /// "direct" or "node": the same millisecond means different things.
     pub via: &'static str,
     pub ttfb_ms: Option<u32>,
@@ -80,13 +83,15 @@ pub fn note(key: String, stat: FlowStat) {
 /// The watchdog's per-tick write: this flow is alive, so its row moves back
 /// inside the window and carries the numbers from the newest TCP_INFO.
 ///
-/// Nothing here touches `dial_ms`, `via`, `outcome`, `ttfb_ms`, `reset_reason`
-/// or `at`: the dial cost and the verdict belong to the flow, and a flow the
-/// sampler is still ticking has not ended. A row that has already aged out of
-/// the window is revived rather than replaced — it is still in the table, and
-/// the flow it describes never stopped, only the record went quiet. If no row
-/// exists at all the sampler opens a minimal one, which says honestly that no
-/// dial was measured here.
+/// Nothing here touches `dial_ms`, `outcome`, `ttfb_ms`, `reset_reason` or `at`:
+/// the dial cost and the verdict belong to the flow, and a flow the sampler is
+/// still ticking has not ended. `via` is written only when this tick opens the
+/// row — the dial path already said which leg it used, and a tick has no
+/// business overwriting that. A row that has already aged out of the window is
+/// revived rather than replaced — it is still in the table, and the flow it
+/// describes never stopped, only the record went quiet. If no row exists at all
+/// the sampler opens a minimal one, which says honestly that no dial was
+/// measured here.
 ///
 /// `rtt_ms` keeps `Some(0)` and `None` apart: a measured zero is a measurement,
 /// absence means this leg cannot answer TCP_INFO.
@@ -96,6 +101,7 @@ pub fn refresh(
     retrans: u64,
     in_flight: u32,
     state: &'static str,
+    via: &'static str,
     now: Instant,
 ) {
     if let Ok(mut m) = table().write() {
@@ -113,7 +119,7 @@ pub fn refresh(
         m.insert(
             key.to_string(),
             FlowStat {
-                dial_ms: 0, via: "", ttfb_ms: None, outcome: "open", at: now,
+                dial_ms: None, via, ttfb_ms: None, outcome: "open", at: now,
                 rtt_ms, retrans, in_flight, last_activity: now, state, reset_reason: None,
             },
         );
@@ -147,13 +153,13 @@ mod tests {
         note(
             "1.1.1.1:443".into(),
             FlowStat {
-                dial_ms: 12, via: "direct", ttfb_ms: Some(40), outcome: "ok", at,
+                dial_ms: Some(12), via: "direct", ttfb_ms: Some(40), outcome: "ok", at,
                 rtt_ms: Some(37), retrans: 3, in_flight: 8192,
                 last_activity: at, state: "ok", reset_reason: None,
             },
         );
         let s = get("1.1.1.1:443").expect("stored");
-        assert_eq!(s.dial_ms, 12);
+        assert_eq!(s.dial_ms, Some(12));
         assert_eq!(s.ttfb_ms, Some(40));
         // The TCP numbers must survive the table, not just the old four fields.
         assert_eq!((s.rtt_ms, s.retrans, s.in_flight), (Some(37), 3, 8192));
@@ -174,7 +180,7 @@ mod tests {
         note(
             "203.0.113.1:443".into(),
             FlowStat {
-                dial_ms: 30, via: "node", ttfb_ms: None, outcome: "open", at: written,
+                dial_ms: Some(30), via: "node", ttfb_ms: None, outcome: "open", at: written,
                 rtt_ms: Some(41), retrans: 0, in_flight: 1200,
                 last_activity: now, state: "open", reset_reason: None,
             },
@@ -194,7 +200,7 @@ mod tests {
         note(
             "203.0.113.2:443".into(),
             FlowStat {
-                dial_ms: 30, via: "direct", ttfb_ms: None, outcome: "ok", at: now,
+                dial_ms: Some(30), via: "direct", ttfb_ms: None, outcome: "ok", at: now,
                 rtt_ms: Some(9), retrans: 1, in_flight: 0,
                 last_activity: now - Duration::from_secs(301), state: "ok", reset_reason: None,
             },
@@ -217,7 +223,7 @@ mod tests {
         note(
             key.into(),
             FlowStat {
-                dial_ms: 42, via: "node", ttfb_ms: Some(88), outcome: "open", at: now,
+                dial_ms: Some(42), via: "node", ttfb_ms: Some(88), outcome: "open", at: now,
                 rtt_ms: None, retrans: 0, in_flight: 0,
                 last_activity: now - Duration::from_secs(301), state: "open",
                 reset_reason: None,
@@ -225,13 +231,14 @@ mod tests {
         );
         assert!(get(key).is_none(), "the row is out of the window before the sampler runs");
 
-        refresh(key, Some(183), 4, 8192, "open", now);
+        refresh(key, Some(183), 4, 8192, "open", "direct", now);
 
         let s = get(key).expect("a refreshed flow is readable again");
         assert_eq!(
             (s.dial_ms, s.via, s.outcome, s.ttfb_ms, s.reset_reason),
-            (42, "node", "open", Some(88), None),
-            "a tick says nothing about the dial cost or the verdict",
+            (Some(42), "node", "open", Some(88), None),
+            "a tick says nothing about the dial cost, and it never rewrites the \
+             leg the dial path recorded — even when the tick names another one",
         );
         assert_eq!(
             (s.rtt_ms, s.retrans, s.in_flight, s.state),
@@ -254,8 +261,8 @@ mod tests {
         let now = Instant::now();
         let live = "203.0.113.11:443";
         let quiet = "203.0.113.12:443";
-        refresh(live, Some(20), 0, 0, "open", now);
-        refresh(quiet, Some(20), 0, 0, "open", now - Duration::from_secs(301));
+        refresh(live, Some(20), 0, 0, "open", "direct", now);
+        refresh(quiet, Some(20), 0, 0, "open", "direct", now - Duration::from_secs(301));
 
         assert!(get(live).is_some());
         assert!(
@@ -269,25 +276,41 @@ mod tests {
 
     /// A flow the relay never noted (a leg opened before the dial-time write, a
     /// record evicted under table pressure) still gets a row from the sampler.
-    /// The minimal shape says so honestly: no dial cost, no `via`, still open.
-    /// `Some(0)` and `None` must not collapse — a measured zero RTT is a
-    /// measurement, absence means the leg cannot answer TCP_INFO.
+    /// The minimal shape says so honestly: no dial was measured here, and the
+    /// `via` is the leg the tick belongs to, not a blank. `Some(0)` and `None`
+    /// must not collapse — a measured zero RTT is a measurement, absence means
+    /// the leg cannot answer TCP_INFO.
     #[test]
     fn a_refresh_for_an_unknown_key_inserts_a_minimal_row() {
         let now = Instant::now();
         let key = "203.0.113.13:443";
         assert!(get(key).is_none());
 
-        refresh(key, Some(0), 0, 0, "stalled", now);
+        refresh(key, Some(0), 0, 0, "stalled", "node", now);
 
         let s = get(key).expect("the sampler can open a row itself");
         assert_eq!(
             (s.dial_ms, s.via, s.outcome, s.ttfb_ms, s.reset_reason),
-            (0, "", "open", None, None),
+            (None, "node", "open", None, None),
             "an invented row must not claim a dial it never measured",
         );
         assert_eq!(s.rtt_ms, Some(0), "a measured zero is not an absent sample");
         assert_eq!(s.state, "stalled");
         assert_eq!(s.at, now, "the row was written by this tick");
+    }
+
+    /// The panel renders a dial as a millisecond chip, so a row the sampler
+    /// opened must not arrive with a zero in it: `0 ms` reads as a fast
+    /// handshake, `None` reads as "we never dialled this".
+    #[test]
+    fn a_sampler_opened_row_has_no_dial_to_render() {
+        let now = Instant::now();
+        let key = "203.0.113.16:443";
+
+        refresh(key, Some(9), 0, 0, "open", "direct", now);
+
+        let s = get(key).expect("the sampler can open a row itself");
+        assert_eq!(s.dial_ms, None, "no dial was measured on this path");
+        assert_eq!(s.via, "direct", "the tick knows which leg it sampled");
     }
 }

@@ -10,7 +10,14 @@ pub mod select;
 pub mod hosts_file;
 pub mod hosts_sync;
 pub mod smart;
+/// Windows-only: the sampler is `TCP_INFO_v0` through `WSAIoctl`, so its socket
+/// argument is a Windows `SOCKET`. Nothing on another platform can call it.
+#[cfg(windows)]
 pub mod tcpinfo;
+/// The flow registry, the reset gate and the guarded copy all take that sample,
+/// so they are built where the sampler exists. Off Windows the relay still
+/// forwards; it just never watches a flow.
+#[cfg(windows)]
 pub mod watchdog;
 pub use routing::{install_routing, routing_snapshot, RoutingSnapshot, RoutingUpdate};
 pub use smart::{smart_active, smart_snapshot};

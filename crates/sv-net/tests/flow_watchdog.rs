@@ -16,7 +16,7 @@ use sv_net::flows::{get, note, FlowStat};
 use sv_net::live::LiveBytes;
 use sv_net::tcpinfo::{TcpInfoSource, TcpSample};
 use sv_net::watchdog::{
-    cancel_unhealthy_scope, copy_with_watchdog, register_flow, unregister_flow, CopyOutcome,
+    cancel_unhealthy_scope, copy_with_watchdog, register_flow, CopyOutcome,
     FlowMeta, Mode, ResetScope, Trigger, Watchdog, RESET_CAP,
 };
 
@@ -66,11 +66,11 @@ async fn a_confirmed_node_reset_closes_only_the_stalled_flows_in_its_scope() {
 
     // The flow the watchdog blamed, and a neighbour multiplexed onto the exact
     // same endpoint that is carrying bytes fine.
-    let (blamed_id, blamed) = register_flow(node_meta(peer, "hk", 7701));
-    let (_kept_id, kept) = register_flow(node_meta(peer, "hk", 7701));
+    let (_blamed_guard, blamed) = register_flow(node_meta(peer, "hk", 7701));
+    let (_kept_guard, kept) = register_flow(node_meta(peer, "hk", 7701));
     // Same node, different endpoint: outside the confirmed scope even though it
     // is itself stalled.
-    let (stray_id, stray) = register_flow(node_meta(other, "hk", 7702));
+    let (_stray_guard, stray) = register_flow(node_meta(other, "hk", 7702));
     blamed.mark_unhealthy();
     stray.mark_unhealthy();
 
@@ -96,9 +96,6 @@ async fn a_confirmed_node_reset_closes_only_the_stalled_flows_in_its_scope() {
         0,
         "the scope has to name the node that was actually blamed",
     );
-
-    unregister_flow(blamed_id);
-    unregister_flow(stray_id);
 }
 
 /// The target scope is the direct-flow path: two flows on one destination, only
@@ -106,8 +103,8 @@ async fn a_confirmed_node_reset_closes_only_the_stalled_flows_in_its_scope() {
 #[tokio::test]
 async fn a_confirmed_target_reset_spares_the_healthy_flow_on_the_same_target() {
     let target: SocketAddr = "203.0.240.10:443".parse().unwrap();
-    let (stalled_id, stalled) = register_flow(direct_meta(target));
-    let (_kept_id, kept) = register_flow(direct_meta(target));
+    let (_stalled_guard, stalled) = register_flow(direct_meta(target));
+    let (_kept_guard, kept) = register_flow(direct_meta(target));
     stalled.mark_unhealthy();
 
     assert_eq!(
@@ -122,8 +119,6 @@ async fn a_confirmed_target_reset_spares_the_healthy_flow_on_the_same_target() {
         tokio::time::timeout(Duration::from_millis(10), kept.cancelled()).await.is_err(),
         "a healthy flow on the same target must keep running",
     );
-
-    unregister_flow(stalled_id);
 }
 
 struct StuckSource;
@@ -150,14 +145,14 @@ async fn the_guarded_copy_refreshes_the_flow_record_while_the_flow_lives() {
     note(
         key.clone(),
         FlowStat {
-            dial_ms: 77, via: "node", ttfb_ms: None, outcome: "open", at,
+            dial_ms: Some(77), via: "node", ttfb_ms: None, outcome: "open", at,
             rtt_ms: None, retrans: 0, in_flight: 0,
             last_activity: at - Duration::from_secs(301), state: "open", reset_reason: None,
         },
     );
     assert!(get(&key).is_none(), "the dial-time row is already past the window");
 
-    let (id, control) = register_flow(node_meta(target, "hk", 7799));
+    let (_guard, control) = register_flow(node_meta(target, "hk", 7799));
     let (mut client, _client_peer) = tokio::io::duplex(64);
     let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
 
@@ -199,7 +194,7 @@ async fn the_guarded_copy_refreshes_the_flow_record_while_the_flow_lives() {
     let s = get(&key).expect("the sampler must keep a live flow inside the window");
     assert_eq!(
         (s.dial_ms, s.via, s.outcome),
-        (77, "node", "open"),
+        (Some(77), "node", "open"),
         "a tick says nothing about the dial or the verdict",
     );
     assert_eq!(s.state, "stalled", "the copy blamed this flow, so the row says so");
@@ -208,6 +203,4 @@ async fn the_guarded_copy_refreshes_the_flow_record_while_the_flow_lives() {
         (Some(10), 3, 8192),
         "the row carries the last TCP_INFO the watchdog read",
     );
-
-    unregister_flow(id);
 }

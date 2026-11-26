@@ -2452,7 +2452,7 @@ mod imp {
                                         crate::flows::note(
                                             target.to_string(),
                                             crate::flows::FlowStat {
-                                                dial_ms,
+                                                dial_ms: Some(dial_ms),
                                                 via: "node",
                                                 ttfb_ms: None,
                                                 outcome: "open",
@@ -2517,7 +2517,7 @@ mod imp {
                                             &routing.profile,
                                             routing.epoch,
                                         );
-                                        let (flow_id, control) =
+                                        let (_flow_guard, control) =
                                             crate::watchdog::register_flow(meta);
                                         // The node's own RTT budget is the group's
                                         // slowest verified dial: staying above it
@@ -2594,7 +2594,7 @@ mod imp {
                                         crate::flows::note(
                                             target.to_string(),
                                             crate::flows::FlowStat {
-                                                dial_ms,
+                                                dial_ms: Some(dial_ms),
                                                 via: "node",
                                                 ttfb_ms: None,
                                                 outcome: if stopped {
@@ -2624,11 +2624,11 @@ mod imp {
                                             false,
                                         );
                                         // The flow stops counting towards the probe
-                                        // gate the moment it is accounted for, and
-                                        // the live-byte guard goes last so the
-                                        // cumulative counters never see the same
-                                        // bytes twice.
-                                        crate::watchdog::unregister_flow(flow_id);
+                                        // gate when this scope ends: the registry
+                                        // guard goes with it, whatever path the arm
+                                        // took to get here, and the live-byte guard
+                                        // goes last so the cumulative counters never
+                                        // see the same bytes twice.
                                         drop(_live);
                                         break;
                                     }
@@ -2689,7 +2689,7 @@ mod imp {
                                     crate::flows::note(
                                         target.to_string(),
                                         crate::flows::FlowStat {
-                                            dial_ms,
+                                            dial_ms: Some(dial_ms),
                                             via: "direct",
                                             ttfb_ms: None,
                                             outcome: "open",
@@ -2745,7 +2745,7 @@ mod imp {
                                         target,
                                         via: "direct",
                                     };
-                                    let (flow_id, control) =
+                                    let (_flow_guard, control) =
                                         crate::watchdog::register_flow(meta);
                                     use std::os::windows::io::AsRawSocket;
                                     // The handle is read before the copy takes
@@ -2803,7 +2803,7 @@ mod imp {
                                     crate::flows::note(
                                         target.to_string(),
                                         crate::flows::FlowStat {
-                                            dial_ms,
+                                            dial_ms: Some(dial_ms),
                                             via: "direct",
                                             ttfb_ms: None,
                                             outcome: if stopped {
@@ -2833,11 +2833,11 @@ mod imp {
                                         true,
                                     );
                                     // The flow stops counting towards the probe
-                                    // gate the moment it is accounted for, and
-                                    // the live-byte guard goes last so the
-                                    // cumulative counters never see the same
+                                    // gate when this scope ends: the registry guard
+                                    // goes with it, whatever path the arm took to
+                                    // get here, and the live-byte guard goes last so
+                                    // the cumulative counters never see the same
                                     // bytes twice.
-                                    crate::watchdog::unregister_flow(flow_id);
                                     drop(live_guard);
                                 }
                                 Err(e) => {
@@ -2853,7 +2853,7 @@ mod imp {
                                     crate::flows::note(
                                         target.to_string(),
                                         crate::flows::FlowStat {
-                                            dial_ms,
+                                            dial_ms: Some(dial_ms),
                                             via: "direct",
                                             ttfb_ms: None,
                                             outcome: "dial_failed",
@@ -2886,7 +2886,7 @@ mod imp {
                             crate::flows::note(
                                 target.to_string(),
                                 crate::flows::FlowStat {
-                                    dial_ms: 0,
+                                    dial_ms: None,
                                     via: "reject",
                                     ttfb_ms: None,
                                     outcome: "rejected",
