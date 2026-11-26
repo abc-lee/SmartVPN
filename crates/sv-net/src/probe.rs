@@ -894,6 +894,16 @@ fn write_profile_row(path: &Path, profile: &str, domain: &str, updated: &Domain)
     };
     let engine = serde_json::json!({
         "state": updated.state,
+        // The exit set is written alongside the state so the legacy migration
+        // survives this file: without it, a reload would recompute the set from
+        // the state this very write just changed and silently pick another
+        // family. `updated` comes from the installed model, where
+        // `ensure_exits` has already materialized the legacy selection.
+        "exits": updated.exit_set(),
+        // Legacy schema: a row that predates exit sets may carry `manual:true`.
+        // The in-memory model drops the lock on load, and the file must not
+        // resurrect it on the next reload.
+        "manual": false,
         "generation": updated.generation,
         "state_since_ms": updated.state_since_ms,
         "next_check_ms": updated.next_check_ms,
@@ -2779,7 +2789,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use sv_smart::{LastSamples, Pin, State};
+    use sv_smart::{Exits, LastSamples, Pin, State};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -3497,7 +3507,12 @@ mod tests {
         assert_eq!(entry["method"], "tls");
         assert_eq!(entry["interval_s"], 300);
         assert_eq!(entry["thresholds"]["slow_ms"], 900);
-        assert_eq!(entry["manual"], true);
+        // The exit set and the cleared legacy lock are engine-written too.
+        assert_eq!(entry["manual"], false);
+        assert_eq!(
+            entry["exits"],
+            serde_json::json!({"families": ["v4", "v6"], "tunnel": false})
+        );
         assert_eq!(entry["user_note"], "keep me");
         assert_eq!(raw["unknown_top_level"]["keep"], true);
         assert_eq!(
@@ -3508,6 +3523,51 @@ mod tests {
             raw["profiles"][1], before["profiles"][1],
             "the inactive profile keeps its bytes"
         );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn legacy_row_exit_set_survives_an_engine_transition() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_path("legacy-exits");
+        std::fs::write(&path, FIXTURE_V2).unwrap();
+        let epoch = install_active("A", &["example.com", "other.example"]);
+
+        // The load path derives the exit set from the legacy manual/state pair
+        // and clears the lock. This is the state an automatic round starts from.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut row = sv_smart::SmartFile::from_json(&text)
+            .unwrap()
+            .profile_smart("A")
+            .unwrap()
+            .domains[0]
+            .clone();
+        assert_eq!(row.exit_set(), Exits::new(Vec::new(), true));
+        assert!(!row.manual, "the legacy lock is cleared on load");
+
+        // A round commits a different state. If the write left `exits` out, the
+        // next reload would re-derive the legacy set from this new state
+        // (force_v6 would become v6-only) instead of keeping the migrated
+        // selection.
+        row.state = State::ForceV6;
+        row.generation = 8;
+        assert!(persist_transition(&path, &row, "A", epoch));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let reloaded = sv_smart::SmartFile::from_json(&text)
+            .unwrap()
+            .profile_smart("A")
+            .unwrap();
+        assert_eq!(
+            reloaded.domains[0].exit_set(),
+            Exits::new(Vec::new(), true),
+            "the migrated exit set must not be recomputed from the new state"
+        );
+        assert_eq!(reloaded.domains[0].state, State::ForceV6);
+        assert!(!reloaded.domains[0].manual, "manual stays cleared on disk");
+
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(raw["profiles"][0]["domains"][0]["manual"], false);
         cleanup(&path);
     }
 
