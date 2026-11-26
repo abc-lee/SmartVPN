@@ -42,7 +42,7 @@ reconnect.
 | Reset scope | node: actual endpoint; smart: domain + old state; IP-only: target |
 | Reset cap | 32 flows per wave |
 | Cooldown | 60s per node/domain; each repeated wave doubles: 60 → 120 → 240 → 300s cap |
-| Confirmation | alternate path must be confirmed before any reset |
+| Confirmation | C/RTT need an alternate; `NoResponse` closes the dead flow after the gate |
 | UI | active flows do not expire after 30s; node RTT is labeled 本机↔节点 |
 
 ## Metrics source
@@ -163,7 +163,7 @@ The watchdog adds a separate classifier:
 |---|---|---|
 | Client closed | client EOF, upstream healthy | no node blame, no reset |
 | Node/upstream error | upstream read/write error while client still open | node failure candidate |
-| No progress | B or C | watchdog event; confirm alternate first |
+| No progress | B or C | B closes after the gate; C confirms an alternate |
 | Target-only | node socket healthy, no upstream bytes | do not blame node; smart probe or mark unknown |
 
 `Counted` (or a sibling wrapper) records per-direction last-byte time and
@@ -181,9 +181,10 @@ injected into the relay:
 
 Rules:
 
-- No confirmation -> no reset.
-- Confirm first; only then check cooldown; only advance the cooldown when flows
-  were actually cancelled.
+- `NoResponse` is not an alternate-path decision: it closes the dead flow
+  after the gate, without a probe/route confirmation.
+- C/RTT: no confirmation -> no reset. Confirm first; only then check cooldown;
+  only advance the cooldown when flows were actually cancelled.
 - Confirmation must commit/persist the new route before any flow is closed.
 - The seam must be non-blocking for the relay; a failed/timed-out confirmation
   is "no alternate".
@@ -201,9 +202,10 @@ A healthy active flow is stronger evidence than a synthetic probe:
   - the user explicitly requests a test/refresh.
 - A normal smart state/pin change applies to **new** connections. It must not
   reset a healthy existing flow.
-- When a real flow is degraded, the watchdog emits `ResetIntent::Smart` with
-  the old `(domain, state)`; only after the alternate path is confirmed may
-  unhealthy/old-state flows be closed.
+- When a real flow is degraded, the watchdog emits a reset intent with the
+  old route identity. `NoResponse` closes the dead flow after the reset gate;
+  C/RTT require an alternate confirmation. A probe only decides the next
+  route; it does not veto closing a flow that has no application response.
 - A synthetic probe result never justifies interrupting a healthy flow.
 
 This prevents the 172.* → 104.* case from breaking a working HTTP keep-alive,
@@ -222,16 +224,17 @@ HTTP/2, or SDK-pooled connection.
 
 ### Smart
 
-- Reset only flows with the same domain, old state, profile and routing epoch.
-  A same-named domain/state in another policy group must not match.
+- Reset only flows with the same domain, old state, profile and `RouteId`
+  (`state` + pin fingerprint of family and sorted addresses). The routing
+  epoch is not a route identity; unrelated installs must not match.
 - A domain shared by direct and tunnel flows must not reset both.
 - Cap 32 flows per wave; 60s cooldown per `(domain, old_state)`, doubling on
   repeated waves to a 300s cap.
 
 ### IP-only direct
 
-- No domain. Reset only the stalled flow, or flows to the same target IP/port if
-  the target path confirmation covers them.
+- No domain. A `NoResponse` breach closes that unhealthy flow after the reset
+  gate; other triggers need a target-path confirmation before a broader reset.
 - No broad reset without confirmation.
 
 ## Per-flow lifecycle
@@ -239,8 +242,9 @@ HTTP/2, or SDK-pooled connection.
 1. Register at accept, before domain gating.
 2. Attach the upstream socket after dial success; store actual endpoint.
 3. Run `copy_bidirectional` and the sampler in one `select!`.
-4. On trigger: classify, confirm alternate, atomically check cooldown/cap,
+4. On trigger: classify; for C/RTT confirm an alternate; check cooldown/cap,
    snapshot live byte totals, mark failure once, then cancel the copy.
+   `NoResponse` skips the alternate confirmation.
 5. Explicitly drop the copy future, shut down/linger the sockets, and unregister.
 6. Use the pre-abort `live.totals()` for `flows::note`/`note_passive`; do not
    lose byte counts or double-count.
