@@ -2294,27 +2294,32 @@ mod imp {
                     let nodes = super::dial_nodes(&nodes);
                     let groups = crate::select::installed_groups();
                     let mut action = super::resolve_action(&trace.decision, &nodes, &groups);
-                    // A smart-direct hit must honour the selected address
-                    // families. A v4-only row whose application chose an IPv6
-                    // destination has no usable direct exit; reject it so the
-                    // client retries the selected family instead of silently
-                    // bypassing the choice.
-                    if let Some(entry) = smart_entry {
-                        if !super::smart_family_selected(entry, target)
-                            && entry.state != sv_smart::State::Tunnel
-                        {
-                            trace.steps.push(format!(
-                                "智能路由: 目标 {} 未勾选 → 拒绝",
-                                if target.is_ipv4() { "IPv4" } else { "IPv6" }
-                            ));
-                            trace.decision = sv_rules::pipeline::Decision::Block;
-                            action = sv_rules::Action::Reject;
-                        }
-                    }
                     if action == sv_rules::Action::Direct
                         && matches!(trace.decision, sv_rules::pipeline::Decision::Tunnel(_))
                     {
                         super::degrade_to_direct(&mut trace);
+                    }
+                    // The effective action is what matters: a tunnel decision
+                    // that degraded to direct must still honour the selected
+                    // families. Tunnel-only rows have no family selection and
+                    // are never rejected here.
+                    if action == sv_rules::Action::Direct {
+                        if let Some(entry) = smart_entry {
+                            let exits = entry.exit_set();
+                            if !exits.families.is_empty()
+                                && !super::smart_family_selected(entry, target)
+                            {
+                                trace.steps.push(format!(
+                                    "智能路由: 目标 {} 未勾选 → 拒绝",
+                                    if target.is_ipv4() { "IPv4" } else { "IPv6" }
+                                ));
+                                trace.decision = sv_rules::pipeline::Decision::Block;
+                                if let Some(smart) = trace.smart.as_mut() {
+                                    smart.decision = sv_rules::pipeline::Decision::Block;
+                                }
+                                action = sv_rules::Action::Reject;
+                            }
+                        }
                     }
                     // No accounting here: the flow has not transferred a byte
                     // yet, and `from_client`/`to_client` are session totals, so

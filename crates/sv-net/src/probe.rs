@@ -29,12 +29,15 @@ fn bad_pins() -> &'static Mutex<HashMap<String, Vec<IpAddr>>> {
     BAD_PINS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn pin_domain(domain: &str) -> String {
-    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+fn pin_key(profile: &str, domain: &str) -> String {
+    format!(
+        "{profile}\u{0}{}",
+        domain.trim().trim_end_matches('.').to_ascii_lowercase()
+    )
 }
 
 /// Marks the current pin's addresses as unusable after a real flow failed.
-pub fn mark_pin_bad(domain: &str) -> bool {
+pub fn mark_pin_bad(profile: &str, domain: &str) -> bool {
     let Some(snapshot) = crate::smart_snapshot() else {
         return false;
     };
@@ -48,29 +51,35 @@ pub fn mark_pin_bad(domain: &str) -> bool {
     if ips.is_empty() {
         return false;
     }
-    bad_pins().lock().unwrap_or_else(|e| e.into_inner()).insert(pin_domain(domain), ips);
+    let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = pins.entry(pin_key(profile, domain)).or_default();
+    for ip in ips {
+        if !entry.contains(&ip) {
+            entry.push(ip);
+        }
+    }
     true
 }
 
 /// Quarantines the exact peer a live flow was using, even when it does not
 /// match the persisted pin (for example a v4-only row whose app chose IPv6).
-pub fn mark_address_bad(domain: &str, addr: IpAddr) {
+pub fn mark_address_bad(profile: &str, domain: &str, addr: IpAddr) {
     let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = pins.entry(pin_domain(domain)).or_default();
+    let entry = pins.entry(pin_key(profile, domain)).or_default();
     if !entry.contains(&addr) {
         entry.push(addr);
     }
 }
 
-pub fn clear_bad_pin(domain: &str) {
-    bad_pins().lock().unwrap_or_else(|e| e.into_inner()).remove(&pin_domain(domain));
+pub fn clear_bad_pin(profile: &str, domain: &str) {
+    bad_pins().lock().unwrap_or_else(|e| e.into_inner()).remove(&pin_key(profile, domain));
 }
 
-fn bad_pin_ips(domain: &str) -> Vec<IpAddr> {
+fn bad_pin_ips(profile: &str, domain: &str) -> Vec<IpAddr> {
     bad_pins()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&pin_domain(domain))
+        .get(&pin_key(profile, domain))
         .cloned()
         .unwrap_or_default()
 }
@@ -1864,7 +1873,7 @@ mod imp {
                 // A round with no measurement must not erase a previous
                 // record; only a tunnel state actively clears its pin.
                 let pin_before = entry.pin.clone();
-                let bad = bad_pin_ips(&spec.domain);
+                let bad = bad_pin_ips(&spec.profile, &spec.domain);
                 if let Some(mut pin) =
                     chosen_pin(entry.state, &entry.exit_set().families, &probes.0, &probes.1, now_ms)
                 {
@@ -1872,13 +1881,17 @@ mod imp {
                     // this round resolved, so a later row (or a restart) can
                     // tell whose address it actually is.
                     pin.target = resolve_name(&spec.domain, &spec.target);
-                    entry.pin = Some(pin);
-                    if !bad.is_empty() {
-                        clear_bad_pin(&spec.domain);
+                    if !bad.iter().any(|ip| pin.ips.iter().any(|p| p == &ip.to_string())) {
+                        entry.pin = Some(pin);
+                        if !bad.is_empty() {
+                            clear_bad_pin(&spec.profile, &spec.domain);
+                        }
+                    } else {
+                        entry.pin = None;
                     }
-                } else if entry.state == sv_smart::State::Tunnel {
+                } else if entry.state == sv_smart::State::Tunnel || !bad.is_empty() {
                     entry.pin = None;
-                } else if entry.pin.is_none() && bad.is_empty() {
+                } else if entry.pin.is_none() {
                     let restored = published_pin
                         .filter(|pin| entry.exit_set().family_enabled(pin.family));
                     entry.pin = restored;
@@ -2288,7 +2301,7 @@ mod imp {
                 dial_ok: false,
             };
         }
-        let bad = bad_pin_ips(&spec.domain);
+        let bad = bad_pin_ips(&spec.profile, &spec.domain);
         let candidates: Vec<_> = resolved_candidates
             .into_iter()
             .filter(|candidate| !bad.contains(&candidate.addr))
@@ -2373,6 +2386,11 @@ mod imp {
         set.abort_all();
         while set.join_next().await.is_some() {}
         mark_unfinished(&mut attempts, timed_out);
+        // A quarantine may have landed while this round was in flight. A
+        // synthetic success on that address must not win after the real flow
+        // failed on it.
+        let bad_after = bad_pin_ips(&spec.profile, &spec.domain);
+        successes.retain(|(idx, _, _)| !bad_after.contains(&candidates[*idx].addr));
 
         let mut accepted: Option<(std::net::IpAddr, u64, u64)> = None;
         if let Some((best_idx, best_tcp, best_total)) = choose_success(&successes, accept_ms) {
@@ -2844,13 +2862,13 @@ mod tests {
         model.domains.push(row);
         install(model, "A");
 
-        assert!(super::mark_pin_bad("bad-pin.example.com"));
+        assert!(super::mark_pin_bad("A", "bad-pin.example.com"));
         assert_eq!(
-            super::bad_pin_ips("bad-pin.example.com"),
+            super::bad_pin_ips("A", "bad-pin.example.com"),
             vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()]
         );
-        super::clear_bad_pin("bad-pin.example.com");
-        assert!(super::bad_pin_ips("bad-pin.example.com").is_empty());
+        super::clear_bad_pin("A", "bad-pin.example.com");
+        assert!(super::bad_pin_ips("A", "bad-pin.example.com").is_empty());
     }
 
     #[test]

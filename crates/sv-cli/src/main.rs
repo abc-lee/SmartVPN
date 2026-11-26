@@ -2992,7 +2992,7 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     let key = reset_gate_key(&scope);
                     // The live flow is the authority: quarantine the pin it
                     // failed on before asking the scheduler to choose again.
-                    sv_net::probe::mark_pin_bad(domain);
+                    sv_net::probe::mark_pin_bad(profile, domain);
                     // The prompt channel, not `request_now`: a route change is
                     // not a passive trigger and must not wait out the backoff.
                     sv_net::probe::request_prompt(domain);
@@ -3032,8 +3032,8 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     // witness. Quarantine the pin it failed on and ask for an
                     // alternative before closing; otherwise the app reconnects
                     // to the same address.
-                    if let sv_net::watchdog::ResetScope::Smart { ref domain, .. } = scope {
-                        sv_net::probe::mark_pin_bad(domain);
+                    if let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, .. } = scope {
+                        sv_net::probe::mark_pin_bad(profile, domain);
                         sv_net::probe::request_prompt(domain);
                     }
                     // B: no probe, no route movement, no waiting. The flow
@@ -3055,10 +3055,11 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     // A half-dead stream is its own witness. Quarantine both the
                     // persisted pin and the peer the flow actually used, then
                     // close and prompt an alternative.
-                    if let sv_net::watchdog::ResetScope::Smart { ref domain, .. } = scope {
-                        sv_net::probe::mark_pin_bad(domain);
+                    if let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, .. } = scope {
                         if let Some(peer) = peer {
-                            sv_net::probe::mark_address_bad(domain, peer.ip());
+                            sv_net::probe::mark_address_bad(profile, domain, peer.ip());
+                        } else {
+                            sv_net::probe::mark_pin_bad(profile, domain);
                         }
                         sv_net::probe::request_prompt(domain);
                     }
