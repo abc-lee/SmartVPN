@@ -59,6 +59,8 @@ pub enum DomainProblem {
     LabelTooLong,
     #[error("interval_s is {0}; the minimum is 60")]
     IntervalTooSmall(u64),
+    #[error("at least one of IPv4, IPv6 or tunnel must be selected")]
+    NoExit,
     #[error(transparent)]
     Request(#[from] RequestProblem),
     #[error("request is not a valid http(s) URL: {0}")]
@@ -105,6 +107,7 @@ impl Smart {
                 crate::hosts::validate_names(std::slice::from_ref(alias)).is_ok()
             });
             domain.interval_s = domain.interval_s.max(MIN_INTERVAL_S);
+            domain.ensure_exits();
         }
     }
 
@@ -210,6 +213,12 @@ impl Smart {
         let mut seen: HashMap<&str, usize> = HashMap::new();
         for (index, domain) in self.domains.iter_mut().enumerate() {
             let prefix = format!("domain #{index} ({:?}): ", domain.domain);
+            domain.ensure_exits();
+            if !domain.exit_set().is_valid() {
+                problems.push(format!(
+                    "{prefix}at least one of IPv4, IPv6 or tunnel must be selected"
+                ));
+            }
             if let Some(first) = seen.insert(domain.domain.as_str(), index) {
                 problems.push(format!("{prefix}duplicate of domain #{first}"));
             }
@@ -348,6 +357,9 @@ impl Domain {
         validate_name(&self.domain)?;
         if self.interval_s < MIN_INTERVAL_S {
             return Err(DomainProblem::IntervalTooSmall(self.interval_s));
+        }
+        if !self.exit_set().is_valid() {
+            return Err(DomainProblem::NoExit);
         }
         // Load is deliberately lenient: a file written by an older build must
         // keep loading. An empty or http(s)-URL request is accepted whatever

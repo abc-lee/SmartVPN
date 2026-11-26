@@ -2,7 +2,7 @@
 //! also the surface the relay and the control plane will consume.
 
 use sv_smart::{
-    classify, Decision, Domain, DomainProblem, Family, LastSamples, LoadError, Method, Pin,
+    classify, Decision, Domain, DomainProblem, Exits, Family, LastSamples, LoadError, Method, Pin,
     Profile, RequestProblem, Sample, Smart, SmartFile, State, Thresholds, WindowSummary,
     DEFAULT_INTERVAL_S, MAX_DOMAINS, MIN_INTERVAL_S, TUNNEL_RETRY_S, VERSION,
 };
@@ -1120,4 +1120,80 @@ fn an_automatic_tunnel_retries_the_direct_path_every_minute() {
     domain.manual = false;
     domain.state = State::Free;
     assert_eq!(domain.retry_interval_s(), 30);
+}
+
+#[test]
+fn legacy_auto_rows_become_both_families_plus_tunnel() {
+    for state in [State::Free, State::ForceV4, State::ForceV6, State::Tunnel] {
+        let mut row = Domain::new("auto.example.com");
+        row.exits = None;
+        row.manual = false;
+        row.state = state;
+        let text = serde_json::to_string(&smart_with(vec![row])).unwrap();
+        let loaded = Smart::from_json(&text).unwrap();
+        assert_eq!(
+            loaded.domains[0].exit_set(),
+            Exits::new(vec![Family::V4, Family::V6], true),
+            "manual:false must not migrate by {state:?}"
+        );
+        assert!(!loaded.domains[0].manual);
+    }
+}
+
+#[test]
+fn legacy_manual_rows_migrate_by_state() {
+    let cases = [
+        (State::Free, vec![Family::V4, Family::V6], false),
+        (State::ForceV4, vec![Family::V4], false),
+        (State::ForceV6, vec![Family::V6], false),
+        (State::Tunnel, vec![], true),
+    ];
+    for (state, families, tunnel) in cases {
+        let mut row = Domain::new("manual.example.com");
+        row.exits = None;
+        row.manual = true;
+        row.state = state;
+        let text = serde_json::to_string(&smart_with(vec![row])).unwrap();
+        let loaded = Smart::from_json(&text).unwrap();
+        assert_eq!(
+            loaded.domains[0].exit_set(),
+            Exits::new(families, tunnel),
+            "manual:true with {state:?}"
+        );
+    }
+}
+
+#[test]
+fn new_rows_default_to_both_families_without_tunnel() {
+    let row = Domain::new("new.example.com");
+    assert_eq!(
+        row.exit_set(),
+        Exits::new(vec![Family::V4, Family::V6], false)
+    );
+    assert_eq!(row.state, State::Free);
+}
+
+#[test]
+fn empty_families_without_tunnel_is_rejected() {
+    let mut row = Domain::new("bad.example.com");
+    row.exits = Some(Exits::new(vec![], false));
+    let problems = smart_with(vec![row]).prepare_for_write().unwrap_err();
+    assert!(problems.iter().any(|p| p.contains("at least one")), "{problems:?}");
+}
+
+#[test]
+fn exits_round_trip_and_manual_is_not_serialized_as_a_lock() {
+    let mut row = Domain::new("round.example.com");
+    row.exits = Some(Exits::new(vec![Family::V4], true));
+    row.manual = true; // legacy value must not survive a write
+    let out = smart_with(vec![row]).prepare_for_write().unwrap();
+    assert_eq!(
+        out.domains[0].exit_set(),
+        Exits::new(vec![Family::V4], true)
+    );
+    assert!(!out.domains[0].manual);
+    let text = serde_json::to_string(&out).unwrap();
+    assert!(text.contains("\"exits\""));
+    let back = Smart::from_json(&text).unwrap();
+    assert_eq!(back.domains[0].exit_set(), out.domains[0].exit_set());
 }

@@ -157,6 +157,54 @@ impl SmartFile {
     }
 }
 
+/// Which address families and whether the tunnel a row may use.
+///
+/// Stored explicitly so a row no longer derives its usable exits from the
+/// state: the state is what the probes measured, the exit set is what the user
+/// allows. `None` means the row predates this field and is migrated from
+/// `state`/`manual` once on load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exits {
+    #[serde(default)]
+    pub families: Vec<Family>,
+    #[serde(default)]
+    pub tunnel: bool,
+}
+
+impl Exits {
+    pub fn new(families: Vec<Family>, tunnel: bool) -> Self {
+        let mut families = families;
+        families.sort_by_key(|family| *family as u8);
+        families.dedup();
+        Self { families, tunnel }
+    }
+
+    /// The exit set an old row implied. A row that was not manual may have
+    /// been moved by the classifier, so its state says nothing about what the
+    /// user allowed: it gets both families plus the tunnel, which is the
+    /// loosest set and the one automatic routing could have used. A manual row
+    /// was pinned deliberately, so its state is the intent.
+    pub fn legacy(state: State, manual: bool) -> Self {
+        if !manual {
+            return Self::new(vec![Family::V4, Family::V6], true);
+        }
+        match state {
+            State::Free => Self::new(vec![Family::V4, Family::V6], false),
+            State::ForceV4 => Self::new(vec![Family::V4], false),
+            State::ForceV6 => Self::new(vec![Family::V6], false),
+            State::Tunnel => Self::new(Vec::new(), true),
+        }
+    }
+
+    pub fn family_enabled(&self, family: Family) -> bool {
+        self.families.contains(&family)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.families.is_empty() || self.tunnel
+    }
+}
+
 /// One managed name. Probe timestamps are milliseconds on the caller's clock.
 ///
 /// `pending` and `streak` are hysteresis bookkeeping. They are skipped by
@@ -183,6 +231,10 @@ pub struct Domain {
     pub thresholds: Thresholds,
     #[serde(default)]
     pub state: State,
+    /// The families and tunnel this row may use. `None` only appears in rows
+    /// written before exit sets existed; [`Domain::ensure_exits`] fills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exits: Option<Exits>,
     #[serde(default)]
     pub manual: bool,
     #[serde(default)]
@@ -216,6 +268,7 @@ impl Domain {
             interval_s: DEFAULT_INTERVAL_S,
             thresholds: Thresholds::default(),
             state: State::Free,
+            exits: Some(Exits::new(vec![Family::V4, Family::V6], false)),
             manual: false,
             generation: 0,
             state_since_ms: 0,
@@ -225,6 +278,31 @@ impl Domain {
             pending: None,
             streak: 0,
         }
+    }
+
+    /// The row's explicit exit set, or the one its legacy fields imply. The
+    /// fallback is read-only: it lets a caller reason about a row that was
+    /// built in code without going through [`ensure_exits`](Self::ensure_exits).
+    pub fn exit_set(&self) -> Exits {
+        self.exits
+            .clone()
+            .unwrap_or_else(|| Exits::legacy(self.state, self.manual))
+    }
+
+    /// Materializes the exit set for a row that predates it and drops the old
+    /// manual lock. A missing field is first migrated from `state`/`manual`;
+    /// the resulting set is normalized so two loaded files with the same exits
+    /// compare equal. `manual` must never come back through a file round-trip,
+    /// or an old row would silently lock automatic routing again.
+    pub(crate) fn ensure_exits(&mut self) {
+        if self.exits.is_none() {
+            self.exits = Some(Exits::legacy(self.state, self.manual));
+        }
+        if let Some(exits) = &mut self.exits {
+            exits.families.sort_by_key(|family| *family as u8);
+            exits.families.dedup();
+        }
+        self.manual = false;
     }
 
     /// Copies hysteresis bookkeeping from the previous snapshot entry.
