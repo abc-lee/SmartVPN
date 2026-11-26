@@ -929,7 +929,8 @@ await d.commit("feat(net): publish hosts pins only from selected families", [
 **Interfaces:**
 - `PUT /api/smart` accepts `exits` and returns it unchanged after normalization.
 - A legacy payload with no `exits` is migrated by `manual`; `manual` is then false.
-- `copied_domain` copies `exits`, but resets state/pin/last.
+- `copied_domain` copies `exits`, resets state/pin/last, then calls
+  `reconcile_state()` so a tunnel-only copy is `tunnel` immediately.
 - Invalid `exits` returns 400 through `prepare_for_write`.
 
 - [ ] **Step 1: Write the failing API tests**
@@ -990,6 +991,15 @@ async fn invalid_exit_set_is_rejected() {
     assert!(out["problems"].as_array().unwrap().iter()
         .any(|p| p.as_str().unwrap_or("").contains("at least one")));
 }
+#[test]
+fn copied_tunnel_only_row_gets_tunnel_state() {
+    let mut source = sv_smart::Domain::new("tunnel-only.example.com");
+    source.exits = Some(sv_smart::Exits::new(vec![], true));
+    let copy = copied_domain(&source);
+    assert_eq!(copy.state, sv_smart::State::Tunnel);
+    assert!(copy.pin.is_none());
+    assert_eq!(copy.exit_set(), source.exit_set());
+}
 ```
 
 For the existing
@@ -1020,10 +1030,13 @@ In `copied_domain`:
 
 ```rust
 row.exits = Some(source.exit_set());
+row.reconcile_state();
 ```
 
-Do this after `Domain::new`, before returning. Keep runtime state reset:
-`state` stays `Free`, `pin`/`last` stay default.
+Do this after `Domain::new`, before returning. A tunnel-only source
+(`families:[]`, `tunnel:true`) must end with `state = Tunnel`; a direct source
+stays `Free`/`ForceV4`/`ForceV6` only when the copied exits allow it. `pin`
+and `last` remain default.
 
 Ensure the model’s `prepare_for_write` (Task 1) sets `manual=false` and
 `reconcile_state`:
@@ -1067,6 +1080,7 @@ Call `domain.reconcile_state()` in `prepare_for_write` after
 cargo test -p sv-control smart_put_round_trips_exit_sets
 cargo test -p sv-control legacy_auto_payload_migrates_by_manual_not_state
 cargo test -p sv-control invalid_exit_set_is_rejected
+cargo test -p sv-control copied_tunnel_only_row_gets_tunnel_state
 cargo test -p sv-control creating_a_group_copies_default_and_smart_config_without_runtime_state
 ```
 
