@@ -235,6 +235,9 @@ pub struct Domain {
     /// written before exit sets existed; [`Domain::ensure_exits`] fills it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exits: Option<Exits>,
+    /// Legacy only. Old rows used this to lock a user-picked state; the state
+    /// is now derived from `exits`, so load and write clear this. It stays in
+    /// the schema so an old file still parses (and migrates with its value).
     #[serde(default)]
     pub manual: bool,
     #[serde(default)]
@@ -317,14 +320,22 @@ impl Domain {
             // for a new URL or method would send traffic to the wrong host.
             self.pin = None;
         }
+        if self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| !self.exit_set().family_enabled(pin.family))
+        {
+            // The user dropped the family this address belongs to, so the pin
+            // no longer names an exit the row may use.
+            self.pin = None;
+        }
         let same_user_fields = self.domain.eq_ignore_ascii_case(&old.domain)
             && self.method == old.method
             && self.request == old.request
             && self.auto_http == old.auto_http
             && self.interval_s == old.interval_s
             && self.thresholds == old.thresholds
-            && self.state == old.state
-            && self.manual == old.manual
+            && self.exit_set() == old.exit_set()
             && self.generation == old.generation;
         if same_user_fields {
             self.pending = old.pending;
@@ -334,73 +345,43 @@ impl Domain {
 
     /// Records one evaluation and commits a transition when allowed.
     ///
-    /// Returns `Some(new_state)` only on an actual commit. `Inconclusive` (and
-    /// two `Absent`s) never votes and clears the streak: "two consecutive
-    /// evaluations" means two consecutive usable proposals, not two probes
-    /// separated by an unknowable one.
+    /// Returns `Some(new_state)` only on an actual commit. Only the selected
+    /// families vote: `Sample::Fast` on any selected family is direct,
+    /// `Slow`/`Absent` on every selected family is a failure, and
+    /// `NotMeasured`/`Inconclusive` are not evidence at all — they leave the
+    /// current state and the hysteresis streak alone.
     ///
     /// `now_ms` is measured on the caller's clock. Residency is a comparison of
     /// two values from that clock, which is why tests can advance 60 seconds
     /// without sleeping.
-    ///
-    /// While `manual` is set, probes still refresh [`last`](Domain::last) for
-    /// the read-only card but never move the state. Manual moves go through
-    /// [`set_manual`](Domain::set_manual), per the panel's "probes only update
-    /// the display" rule.
-    /// The next probe delay: automatic tunnel rows retry quickly; every other
-    /// row keeps the user's interval.
-    pub fn retry_interval_s(&self) -> u64 {
-        if self.state == State::Tunnel && !self.manual {
-            self.interval_s.min(TUNNEL_RETRY_S)
-        } else {
-            self.interval_s
-        }
-    }
-
     pub fn apply(&mut self, v4: Sample, v6: Sample, now_ms: u64) -> Option<State> {
-        // A family we chose not to measure is not evidence: keep the two-vote
-        // streak instead of resetting it (a manual forced family measures only
-        // one family every round, so resetting would make 自动 recovery
-        // impossible after switching away from manual).
-        let unmeasured = v4 == Sample::NotMeasured || v6 == Sample::NotMeasured;
-        if !unmeasured {
-            self.last = LastSamples { v4, v6 };
+        // Each selected family updates its own display sample; NotMeasured is
+        // "not selected", not a failed measurement.
+        if v4 != Sample::NotMeasured {
+            self.last.v4 = v4;
+        }
+        if v6 != Sample::NotMeasured {
+            self.last.v6 = v6;
         }
 
-        let Some(target) = classify(v4, v6) else {
-            if !unmeasured {
-                self.pending = None;
-                self.streak = 0;
-            }
-            return None;
-        };
-
-        if self.manual {
-            self.pending = None;
-            self.streak = 0;
-            return None;
-        }
-
+        let target = classify(&self.exit_set(), v4, v6)?;
         if target == self.state {
             self.pending = None;
             self.streak = 0;
             return None;
         }
-
         if self.pending == Some(target) {
             self.streak = self.streak.saturating_add(1);
         } else {
             self.pending = Some(target);
             self.streak = 1;
         }
-
         if self.streak < CONSECUTIVE_EVALS {
             return None;
         }
         if now_ms.saturating_sub(self.state_since_ms) < MIN_RESIDENCY_MS {
             return None;
         }
-
         self.state = target;
         self.state_since_ms = now_ms;
         self.pending = None;
@@ -411,25 +392,15 @@ impl Domain {
         Some(target)
     }
 
-    /// Applies a state the user picked. This is both the immediate manual
-    /// transition and the lock that keeps probes from reverting it.
-    pub fn set_manual(&mut self, state: State, now_ms: u64) {
-        self.manual = true;
-        if self.state != state {
-            self.state = state;
-            self.state_since_ms = now_ms;
-            self.pin = None;
+    /// The next probe delay: a row that may use the tunnel retries the direct
+    /// path quickly while it is in stage 3; every other row keeps the user's
+    /// interval.
+    pub fn retry_interval_s(&self) -> u64 {
+        if self.state == State::Tunnel && self.exit_set().tunnel {
+            self.interval_s.min(TUNNEL_RETRY_S)
+        } else {
+            self.interval_s
         }
-        self.pending = None;
-        self.streak = 0;
-    }
-
-    /// Releases the manual lock. The streak restarts: evidence observed while
-    /// the user was holding a state must not count toward an automatic move.
-    pub fn clear_manual(&mut self) {
-        self.manual = false;
-        self.pending = None;
-        self.streak = 0;
     }
 }
 
@@ -482,9 +453,8 @@ pub enum Sample {
     Slow,
     Absent,
     Inconclusive,
-    /// The family was deliberately not measured this round (a manual forced
-    /// family probes only its own family). It is not evidence about the name:
-    /// it neither votes nor clears the hysteresis streak.
+    /// The family was deliberately not measured this round. It is not evidence
+    /// about the name: it neither votes nor clears the hysteresis streak.
     NotMeasured,
 }
 
@@ -615,43 +585,61 @@ impl Smart {
         !self.domains.is_empty()
     }
 
-    /// The pipeline decision for `domain`, if any. A committed `tunnel` state
-    /// asks for stage 3 alone; forced-family states are still direct (their
-    /// family choice is published through the hosts block).
+    /// The pipeline decision for `domain`, if any.
+    ///
+    /// Stage 3 is selected when the row's only exit is the tunnel, or when the
+    /// probes moved it to `Tunnel` and the user allows the tunnel. A row that
+    /// never selected the tunnel stays direct: a leftover `Tunnel` state from
+    /// an older file must not send traffic to a node group the user turned off.
     pub fn decide(&self, domain: &str) -> Option<Decision> {
         let index = self.matches(domain)?;
-        Some(match self.domains[index].state {
-            State::Tunnel => Decision::Stage3,
-            State::Free | State::ForceV4 | State::ForceV6 => Decision::Direct,
-        })
+        let entry = &self.domains[index];
+        let exits = entry.exit_set();
+        Some(
+            if (exits.families.is_empty() && exits.tunnel)
+                || (entry.state == State::Tunnel && exits.tunnel)
+            {
+                Decision::Stage3
+            } else {
+                Decision::Direct
+            },
+        )
     }
 }
 
-/// The whole transition table from the design, in one place.
+/// The transition table, filtered by what the row may use.
 ///
-/// `None` means "no opinion, keep the current state". Both absent and any
-/// inconclusive land there: neither tells us which family works.
-pub fn classify(v4: Sample, v6: Sample) -> Option<State> {
+/// Only selected families are evidence. One selected family measured `Fast`
+/// means direct (both fast is `Free`, one is `ForceV4`/`ForceV6`). Every
+/// selected family failing means the tunnel when the user allows it, otherwise
+/// direct with no family choice. Unselected, `NotMeasured` and `Inconclusive`
+/// samples never vote, so `None` means "no opinion, keep the current state".
+pub fn classify(exits: &Exits, v4: Sample, v6: Sample) -> Option<State> {
     use Sample::{Absent, Fast, Inconclusive, NotMeasured, Slow};
-    match (v4, v6) {
-        (Fast, Fast) => Some(State::Free),
-        (Fast, Slow) => Some(State::ForceV4),
-        (Fast, Absent) => Some(State::Free),
-        (Fast, Inconclusive) => Some(State::Free),
-        (Slow, Fast) => Some(State::ForceV6),
-        (Slow, Slow) => Some(State::Tunnel),
-        (Slow, Absent) => Some(State::Tunnel),
-        (Slow, Inconclusive) => None,
-        (Absent, Fast) => Some(State::Free),
-        (Absent, Slow) => Some(State::Tunnel),
-        (Absent, Absent) => Some(State::Tunnel),
-        (Absent, Inconclusive) => None,
-        (Fast, NotMeasured) => Some(State::Free),
-        (NotMeasured, Fast) => Some(State::Free),
-        (NotMeasured, _) | (_, NotMeasured) => None,
-        (Inconclusive, Fast) => Some(State::Free),
-        (Inconclusive, Slow) => None,
-        (Inconclusive, Absent) => None,
-        (Inconclusive, Inconclusive) => None,
+
+    let v4_fast = exits.family_enabled(Family::V4) && v4 == Fast;
+    let v6_fast = exits.family_enabled(Family::V6) && v6 == Fast;
+    if v4_fast || v6_fast {
+        return Some(match (v4_fast, v6_fast) {
+            (true, true) => State::Free,
+            (true, false) => State::ForceV4,
+            (false, true) => State::ForceV6,
+            (false, false) => unreachable!(),
+        });
     }
+
+    if exits.families.is_empty() {
+        return exits.tunnel.then_some(State::Tunnel);
+    }
+
+    let v4_failed = !exits.family_enabled(Family::V4) || matches!(v4, Slow | Absent);
+    let v6_failed = !exits.family_enabled(Family::V6) || matches!(v6, Slow | Absent);
+    let unknown = (exits.family_enabled(Family::V4)
+        && matches!(v4, Inconclusive | NotMeasured))
+        || (exits.family_enabled(Family::V6) && matches!(v6, Inconclusive | NotMeasured));
+
+    if v4_failed && v6_failed && !unknown {
+        return Some(if exits.tunnel { State::Tunnel } else { State::Free });
+    }
+    None
 }

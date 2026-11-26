@@ -69,38 +69,24 @@ fn check_http(domain: &str, request: &str) -> Result<(), LoadError> {
 }
 
 #[test]
-fn classify_covers_all_sixteen_combinations() {
-    use Sample::{Absent, Fast, Inconclusive, Slow};
-    use State::{ForceV4, ForceV6, Free, Tunnel};
+fn classify_uses_only_selected_families() {
+    use Sample::{Absent, Fast, NotMeasured, Slow};
+    let v4_only = Exits::new(vec![Family::V4], true);
+    let both = Exits::new(vec![Family::V4, Family::V6], true);
+    let no_tunnel = Exits::new(vec![Family::V4], false);
 
-    let cases = [
-        (Fast, Fast, Some(Free)),
-        (Fast, Slow, Some(ForceV4)),
-        (Fast, Absent, Some(Free)),
-        (Fast, Inconclusive, Some(Free)),
-        (Slow, Fast, Some(ForceV6)),
-        (Slow, Slow, Some(Tunnel)),
-        (Slow, Absent, Some(Tunnel)),
-        (Slow, Inconclusive, None),
-        (Absent, Fast, Some(Free)),
-        (Absent, Slow, Some(Tunnel)),
-        (Absent, Absent, Some(Tunnel)),
-        (Absent, Inconclusive, None),
-        (Inconclusive, Fast, Some(Free)),
-        (Inconclusive, Slow, None),
-        (Inconclusive, Absent, None),
-        (Inconclusive, Inconclusive, None),
-    ];
-
-    assert_eq!(cases.len(), 16);
-    for (v4, v6, expected) in cases {
-        assert_eq!(classify(v4, v6), expected, "v4={v4:?} v6={v6:?}");
-    }
+    assert_eq!(classify(&v4_only, Fast, NotMeasured), Some(State::ForceV4));
+    assert_eq!(classify(&v4_only, Slow, Fast), Some(State::Tunnel));
+    assert_eq!(classify(&both, Fast, Fast), Some(State::Free));
+    assert_eq!(classify(&both, Fast, Slow), Some(State::ForceV4));
+    assert_eq!(classify(&no_tunnel, Slow, Fast), Some(State::Free));
+    assert_eq!(classify(&v4_only, Absent, Fast), Some(State::Tunnel));
 }
 
 #[test]
 fn one_failed_probe_moves_immediately_to_tunnel() {
     let mut domain = Domain::new("example.com");
+    domain.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
     domain.state_since_ms = 0;
 
     assert_eq!(
@@ -126,18 +112,22 @@ fn one_successful_probe_returns_immediately_to_free() {
 #[test]
 fn a_single_fast_family_recovers_from_tunnel() {
     let mut domain = Domain::new("example.com");
+    domain.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
     domain.state = State::Tunnel;
     domain.state_since_ms = 0;
 
+    // v6 is inconclusive, but v4 is a selected family and measured fast, so the
+    // row goes direct through v4 rather than waiting for both.
     assert_eq!(
         domain.apply(Sample::Fast, Sample::Inconclusive, 0),
-        Some(State::Free)
+        Some(State::ForceV4)
     );
 }
 
 #[test]
 fn a_double_absent_probe_tunnels() {
     let mut domain = Domain::new("example.com");
+    domain.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
     domain.state_since_ms = 0;
 
     assert_eq!(
@@ -159,42 +149,74 @@ fn inconclusive_never_moves_the_state() {
 }
 
 #[test]
-fn manual_state_is_immediate_and_never_auto_reverted() {
-    let mut domain = Domain::new("example.com");
-    domain.state_since_ms = 1_000;
+fn ipv4_plus_tunnel_falls_back_then_recovers() {
+    let mut row = Domain::new("v4-fallback.example.com");
+    row.exits = Some(Exits::new(vec![Family::V4], true));
+    row.state = State::Free;
+    row.state_since_ms = 0;
 
-    // A manual move bypasses both the streak and the 60 s residency.
-    domain.set_manual(State::Tunnel, 1_001);
-    assert!(domain.manual);
-    assert_eq!(domain.state, State::Tunnel);
-    assert_eq!(domain.state_since_ms, 1_001);
-
-    // Probes keep refreshing the display but cannot leave the manual state.
-    assert_eq!(domain.apply(Sample::Fast, Sample::Fast, 1_002), None);
-    assert_eq!(domain.apply(Sample::Fast, Sample::Fast, 500_000), None);
-    assert_eq!(domain.state, State::Tunnel);
     assert_eq!(
-        domain.last,
-        LastSamples {
-            v4: Sample::Fast,
-            v6: Sample::Fast
-        }
+        row.apply(Sample::Slow, Sample::NotMeasured, 0),
+        Some(State::Tunnel)
+    );
+    assert_eq!(
+        row.apply(Sample::Fast, Sample::NotMeasured, 1),
+        Some(State::ForceV4)
     );
 }
 
 #[test]
-fn clearing_manual_allows_immediate_recovery() {
-    let mut domain = Domain::new("example.com");
-    domain.set_manual(State::Tunnel, 10_000);
-    // Evidence seen while manual must not move the locked state.
-    assert_eq!(domain.apply(Sample::Fast, Sample::Fast, 200_000), None);
+fn no_tunnel_never_enters_stage_three() {
+    let mut row = Domain::new("no-tunnel.example.com");
+    row.exits = Some(Exits::new(vec![Family::V4], false));
+    row.state = State::ForceV4;
+    row.state_since_ms = 0;
 
-    domain.clear_manual();
-    assert!(!domain.manual);
     assert_eq!(
-        domain.apply(Sample::Fast, Sample::Fast, 200_001),
+        row.apply(Sample::Slow, Sample::NotMeasured, 0),
         Some(State::Free)
     );
+    assert_eq!(row.state, State::Free);
+    let smart = smart_with(vec![row]);
+    assert_eq!(
+        smart.decide("no-tunnel.example.com"),
+        Some(Decision::Direct)
+    );
+}
+
+#[test]
+fn tunnel_only_is_always_stage_three() {
+    let mut row = Domain::new("tunnel-only.example.com");
+    row.exits = Some(Exits::new(vec![], true));
+    row.state = State::Tunnel;
+    let smart = smart_with(vec![row]);
+    assert_eq!(
+        smart.decide("tunnel-only.example.com"),
+        Some(Decision::Stage3)
+    );
+}
+
+#[test]
+fn unselected_family_is_not_evidence() {
+    let mut row = Domain::new("v4-only.example.com");
+    row.exits = Some(Exits::new(vec![Family::V4], true));
+    row.state = State::Tunnel;
+    row.state_since_ms = 0;
+
+    // v6 is not selected: its sample must not force a tunnel or a recovery.
+    assert_eq!(
+        row.apply(Sample::Fast, Sample::Inconclusive, 0),
+        Some(State::ForceV4)
+    );
+}
+
+#[test]
+fn both_selected_fast_families_stay_direct() {
+    let mut row = Domain::new("dual.example.com");
+    row.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
+    row.state = State::Tunnel;
+    row.state_since_ms = 0;
+    assert_eq!(row.apply(Sample::Fast, Sample::Fast, 0), Some(State::Free));
 }
 
 #[test]
@@ -224,6 +246,7 @@ fn aliases_share_the_row_identity_and_decision() {
     let mut row = Domain::new("example.com");
     row.aliases = vec!["www.example.com".into(), "m.example.com".into()];
     row.state = State::Tunnel;
+    row.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
     let smart = smart_with(vec![row]);
 
     assert_eq!(smart.matches("example.com"), Some(0));
@@ -266,6 +289,7 @@ fn decide_maps_states_to_pipeline_decisions() {
     forced.state = State::ForceV4;
     let mut tunneled = Domain::new("tunnel.example.com");
     tunneled.state = State::Tunnel;
+    tunneled.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
     let smart = smart_with(vec![free, forced, tunneled]);
 
     assert_eq!(
@@ -289,6 +313,7 @@ fn decide_maps_states_to_pipeline_decisions() {
 fn tunnel_state_requests_stage_three() {
     let mut d = Domain::new("example.com");
     d.state = State::Tunnel;
+    d.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
     let smart = smart_with(vec![d]);
     assert_eq!(smart.decide("example.com"), Some(Decision::Stage3));
 }
@@ -857,15 +882,23 @@ fn write_caps_the_domain_count() {
 
 #[test]
 fn one_measured_fast_family_recovers_when_the_other_is_unmeasured() {
-    assert_eq!(classify(Sample::NotMeasured, Sample::Fast), Some(State::Free));
-    assert_eq!(classify(Sample::Fast, Sample::NotMeasured), Some(State::Free));
+    let both = Exits::new(vec![Family::V4, Family::V6], true);
+    assert_eq!(
+        classify(&both, Sample::NotMeasured, Sample::Fast),
+        Some(State::ForceV6)
+    );
+    assert_eq!(
+        classify(&both, Sample::Fast, Sample::NotMeasured),
+        Some(State::ForceV4)
+    );
 
     let mut domain = Domain::new("a.example.com");
+    domain.exits = Some(both);
     domain.state = State::Tunnel;
     domain.state_since_ms = 0;
     assert_eq!(
         domain.apply(Sample::NotMeasured, Sample::Fast, 0),
-        Some(State::Free)
+        Some(State::ForceV6)
     );
 }
 
@@ -1107,6 +1140,7 @@ fn old_group_id_is_ignored_and_dropped_on_write() {
 #[test]
 fn an_automatic_tunnel_retries_the_direct_path_every_minute() {
     let mut domain = Domain::new("example.com");
+    domain.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
     domain.interval_s = 600;
     domain.state = State::Tunnel;
     assert_eq!(domain.retry_interval_s(), TUNNEL_RETRY_S);
@@ -1114,12 +1148,15 @@ fn an_automatic_tunnel_retries_the_direct_path_every_minute() {
     domain.interval_s = 30;
     assert_eq!(domain.retry_interval_s(), 30);
 
-    domain.manual = true;
-    assert_eq!(domain.retry_interval_s(), 30);
-
-    domain.manual = false;
     domain.state = State::Free;
     assert_eq!(domain.retry_interval_s(), 30);
+
+    // No tunnel selection: the row keeps the user's interval even while its
+    // derived state is Tunnel (which can only be a leftover from an old file).
+    domain.exits = Some(Exits::new(vec![Family::V4, Family::V6], false));
+    domain.interval_s = 600;
+    domain.state = State::Tunnel;
+    assert_eq!(domain.retry_interval_s(), 600);
 }
 
 #[test]
