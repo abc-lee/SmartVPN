@@ -988,7 +988,10 @@ mod imp {
         };
         let adapter = cleanup.adapter.as_ref().expect("adapter just installed");
 
-        if let Err(e) = crate::set_adapter_v4_address(ADAPTER_NAME, TEST_ADDR, TEST_MASK) {
+        let adapter_name = adapter
+            .get_name()
+            .unwrap_or_else(|_| ADAPTER_NAME.to_string());
+        if let Err(e) = crate::set_adapter_v4_address(&adapter_name, TEST_ADDR, TEST_MASK) {
             report.notes.push(format!("set address failed: {e}"));
             return report;
         }
@@ -1027,7 +1030,7 @@ mod imp {
             crate::set_v6_status(false, note);
             false
         } else {
-            let iface = format!("\"{ADAPTER_NAME}\"");
+            let iface = format!("\"{adapter_name}\"");
             let prefix = format!("{V6_ADDR}/{V6_PREFIX_LEN}");
             let dad_off = super::run_bounded(
                 "netsh",

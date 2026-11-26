@@ -1116,7 +1116,12 @@ target\release\smartvpn.exe repair
 - 修复：`sv-net` 新增 `set_adapter_v4_address`，用 `relay::run_bounded("netsh", ...)`
   设置 IPv4 地址；`relay.rs` 和 `TunSmoke` 两处调用都改走它。不再调用 wintun
   的 netsh 方法。`set_dns_servers`/`set_mtu`/`set_name` 本仓库未使用。
+- 名称：用 `adapter.get_name()`（失败才回退 `ADAPTER_NAME`），与 wintun 原实现一致；
+  Windows 给重名适配器加后缀时不会把地址设到不存在的接口。IPv6 设置也用实际名称。
+- 启动面复查：唯一自启任务仍是直接 `smartvpn.exe --boot`，没有 `cmd.exe` 旧任务；
+  HKCU/HKLM Run 和开始菜单/桌面快捷方式没有指向 SmartVPN 的旧入口。`dist/v0.2.*`
+  仍是 console 子系统，但没有任务/快捷方式使用它们。
 - 回归：`adapter_v4_address_command_matches_the_adapter_name` 固定 netsh 参数。
 - 生效条件：需要重启 live 引擎。修复构建已放到
-  `target/release/smartvpn.exe`（SHA256 `5b7a2bab91afd12ca4cc2c45d0617ce9ba9f43e84f82c0a322ad35814170a2f0`），
+  `target/release/smartvpn.exe`（SHA256 `a89b6fdbb24c7f1e6b8380d0184a40025b6f4b88f8d99943837240dd3b43d2f9`），
   旧二进制保留为 `smartvpn.exe.pre-console-fix`；PID `28476` 仍运行旧映像，重启后生效。
