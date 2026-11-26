@@ -1,12 +1,12 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前开发分支：`feat/single-exe`（本地，未发布）。**
+> **当前 `master` 已推送到 `origin`（`96b4278`），未发布 Release。**
 >
-> 远端 Release 已全部删除（内测无用户）；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
+> 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
-> **未发布工作**：流级看门狗、TLS 应用负载判定、单 EXE/单任务/单进程架构。当前发布为空；公开后的第一个 Release 再建。
+> 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 >
-> 最新状态见文末「二十九、压缩前快照：单 EXE 架构（未发布）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「三十二、压缩前快照：master 内测版」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-26
 
@@ -1062,3 +1062,45 @@ target\release\smartvpn.exe repair
 - 新增 watchdog `retrans-stall`：累计重传 ≥ 1024 字节且 60 秒没有新的上游应用数据，即判定半死长连接（累计值可持平）；
   关闭该流、隔离当前 pin、请求下一轮探测。裸重传仍不单独触发。
 - 智能直连强制执行勾选族：v4-only 行拒绝 IPv6 目标；隔离记录 pin 和实际 flow peer。
+
+
+## 三十二、压缩前快照：master 内测版（2026-11-26）
+
+### 仓库
+
+- 分支 `master`，已推送到 `origin`；压缩前代码 HEAD `96b4278`。
+- 工作区干净；`origin/master` 与本地一致。
+- 远端 Release 为空；tag `v0.1.0`–`v0.2.6` 保留，无 `v0.2.7` tag/Release。
+- `feat/single-exe` 已快进合入 `master`；`feat/flow-watchdog` 仍只存在本地。
+- 旧备份：`E:\tools\smartVPN-backup-20261125-210711`；旧历史只在备份，绝不能再加 remote/推送。
+
+### 已实现
+
+- 单 EXE：`wintun.dll` 内嵌；发布 zip 只含 exe/README/Skill/许可证/VERSION，无外部 DLL。
+- 单用户登录任务 `SmartVPN Engine`：`--boot`，同进程 TUN + 控制面 + 托盘，GUI 子系统。
+- 智能路由出口集合：`exits:{families:["v4"|"v6"],tunnel:bool}`；只探测勾选族。
+- 全地址探测：每族无固定上限；所有唯一地址测完，选 `tcp_ms` 在
+  `max(150ms, 基线×1.5)` 内最快的成功地址；不再首个成功即取消其余。
+- 手动 `/api/smart/test` 只测匹配行的勾选族；未配置的临时域名才测双栈。
+- 坏 pin 隔离：真实流失败后按 profile+domain 记录坏地址；下一轮排除；只有替代地址
+  成功才清除。隔离按 flow 的实际 peer 记录，避免 pin 已刷新时标错地址。
+- `retrans-stall` watchdog：累计 `bytes_retrans ≥ 1024` 且 60 秒没有新的上游应用数据，
+  判定半死长连接；关闭该流、隔离实际 peer、请求重测。裸重传仍不单独触发。
+- v4-only 行拒绝 IPv6 直达目标，让应用回到勾选族。
+- 文档/Skill：Skill `0.6.6`；README 截图已更新为当前面板和三个出口复选框。
+
+### 本机 live
+
+- `smartvpn.exe` PID `28476`，Session 1，`0.2.7`，`tun:true`，IPv6 已接管。
+- 运行二进制构建对应 `3578913`；之后的提交只改测试/文档/合并，没有生产行为变化。
+- 单进程、托盘、无 Startup 快捷方式。
+- 最近一次 `cargo test --workspace` 全绿。
+
+### 压缩后下一步
+
+1. 观察 24 小时：`retrans-stall` 误杀、v4-only 是否仍有 IPv6、坏 pin 隔离能否选到替代地址、
+   无隧道行失败是否保持直连、托盘/单进程/更新链。
+2. 明天无异常再决定是否创建正式 Release（建议 `v0.3.0`）。
+3. Mac 端从远端 `master`（`96b4278`）建自己的分支；macOS 启动器不在本仓库，
+   若 Mac 端口硬编码 Chrome，需在 Mac 分支定位文件/行号。
+4. 代码审查剩余 Minor：隔离生命周期/族拒绝的端到端测试还可补；部分旧注释仍可清理。
