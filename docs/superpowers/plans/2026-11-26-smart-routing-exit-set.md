@@ -828,6 +828,7 @@ Add to `hosts_sync.rs` tests:
 #[test]
 fn a_v4_only_row_never_publishes_a_v6_pin() {
     let mut entry = domain(State::Free, false, Some("2001:db8::9"));
+    entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
     entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
     let smart = snapshot(vec![entry]);
     let plan = plan(Some(&smart), |_| None);
