@@ -882,6 +882,11 @@ fn copied_domain(source: &sv_smart::Domain) -> sv_smart::Domain {
     row.auto_http = request.is_empty() || sv_smart::is_http_url(request);
     row.interval_s = source.interval_s;
     row.thresholds = source.thresholds;
+    // The exit set is configuration, not runtime state: the copy keeps it.
+    // With it in hand, the state is re-derived, so a tunnel-only source lands
+    // in `Tunnel` at once instead of pretending to be a direct row.
+    row.exits = Some(source.exit_set());
+    row.reconcile_state();
     row
 }
 
@@ -2673,6 +2678,7 @@ ANY:  -> tunnel 1
             {"domain":"a.example.com","aliases":["www.a.example.com"],"method":"http",
              "request":"https://a.example.com/","auto_http":false,"interval_s":120,
              "thresholds":{"slow_ms":200,"stall_pct":30,"min_samples":5},
+             "exits":{"families":["v4"],"tunnel":true},
              "state":"tunnel","manual":true,"generation":7,"state_since_ms":1234,
              "next_check_ms":5678,
              "pin":{"family":"v4","ips":["1.2.3.4"],"source":"probe","at_ms":99},
@@ -2833,6 +2839,12 @@ ANY:  -> tunnel 1
         // The switch is derived from the request, exactly as the save path
         // derives it: a copied URL row is a URL row.
         assert_eq!(row["auto_http"], true, "{row}");
+        // The exit set is configuration: the copy keeps the user's choice.
+        assert_eq!(
+            row["exits"],
+            json!({"families": ["v4"], "tunnel": true}),
+            "a copy keeps the exit set: {row}"
+        );
         assert_eq!(row["state"], "free", "a copy has learned nothing");
         assert_eq!(row["manual"], false);
         assert_eq!(row["pin"], Value::Null);
@@ -2850,6 +2862,19 @@ ANY:  -> tunnel 1
         h.shutdown();
         install(Arc::new(sv_smart::Smart::default()), "");
         std::fs::remove_dir_all(policy_path.parent().unwrap()).ok();
+    }
+
+    /// The copy rule the JSON test above measures end to end, stated directly:
+    /// a tunnel-only source row comes back as a tunnel-only row that already
+    /// knows it can only use the tunnel, with no pin and no samples.
+    #[test]
+    fn copied_tunnel_only_row_gets_tunnel_state() {
+        let mut source = sv_smart::Domain::new("tunnel-only.example.com");
+        source.exits = Some(sv_smart::Exits::new(vec![], true));
+        let copy = copied_domain(&source);
+        assert_eq!(copy.state, sv_smart::State::Tunnel);
+        assert!(copy.pin.is_none());
+        assert_eq!(copy.exit_set(), source.exit_set());
     }
 
     #[tokio::test]
@@ -3783,6 +3808,62 @@ ANY:  -> tunnel 1
 
         h.shutdown();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Writes `body` through `PUT /api/smart` against a fresh empty store and
+    /// returns the response, so a test can ask what the write path stored —
+    /// exactly what the panel reads back, not what it sent.
+    async fn put_smart_body(tag: &str, body: &Value) -> (StatusCode, Value) {
+        let _serial = SMART_ENV.lock().await;
+        let dir = smart_temp_dir(tag);
+        let path = dir.join("smart.json");
+        std::env::set_var("SMARTVPN_SMART", &path);
+        install(std::sync::Arc::new(sv_smart::Smart::default()), "A");
+        let h = start(Duration::from_secs(30));
+        let base = format!("http://{}", h.addr);
+        let c = reqwest::Client::new();
+        let out = put_smart(&c, &base, None, body).await;
+        h.shutdown();
+        std::fs::remove_dir_all(&dir).ok();
+        out
+    }
+
+    #[tokio::test]
+    async fn smart_put_round_trips_exit_sets() {
+        let body = json!({"domains": [{
+            "domain": "exit.example.com",
+            "exits": {"families": ["v4"], "tunnel": true}
+        }]});
+        let (status, out) = put_smart_body("exit-set", &body).await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(out["smart"]["domains"][0]["exits"]["families"], json!(["v4"]));
+        assert_eq!(out["smart"]["domains"][0]["exits"]["tunnel"], true);
+        assert_eq!(out["smart"]["domains"][0]["manual"], false);
+    }
+
+    #[tokio::test]
+    async fn legacy_auto_payload_migrates_by_manual_not_state() {
+        let body = json!({"domains": [{
+            "domain": "legacy.example.com",
+            "state": "force_v4",
+            "manual": false
+        }]});
+        let (status, out) = put_smart_body("legacy-exits", &body).await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(out["smart"]["domains"][0]["exits"]["families"], json!(["v4", "v6"]));
+        assert_eq!(out["smart"]["domains"][0]["exits"]["tunnel"], true);
+    }
+
+    #[tokio::test]
+    async fn invalid_exit_set_is_rejected() {
+        let body = json!({"domains": [{
+            "domain": "bad.example.com",
+            "exits": {"families": [], "tunnel": false}
+        }]});
+        let (status, out) = put_smart_body("bad-exits", &body).await;
+        assert_eq!(status, 400, "{out}");
+        assert!(out["problems"].as_array().unwrap().iter()
+            .any(|p| p.as_str().unwrap_or("").contains("at least one")));
     }
 
     #[tokio::test]

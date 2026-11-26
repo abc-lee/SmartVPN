@@ -1274,3 +1274,31 @@ fn exits_round_trip_and_manual_is_not_serialized_as_a_lock() {
     let back = Smart::from_json(&text).unwrap();
     assert_eq!(back.domains[0].exit_set(), out.domains[0].exit_set());
 }
+
+#[test]
+fn write_reconciles_a_state_the_exit_set_no_longer_allows() {
+    // A payload may pair a state with an exit set that forbids it — the panel
+    // sends both fields at once, and an old client has no exits field at all.
+    // The stored row must show a state its own exits can actually reach.
+    let mut row = Domain::new("narrow.example.com");
+    row.exits = Some(Exits::new(vec![Family::V4], false));
+    row.state = State::Tunnel;
+    row.pin = Some(Pin {
+        family: Family::V6,
+        ips: vec!["2001:db8::1".into()],
+        source: "probe".into(),
+        at_ms: 5,
+        target: String::new(),
+    });
+    let saved = smart_with(vec![row]).prepare_for_write().unwrap();
+    assert_eq!(saved.domains[0].state, State::Free, "no tunnel, no v6");
+    assert!(saved.domains[0].pin.is_none(), "the v6 pin lost its family");
+
+    // The other direction: a tunnel-only set promotes a stale direct state,
+    // which is what makes a group copy immediately stage-3.
+    let mut only = Domain::new("tunnel-only.example.com");
+    only.exits = Some(Exits::new(vec![], true));
+    only.state = State::Free;
+    let saved = smart_with(vec![only]).prepare_for_write().unwrap();
+    assert_eq!(saved.domains[0].state, State::Tunnel);
+}

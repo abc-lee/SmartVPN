@@ -214,6 +214,9 @@ impl Smart {
         for (index, domain) in self.domains.iter_mut().enumerate() {
             let prefix = format!("domain #{index} ({:?}): ", domain.domain);
             domain.ensure_exits();
+            // A payload can carry a state the (possibly migrated) exit set no
+            // longer allows; the file must not store one the engine cannot use.
+            domain.reconcile_state();
             if !domain.exit_set().is_valid() {
                 problems.push(format!(
                     "{prefix}at least one of IPv4, IPv6 or tunnel must be selected"

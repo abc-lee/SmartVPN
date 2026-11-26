@@ -308,6 +308,41 @@ impl Domain {
         self.manual = false;
     }
 
+    /// Rewrites a state the exit set no longer allows.
+    ///
+    /// The state is only a display of what the probes last saw; after the user
+    /// edits `exits`, a leftover state would advertise an exit the row cannot
+    /// use. Each rule drops to `Free` (the neutral direct state) or `Tunnel`
+    /// (the only remaining exit), and a pin is cleared together with the state
+    /// it belongs to — or on its own when only its family was removed.
+    pub fn reconcile_state(&mut self) {
+        let exits = self.exit_set();
+        if exits.families.is_empty() {
+            if exits.tunnel {
+                self.state = State::Tunnel;
+                self.pin = None;
+            }
+            return;
+        }
+        if !exits.tunnel && self.state == State::Tunnel {
+            self.state = State::Free;
+            self.pin = None;
+        }
+        if self.state == State::ForceV4 && !exits.family_enabled(Family::V4) {
+            self.state = State::Free;
+            self.pin = None;
+        }
+        if self.state == State::ForceV6 && !exits.family_enabled(Family::V6) {
+            self.state = State::Free;
+            self.pin = None;
+        }
+        if let Some(pin) = &self.pin {
+            if !exits.family_enabled(pin.family) {
+                self.pin = None;
+            }
+        }
+    }
+
     /// Copies hysteresis bookkeeping from the previous snapshot entry.
     ///
     /// Called by sv-net's `carry_hysteresis` when the engine itself rewrote
