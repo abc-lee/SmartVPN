@@ -1,10 +1,12 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前版本：v0.2.6（2026-11-25，已发布）**。托盘彻底脱离控制台宿主；Release 见 <https://github.com/abc-lee/SmartVPN/releases/tag/v0.2.6>。
+> **当前开发分支：`feat/single-exe`，HEAD `d5c43ed`，未发布。**
 >
-> **未发布工作**：流级看门狗与确认式重置（`feat/flow-watchdog` 分支，见文末「二十七」）尚未进入任何 tag，当前发布版本仍是 v0.2.6。
+> 远端 Release 已全部删除（内测无用户）；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
-> 最新状态见文末「二十七、流级看门狗：采样刷新与确认式重置（未发布）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> **未发布工作**：流级看门狗、TLS 应用负载判定、单 EXE/单任务/单进程架构。当前发布为空；公开后的第一个 Release 再建。
+>
+> 最新状态见文末「二十九、压缩前快照：单 EXE 架构（未发布）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-26
 
@@ -986,3 +988,46 @@ target\release\smartvpn.exe repair
   Startup 快捷方式、注册唯一登录任务。
 - 验证：干净目录删掉外部 DLL 后运行 exe，自释放 DLL 哈希与 vendor 一致；
   包内无 `wintun.dll`；`cargo test --workspace` 全绿。
+
+
+## 二十九、压缩前快照：单 EXE 架构（2026-11-26，未发布）
+
+### 分支 / 仓库
+
+- 当前分支 `feat/single-exe`，HEAD `d5c43ed`，工作区干净。
+- 本地 `master` 仍为 `e0db675`（`origin/master` 跟踪 `98db902`，但远端 API master 是 `4cae892`）；三套 HEAD 不一致，**不要据此判断发布源**。
+- 远端 `abc-lee/SmartVPN` 的 Release 列表为空；tag `v0.1.0`–`v0.2.6` 保留。自动更新 feed 当前不存在，私有内测阶段可接受。
+- 公开后的第一个正式 Release 建议直接用单 EXE 架构，例如 `v0.3.0`；不要再补发 0.1/0.2 历史包。
+
+### 已实现并本机验证
+
+- `wintun.dll` 内嵌进 `smartvpn.exe`，启动最早阶段释放到
+  `%ProgramData%\SmartVPN\wintun.dll`，SHA256 校验；包内无外部 DLL。
+- 自动更新链收敛为单 exe 资产、单哈希、单 exe 槽；旧带 DLL 的 `pending.json`
+  按未知字段丢弃。
+- 唯一用户登录任务 `SmartVPN Engine`：当前用户 SID、`InteractiveToken`、
+  `HighestAvailable`、`Hidden`、LogonTrigger + 10 秒、直接执行
+  `smartvpn.exe --boot`；install/uninstall 删除旧 SYSTEM 任务和 Startup 快捷方式。
+- 一个进程同时运行 TUN 引擎、控制面、托盘。实测：PID `23544`，Session 1，
+  `0.2.7`、`tun:true`，托盘 icon added，MainWindowHandle 0，无 Startup 快捷方式。
+- GUI 子系统；CLI `AttachConsole(ATTACH_PARENT_PROCESS)`；无控制台时 stdout→NUL，
+  stderr 纯 append 到 `run.log`；所有子进程 `CREATE_NO_WINDOW`。
+- 单 EXE 包检查：zip 内只有 exe/README/Skill/许可证/VERSION，无 `wintun.dll`；
+  删掉 ProgramData DLL 后运行 exe 会自释放同哈希 DLL。
+
+### 测试
+
+- `cargo test --workspace` 全绿：326 个 `sv-net` 测试 + 集成测试，0 失败；`sv-cli` 72。
+- Phase A 审查：spec ✅、quality 发现 P2（无控制台日志）已修。
+- Phase B 独立审查：发现 stdout 空句柄（已修）、stderr 覆盖（已改 append）、
+  DLL 候选顺序（已改 ProgramData 优先）、旧版迁移（已改为首次升级必须 `install` 并写文档）。
+- Phase B 修复后的独立复审尚未重新出结论。
+
+### 遗留 / 下一步
+
+1. 对 Phase B 修复后的单 EXE 分支做最后一次独立审查。
+2. 决定合并顺序：`feat/single-exe` 基于 `feat/flow-watchdog`，先合并/发布新架构，再处理 master。
+3. 首次公开前创建干净 Release（建议 `v0.3.0`）。
+4. 从 0.2.6 或更早升级必须覆盖 exe 后执行一次 `smartvpn.exe install`；旧 updater 不认识无 DLL 包。
+5. TLS 1.3 后握手记录 / HTTP2 控制帧仍可能掩盖“无响应”；重传只作诊断，不自动触发。
+6. 共享主机上的旧 tag 与本地 `master`/远端 HEAD 关系仍不一致，发布前必须重新对齐，避免拿错源码。
