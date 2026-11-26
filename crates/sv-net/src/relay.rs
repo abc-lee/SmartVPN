@@ -988,10 +988,8 @@ mod imp {
         };
         let adapter = cleanup.adapter.as_ref().expect("adapter just installed");
 
-        if let Err(e) =
-            adapter.set_network_addresses_tuple(IpAddr::V4(TEST_ADDR), IpAddr::V4(TEST_MASK), None)
-        {
-            report.notes.push(format!("set address failed: {e:?}"));
+        if let Err(e) = crate::set_adapter_v4_address(ADAPTER_NAME, TEST_ADDR, TEST_MASK) {
+            report.notes.push(format!("set address failed: {e}"));
             return report;
         }
         // IPv6 needs a v6 address on the same device: it is the source every

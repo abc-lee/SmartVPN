@@ -35,6 +35,75 @@ pub(crate) fn no_window(cmd: &mut std::process::Command) {
 #[cfg(not(windows))]
 pub(crate) fn no_window(_cmd: &mut std::process::Command) {}
 
+/// The `netsh` arguments for assigning the TUN's IPv4 address.
+///
+/// `wintun`'s `Adapter::set_network_addresses_tuple` runs this same command
+/// itself, but through `std::process::Command` without `CREATE_NO_WINDOW`; on
+/// Windows 11 that is the console/Windows Terminal flash seen during takeover.
+/// Keep the address assignment on [`relay::run_bounded`] instead.
+fn adapter_v4_address_args(
+    name: &str,
+    addr: std::net::Ipv4Addr,
+    mask: std::net::Ipv4Addr,
+) -> Vec<String> {
+    vec![
+        "interface".into(),
+        "ipv4".into(),
+        "set".into(),
+        "address".into(),
+        format!("name=\"{name}\""),
+        "source=static".into(),
+        format!("address={addr}"),
+        format!("mask={mask}"),
+    ]
+}
+
+pub(crate) fn set_adapter_v4_address(
+    name: &str,
+    addr: std::net::Ipv4Addr,
+    mask: std::net::Ipv4Addr,
+) -> Result<(), String> {
+    let args = adapter_v4_address_args(name, addr, mask);
+    let out = relay::run_bounded("netsh", &args, relay::ROUTE_CMD_BUDGET)
+        .map_err(|e| format!("netsh set address: {e}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let why = if why.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            why
+        };
+        return Err(format!("netsh set address failed: {why}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn adapter_v4_address_command_matches_the_adapter_name() {
+        assert_eq!(
+            adapter_v4_address_args(
+                "SmartVPN",
+                std::net::Ipv4Addr::new(198, 18, 0, 1),
+                std::net::Ipv4Addr::new(255, 255, 255, 0),
+            ),
+            vec![
+                "interface",
+                "ipv4",
+                "set",
+                "address",
+                "name=\"SmartVPN\"",
+                "source=static",
+                "address=198.18.0.1",
+                "mask=255.255.255.0",
+            ]
+        );
+    }
+}
+
 /// The forwarding path publishes its accounting here; the control plane reads
 /// it. One engine per process, so a global is enough and keeps the long
 /// `run_relay` signature untouched.
@@ -952,12 +1021,8 @@ mod imp {
         let cleanup = Cleanup(Some(adapter));
         let adapter = cleanup.0.as_ref().expect("adapter just installed");
 
-        if let Err(e) = adapter.set_network_addresses_tuple(
-            IpAddr::V4(TEST_ADDR),
-            IpAddr::V4(TEST_MASK),
-            None,
-        ) {
-            report.notes.push(format!("set address failed: {e:?}"));
+        if let Err(e) = crate::set_adapter_v4_address(ADAPTER_NAME, TEST_ADDR, TEST_MASK) {
+            report.notes.push(format!("set address failed: {e}"));
             return report;
         }
 

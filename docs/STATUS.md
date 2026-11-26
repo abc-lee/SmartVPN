@@ -1104,3 +1104,17 @@ target\release\smartvpn.exe repair
 3. Mac 端从远端 `master`（`96b4278`）建自己的分支；macOS 启动器不在本仓库，
    若 Mac 端口硬编码 Chrome，需在 Mac 分支定位文件/行号。
 4. 代码审查剩余 Minor：隔离生命周期/族拒绝的端到端测试还可补；部分旧注释仍可清理。
+
+
+## 三十三、控制台闪窗根因：wintun 内置 netsh（2026-11-26）
+
+- 现象：TUN 接管/重启时仍闪一次控制台或 Windows Terminal 窗口。
+- 根因：`wintun` 0.5.1 的 `Adapter::set_network_addresses_tuple`
+  (`~/.cargo/registry/.../wintun-0.5.1/src/adapter.rs:263` -> `util.rs:401`)
+  自己 `Command::new("netsh")`，没有 `CREATE_NO_WINDOW`；GUISubsystem 进程下
+  Windows 11 会为它弹出默认终端。不是 smartvpn 自己的 spawn 点漏了。
+- 修复：`sv-net` 新增 `set_adapter_v4_address`，用 `relay::run_bounded("netsh", ...)`
+  设置 IPv4 地址；`relay.rs` 和 `TunSmoke` 两处调用都改走它。不再调用 wintun
+  的 netsh 方法。`set_dns_servers`/`set_mtu`/`set_name` 本仓库未使用。
+- 回归：`adapter_v4_address_command_matches_the_adapter_name` 固定 netsh 参数。
+- 生效条件：需要重新构建并重启 live 引擎；当前 live 仍是修复前二进制。
