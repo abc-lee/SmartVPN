@@ -981,5 +981,8 @@ target\release\smartvpn.exe repair
   `CREATE_NO_WINDOW`。
 - 自动更新链改为单 exe 资产、单哈希、单 exe 槽；旧带 DLL 的 `pending.json`
   按未知字段丢弃。
+- 从 0.2.6 或更早升级必须覆盖 exe 后管理员执行一次 `smartvpn.exe install`：
+  旧版 updater 不认识无 DLL 的包，且只有 install 会删除旧 SYSTEM 任务与
+  Startup 快捷方式、注册唯一登录任务。
 - 验证：干净目录删掉外部 DLL 后运行 exe，自释放 DLL 哈希与 vendor 一致；
   包内无 `wintun.dll`；`cargo test --workspace` 全绿。

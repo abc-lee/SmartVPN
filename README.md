@@ -36,6 +36,16 @@ SmartVPN 直接创建 Wintun 虚拟网卡，从 IP 层接走整机流量，再�
 
 从 [Releases](https://github.com/abc-lee/SmartVPN/releases) 下载 `SmartVPN-v<version>-win-x64.zip`，解压到固定目录。包内只有 `smartvpn.exe`；`wintun.dll` 已内嵌，启动时释放到 `%ProgramData%\SmartVPN`，不需要另外安装。
 
+### 从旧版升级到单 EXE
+
+单 EXE 包不包含外部 `wintun.dll`。从 0.2.6 或更早版本升级时，覆盖 `smartvpn.exe` 后必须执行一次：
+
+```powershell
+smartvpn.exe install
+```
+
+它会删除旧的 SYSTEM 引擎任务和 Startup 快捷方式，注册唯一的当前用户登录任务，并启动单进程引擎+托盘。旧版自动更新器不认识无 DLL 的包，不要依赖自动升级完成这一步。
+
 右键 `smartvpn.exe`，以管理员身份运行。首次启动会：
 
 1. 创建 TUN 网卡并安装易失路由；
