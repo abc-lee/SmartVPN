@@ -185,6 +185,21 @@ fn no_tunnel_never_enters_stage_three() {
 }
 
 #[test]
+fn stale_tunnel_state_without_tunnel_decides_direct() {
+    let mut row = Domain::new("stale-tunnel.example.com");
+    row.exits = Some(Exits::new(vec![Family::V4], false));
+    row.state = State::Tunnel;
+    let smart = smart_with(vec![row]);
+
+    // A leftover Tunnel state from an old file must not reach stage 3 when the
+    // user never selected the tunnel.
+    assert_eq!(
+        smart.decide("stale-tunnel.example.com"),
+        Some(Decision::Direct)
+    );
+}
+
+#[test]
 fn tunnel_only_is_always_stage_three() {
     let mut row = Domain::new("tunnel-only.example.com");
     row.exits = Some(Exits::new(vec![], true));
@@ -280,6 +295,31 @@ fn changing_the_probe_target_drops_the_old_pin() {
     changed.request = "https://b.example.net/".into();
     changed.carry_hysteresis_from(&old);
     assert!(changed.pin.is_none(), "a new target must not reuse the old address");
+}
+
+#[test]
+fn carry_hysteresis_drops_a_pin_for_a_deselected_family() {
+    let mut old = Domain::new("example.com");
+    old.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
+    old.pin = Some(Pin {
+        family: Family::V6,
+        ips: vec!["2400:3200::1".into()],
+        source: "probe".into(),
+        at_ms: 1,
+        target: String::new(),
+    });
+
+    let mut narrowed = old.clone();
+    narrowed.exits = Some(Exits::new(vec![Family::V4], true));
+    narrowed.carry_hysteresis_from(&old);
+    assert!(
+        narrowed.pin.is_none(),
+        "a pin in a dropped family must not survive"
+    );
+
+    let mut kept = old.clone();
+    kept.carry_hysteresis_from(&old);
+    assert!(kept.pin.is_some(), "a still-selected family keeps its pin");
 }
 
 #[test]
