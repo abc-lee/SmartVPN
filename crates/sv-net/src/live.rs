@@ -119,10 +119,11 @@ enum Kind {
 /// back by [`crate::relay::Prefixed`]. So a TLS flow shows up here as TLS
 /// records — five header bytes (content type, version, length) followed by the
 /// body — and only a body with content type 23 (`application_data`) is payload.
-/// 20 (change cipher spec), 21 (alert) and 22 (handshake, which in TLS 1.3 also
-/// covers the NewSessionTicket) are protocol noise: a node that answers a
-/// request with nothing but those never lifts a stall, and must not look as if
-/// it had.
+/// 20 (change cipher spec), 21 (alert) and 22 (TLS 1.2 handshake) are protocol
+/// noise: a node that answers a request with nothing but those never lifts a
+/// stall, and must not look as if it had. TLS 1.3 post-handshake records
+/// (NewSessionTicket, KeyUpdate) are outer type 23 and are indistinguishable
+/// here; they count as payload, which is a known limitation.
 ///
 /// A stream whose first two bytes are not `0x14..=0x17` and version 3 is
 /// plaintext, and every byte of a plaintext stream is payload.
@@ -407,13 +408,22 @@ mod tests {
     #[test]
     fn a_tls_record_counts_only_its_application_data_body() {
         let mut sniff = TlsSniff::default();
-        // Handshake (22, a ClientHello or a NewSessionTicket), change cipher
-        // spec (20) and alert (21) are bytes the peer sent, never an answer.
+        // TLS 1.2 handshake (22), change cipher spec (20) and alert (21) are
+        // bytes the peer sent, never an answer.
         assert_eq!(sniff.app_bytes(&record(22, b"hello")), 0);
         assert_eq!(sniff.app_bytes(&record(20, &[0x01])), 0);
         assert_eq!(sniff.app_bytes(&record(21, &[0x01, 0x00])), 0);
         // 23 is application data: the body counts, the five header bytes do not.
         assert_eq!(sniff.app_bytes(&record(23, b"GET /")), 5);
+    }
+
+    #[test]
+    fn tls13_post_handshake_records_are_counted_as_application_data() {
+        // Known limitation: TLS 1.3 encrypts NewSessionTicket/KeyUpdate inside
+        // outer application_data. We cannot separate them without TLS
+        // termination, so they still lift B for that request.
+        let mut sniff = TlsSniff::default();
+        assert_eq!(sniff.app_bytes(&record(23, b"ticket")), 6);
     }
 
     #[test]
@@ -490,6 +500,8 @@ mod tests {
 
         let live = Arc::new(LiveBytes::default());
         let mut counted = Counted::new(Mem::new(b""), live.clone());
+        // A TLS 1.3 post-handshake ticket/KeyUpdate is outer type 23 and is
+        // counted as payload by design; see the TlsSniff limitation note.
         // A TLS 1.3 server that only ever answers with handshake, ticket and
         // alert records: the raw side moved, the application side did not.
         let answer = [record(22, b"ServerHello"), record(20, &[0x01]), record(21, &[0x01, 0x00])].concat();

@@ -78,7 +78,7 @@ B is armed only when the client has stopped sending, and it counts
 3. Trigger when `now - last_client_payload_at >= 60s` and no upstream payload
    arrived after it.
 4. Upstream application data clears B. Protocol bytes do not: a TLS record header,
-   a handshake record (which in TLS 1.3 also carries the NewSessionTicket), an
+   a TLS 1.2 handshake/change-cipher/alert record, an
    alert, a change-cipher-spec byte or the half of a record that has not been read
    yet are what the peer sent, not what the client asked for. A node that keeps
    renegotiating or handing out tickets is still "talking", and counting those
