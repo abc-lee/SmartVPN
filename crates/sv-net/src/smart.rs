@@ -195,10 +195,18 @@ pub fn route_id(domain: &str) -> Option<RouteId> {
         .domains
         .iter()
         .find(|entry| entry.domain.as_str() == domain)?;
-    Some(RouteId {
+    Some(route_id_for(entry))
+}
+
+/// The identity of a row the caller already holds. The relay decides on one
+/// snapshot and registers the flow some milliseconds later; taking the identity
+/// from the row it matched is what keeps a reload that lands in between from
+/// moving the flow onto a route it never dialled.
+pub fn route_id_for(entry: &sv_smart::Domain) -> RouteId {
+    RouteId {
         state: entry.state,
         pin_fp: entry.pin.as_ref().map(pin_fp).unwrap_or(0),
-    })
+    }
 }
 
 /// The address half of a route: the family, the published addresses, where they
@@ -831,6 +839,28 @@ mod tests {
         assert_eq!(id.state, State::Free);
         assert_eq!(id.pin_fp, 0, "no pin hashes to zero");
         clear_route("example.com");
+    }
+
+    #[test]
+    fn a_flow_takes_the_identity_of_the_row_it_was_decided_on() {
+        // The relay holds the row its decision came from. A reload that lands
+        // before the flow registers must not retroactively move that flow onto
+        // the new route: its stall would be scoped to a route it never used, and
+        // the coordinator would then never confirm it.
+        let _guard = lock();
+        let name = "route-row.example";
+        let model = Arc::new(pinned(name, State::Free, 1, &["1.1.1.1"]));
+        install(Arc::clone(&model), "A");
+        let row = route_id_for(&model.domains[0]);
+        assert_eq!(
+            route_id(name).unwrap(),
+            row,
+            "the live row and the held row answer with one identity"
+        );
+        install(Arc::new(pinned(name, State::Free, 2, &["2.2.2.2"])), "A");
+        assert_ne!(row, route_id(name).unwrap(), "the live route moved");
+        assert_eq!(row, route_id_for(&model.domains[0]), "the held row keeps its own identity");
+        clear_route(name);
     }
 
     #[test]

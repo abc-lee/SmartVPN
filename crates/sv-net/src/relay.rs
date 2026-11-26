@@ -2515,7 +2515,7 @@ mod imp {
                                             passive_domain.as_deref(),
                                             smart_entry.map(|entry| entry.state),
                                             &routing.profile,
-                                            passive_domain.as_deref().and_then(crate::smart::route_id),
+                                            smart_entry.map(crate::smart::route_id_for),
                                         );
                                         let (_flow_guard, control) =
                                             crate::watchdog::register_flow(meta);
@@ -2716,22 +2716,20 @@ mod imp {
                                     } else {
                                         crate::watchdog::Mode::IpDirect
                                     };
-                                    // The route identity comes from the model's
-                                    // row for this name: a name alone does not
-                                    // identify a route (two profiles can hold
-                                    // one, and a pin refresh moves where the name
-                                    // goes without moving its state), and a reset
-                                    // may only disturb the route this flow is
-                                    // actually using.
+                                    // The route identity comes from the row this
+                                    // decision matched, not from a fresh lookup:
+                                    // a name alone does not identify a route (two
+                                    // profiles can hold one, and a pin refresh
+                                    // moves where the name goes without moving its
+                                    // state), and a reset may only disturb the
+                                    // route this flow is actually using.
                                     let meta = crate::watchdog::FlowMeta {
                                         id: 0,
                                         key: target.to_string(),
                                         domain: passive_domain.clone(),
                                         state: smart_entry.map(|entry| entry.state),
                                         profile: routing.profile.clone(),
-                                        route: passive_domain
-                                            .as_deref()
-                                            .and_then(crate::smart::route_id),
+                                        route: smart_entry.map(crate::smart::route_id_for),
                                         node: None,
                                         endpoint_fp: 0,
                                         peer: upstream.peer_addr().ok(),
