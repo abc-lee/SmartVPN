@@ -409,6 +409,7 @@ fn unselected_family_is_not_evidence() {
 fn both_selected_fast_families_stay_direct() {
     let mut row = Domain::new("dual.example.com");
     row.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
+    row.state = State::Tunnel;
     row.state_since_ms = 0;
     assert_eq!(row.apply(Sample::Fast, Sample::Fast, 0), Some(State::Free));
 }
@@ -773,6 +774,7 @@ Update hit trace labels from “强制 v4/v6” to “直连 v4/v6” and “直
 ```powershell
 cargo test -p sv-net probe::tests
 cargo test -p sv-net smart::tests
+cargo test -p sv-net routing::tests
 ```
 
 Expected: PASS after updating every test that constructed `ProbeSpec` or called
