@@ -25,19 +25,32 @@ for (const [i, code] of scripts.entries()) {
     process.exit(1);
   }
 }
-const stateSelect = /smartSelect\s*\(\s*\[\s*"auto"\s*,\s*"v4"\s*,\s*"v6"\s*,\s*"tunnel"\s*\]/g;
-if ((html.match(stateSelect) || []).length !== 1) {
-  console.error(`check-page: ${file} must construct exactly one state select with the fixed option list`);
+const oldChoice = /smartSelect\s*\(\s*\[\s*"auto"\s*,\s*"v4"\s*,\s*"v6"\s*,\s*"tunnel"\s*\]/g;
+if ((html.match(oldChoice) || []).length !== 0) {
+  console.error(`check-page: ${file} must not offer the auto/force exit dropdown`);
   process.exit(1);
 }
-for (const banned of ["sm-state", "sm-mode", "sm-manual"]) {
+for (const banned of ["sm-state", "sm-mode", "sm-manual", "sm-choice"]) {
   if (html.includes(banned)) {
     console.error(`check-page: ${file} must not contain "${banned}"`);
     process.exit(1);
   }
 }
-if (!/"sm-choice"/.test(html)) {
-  console.error(`check-page: ${file} is missing sm-choice`);
+const exitCb = /className="sm-exit-cb"/g;
+if ((html.match(exitCb) || []).length < 2) {
+  console.error(`check-page: ${file} must build the two family and the tunnel exit checkboxes`);
+  process.exit(1);
+}
+if (!/exits:\{families:\["v4","v6"\],tunnel:false\}/.test(html)) {
+  console.error(`check-page: ${file} must default new rows to IPv4+IPv6 with tunnel off`);
+  process.exit(1);
+}
+if (!/至少选择 IPv4、IPv6 或隧道/.test(html)) {
+  console.error(`check-page: ${file} must refuse saving a row with no exit selected`);
+  process.exit(1);
+}
+if (!/force_v4:\["直连 v4"/.test(html) || !/force_v6:\["直连 v6"/.test(html)) {
+  console.error(`check-page: ${file} must label direct states as 直连 / 直连 v4 / 直连 v6`);
   process.exit(1);
 }
 if (!/id="ver"/.test(html) || !/getElementById\("ver"\)/.test(html)) {

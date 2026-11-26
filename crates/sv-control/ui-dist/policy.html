@@ -374,8 +374,10 @@ select:focus{outline:none;border-color:var(--se)}
   border-top:1px solid var(--ln);margin-top:8px}
 .smheadline b{font-size:13px;font-weight:600}
 .smheadline #sm-count{margin-left:auto}
-.smrow{display:grid;grid-template-columns:minmax(150px,1fr) 84px 78px 106px 96px;
+.smrow{display:grid;grid-template-columns:minmax(150px,1fr) 84px 78px 168px 96px;
   gap:8px;align-items:center;padding:5px 16px}
+.sm-exits{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.sm-exit{display:inline-flex;gap:4px;align-items:center;font-size:12px;white-space:nowrap}
 .smhead{padding-top:6px;padding-bottom:2px;font-size:11.5px;color:var(--tx3);letter-spacing:.06em}
 .smreq{display:none;grid-template-columns:1fr;gap:6px;padding:0 16px 8px 16px}
 .smreq.open{display:grid}
@@ -553,7 +555,7 @@ html{color-scheme:dark}
       <div class="smheadline"><b>监测域名</b><span class="mini" id="sm-count">0 / 64</span>
         <span class="mini">最多 64 个域名</span></div>
       <div class="smrow smhead" aria-hidden="true"><span>域名</span><span>方式</span>
-        <span>间隔(分)</span><span>选择</span><span></span></div>
+        <span>间隔(分)</span><span>出口</span><span></span></div>
       <div class="smlist" id="sm-list">
         <div id="sm-rows"></div>
         <div class="smempty" id="sm-empty">尚未添加监测域名。</div>
@@ -991,8 +993,8 @@ let SMART_EDIT=null;                             // 对话框里的草稿，取�
 const SMART_MAX_DOMAINS=64;
 const SMART_METHODS=["tls","http"];
 const SMART_STATES=["free","force_v4","force_v6","tunnel"];
-const SMART_STATE={free:["直连(自由)","k-direct"],force_v4:["强制 v4","k-go"],
-  force_v6:["强制 v6","k-go"],tunnel:["隧道","k-proxy"]};
+const SMART_STATE={free:["直连","k-direct"],force_v4:["直连 v4","k-go"],
+  force_v6:["直连 v6","k-go"],tunnel:["隧道","k-proxy"]};
 const SMART_METHOD={tls:"TLS 握手",http:"HTTP 请求"};
 function smartCard(){
   if(!SMART)return "";
@@ -1029,6 +1031,10 @@ function smartCard(){
   const nameEq=(v,name)=>typeof v==="string"&&v.toLowerCase()===name.toLowerCase();
   const rows=ds.map(d=>{
     const st=SMART_STATE[d.state]||[String(d.state||"未知"),""];
+    // 允许的出口是用户配置，和实时 state 分开画：行上勾了什么就说什么。
+    const ex=smartExits(d);
+    const exitText=[...ex.families.map(f=>f==="v4"?"IPv4":"IPv6"),
+      ...(ex.tunnel?["隧道"]:[])].join(" + ")||"未选择";
     const method=SMART_METHOD[d.method]||String(d.method||"");
     const iv=Number(d.interval_s)||0;
     // 面板按分钟编辑，卡片也按分钟读；不是整分钟的（手改 JSON）才退回秒。
@@ -1114,7 +1120,7 @@ function smartCard(){
     return `<div class="srow">
       <span class="sleft"><span class="sname">${esc(d.domain)}</span>
         <span class="pill ${st[1]}">${esc(st[0])}</span>
-        ${d.manual?'<span class="pill on" title="手动固定：探测照常跑，只更新显示，不迁移">手动</span>':""}
+        <span class="pill" title="这一行允许的出口">出口 ${esc(exitText)}</span>
         <span class="note">${esc(method)} · ${esc(when)} · ${esc(samples)}</span></span>
       <span class="sright">${hostBits.length?`<span class="note mono">${esc(hostBits.join(" · "))}</span>`:""}
         ${baselineLine}</span></div>`;
@@ -1161,9 +1167,26 @@ const SMART_SAMPLES=["fast","slow","absent","inconclusive","not_measured"];
 const SMART_SAMPLE_ZH={fast:"快",slow:"慢",absent:"无地址",inconclusive:"不可信",not_measured:"未测"};
 function smartNewDomain(){
   return {domain:"",aliases:[],method:"tls",request:"",auto_http:false,interval_s:600,
-    thresholds:{slow_ms:800,stall_pct:20,min_samples:3},state:"free",manual:false,
+    thresholds:{slow_ms:800,stall_pct:20,min_samples:3},
+    exits:{families:["v4","v6"],tunnel:false},
+    state:"free",manual:false,
     generation:0,state_since_ms:0,next_check_ms:0,pin:null,last:{v4:"absent",v6:"absent"}};
 }
+/* 一行允许的出口。新引擎直接给 exits；旧引擎没这个字段时按后端的迁移规则
+   补一份（manual:false 表示自动过，最松的一档＝两族＋隧道），保证面板显示的
+   勾选框和引擎真正允许的东西一致。 */
+function smartExits(d){
+  if(d&&d.exits&&Array.isArray(d.exits.families))
+    return {families:d.exits.families.filter(f=>f==="v4"||f==="v6"),
+            tunnel:d.exits.tunnel===true};
+  if(d&&d.manual!==true)return {families:["v4","v6"],tunnel:true};
+  if(d&&d.state==="tunnel")return {families:[],tunnel:true};
+  if(d&&d.state==="force_v4")return {families:["v4"],tunnel:false};
+  if(d&&d.state==="force_v6")return {families:["v6"],tunnel:false};
+  return {families:["v4","v6"],tunnel:false};
+}
+const smartExitsEqual=(a,b)=>!!(a&&b)&&a.tunnel===b.tunnel&&a.families.length===b.families.length
+  &&a.families.every(f=>b.families.includes(f));
 /* 一行多个名字：逗号/分号/空白（含全角）分隔，第一个才是探测目标。 */
 const SMART_NAME_SEP=/[\s,;，；]+/;
 function smartNames(value){
@@ -1198,7 +1221,7 @@ function smartDraftFrom(raw){
         min_samples: smartPick(th.min_samples,3)
       },
       state: SMART_STATES.includes(d.state)?d.state:"free",
-      manual: d.manual===true,
+      exits: smartExits(d),
       generation: Math.max(0,Math.trunc(smartPick(d.generation,0))),
       state_since_ms: Math.max(0,Math.trunc(smartPick(d.state_since_ms,0))),
       next_check_ms: Math.max(0,Math.trunc(smartPick(
@@ -1293,18 +1316,22 @@ function appendSmartRow(d,focus){
   interval.type="number";interval.className="sm-interval";interval.min="1";
   interval.step="1";interval.value=String(Math.max(1,Math.round((Number(d.interval_s)||0)/60)));
   interval.setAttribute("aria-label","探测间隔（分钟，最少 1）");
-  // 一个下拉表达用户意图：自动＝让探测决定；强制 v4/v6/隧道＝把状态下死，
-  // 探测只更新显示。v6 只有在该族已被确认「无地址」时才禁选。
-  const choice=smartSelect(
-    ["auto","v4","v6","tunnel"],
-    {auto:"自动",v4:"强制 IPv4",v6:"强制 IPv6",tunnel:"隧道"},
-    !d.manual?"auto":d.state==="force_v4"?"v4":d.state==="force_v6"?"v6":d.state==="tunnel"?"tunnel":"auto",
-    "sm-choice",
-  );
-  choice.setAttribute("aria-label","自动由探测决定，或强制 IPv4/IPv6/隧道");
-  const last6=(d.last&&typeof d.last==="object")?d.last.v6:"";
-  const v6opt=[...choice.options].find(o=>o.value==="v6");
-  if(v6opt&&last6==="absent")v6opt.disabled=true;
+  // 出口是集合不是立场：IPv4、IPv6、隧道各自能不能用这一行。没有「自动」选项
+  // ——不锁定就是默认，state 由探测决定；也没有手动固定。
+  const exits=document.createElement("span");exits.className="sm-exits";
+  const want=smartExits(d);
+  for(const [family,label] of [["v4","IPv4"],["v6","IPv6"]]){
+    const lab=document.createElement("label");lab.className="sm-exit";
+    const cb=document.createElement("input");cb.type="checkbox";cb.className="sm-exit-cb";
+    cb.dataset.family=family;cb.checked=want.families.includes(family);
+    lab.append(cb,document.createTextNode(label));exits.append(lab);
+  }
+  const tunnelLab=document.createElement("label");tunnelLab.className="sm-exit";
+  const tunnelCb=document.createElement("input");tunnelCb.type="checkbox";
+  tunnelCb.className="sm-exit-cb";tunnelCb.dataset.family="tunnel";
+  tunnelCb.checked=want.tunnel;
+  tunnelLab.append(tunnelCb,document.createTextNode("隧道"));exits.append(tunnelLab);
+  exits.setAttribute("aria-label","允许的出口：IPv4、IPv6、隧道");
 
   const remove=document.createElement("button");
   remove.type="button";remove.className="sm-remove";remove.dataset.act="sm-remove";
@@ -1322,6 +1349,8 @@ function appendSmartRow(d,focus){
     request: typeof d.request==="string"?d.request:"",
     auto_http: d.auto_http===true,
     thresholds: d.thresholds||{slow_ms:800,stall_pct:20,min_samples:3},
+    exits: smartExits(d),
+    state: SMART_STATES.includes(d.state)?d.state:"free",
     generation: smartPick(d.generation,0),
     state_since_ms: smartPick(d.state_since_ms,0),
     next_check_ms: smartPick(d.next_check_ms,0),
@@ -1366,7 +1395,7 @@ function appendSmartRow(d,focus){
   method.addEventListener("change",syncReq);
   syncReq();
 
-  row.append(name,method,interval,choice,actions);
+  row.append(name,method,interval,exits,actions);
   const testWrap=document.createElement("div");
   testWrap.className="smtest";testWrap.hidden=true;
   row._smUrl=urlBox;row._smRaw=raw;
@@ -1588,8 +1617,6 @@ function collectSmartDraft(live){
     const name=row.querySelector(".sm-domain");
     const method=row.querySelector(".sm-method");
     const interval=row.querySelector(".sm-interval");
-    const choice=row.querySelector(".sm-choice");
-    const picked=choice?choice.value:"auto";
     // 输入是分钟：×60 写回 interval_s；不足 1 分钟按 1 分钟（60s 下限）收口。
     let mins=Math.trunc(Number(interval.value));
     if(!Number.isFinite(mins)||mins<1){mins=1;interval.value="1"}
@@ -1598,6 +1625,14 @@ function collectSmartDraft(live){
     const domain=names[0]||"";
     if(!domain){
       localProblems.push("（未命名域名）：请填写域名");
+      continue;
+    }
+    const checked=[...row.querySelectorAll(".sm-exit-cb:checked")]
+      .map(cb=>cb.dataset.family);
+    const families=checked.filter(f=>f==="v4"||f==="v6");
+    const tunnel=checked.includes("tunnel");
+    if(!families.length&&!tunnel){
+      localProblems.push(domain+"：至少选择 IPv4、IPv6 或隧道");
       continue;
     }
     const probe=smartProbeRequest(
@@ -1612,9 +1647,9 @@ function collectSmartDraft(live){
     }
     const request=probe.request;
     const autoHttp=probe.auto_http;
-    // 自动：带回实时 state/generation（PUT 整份覆盖文件，省略会被 serde 默认成
-    // free/0）；强制：manual:true + 对应 state，pin 必须清空，由 planner 用新鲜
-    // 探测重新钉地址，避免另一族的陈旧 pin 越过保存边界。
+    // 出口是配置，state 是探测结果：manual 永远是 false（字段只留给旧引擎的
+    // 迁移）。PUT 整份覆盖文件，所以出口没改的行要把实时 state/generation/
+    // pin/last 原样带回去；出口改过则探测重挣：generation 清零、pin 清空。
     const item={
       domain,
       aliases:names.slice(1),
@@ -1623,27 +1658,36 @@ function collectSmartDraft(live){
       auto_http:autoHttp,
       interval_s:every,
       thresholds: extra.thresholds||{slow_ms:800,stall_pct:20,min_samples:3},
-      manual:picked!=="auto",
+      exits:{families,tunnel},
+      manual:false,
       state_since_ms: Math.max(0,Math.trunc(smartPick(extra.state_since_ms,0))),
       next_check_ms: Math.max(0,Math.trunc(smartPick(extra.next_check_ms,0))),
       pin: extra.pin==null?null:extra.pin,
       last: extra.last||{v4:"absent",v6:"absent"}
     };
-    if(picked!=="auto"){
-      item.state=picked==="v4"?"force_v4":picked==="v6"?"force_v6":"tunnel";
-      item.generation=Math.max(0,Math.trunc(smartPick(extra.generation,0)));
-      item.pin=null;
-    }else{
-      const liveEntry=liveBy.get(norm(item.domain));
-      item.state=(liveEntry&&typeof liveEntry.state==="string")
-        ? liveEntry.state
-        : (extra.state||"free");
-      item.generation=Math.max(0,Math.trunc(smartPick(
-        liveEntry&&liveEntry.generation, smartPick(extra.generation,0))));
-      // pin/last 优先用保存前那一刻的实时条目；实时没给才退回对话框草稿。
-      if(liveEntry&&liveEntry.pin!==undefined)item.pin=liveEntry.pin;
-      if(liveEntry&&liveEntry.last)item.last=liveEntry.last;
-    }
+    const liveEntry=liveBy.get(norm(item.domain));
+    let state=(liveEntry&&typeof liveEntry.state==="string")
+      ? liveEntry.state
+      : (extra.state||"free");
+    let pin=item.pin;
+    let last=item.last;
+    let generation=Math.max(0,Math.trunc(smartPick(
+      liveEntry&&liveEntry.generation, smartPick(extra.generation,0))));
+    // state 不能留在新出口走不通的位置：隧道-only 行就是隧道（pin 没有意义，
+    // 清空）；不再允许隧道的行不能留着 tunnel；不再允许的族不能留着强制。
+    if(!families.length&&tunnel){state="tunnel";pin=null;}
+    else if(!tunnel&&state==="tunnel"){state="free";pin=null;}
+    else if(state==="force_v4"&&!families.includes("v4")){state="free";pin=null;}
+    else if(state==="force_v6"&&!families.includes("v6")){state="free";pin=null;}
+    if(smartExitsEqual(extra.exits,item.exits)){
+      // 出口没变：pin/last 优先用保存前那一刻的实时条目；实时没给才退回对话框草稿。
+      if(liveEntry&&liveEntry.pin!==undefined)pin=liveEntry.pin;
+      if(liveEntry&&liveEntry.last)last=liveEntry.last;
+    }else{pin=null;generation=0;}
+    item.state=state;
+    item.generation=generation;
+    item.pin=pin;
+    item.last=last;
     domains.push(item);
   }
   if(localProblems.length){
@@ -1666,8 +1710,9 @@ async function saveSmartDialog(){
   const save=document.getElementById("sm-save");
   save.disabled=true;save.textContent="保存中…";
   smartShowProblems("",[]);
-  // 自动条目必须保留引擎此刻的 state/generation：PUT 会整份覆盖文件，拿旧值
-  // 保存等于把正在隧道的域名放行、并重置两次一致计数。保存前取一次实时快照。
+  // 每个域名都要保留引擎此刻的 state/generation（出口没改才保留，改过由
+  // collectSmartDraft 清零）：PUT 会整份覆盖文件，拿旧值保存等于把正在隧道的
+  // 域名放行、并重置两次一致计数。保存前取一次实时快照。
   // 快照读不到（或形状不认识）就中止：绝不退回去发对话框打开时的文件值。
   let live=null;
   try{ live=await api(smartUrl()); }catch(e){ live=null; }
