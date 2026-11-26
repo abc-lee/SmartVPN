@@ -961,3 +961,25 @@ target\release\smartvpn.exe repair
 - 全绿（R6 + R3 P3 之后重跑）：`cargo test -p sv-net` 312（lib）+ 3（flow_watchdog）+ 1（hosts_file_public）；`cargo test -p sv-cli` 72；`cargo test --workspace` 全绿 0 失败。本轮只改 Rust，面板没动，下面这条面板验收是前一轮的，未重跑：`node ui/build.mjs` 后 `ui-dist/policy.html` 与 `ui/public/policy.html` 逐字节一致，`scripts/check-page.mjs` 通过，判定链用引擎的 11 组 `flow_state`/`outcome` 组合跑过（含恢复后的 `open`、零字节的 `closed`、被停 + 触发器）。
 - R7 补测：`live` 新增 9 条（TLS 只计 23 的 body、22/21/20 一律不计；5 字节记录头拆成 1/2/1/4 次写入仍解析对；body 拆两次只计一次；按住的首字节在判成明文之后照样是负载；明文流每字节都计；`app_totals`/`app_times` 各跟自己的方向走、原始 `totals` 一个都不动；负载为 0 的写入不下时钟；`Counted` 写出握手/CCS/alert 时 `to_client_app` 仍是 0 而原始计数照加，写出 `application_data` 才下时钟；`Counted` 读到的请求同样只有应用记录计成负载），watchdog 新增 3 条（guarded copy：上游只发 TLS 协议记录时 B 仍然触发并发出 `NoResponse(Smart)`，且 `app_totals().1 == 0` 而原始字节确实动过、停滞仍是 current；上游发 `application_data` 之后下一秒的 tick 不再判定这条流，但 `last_trigger` 与探测闸门都留着那次判定；计数为 0 的两个时钟不武装 B），watchdog 原有 6 条 B 断言迁到 `note_app_bytes`。
 - 全绿（R7 之后重跑）：`cargo test -p sv-net` 324（lib）+ 3（flow_watchdog）+ 1（hosts_file_public）；`cargo test -p sv-cli` 72；`cargo test --workspace` 全绿 0 失败。本轮只改 Rust，面板没动，上一条面板验收仍未重跑。
+
+## 二十八、未发布：单 EXE、单任务、单进程、无控制台（2026-11-26）
+
+分支 `feat/single-exe`，未合并、未发布。
+
+- `wintun.dll` 已用 `include_bytes!` 内嵌进 `smartvpn.exe`；启动最早阶段释放到
+  `%ProgramData%\SmartVPN\wintun.dll`，SHA256 校验后复用。发布 zip 与更新资产
+  不再携带外部 DLL。
+- 只剩一个用户登录任务 `SmartVPN Engine`：当前用户 SID、`InteractiveToken`、
+  `HighestAvailable`、`Hidden`、LogonTrigger + 10 秒、直接执行
+  `smartvpn.exe --boot`；旧 SYSTEM 任务和 Startup 快捷方式由 install/uninstall
+  显式删除。
+- `--boot` 同进程运行 TUN 引擎、控制面和托盘；实测只有一个 Session 1 进程、
+  托盘图标已加、无可见窗口、无 Startup 快捷方式。
+- 主程序是 GUI 子系统；CLI 用 `AttachConsole(ATTACH_PARENT_PROCESS)` 借用父终端，
+  绝不 `AllocConsole`。无控制台时 stderr/panic 追加到 `run.log`。
+- `sv-net` 的 route/netsh/powershell/ping/fltmc 与更新器的新进程统一
+  `CREATE_NO_WINDOW`。
+- 自动更新链改为单 exe 资产、单哈希、单 exe 槽；旧带 DLL 的 `pending.json`
+  按未知字段丢弃。
+- 验证：干净目录删掉外部 DLL 后运行 exe，自释放 DLL 哈希与 vendor 一致；
+  包内无 `wintun.dll`；`cargo test --workspace` 全绿。
