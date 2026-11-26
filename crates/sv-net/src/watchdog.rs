@@ -212,8 +212,17 @@ pub struct FlowControl {
     _cancel_rx: watch::Receiver<bool>,
     /// Cleared the first time the watchdog breaches on this flow. A stalled
     /// flow is not evidence that the route is fine, so it must stop counting
-    /// towards the probe gate.
+    /// towards the probe gate. One-way on purpose: a quiet second proves
+    /// nothing, so this never goes back to `true`.
     healthy: AtomicBool,
+    /// What this flow is blamed for *right now*: the newest breach, cleared by
+    /// the first tick that finds nothing. The flow record's `state` is read
+    /// from this, which is what lets a recovered flow stop reading as stalled.
+    current_trigger: Mutex<Option<Trigger>>,
+    /// The most recent breach, current or not. A reset is a reaction to a
+    /// breach, and the copy can be stopped a whole tick after the tick that
+    /// recorded it, so this is what the flow reports as its reset reason.
+    last_trigger: Mutex<Option<Trigger>>,
 }
 
 impl FlowControl {
@@ -223,6 +232,32 @@ impl FlowControl {
 
     pub fn mark_unhealthy(&self) {
         self.healthy.store(false, Ordering::Relaxed);
+    }
+
+    /// The trigger this flow is under right now, or `None` when the newest tick
+    /// blamed nothing.
+    pub fn current(&self) -> Option<Trigger> {
+        *self.current_trigger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The last breach this flow recorded, whether or not it is still current.
+    pub fn last_trigger(&self) -> Option<Trigger> {
+        *self.last_trigger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The watchdog found this flow not making progress: the probe-gate latch
+    /// goes down, and the trigger becomes both the current and the last breach.
+    pub fn mark_breach(&self, trigger: Trigger) {
+        self.mark_unhealthy();
+        *self.current_trigger.lock().unwrap_or_else(|e| e.into_inner()) = Some(trigger);
+        *self.last_trigger.lock().unwrap_or_else(|e| e.into_inner()) = Some(trigger);
+    }
+
+    /// A tick that blames nothing. The flow stops reading as stalled; the
+    /// probe-gate latch stays down, because one quiet tick is not evidence that
+    /// the route recovered.
+    pub fn clear_current(&self) {
+        *self.current_trigger.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Resolves once the flow has been cancelled (also if that already happened).
@@ -332,6 +367,7 @@ pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let c = Arc::new(FlowControl {
         meta, cancel_tx, _cancel_rx: cancel_rx, healthy: AtomicBool::new(true),
+        current_trigger: Mutex::new(None), last_trigger: Mutex::new(None),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (FlowGuard(id), c)
@@ -411,7 +447,9 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
 pub enum CopyOutcome {
     /// The copy finished on its own (EOF or error).
     Done(std::io::Result<(u64, u64)>),
-    /// The watchdog's flow was cancelled; the caller closes the flow.
+    /// The watchdog's flow was cancelled; the caller closes the flow. The
+    /// trigger is the breach that blamed it — [`Trigger::ResetRequested`] only
+    /// when this flow was never blamed and is being closed as a neighbour.
     Stopped(Trigger),
 }
 
@@ -425,10 +463,16 @@ pub enum CopyOutcome {
 /// the caller keeps it — [`Watchdog::last_sample`] carries the RTT/in-flight
 /// numbers into the flow record. B is judged from the byte counters alone, so it
 /// fires even when TCP_INFO cannot be read, and any trigger clears the flow's
-/// healthy flag so it stops counting towards [`active_domain_count`]. Every tick
-/// also refreshes the flow record ([`crate::flows::refresh`]) with the newest
-/// sample and the current verdict: the relay only writes that record at dial and
-/// at the end, so the tick is what keeps a flow alive past the record's window.
+/// healthy flag so it stops counting towards [`active_domain_count`], recording
+/// that trigger as the flow's current breach; a tick that finds nothing clears
+/// the current breach without restoring the flag. Every tick also refreshes the
+/// flow record ([`crate::flows::refresh`]) with the newest sample and the
+/// current verdict — `stalled` while a breach is current, `open` once the ticks
+/// stop blaming it: the latch is evidence for the probe gate, not a statement
+/// about this second. The relay only writes that record at dial and at the end,
+/// so the tick is what keeps a flow alive past the record's window. A stop
+/// reports the trigger that blamed the flow ([`FlowControl::last_trigger`]), or
+/// [`Trigger::ResetRequested`] when nothing ever did.
 pub async fn copy_with_watchdog<C, U>(
     client: &mut C,
     upstream: &mut U,
@@ -450,7 +494,14 @@ where
     loop {
         tokio::select! {
             r = &mut copy => return CopyOutcome::Done(r),
-            _ = control.cancelled() => return CopyOutcome::Stopped(Trigger::ResetRequested),
+            // The reset path closes a flow because the watchdog blamed it, so
+            // the stop carries that trigger, not a generic "reset requested":
+            // the flow record's `reset_reason` is the user's only view of why
+            // the flow died. A flow nobody blamed has nothing to cite.
+            _ = control.cancelled() => {
+                let why = control.last_trigger().unwrap_or(Trigger::ResetRequested);
+                return CopyOutcome::Stopped(why);
+            }
             _ = tick.tick() => {
                 let now = Instant::now();
                 let (from, to) = live.totals();
@@ -468,8 +519,9 @@ where
                 }
                 if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained) {
                     // A breached flow stops counting towards the probe gate
-                    // straight away, even inside the intent window.
-                    control.mark_unhealthy();
+                    // straight away, even inside the intent window, and the
+                    // trigger becomes the breach the flow is living under.
+                    control.mark_breach(trigger);
                     if intent_sent_at.map_or(true, |at| now.duration_since(at) >= NO_PROGRESS) {
                         // try_send, never send: a coordinator that stopped
                         // reading must not park this loop, which is also what
@@ -484,6 +536,12 @@ where
                             intent_sent_at = Some(now);
                         }
                     }
+                } else {
+                    // A tick that blames nothing ends the current breach. The
+                    // probe-gate latch stays down, but the flow record goes back
+                    // to `open`: a flow whose bytes are moving again is not
+                    // stalled, whatever it looked like a minute ago.
+                    control.clear_current();
                 }
                 // The only producer a long-lived flow has. The relay notes the
                 // record at dial and again when the copy ends, so between those
@@ -497,9 +555,9 @@ where
                 crate::flows::refresh(
                     &control.meta.key,
                     sample.map(|s| s.rtt_us / 1000),
-                    sample.map_or(0, |s| s.bytes_retrans),
-                    sample.map_or(0, |s| s.bytes_in_flight),
-                    if control.is_healthy() { "open" } else { "stalled" },
+                    sample.map(|s| s.bytes_retrans),
+                    sample.map(|s| s.bytes_in_flight),
+                    if control.current().is_some() { "stalled" } else { "open" },
                     control.meta.via,
                     now,
                 );
@@ -929,6 +987,51 @@ mod tests {
         assert_eq!(active_domain_count("example.com"), 0);
     }
 
+    /// The breach a flow is living under right now, and the breach it most
+    /// recently lived under, are two different facts. The panel's 停滞 label
+    /// follows the current one; the reset reason follows the last one, because
+    /// the reset that closes a flow is a reaction to a breach that may already
+    /// have stopped being current on the next tick.
+    #[test]
+    fn a_breach_records_both_the_current_and_the_last_trigger() {
+        let (_guard, c) = register_flow(direct_meta(Some("breach.example")));
+        assert_eq!(
+            (c.current(), c.last_trigger()),
+            (None, None),
+            "a flow nobody has blamed yet carries no trigger",
+        );
+        c.mark_breach(Trigger::InFlightStall);
+        assert_eq!(
+            (c.current(), c.last_trigger()),
+            (Some(Trigger::InFlightStall), Some(Trigger::InFlightStall)),
+        );
+        c.mark_breach(Trigger::RttSustained);
+        assert_eq!(c.current(), Some(Trigger::RttSustained), "the newest blame is the current one");
+        assert_eq!(c.last_trigger(), Some(Trigger::RttSustained));
+        assert!(!c.is_healthy(), "a breach still latches the probe gate shut");
+    }
+
+    /// A tick that finds nothing wrong is not a clean bill of health: the
+    /// probe-gate latch stays down, but the flow stops reading as stalled.
+    /// Without this the first breach ever a flow took would label it 停滞 until
+    /// the socket closed, whatever the traffic did afterwards.
+    #[test]
+    fn a_tick_with_no_trigger_clears_only_the_current_breach() {
+        let (_guard, c) = register_flow(direct_meta(Some("recover.example")));
+        c.mark_breach(Trigger::NoResponse);
+        c.clear_current();
+        assert_eq!(c.current(), None, "this tick blames nothing");
+        assert_eq!(
+            c.last_trigger(),
+            Some(Trigger::NoResponse),
+            "what the flow was once blamed for is not forgotten",
+        );
+        assert!(
+            !c.is_healthy(),
+            "the probe-gate latch is one-way: a quiet tick proves nothing",
+        );
+    }
+
     #[tokio::test]
     async fn cancel_is_sticky_without_a_live_waiter() {
         // No receiver exists yet, so a bare `send` would be refused by the
@@ -1014,6 +1117,156 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(10), stray.cancelled()).await.is_err());
     }
 
+    /// A source whose answer can be changed by the test: the way a stalled flow
+    /// gets a tick that blames nothing is the traffic starting to move again.
+    struct SwitchSource {
+        first: TcpSample,
+        second: TcpSample,
+        switched: AtomicBool,
+    }
+
+    impl TcpInfoSource for SwitchSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            if self.switched.load(Ordering::Relaxed) {
+                Ok(self.second)
+            } else {
+                Ok(self.first)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_flow_reports_the_trigger_that_blamed_it() {
+        // The coordinator closes a flow because the watchdog blamed it, and the
+        // panel's 已重置 chip is the user's only view of why the flow died. A
+        // generic "reset-requested" would throw that fact away one tick later.
+        let t0 = Instant::now();
+        let stuck = sample(10_000, 8192, 100, 200);
+        let mut w = Watchdog::new(Mode::Node, 500, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(60));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(node_meta(9030, "hk"));
+        let source = FixedSource::new(stuck);
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+        }
+        assert_eq!(control.current(), Some(Trigger::InFlightStall), "the tick blamed the flow");
+
+        control.cancel();
+        match tokio::time::timeout(Duration::from_millis(500), &mut copy).await {
+            Ok(CopyOutcome::Stopped(Trigger::InFlightStall)) => {}
+            Ok(other) => {
+                panic!("the stop must carry the trigger that blamed the flow, got {other:?}")
+            }
+            Err(_) => panic!("cancel must stop the copy"),
+        }
+        assert_eq!(control.last_trigger(), Some(Trigger::InFlightStall));
+    }
+
+    #[tokio::test]
+    async fn a_flow_cancelled_without_a_breach_reports_the_reset_request() {
+        // A reset pass can also close a flow the watchdog never blamed (the
+        // cap, or a neighbour in the confirmed scope). Nothing was measured
+        // here, so the record must not invent a watchdog reason for the stop.
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(node_meta(9032, "hk"));
+        let healthy = FixedSource::new(sample(10_000, 0, 0, 0));
+        let mut w = Watchdog::new(Mode::Node, 500, Instant::now());
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &healthy,
+            Arc::new(LiveBytes::default()), &mut w,
+            control.clone(), None,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+        }
+        assert_eq!((control.current(), control.last_trigger()), (None, None));
+
+        control.cancel();
+        match tokio::time::timeout(Duration::from_millis(500), &mut copy).await {
+            Ok(CopyOutcome::Stopped(Trigger::ResetRequested)) => {}
+            Ok(other) => panic!("an unblamed flow has no trigger to report, got {other:?}"),
+            Err(_) => panic!("cancel must stop the copy"),
+        }
+    }
+
+    /// The stalled label used to be a one-way door: `healthy` latches down at
+    /// the first breach, and the flow record read its state from that latch, so
+    /// a flow whose traffic started moving again stayed 停滞 on the panel until
+    /// its socket closed — next to RTT and retransmit chips that said the
+    /// opposite. The record follows the current trigger instead.
+    #[tokio::test]
+    async fn a_recovered_flow_reads_open_again_on_its_flow_record() {
+        let key = "203.0.113.60:443";
+        let meta = FlowMeta { key: key.to_string(), ..node_meta(9031, "hk") };
+        let (_guard, control) = register_flow(meta);
+
+        let t0 = Instant::now();
+        let stuck = sample(10_000, 8192, 100, 200);
+        let moving = sample(10_000, 8192, 101, 200);
+        let mut w = Watchdog::new(Mode::Node, 500, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(60));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let source = SwitchSource {
+            first: stuck, second: moving, switched: AtomicBool::new(false),
+        };
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+        }
+        let stalled = crate::flows::get(key).expect("the tick writes the flow record");
+        assert_eq!(stalled.state, "stalled", "a blamed flow reads as stalled");
+
+        // The traffic moves again: the next tick blames nothing.
+        source.switched.store(true, Ordering::Relaxed);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+        }
+        let open = crate::flows::get(key).expect("the tick keeps writing the flow record");
+        assert_eq!(open.state, "open", "a flow that started moving again is not stalled");
+        assert_eq!(control.current(), None, "this tick blames nothing");
+        assert_eq!(
+            control.last_trigger(),
+            Some(Trigger::InFlightStall),
+            "the breach it recovered from is still what a reset would cite",
+        );
+        assert!(
+            !control.is_healthy(),
+            "the probe gate stays shut: a quiet tick is not a clean bill of health",
+        );
+
+        control.cancel();
+        match tokio::time::timeout(Duration::from_millis(500), &mut copy).await {
+            Ok(CopyOutcome::Stopped(Trigger::InFlightStall)) => {}
+            Ok(other) => panic!("cancel must report the breach, got {other:?}"),
+            Err(_) => panic!("cancel must stop the copy"),
+        }
+    }
+
     #[tokio::test]
     async fn guarded_copy_returns_when_the_transfer_ends() {
         let (mut client, mut client_peer) = tokio::io::duplex(64);
@@ -1095,8 +1348,8 @@ mod tests {
             copy.await
         };
         match outcome {
-            CopyOutcome::Stopped(Trigger::ResetRequested) => {}
-            other => panic!("cancel must stop the copy, got {other:?}"),
+            CopyOutcome::Stopped(Trigger::InFlightStall) => {}
+            other => panic!("the stop must carry the breach, got {other:?}"),
         }
         // The copy owns the watchdog for the whole transfer, so the caller can
         // only get the RTT/in-flight numbers back through `last_sample`.
@@ -1149,9 +1402,9 @@ mod tests {
 
         control.cancel();
         match tokio::time::timeout(Duration::from_millis(500), &mut copy).await {
-            Ok(CopyOutcome::Stopped(Trigger::ResetRequested)) => {}
+            Ok(CopyOutcome::Stopped(Trigger::InFlightStall)) => {}
             Err(_) => panic!("cancel must reach a copy with a full intent channel"),
-            Ok(other) => panic!("cancel must stop the copy, got {other:?}"),
+            Ok(other) => panic!("the stop must carry the breach, got {other:?}"),
         }
     }
 
@@ -1198,8 +1451,8 @@ mod tests {
             copy.await
         };
         match outcome {
-            CopyOutcome::Stopped(Trigger::ResetRequested) => {}
-            other => panic!("cancel must stop the copy, got {other:?}"),
+            CopyOutcome::Stopped(Trigger::NoResponse) => {}
+            other => panic!("the stop must carry the breach, got {other:?}"),
         }
         assert!(w.last_sample().is_none(), "a source that cannot sample records nothing");
     }
@@ -1284,8 +1537,8 @@ mod tests {
             copy.await
         };
         match outcome {
-            CopyOutcome::Stopped(Trigger::ResetRequested) => {}
-            other => panic!("cancel must stop the copy, got {other:?}"),
+            CopyOutcome::Stopped(Trigger::InFlightStall) => {}
+            other => panic!("the stop must carry the breach, got {other:?}"),
         }
         assert!(w.last_sample().is_some(), "the sample the breach was judged on is kept");
     }

@@ -21,6 +21,10 @@ pub struct FlowStat {
     /// "direct" or "node": the same millisecond means different things.
     pub via: &'static str,
     pub ttfb_ms: Option<u32>,
+    /// How the flow ended: `open` while it is still running, then `ok` (it
+    /// carried bytes), `closed` (it ended without carrying any, or the copy
+    /// broke), `stopped` (the reset path closed it), `dial_failed` or
+    /// `rejected` (it never got a socket). Written once, at the end.
     pub outcome: &'static str,
     /// When this record was written. A long-lived flow is re-noted as it ends,
     /// so this says nothing about how long the flow has been alive.
@@ -28,12 +32,19 @@ pub struct FlowStat {
     /// Smoothed RTT of the real connection, from the last TCP_INFO the watchdog
     /// read. `None` when nothing could be read (a node tunnel, a TLS leg).
     pub rtt_ms: Option<u32>,
-    pub retrans: u64,
-    pub in_flight: u32,
+    /// Retransmitted bytes, from the same sample and with the same absence:
+    /// `None` means nobody measured this link, `Some(0)` means it retransmitted
+    /// nothing. A bare zero would read as the clean link the panel wants.
+    pub retrans: Option<u64>,
+    /// Bytes queued and not yet acked; `None` for the same reason as `retrans`.
+    pub in_flight: Option<u32>,
     /// The last moment the flow moved: what the window above is measured from.
     pub last_activity: Instant,
-    /// "open" while the flow runs, "ok" when it ended carrying bytes, "stopped"
-    /// when the reset path closed it.
+    /// What the flow is doing right now: `open` while it runs, `stalled` while
+    /// the watchdog is blaming it, `stopped` when the reset path closed it,
+    /// `closed` when the transfer ended on its own. The panel renders this
+    /// directly — it is the sampler's and the relay's verdict, never something
+    /// the panel infers from `outcome` or from the OS connection table.
     pub state: &'static str,
     /// Which watchdog trigger asked for the reset that closed this flow.
     pub reset_reason: Option<&'static str>,
@@ -93,13 +104,15 @@ pub fn note(key: String, stat: FlowStat) {
 /// the sampler opens a minimal one, which says honestly that no dial was
 /// measured here.
 ///
-/// `rtt_ms` keeps `Some(0)` and `None` apart: a measured zero is a measurement,
-/// absence means this leg cannot answer TCP_INFO.
+/// `rtt_ms`, `retrans` and `in_flight` keep `Some(0)` and `None` apart: a
+/// measured zero is a measurement, absence means this leg cannot answer
+/// TCP_INFO. A tick that has no sample writes no numbers at all, so a row never
+/// claims a clean link nobody looked at.
 pub fn refresh(
     key: &str,
     rtt_ms: Option<u32>,
-    retrans: u64,
-    in_flight: u32,
+    retrans: Option<u64>,
+    in_flight: Option<u32>,
     state: &'static str,
     via: &'static str,
     now: Instant,
@@ -154,16 +167,16 @@ mod tests {
             "1.1.1.1:443".into(),
             FlowStat {
                 dial_ms: Some(12), via: "direct", ttfb_ms: Some(40), outcome: "ok", at,
-                rtt_ms: Some(37), retrans: 3, in_flight: 8192,
-                last_activity: at, state: "ok", reset_reason: None,
+                rtt_ms: Some(37), retrans: Some(3), in_flight: Some(8192),
+                last_activity: at, state: "closed", reset_reason: None,
             },
         );
         let s = get("1.1.1.1:443").expect("stored");
         assert_eq!(s.dial_ms, Some(12));
         assert_eq!(s.ttfb_ms, Some(40));
         // The TCP numbers must survive the table, not just the old four fields.
-        assert_eq!((s.rtt_ms, s.retrans, s.in_flight), (Some(37), 3, 8192));
-        assert_eq!((s.state, s.reset_reason), ("ok", None));
+        assert_eq!((s.rtt_ms, s.retrans, s.in_flight), (Some(37), Some(3), Some(8192)));
+        assert_eq!((s.state, s.reset_reason), ("closed", None));
     }
 
     /// The window is measured from the flow's last activity, never from the
@@ -181,7 +194,7 @@ mod tests {
             "203.0.113.1:443".into(),
             FlowStat {
                 dial_ms: Some(30), via: "node", ttfb_ms: None, outcome: "open", at: written,
-                rtt_ms: Some(41), retrans: 0, in_flight: 1200,
+                rtt_ms: Some(41), retrans: Some(0), in_flight: Some(1200),
                 last_activity: now, state: "open", reset_reason: None,
             },
         );
@@ -201,8 +214,8 @@ mod tests {
             "203.0.113.2:443".into(),
             FlowStat {
                 dial_ms: Some(30), via: "direct", ttfb_ms: None, outcome: "ok", at: now,
-                rtt_ms: Some(9), retrans: 1, in_flight: 0,
-                last_activity: now - Duration::from_secs(301), state: "ok", reset_reason: None,
+                rtt_ms: Some(9), retrans: Some(1), in_flight: Some(0),
+                last_activity: now - Duration::from_secs(301), state: "closed", reset_reason: None,
             },
         );
         assert!(get("203.0.113.2:443").is_none(), "a closed row expires after the flow");
@@ -224,14 +237,14 @@ mod tests {
             key.into(),
             FlowStat {
                 dial_ms: Some(42), via: "node", ttfb_ms: Some(88), outcome: "open", at: now,
-                rtt_ms: None, retrans: 0, in_flight: 0,
+                rtt_ms: None, retrans: None, in_flight: None,
                 last_activity: now - Duration::from_secs(301), state: "open",
                 reset_reason: None,
             },
         );
         assert!(get(key).is_none(), "the row is out of the window before the sampler runs");
 
-        refresh(key, Some(183), 4, 8192, "open", "direct", now);
+        refresh(key, Some(183), Some(4), Some(8192), "open", "direct", now);
 
         let s = get(key).expect("a refreshed flow is readable again");
         assert_eq!(
@@ -242,7 +255,7 @@ mod tests {
         );
         assert_eq!(
             (s.rtt_ms, s.retrans, s.in_flight, s.state),
-            (Some(183), 4, 8192, "open"),
+            (Some(183), Some(4), Some(8192), "open"),
         );
         assert!(
             snapshot().iter().any(|(k, _)| k == key),
@@ -261,8 +274,8 @@ mod tests {
         let now = Instant::now();
         let live = "203.0.113.11:443";
         let quiet = "203.0.113.12:443";
-        refresh(live, Some(20), 0, 0, "open", "direct", now);
-        refresh(quiet, Some(20), 0, 0, "open", "direct", now - Duration::from_secs(301));
+        refresh(live, Some(20), Some(0), Some(0), "open", "direct", now);
+        refresh(quiet, Some(20), Some(0), Some(0), "open", "direct", now - Duration::from_secs(301));
 
         assert!(get(live).is_some());
         assert!(
@@ -286,7 +299,7 @@ mod tests {
         let key = "203.0.113.13:443";
         assert!(get(key).is_none());
 
-        refresh(key, Some(0), 0, 0, "stalled", "node", now);
+        refresh(key, Some(0), Some(0), Some(0), "stalled", "node", now);
 
         let s = get(key).expect("the sampler can open a row itself");
         assert_eq!(
@@ -307,10 +320,38 @@ mod tests {
         let now = Instant::now();
         let key = "203.0.113.16:443";
 
-        refresh(key, Some(9), 0, 0, "open", "direct", now);
+        refresh(key, Some(9), Some(0), Some(0), "open", "direct", now);
 
         let s = get(key).expect("the sampler can open a row itself");
         assert_eq!(s.dial_ms, None, "no dial was measured on this path");
         assert_eq!(s.via, "direct", "the tick knows which leg it sampled");
+    }
+
+    /// A leg that cannot answer TCP_INFO has no retransmit count and no
+    /// in-flight figure to report. A `0` there reads as "clean link, nothing
+    /// queued" — the opposite of "nobody measured this link", and the same lie
+    /// a `0 ms` dial was. Absence has to survive the table and the tick.
+    #[test]
+    fn a_refresh_without_a_sample_reports_no_numbers() {
+        let now = Instant::now();
+        let key = "203.0.113.17:443";
+
+        refresh(key, None, None, None, "open", "node", now);
+
+        let s = get(key).expect("the sampler can open a row itself");
+        assert_eq!(
+            (s.rtt_ms, s.retrans, s.in_flight),
+            (None, None, None),
+            "no sample means no numbers, not zeroes",
+        );
+
+        // A measured zero is a measurement: the link answered and is idle.
+        refresh(key, Some(0), Some(0), Some(0), "open", "node", now);
+        let s = get(key).expect("the row is still readable");
+        assert_eq!(
+            (s.rtt_ms, s.retrans, s.in_flight),
+            (Some(0), Some(0), Some(0)),
+            "a measured zero must not collapse into absence",
+        );
     }
 }

@@ -2460,7 +2460,7 @@ mod imp {
                                                 // A node tunnel is not our TCP
                                                 // endpoint, so there is no
                                                 // kernel sample to report.
-                                                rtt_ms: None, retrans: 0, in_flight: 0,
+                                                rtt_ms: None, retrans: None, in_flight: None,
                                                 last_activity: at, state: "open", reset_reason: None,
                                             },
                                         );
@@ -2554,12 +2554,8 @@ mod imp {
                                         piped_in = a;
                                         piped_out = b;
                                         connected = true;
-                                        let (stopped, reset_reason) = match &outcome {
-                                            crate::watchdog::CopyOutcome::Stopped(t) => {
-                                                (true, Some(t.label()))
-                                            }
-                                            crate::watchdog::CopyOutcome::Done(_) => (false, None),
-                                        };
+                                        let (flow_state, flow_outcome, reset_reason) =
+                                            super::flow_verdict(&outcome, a, b);
                                         // A copy error is recorded, not blamed: a
                                         // browser closing the tab also surfaces as
                                         // a broken pipe, and parking a healthy node
@@ -2597,19 +2593,13 @@ mod imp {
                                                 dial_ms: Some(dial_ms),
                                                 via: "node",
                                                 ttfb_ms: None,
-                                                outcome: if stopped {
-                                                    "stopped"
-                                                } else if a > 0 || b > 0 {
-                                                    "ok"
-                                                } else {
-                                                    "closed"
-                                                },
+                                                outcome: flow_outcome,
                                                 at,
                                                 rtt_ms: sample.map(|s| s.rtt_us / 1000),
-                                                retrans: sample.map_or(0, |s| s.bytes_retrans),
-                                                in_flight: sample.map_or(0, |s| s.bytes_in_flight),
+                                                retrans: sample.map(|s| s.bytes_retrans),
+                                                in_flight: sample.map(|s| s.bytes_in_flight),
                                                 last_activity: at,
-                                                state: if stopped { "stopped" } else { "ok" },
+                                                state: flow_state,
                                                 reset_reason,
                                             },
                                         );
@@ -2696,7 +2686,7 @@ mod imp {
                                             at,
                                             // Nothing sampled yet: the flow has
                                             // only just been dialled.
-                                            rtt_ms: None, retrans: 0, in_flight: 0,
+                                            rtt_ms: None, retrans: None, in_flight: None,
                                             last_activity: at, state: "open", reset_reason: None,
                                         },
                                     );
@@ -2787,12 +2777,8 @@ mod imp {
                                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
                                     piped_in = a;
                                     piped_out = b;
-                                    let (stopped, reset_reason) = match &outcome {
-                                        crate::watchdog::CopyOutcome::Stopped(t) => {
-                                            (true, Some(t.label()))
-                                        }
-                                        crate::watchdog::CopyOutcome::Done(_) => (false, None),
-                                    };
+                                    let (flow_state, flow_outcome, reset_reason) =
+                                        super::flow_verdict(&outcome, a, b);
                                     // The copy kept the last TCP_INFO it was
                                     // shown; this is the only moment the panel
                                     // gets the real RTT/in-flight numbers for
@@ -2806,19 +2792,13 @@ mod imp {
                                             dial_ms: Some(dial_ms),
                                             via: "direct",
                                             ttfb_ms: None,
-                                            outcome: if stopped {
-                                                "stopped"
-                                            } else if a > 0 || b > 0 {
-                                                "ok"
-                                            } else {
-                                                "closed"
-                                            },
+                                            outcome: flow_outcome,
                                             at,
                                             rtt_ms: sample.map(|s| s.rtt_us / 1000),
-                                            retrans: sample.map_or(0, |s| s.bytes_retrans),
-                                            in_flight: sample.map_or(0, |s| s.bytes_in_flight),
+                                            retrans: sample.map(|s| s.bytes_retrans),
+                                            in_flight: sample.map(|s| s.bytes_in_flight),
                                             last_activity: at,
-                                            state: if stopped { "stopped" } else { "ok" },
+                                            state: flow_state,
                                             reset_reason,
                                         },
                                     );
@@ -2860,8 +2840,10 @@ mod imp {
                                             at,
                                             // The dial never completed, so there
                                             // is no connection to describe.
-                                            rtt_ms: None, retrans: 0, in_flight: 0,
-                                            last_activity: at, state: "open", reset_reason: None,
+                                            rtt_ms: None, retrans: None, in_flight: None,
+                                            // The flow is over: nothing is open
+                                            // here to stall or to reset.
+                                            last_activity: at, state: "closed", reset_reason: None,
                                         },
                                     );
                                     // No relay happened, but the flow still
@@ -2891,8 +2873,10 @@ mod imp {
                                     ttfb_ms: None,
                                     outcome: "rejected",
                                     at,
-                                    rtt_ms: None, retrans: 0, in_flight: 0,
-                                    last_activity: at, state: "open", reset_reason: None,
+                                    rtt_ms: None, retrans: None, in_flight: None,
+                                    // Blocked before a socket existed: the flow
+                                    // ended without ever opening.
+                                    last_activity: at, state: "closed", reset_reason: None,
                                 },
                             );
                         }
@@ -4600,6 +4584,32 @@ fn node_blames_endpoint(
         && matches!(outcome, crate::watchdog::CopyOutcome::Done(Ok(_)))
 }
 
+/// What a finished guarded copy writes into the flow record: `state`, `outcome`
+/// and `reset_reason`, decided once for both legs so the node record and the
+/// direct record cannot drift apart.
+///
+/// `state` says what the flow is doing now — `stopped` when the reset path
+/// closed it, `closed` when the transfer ended on its own — and `outcome` says
+/// how it ended: `ok` only when bytes actually moved, `closed` for a zero-byte
+/// end or a broken copy, `stopped` for a reset. `reset_reason` is the trigger
+/// the watchdog blamed *this* flow for, or `None` when nothing ever did. The
+/// panel renders these three as they arrive; it infers nothing from the OS
+/// table. The byte counts are the live counters, not the copy's tuple: a stop
+/// has no tuple of its own, and a partial write can make the two disagree.
+fn flow_verdict(
+    outcome: &crate::watchdog::CopyOutcome,
+    from_client: u64,
+    to_client: u64,
+) -> (&'static str, &'static str, Option<&'static str>) {
+    match outcome {
+        crate::watchdog::CopyOutcome::Stopped(t) => ("stopped", "stopped", Some(t.label())),
+        crate::watchdog::CopyOutcome::Done(Ok(_)) if from_client > 0 || to_client > 0 => {
+            ("closed", "ok", None)
+        }
+        crate::watchdog::CopyOutcome::Done(_) => ("closed", "closed", None),
+    }
+}
+
 #[cfg(test)]
 mod direct_threshold_tests {
     #[test]
@@ -4651,6 +4661,52 @@ mod node_blames_endpoint_tests {
         // tuple, and the two can disagree by a partial write.
         assert!(!node_blames_endpoint(&CopyOutcome::Done(Ok((0, 0))), 9, 0));
         assert!(!node_blames_endpoint(&CopyOutcome::Done(Ok((0, 0))), 0, 9));
+    }
+}
+
+#[cfg(test)]
+mod flow_verdict_tests {
+    use super::flow_verdict;
+    use crate::watchdog::{CopyOutcome, Trigger};
+
+    /// `state` and `outcome` used to be spelled out twice, once per leg, and a
+    /// finished flow wrote `state: "ok"` whatever the bytes said. The panel read
+    /// `state` first, so a flow that carried nothing and a flow that carried a
+    /// megabyte rendered identically. One decision, one place, both legs.
+    #[test]
+    fn a_flow_that_carried_bytes_ends_ok() {
+        assert_eq!(flow_verdict(&CopyOutcome::Done(Ok((9, 0))), 9, 0), ("closed", "ok", None));
+        assert_eq!(flow_verdict(&CopyOutcome::Done(Ok((0, 0))), 0, 4096), ("closed", "ok", None));
+    }
+
+    #[test]
+    fn a_zero_byte_flow_closes_rather_than_succeeding() {
+        assert_eq!(
+            flow_verdict(&CopyOutcome::Done(Ok((0, 0))), 0, 0),
+            ("closed", "closed", None),
+            "the socket opened and nothing moved: that is an ending, not a success",
+        );
+    }
+
+    #[test]
+    fn a_copy_error_closes_the_flow_without_a_watchdog_reason() {
+        let broken = CopyOutcome::Done(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        assert_eq!(
+            flow_verdict(&broken, 1200, 400),
+            ("closed", "closed", None),
+            "a broken pipe is an ending the watchdog never judged",
+        );
+    }
+
+    #[test]
+    fn a_stopped_flow_carries_the_trigger_that_blamed_it() {
+        assert_eq!(
+            flow_verdict(&CopyOutcome::Stopped(Trigger::InFlightStall), 0, 0),
+            ("stopped", "stopped", Some("in-flight-stall")),
+            "the panel's 已重置 chip reads the reason from the engine, not from a guess",
+        );
     }
 }
 

@@ -146,7 +146,7 @@ async fn the_guarded_copy_refreshes_the_flow_record_while_the_flow_lives() {
         key.clone(),
         FlowStat {
             dial_ms: Some(77), via: "node", ttfb_ms: None, outcome: "open", at,
-            rtt_ms: None, retrans: 0, in_flight: 0,
+            rtt_ms: None, retrans: None, in_flight: None,
             last_activity: at - Duration::from_secs(301), state: "open", reset_reason: None,
         },
     );
@@ -187,8 +187,8 @@ async fn the_guarded_copy_refreshes_the_flow_record_while_the_flow_lives() {
     )
     .await;
     assert!(
-        matches!(outcome, CopyOutcome::Stopped(Trigger::ResetRequested)),
-        "expected the reset to stop the copy, got {outcome:?}",
+        matches!(outcome, CopyOutcome::Stopped(Trigger::InFlightStall)),
+        "the stop must carry the trigger that blamed the flow, got {outcome:?}",
     );
 
     let s = get(&key).expect("the sampler must keep a live flow inside the window");
@@ -200,7 +200,7 @@ async fn the_guarded_copy_refreshes_the_flow_record_while_the_flow_lives() {
     assert_eq!(s.state, "stalled", "the copy blamed this flow, so the row says so");
     assert_eq!(
         (s.rtt_ms, s.retrans, s.in_flight),
-        (Some(10), 3, 8192),
+        (Some(10), Some(3), Some(8192)),
         "the row carries the last TCP_INFO the watchdog read",
     );
 }

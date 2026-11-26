@@ -534,13 +534,13 @@ fn conn_json(c: &sv_netinfo::Conn) -> Value {
     })
 }
 
-/// The engine's own record of what it measured for this destination. The three
-/// TCP_INFO numbers travel together or not at all: `rtt_ms == None` means no
-/// sample was ever read, and a zero retransmit count from that same absence
-/// would read as "clean link". `dial_ms` follows the same rule: a row the
-/// sampler opened, or a flow the policy rejected, never dialled anything, and a
-/// `0` there would render as a fast handshake. `flow_state` and `reset_reason`
-/// are separate: they say what the watchdog concluded, sample or no sample.
+/// The engine's own record of what it measured for this destination. Every
+/// TCP_INFO number is emitted only when it was measured: `rtt_ms` absent means
+/// no sample was ever read, and a `retrans: 0` from that same absence would read
+/// as "clean link" — the same lie a `0 ms` dial was, where `dial_ms` is omitted
+/// for a row that never dialled. A measured zero is still a number, so `Some(0)`
+/// goes out as `0`. `flow_state` and `reset_reason` are separate: they say what
+/// the watchdog concluded, sample or no sample.
 fn flow_json(row: &mut Value, f: &sv_net::flows::FlowStat) {
     if let Some(d) = f.dial_ms {
         row["dial_ms"] = json!(d);
@@ -552,8 +552,12 @@ fn flow_json(row: &mut Value, f: &sv_net::flows::FlowStat) {
     }
     if let Some(r) = f.rtt_ms {
         row["rtt_ms"] = json!(r);
-        row["retrans"] = json!(f.retrans);
-        row["in_flight"] = json!(f.in_flight);
+    }
+    if let Some(x) = f.retrans {
+        row["retrans"] = json!(x);
+    }
+    if let Some(x) = f.in_flight {
+        row["in_flight"] = json!(x);
     }
     row["flow_state"] = json!(f.state);
     if let Some(r) = f.reset_reason {
@@ -5342,7 +5346,7 @@ mod tests {
             &mut row,
             &sv_net::flows::FlowStat {
                 dial_ms: Some(40), via: "node", ttfb_ms: Some(90), outcome: "stopped", at,
-                rtt_ms: Some(183), retrans: 7, in_flight: 4096,
+                rtt_ms: Some(183), retrans: Some(7), in_flight: Some(4096),
                 last_activity: at, state: "stopped", reset_reason: Some("in-flight-stall"),
             },
         );
@@ -5361,13 +5365,55 @@ mod tests {
             &mut open,
             &sv_net::flows::FlowStat {
                 dial_ms: Some(12), via: "direct", ttfb_ms: None, outcome: "open", at,
-                rtt_ms: None, retrans: 0, in_flight: 0,
+                rtt_ms: None, retrans: None, in_flight: None,
                 last_activity: at, state: "open", reset_reason: None,
             },
         );
         assert_eq!(open["flow_state"], json!("open"));
         for k in ["rtt_ms", "retrans", "in_flight", "ttfb_ms", "reset_reason"] {
             assert!(open.get(k).is_none(), "{k} was never measured, so it must be absent: {open}");
+        }
+    }
+
+    /// `retrans: 0` and no `retrans` key at all are different facts: one is a
+    /// link the kernel says never retransmitted, the other is a leg nobody could
+    /// sample. The numbers are optional on their own now, so the row says which
+    /// one it is instead of bundling them behind `rtt_ms`.
+    #[test]
+    fn flow_json_keeps_a_measured_zero_apart_from_an_absent_sample() {
+        use std::time::Instant;
+        let at = Instant::now();
+        let mut clean = json!({"remote": "203.0.113.14:443"});
+        flow_json(
+            &mut clean,
+            &sv_net::flows::FlowStat {
+                dial_ms: Some(30), via: "direct", ttfb_ms: None, outcome: "open", at,
+                rtt_ms: Some(0), retrans: Some(0), in_flight: Some(0),
+                last_activity: at, state: "open", reset_reason: None,
+            },
+        );
+        assert_eq!(clean["rtt_ms"].as_u64(), Some(0), "a measured zero is still a number");
+        assert_eq!(clean["retrans"].as_u64(), Some(0), "so is a measured zero retransmit");
+        assert_eq!(clean["in_flight"].as_u64(), Some(0));
+
+        // A row whose sample cannot be read any further reports no retransmit
+        // figure at all, rather than the reassuring clean one.
+        let mut partial = json!({"remote": "203.0.113.15:443"});
+        flow_json(
+            &mut partial,
+            &sv_net::flows::FlowStat {
+                dial_ms: Some(30), via: "node", ttfb_ms: None, outcome: "open", at,
+                rtt_ms: Some(41), retrans: None, in_flight: None,
+                last_activity: at, state: "stalled", reset_reason: None,
+            },
+        );
+        assert_eq!(partial["rtt_ms"].as_u64(), Some(41));
+        assert_eq!(partial["flow_state"].as_str(), Some("stalled"));
+        for k in ["retrans", "in_flight"] {
+            assert!(
+                partial.get(k).is_none(),
+                "{k} was never measured, so it must be absent: {partial}"
+            );
         }
     }
 
@@ -5384,7 +5430,7 @@ mod tests {
             &mut row,
             &sv_net::flows::FlowStat {
                 dial_ms: None, via: "node", ttfb_ms: None, outcome: "open", at,
-                rtt_ms: Some(9), retrans: 0, in_flight: 512,
+                rtt_ms: Some(9), retrans: Some(0), in_flight: Some(512),
                 last_activity: at, state: "open", reset_reason: None,
             },
         );

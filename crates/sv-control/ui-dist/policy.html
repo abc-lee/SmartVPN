@@ -2122,22 +2122,29 @@ async function renderLiveConnections(){
     const path=tr?(tr.decision==="block"?"拦截"
       :String(tr.decision||"").startsWith("tunnel")?"走节点"
       :"直连"):"";
-    // The engine's flow record outranks the OS table: a flow the watchdog
-    // stopped ended for a reason, and that reason is the whole point of the row.
+    // The engine's flow record is the only verdict source: `flow_state` says
+    // what the flow is doing now (open / stalled / stopped / closed), `outcome`
+    // says how it ended (ok / closed / stopped / dial_failed / rejected), and
+    // `reset_reason` names the trigger that asked for the reset. The panel
+    // renders those as they arrive. It used to read `flowState==="ok"` first,
+    // which made a flow that carried nothing look like one that carried a
+    // megabyte, and then let the OS table's "closed" finish the sentence — a
+    // verdict the engine had never made.
     const reset=`已重置 · ${RESET_LABEL[c.resetReason]||esc(c.resetReason||"看门狗")}`;
     const verdict =
       c.outcome==="rejected" ? "已拦截"
       : c.outcome==="dial_failed" ? "连接失败"
       : c.flowState==="stopped" ? reset
-      // 停滞：看门狗判定这条流不再前进，但还没换到能恢复它的那一步。它既不是
-      // 「传输中」（没有字节在走），也不是「已重置」（流还活着）。带 reset_reason
-      // 时按重置的措辞走，因为那已经是引擎采取过动作的证据。
+      // 停滞：看门狗这一秒还在判定这条流不前进，但没换到能恢复它的那一步。它既
+      // 不是「传输中」（没有字节在走），也不是「已重置」（流还活着）。带
+      // reset_reason 时按重置的措辞走，因为那已经是引擎采取过动作的证据。
+      // 流量重新动起来，下一个 tick 就不再判定停滞，这里也回到「传输中」——
+      // 停滞不是流上一旦贴上就撕不掉的标记。
       : c.flowState==="stalled" ? (c.resetReason?reset:"停滞 · 等待重探/切换")
       : c.flowState==="open" ? "传输中"
-      : c.flowState==="ok" ? (c.closed?`已收尾 · 关闭 ${closedFor}s 前`:"已收尾")
-      : c.outcome==="open" ? "传输中"
-      : c.outcome==="closed" ? "无响应"
-      : c.closed ? `已关闭 ${closedFor}s 前`
+      // 收尾的措辞读 outcome：搬到了字节才算成功，零字节或拷贝报错都只是结束。
+      : c.outcome==="ok" ? (c.closed?`已收尾 · 关闭 ${closedFor}s 前`:"已收尾")
+      : c.outcome==="closed" ? (c.closed?`已关闭 ${closedFor}s 前`:"已关闭")
       : "未判定";
     // The RTT chip must say which leg it measured: 40 ms to the node and 40 ms
     // to the destination are different facts, and a bare "延迟" hid that.
