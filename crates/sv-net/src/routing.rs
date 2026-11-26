@@ -282,7 +282,19 @@ mod tests {
 
     fn model(domains: &[&str]) -> Arc<Smart> {
         let mut model = Smart::default();
-        model.domains = domains.iter().map(|name| Domain::new(*name)).collect();
+        model.domains = domains
+            .iter()
+            .map(|name| {
+                let mut entry = Domain::new(*name);
+                // The automatic-vote tests must be able to reach the tunnel;
+                // a row with both families selected exercises the full table.
+                entry.exits = Some(sv_smart::Exits::new(
+                    vec![sv_smart::Family::V4, sv_smart::Family::V6],
+                    true,
+                ));
+                entry
+            })
+            .collect();
         Arc::new(model)
     }
 
@@ -320,8 +332,9 @@ mod tests {
             generation: entry.map(|entry| entry.generation).unwrap_or(0),
             profile: routing.profile.clone(),
             epoch: routing.epoch,
-            state: entry.map(|entry| entry.state).unwrap_or(State::Free),
-            manual: entry.map(|entry| entry.manual).unwrap_or(false),
+            families: entry
+                .map(|entry| entry.exit_set().families)
+                .unwrap_or_else(|| vec![sv_smart::Family::V4, sv_smart::Family::V6]),
         }
     }
 
@@ -352,7 +365,7 @@ mod tests {
         let old = spec_for("example.com");
         install("B", &["example.com"]);
         assert!(
-            update_live(&old, Sample::Fast, Sample::Fast, ok_probes(), 10, 0, true).is_none(),
+            update_live(&old, Sample::Fast, Sample::Fast, ok_probes(), 10, 0).is_none(),
             "a round for profile A must not touch profile B, same domain or not"
         );
         install("", &[]);
@@ -364,7 +377,7 @@ mod tests {
         install("A", &["epoch-current.example"]);
         let spec = spec_for("epoch-current.example");
         assert!(
-            update_live(&spec, Sample::Fast, Sample::Fast, ok_probes(), 10, 0, true).is_some(),
+            update_live(&spec, Sample::Fast, Sample::Fast, ok_probes(), 10, 0).is_some(),
             "a pin refresh is a change worth committing"
         );
         // The probe updated its own row: the epoch it captured is still live.
@@ -372,7 +385,7 @@ mod tests {
         let epoch = install_routing(RoutingUpdate::Pipeline(pipeline()));
         assert!(epoch > spec.epoch);
         assert!(
-            update_live(&spec, Sample::Fast, Sample::Fast, ok_probes(), 20, 0, true).is_none(),
+            update_live(&spec, Sample::Fast, Sample::Fast, ok_probes(), 20, 0).is_none(),
             "any routing swap makes an in-flight round stale"
         );
         install("", &[]);
@@ -386,13 +399,13 @@ mod tests {
         install("A", &[name]);
         let first = spec_for(name);
         assert_eq!(
-            update_live(&first, Sample::Slow, Sample::Slow, slow_probes(), 1_000, 0, true)
+            update_live(&first, Sample::Slow, Sample::Slow, slow_probes(), 1_000, 0)
                 .map(|entry| entry.state),
             Some(State::Tunnel),
             "one failed probe moves directly to the tunnel"
         );
         assert_eq!(
-            update_live(&spec_for(name), Sample::Fast, Sample::Fast, ok_probes(), 2_000, 0, true)
+            update_live(&spec_for(name), Sample::Fast, Sample::Fast, ok_probes(), 2_000, 0)
                 .map(|entry| entry.state),
             Some(State::Free),
             "one successful probe moves back to direct"
@@ -402,7 +415,7 @@ mod tests {
         install("B", &[name]);
         assert_eq!(routing_snapshot().profile, "B");
         assert_eq!(
-            update_live(&spec_for(name), Sample::Slow, Sample::Slow, slow_probes(), 3_000, 0, true)
+            update_live(&spec_for(name), Sample::Slow, Sample::Slow, slow_probes(), 3_000, 0)
                 .map(|entry| entry.state),
             Some(State::Tunnel)
         );

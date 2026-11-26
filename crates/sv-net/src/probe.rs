@@ -103,35 +103,32 @@ pub fn forget_last_probe(domain: &str) {
         .remove(domain);
 }
 
-/// The families one round must measure, and whether the result may move the
-/// state. Driven by the user's intent (`manual`), not by the derived state:
-/// an automatic `force_v4` must still measure both families and vote, or it
-/// could never recover.
+/// The families one round must measure: exactly the exit set the user
+/// selected. The derived state never widens or narrows it — a row whose only
+/// selected family is v4 is measured on v4 alone, and a tunnel-only row is
+/// not measured at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
     pub v4: bool,
     pub v6: bool,
-    pub votes: bool,
 }
 
-pub fn probe_scope(state: sv_smart::State, manual: bool) -> Scope {
-    use sv_smart::State;
-    match (state, manual) {
-        (State::Tunnel, true) => Scope { v4: false, v6: false, votes: false },
-        (State::ForceV4, true) => Scope { v4: true, v6: false, votes: false },
-        (State::ForceV6, true) => Scope { v4: false, v6: true, votes: false },
-        _ => Scope { v4: true, v6: true, votes: true },
+pub fn probe_scope(families: &[sv_smart::Family]) -> Scope {
+    Scope {
+        v4: families.contains(&sv_smart::Family::V4),
+        v6: families.contains(&sv_smart::Family::V6),
     }
 }
 
-/// A domain with a user-chosen tunnel is the only one that stops probing.
+/// Only a row that selected at least one address family is probed. A
+/// tunnel-only row has nothing to measure: its exit is stage 3.
 pub fn probing_enabled(domain: &Domain) -> bool {
-    !(domain.manual && domain.state == sv_smart::State::Tunnel)
+    !domain.exit_set().families.is_empty()
 }
 
 /// Whether the **timed** round must skip `domain`: it already has a healthy live
 /// flow, and traffic that is actually moving is better evidence than a synthetic
-/// probe. Only the timed loop asks. A prompt (a state or manual change), a
+/// probe. Only the timed loop asks. A prompt (an exit-set change), a
 /// passive `Slow` trigger and a forced round are all cases where the flow is the
 /// thing being questioned, so they go ahead whatever the registry holds.
 #[cfg(windows)]
@@ -1075,7 +1072,7 @@ fn drain_prompts(smart: &Smart, in_flight: &HashSet<String>, slots: &mut usize) 
 /// backoff window. Nothing is queued for a domain the current snapshot does
 /// not manage, because [`crate::smart::observe`] is the only caller.
 ///
-/// A state or manual change is not a passive trigger: use [`request_prompt`]
+/// An exit-set change is not a passive trigger: use [`request_prompt`]
 /// for that, which bypasses the gate and retries while the domain is in
 /// flight.
 pub fn request_now(domain: &str) {
@@ -1090,8 +1087,8 @@ pub fn request_now(domain: &str) {
     imp::wake();
 }
 
-/// Asks the scheduler for one immediate probe of `domain` because its state or
-/// manual flag changed.
+/// Asks the scheduler for one immediate probe of `domain` because its exit set
+/// changed.
 ///
 /// This is the prompt channel, separate from [`request_now`]: it is drained
 /// before passive triggers, does not consult the passive [`TriggerGate`], and a
@@ -1303,6 +1300,7 @@ mod imp {
     /// even when the slow measurement happened to be quicker: a failed TLS
     /// handshake can be fast and still useless.
     fn free_pick<'a>(
+        families: &[sv_smart::Family],
         v4: &'a ProbeFamily,
         v6: &'a ProbeFamily,
     ) -> Option<(sv_smart::Family, &'a str)> {
@@ -1313,6 +1311,9 @@ mod imp {
         };
         let mut candidates: Vec<(u8, u64, sv_smart::Family, &str)> = Vec::new();
         for (family, probe) in [(sv_smart::Family::V4, v4), (sv_smart::Family::V6, v6)] {
+            if !families.contains(&family) {
+                continue;
+            }
             if let Some(addr) = probe.measured_addr() {
                 candidates.push((rank(probe), probe.ms.unwrap_or(u64::MAX), family, addr));
             }
@@ -1325,6 +1326,7 @@ mod imp {
 
     pub(crate) fn chosen_pin(
         state: sv_smart::State,
+        families: &[sv_smart::Family],
         v4: &ProbeFamily,
         v6: &ProbeFamily,
         now_ms: u64,
@@ -1338,15 +1340,19 @@ mod imp {
             // stays a pure function of the round.
             target: String::new(),
         };
+        let allowed = |family: sv_smart::Family| families.contains(&family);
         match state {
             sv_smart::State::Tunnel => None,
-            sv_smart::State::ForceV4 => v4
+            sv_smart::State::ForceV4 if allowed(sv_smart::Family::V4) => v4
                 .measured_addr()
                 .map(|addr| pin(sv_smart::Family::V4, addr)),
-            sv_smart::State::ForceV6 => v6
+            sv_smart::State::ForceV6 if allowed(sv_smart::Family::V6) => v6
                 .measured_addr()
                 .map(|addr| pin(sv_smart::Family::V6, addr)),
-            sv_smart::State::Free => free_pick(v4, v6).map(|(family, addr)| pin(family, addr)),
+            sv_smart::State::Free => {
+                free_pick(families, v4, v6).map(|(family, addr)| pin(family, addr))
+            }
+            _ => None,
         }
     }
 
@@ -1403,8 +1409,9 @@ mod imp {
         /// The routing epoch the round started against. Any swap — a reload, an
         /// activation, a policy change — makes this round stale.
         pub(crate) epoch: u64,
-        pub(crate) state: sv_smart::State,
-        pub(crate) manual: bool,
+        /// The exit set the row selected when this round was scheduled.
+        /// `evaluate` measures exactly these families; nothing else.
+        pub(crate) families: Vec<sv_smart::Family>,
     }
 
     impl ProbeSpec {
@@ -1420,8 +1427,7 @@ mod imp {
                 generation: domain.generation,
                 profile: routing.profile.clone(),
                 epoch: routing.epoch,
-                state: domain.state,
-                manual: domain.manual,
+                families: domain.exit_set().families,
             }
         }
     }
@@ -1461,7 +1467,7 @@ mod imp {
             let now = now_ms();
             let mut slots = CONCURRENCY.saturating_sub(in_flight.len());
 
-            // Prompt requests (a state or manual change) come first and ignore
+            // Prompt requests (an exit-set change) come first and ignore
             // `next_check_ms`. They bypass `TriggerGate` on purpose: a user
             // action must not wait out a passive backoff. An in-flight domain
             // is requeued for the next tick instead of being dropped.
@@ -1623,7 +1629,7 @@ mod imp {
     }
 
     async fn evaluate(path: PathBuf, spec: ProbeSpec, jitter: i32) -> (String, u64, bool) {
-        let scope = probe_scope(spec.state, spec.manual);
+        let scope = probe_scope(&spec.families);
         let (v4, v6) = tokio::join!(
             async {
                 if scope.v4 {
@@ -1674,7 +1680,6 @@ mod imp {
             (v4_probe, v6_probe),
             now,
             jitter,
-            scope.votes,
         ) {
             tracing::info!(
                 "smart probe: {} -> {:?} (v4 {v4_sample:?}, v6 {v6_sample:?})",
@@ -1705,8 +1710,8 @@ mod imp {
         (spec.domain, now, slow)
     }
 
-    /// One real [`evaluate`] round that measures nothing: a manual tunnel puts
-    /// both families out of scope, so the round is deterministic and never
+    /// One real [`evaluate`] round that measures nothing: an empty family set
+    /// puts both families out of scope, so the round is deterministic and never
     /// touches the network. Used by the hosts-sync wiring test.
     #[cfg(test)]
     pub(crate) async fn evaluate_sync_round(domain: &str) -> (String, u64, bool) {
@@ -1722,8 +1727,7 @@ mod imp {
             generation: 0,
             profile: routing.profile.clone(),
             epoch: routing.epoch,
-            state: sv_smart::State::Tunnel,
-            manual: true,
+            families: Vec::new(),
         };
         evaluate(PathBuf::from("unused-smart.json"), spec, 0).await
     }
@@ -1745,18 +1749,6 @@ mod imp {
                     || before.target != after.target
             }
             _ => true,
-        }
-    }
-
-    /// A manual forced round refreshes only the family it measured. Writing
-    /// `NotMeasured` over the other side would erase the last real sample the
-    /// panel (and the next automatic round) rely on.
-    pub(crate) fn merge_manual_last(last: &mut sv_smart::LastSamples, v4: Sample, v6: Sample) {
-        if v4 != Sample::NotMeasured {
-            last.v4 = v4;
-        }
-        if v6 != Sample::NotMeasured {
-            last.v6 = v6;
         }
     }
 
@@ -1783,7 +1775,6 @@ mod imp {
         probes: (ProbeFamily, ProbeFamily),
         now_ms: u64,
         jitter: i32,
-        votes: bool,
     ) -> Option<Domain> {
         for _ in 0..4 {
             let current = crate::routing::routing_snapshot();
@@ -1813,20 +1804,18 @@ mod imp {
                     return;
                 }
                 touched = true;
-                let transitioned = if votes {
-                    entry.apply(v4, v6, now_ms).is_some()
-                } else {
-                    // Manual forced family: refresh the display only. The
-                    // user owns the state until they switch back to 自动.
-                    merge_manual_last(&mut entry.last, v4, v6);
-                    false
-                };
+                // `apply` refreshes each measured side and skips
+                // `NotMeasured`, so an unselected family never erases its
+                // last real sample.
+                let transitioned = entry.apply(v4, v6, now_ms).is_some();
                 entry.next_check_ms =
                     now_ms.saturating_add(jittered_interval_ms(entry.retry_interval_s(), jitter));
                 // A round with no measurement must not erase a previous
                 // record; only a tunnel state actively clears its pin.
                 let pin_before = entry.pin.clone();
-                if let Some(mut pin) = chosen_pin(entry.state, &probes.0, &probes.1, now_ms) {
+                if let Some(mut pin) =
+                    chosen_pin(entry.state, &entry.exit_set().families, &probes.0, &probes.1, now_ms)
+                {
                     // The pin is self-describing: it records the exact name
                     // this round resolved, so a later row (or a restart) can
                     // tell whose address it actually is.
@@ -1890,8 +1879,7 @@ mod imp {
             generation: 0,
             profile: routing.profile.clone(),
             epoch: routing.epoch,
-            state: sv_smart::State::Free,
-            manual: false,
+            families: vec![sv_smart::Family::V4, sv_smart::Family::V6],
         };
         let (v4, v6) = tokio::join!(
             probe_family(&spec, Family::V4),
@@ -2742,48 +2730,26 @@ pub(crate) use imp::{update_live, ProbeSpec};
 
 #[cfg(test)]
 mod tests {
-    fn domain(state: State, manual: bool) -> Domain {
-        let mut d = Domain::new("a.example.com");
-        d.state = state;
-        d.manual = manual;
-        d
+    #[test]
+    fn scope_is_the_selected_family_set() {
+        let mut row = Domain::new("v4-only.example.com");
+        row.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        assert_eq!(probe_scope(&row.exit_set().families), Scope { v4: true, v6: false });
+        assert!(probing_enabled(&row));
+
+        row.exits = Some(sv_smart::Exits::new(vec![], true));
+        assert_eq!(probe_scope(&row.exit_set().families), Scope { v4: false, v6: false });
+        assert!(!probing_enabled(&row), "tunnel-only must not be probed");
     }
 
     #[test]
-    fn scope_depends_on_manual_not_only_state() {
-        assert_eq!(
-            probe_scope(State::Free, false),
-            Scope { v4: true, v6: true, votes: true }
-        );
-        // An automatically derived forced family must be able to recover.
-        assert_eq!(
-            probe_scope(State::ForceV4, false),
-            Scope { v4: true, v6: true, votes: true }
-        );
-        assert_eq!(
-            probe_scope(State::ForceV4, true),
-            Scope { v4: true, v6: false, votes: false }
-        );
-        assert_eq!(
-            probe_scope(State::ForceV6, true),
-            Scope { v4: false, v6: true, votes: false }
-        );
-        assert_eq!(
-            probe_scope(State::Tunnel, false),
-            Scope { v4: true, v6: true, votes: true }
-        );
-        assert_eq!(
-            probe_scope(State::Tunnel, true),
-            Scope { v4: false, v6: false, votes: false }
-        );
-    }
-
-    #[test]
-    fn only_a_manual_tunnel_disables_probing() {
-        assert!(!probing_enabled(&domain(State::Tunnel, true)));
-        assert!(probing_enabled(&domain(State::Tunnel, false)));
-        assert!(probing_enabled(&domain(State::ForceV4, true)));
-        assert!(probing_enabled(&domain(State::Free, true)));
+    fn only_selected_families_can_produce_a_pin() {
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(20), ok: true };
+        let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(10), ok: true };
+        let pin = super::imp::chosen_pin(State::Free, &[sv_smart::Family::V4], &v4, &v6, 1).unwrap();
+        assert_eq!(pin.family, sv_smart::Family::V4);
+        assert_eq!(pin.ips, vec!["203.0.113.9".to_string()]);
+        assert!(super::imp::chosen_pin(State::Free, &[], &v4, &v6, 1).is_none());
     }
 
     use super::*;
@@ -3076,6 +3042,7 @@ mod tests {
         let mut tunnel = sv_smart::Domain::new("tunnel.example");
         tunnel.interval_s = 600;
         tunnel.state = sv_smart::State::Tunnel;
+        tunnel.exits = Some(Exits::new(vec![], true));
         assert_eq!(tunnel.retry_interval_s(), 60);
         assert!(is_due(100_000, 100_000, Some(40_000), tunnel.retry_interval_s()));
         assert_eq!(min_gap_ms(60), 60_000, "the floor wins over 54 s");
@@ -3106,7 +3073,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_healthy_flow_does_not_hold_back_a_prompted_probe() {
-        // The gate belongs to the timed loop only. A state or manual change is
+        // The gate belongs to the timed loop only. An exit-set change is
         // a prompt: the flow that is running is exactly what the user changed
         // the route for, so suppressing the probe would hide the answer.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3625,7 +3592,7 @@ mod tests {
 
         let mut domain = Domain::new("example.com");
         domain.state = State::ForceV4;
-        domain.manual = true;
+        domain.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
         domain.pin = None;
         let mut model = sv_smart::Smart::default();
         model.domains = vec![domain];
@@ -3642,8 +3609,7 @@ mod tests {
             generation: 0,
             profile: "A".to_string(),
             epoch,
-            state: State::ForceV4,
-            manual: true,
+            families: vec![sv_smart::Family::V4],
         };
         let v4 = ProbeFamily {
             sample: Sample::Fast,
@@ -3657,7 +3623,7 @@ mod tests {
             ms: None,
             ok: false,
         };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0, false)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
             .expect("the round commits while A is live");
 
         // The same write with the identity still live does land, so the refusal
@@ -3813,12 +3779,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_pin_change_is_persisted_even_without_a_transition() {
-        // `install` publishes the routing snapshot and queues a prompt for state
+        // `install` publishes the routing snapshot and queues a prompt for exit
         // changes; serialize with the smart tests.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut domain = Domain::new("pin-persist.example");
         domain.state = sv_smart::State::ForceV4;
-        domain.manual = true;
+        domain.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
         domain.pin = None;
         let mut model = sv_smart::Smart::default();
         model.domains = vec![domain];
@@ -3835,12 +3801,11 @@ mod tests {
             generation: 0,
             profile: "A".to_string(),
             epoch,
-            state: sv_smart::State::ForceV4,
-            manual: true,
+            families: vec![sv_smart::Family::V4],
         };
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true };
         let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0, false)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
             .expect("a pin change must be returned for persistence");
         assert_eq!(updated.pin.as_ref().and_then(|p| p.ips.first()).map(String::as_str), Some("203.0.113.9"));
         assert_eq!(updated.generation, 0, "pin refresh is not a state transition");
@@ -3856,8 +3821,7 @@ mod tests {
                 Sample::NotMeasured,
                 (v4, v6),
                 2_000,
-                0,
-                false
+                0
             )
             .is_none(),
             "the same address with a new at_ms must not be persisted again"
@@ -3886,12 +3850,11 @@ mod tests {
             generation: 0,
             profile: "A".to_string(),
             epoch,
-            state: sv_smart::State::Free,
-            manual: false,
+            families: vec![sv_smart::Family::V4, sv_smart::Family::V6],
         };
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true };
         let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0, false)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
             .expect("a fresh pin is a change worth committing");
         assert_eq!(
             updated.pin.as_ref().map(|pin| pin.target.as_str()),
@@ -3933,27 +3896,28 @@ mod tests {
     fn the_pin_records_the_exit_each_state_would_use() {
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(40), ok: true };
         let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(12), ok: true };
+        let both = [sv_smart::Family::V4, sv_smart::Family::V6];
 
         // Free: the probe picks the fastest measured family; hosts is written
         // from this pin, so it must exist.
-        let free = super::imp::chosen_pin(sv_smart::State::Free, &v4, &v6, 7).expect("free pin");
+        let free = super::imp::chosen_pin(sv_smart::State::Free, &both, &v4, &v6, 7).expect("free pin");
         assert_eq!(free.ips, vec!["2001:db8::9".to_string()]);
         assert_eq!(free.family, sv_smart::Family::V6);
 
         // Fast beats a quicker slow measurement (a failed handshake is fast).
         let slow_v4 = ProbeFamily { sample: Sample::Slow, addr: Some("203.0.113.9".into()), ms: Some(5), ok: true };
-        let free = super::imp::chosen_pin(sv_smart::State::Free, &slow_v4, &v6, 7).expect("free pin");
+        let free = super::imp::chosen_pin(sv_smart::State::Free, &both, &slow_v4, &v6, 7).expect("free pin");
         assert_eq!(free.family, sv_smart::Family::V6);
 
-        let forced = super::imp::chosen_pin(sv_smart::State::ForceV6, &v4, &v6, 7).expect("forced pin");
+        let forced = super::imp::chosen_pin(sv_smart::State::ForceV6, &both, &v4, &v6, 7).expect("forced pin");
         assert_eq!(forced.ips, vec!["2001:db8::9".to_string()]);
-        let forced_v4 = super::imp::chosen_pin(sv_smart::State::ForceV4, &v4, &v6, 7).expect("forced v4 pin");
+        let forced_v4 = super::imp::chosen_pin(sv_smart::State::ForceV4, &both, &v4, &v6, 7).expect("forced v4 pin");
         assert_eq!(forced_v4.ips, vec!["203.0.113.9".to_string()]);
 
-        assert!(super::imp::chosen_pin(sv_smart::State::Tunnel, &v4, &v6, 7).is_none());
+        assert!(super::imp::chosen_pin(sv_smart::State::Tunnel, &both, &v4, &v6, 7).is_none());
         let absent = ProbeFamily { sample: Sample::Absent, addr: None, ms: None, ok: false };
         assert!(
-            super::imp::chosen_pin(sv_smart::State::ForceV4, &absent, &absent, 7).is_none(),
+            super::imp::chosen_pin(sv_smart::State::ForceV4, &both, &absent, &absent, 7).is_none(),
             "no measurement this round must not invent a pin"
         );
     }
@@ -4047,25 +4011,6 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_forced_round_only_updates_the_measured_side() {
-        let mut last = LastSamples {
-            v4: Sample::Inconclusive,
-            v6: Sample::Slow,
-        };
-        super::imp::merge_manual_last(&mut last, Sample::Fast, Sample::NotMeasured);
-        assert_eq!(last.v4, Sample::Fast, "the measured side is refreshed");
-        assert_eq!(
-            last.v6,
-            Sample::Slow,
-            "the other family's last real sample survives"
-        );
-
-        super::imp::merge_manual_last(&mut last, Sample::NotMeasured, Sample::Fast);
-        assert_eq!(last.v4, Sample::Fast, "v4 survives a v6-only round");
-        assert_eq!(last.v6, Sample::Fast);
-    }
-
-    #[test]
     fn a_committed_transition_survives_a_reload_but_the_streak_does_not() {
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("reload");
@@ -4073,11 +4018,17 @@ mod tests {
         let epoch = install_active("A", &["example.com", "other.example"]);
 
         // Put the fixture's first entry into the initial free state, as the
-        // engine would see it after a user save.
+        // engine would see it after a user save. The legacy manual tunnel
+        // migrated to a tunnel-only set; this row must keep both families and
+        // the tunnel so the reload proves a round can still recover.
         let mut model = profile_of(&path, "A");
         {
             let entry = &mut model.domains[0];
             entry.state = State::Free;
+            entry.exits = Some(Exits::new(
+                vec![sv_smart::Family::V4, sv_smart::Family::V6],
+                true,
+            ));
             entry.manual = false;
             entry.generation = 0;
             entry.state_since_ms = 0;

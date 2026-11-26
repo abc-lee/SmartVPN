@@ -5483,6 +5483,12 @@ mod smart_flow_tests {
         let mut model = Smart::default();
         let mut entry = Domain::new(domain);
         entry.state = state;
+        // `Domain::new` selects both families without the tunnel; these tests
+        // need the tunnel selected so a tunnel state really reaches stage 3.
+        entry.exits = Some(sv_smart::Exits::new(
+            vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            true,
+        ));
         model.domains.push(entry);
         model
     }
@@ -5586,7 +5592,7 @@ mod smart_flow_tests {
                 decision: sv_rules::pipeline::Decision::Direct,
             })
         );
-        assert_eq!(trace.steps[0], "智能路由: 命中 example.com → 直连(强制 v4)");
+        assert_eq!(trace.steps[0], "智能路由: 命中 example.com → 直连 v4");
     }
 
     /// A stage-3 tunnel with nothing to dial goes out directly, so the trace

@@ -101,10 +101,10 @@ pub(crate) fn prune_to(smart: &Smart) {
 /// a domain both groups happen to list. A blank profile name is no identity at
 /// all, so it carries nothing in either direction.
 ///
-/// The same pass notices user-visible changes (`state`/`manual`) and asks for an
-/// immediate probe on the prompt channel, so selecting 强制 IPv4/IPv6 or leaving
-/// a manual tunnel does not wait for the next interval and cannot be refused by
-/// the passive trigger backoff.
+/// The same pass notices a changed exit set and asks for an immediate probe on
+/// the prompt channel, so selecting 强制 IPv4/IPv6, re-enabling the tunnel or
+/// changing families does not wait for the next interval and cannot be refused
+/// by the passive trigger backoff.
 pub(crate) fn carry_hysteresis(
     previous: &Smart,
     previous_profile: &str,
@@ -140,7 +140,9 @@ pub(crate) fn carry_hysteresis(
             prompt.push(entry.domain.clone());
             prompted = true;
         }
-        if !prompted && (old.state != entry.state || old.manual != entry.manual) {
+        if !prompted && old.exit_set() != entry.exit_set() {
+            // Selecting or deselecting an exit changes what a round measures
+            // and where a pin may point, so it must not wait for the interval.
             entry.next_check_ms = 0;
             prompt.push(entry.domain.clone());
         }
@@ -254,9 +256,9 @@ const WINDOW_SLOW_MS: u32 = u32::MAX;
 /// `via=node`.
 ///
 /// Returns whether this observation asked [`crate::probe::request_now`] for a
-/// probe (failure verdict or a baseline burst). `manual` domains are still
-/// recorded for the read-only card but never trigger: the user owns their
-/// state.
+/// probe (failure verdict or a baseline burst). A tunnel-only row is still
+/// recorded for the read-only card but never triggers: it has no family to
+/// measure.
 pub fn observe(domain: &str, now_ms: u64, obs: Observation, direct: bool) -> bool {
     // Lock order: windows, then the routing snapshot. `install_routing` publishes
     // first and prunes in the same order afterwards, which is what makes a
@@ -330,12 +332,12 @@ pub fn passive_samples() -> u64 {
     SAMPLES.load(Ordering::Relaxed)
 }
 
-/// The store half of [`observe`], split out so its keying, cap and manual rules
-/// are testable without publishing a process-wide snapshot.
+/// The store half of [`observe`], split out so its keying, cap and probing
+/// rules are testable without publishing a process-wide snapshot.
 ///
 /// `None` means the domain is not configured (or the map is at `MAX_DOMAINS`
 /// for a new key); `Some(trigger)` means the sample was stored and reports
-/// whether the failure channel fired and the entry is not manual.
+/// whether the failure channel fired and the row has a family to probe.
 #[cfg(test)]
 fn record(
     map: &mut HashMap<String, Window>,
@@ -582,11 +584,11 @@ pub fn hit(smart: &Smart, domain: &str) -> Option<Hit> {
         Decision::Direct => (
             Target::Direct,
             match state {
-                State::ForceV4 => format!("智能路由: 命中 {shown} → 直连(强制 v4)"),
-                State::ForceV6 => format!("智能路由: 命中 {shown} → 直连(强制 v6)"),
+                State::ForceV4 => format!("智能路由: 命中 {shown} → 直连 v4"),
+                State::ForceV6 => format!("智能路由: 命中 {shown} → 直连 v6"),
                 // `decide` only answers Direct for free and forced-family
                 // states, so this is the free case.
-                _ => format!("智能路由: 命中 {shown} → 直连(自由)"),
+                _ => format!("智能路由: 命中 {shown} → 直连"),
             },
         ),
     };
@@ -655,6 +657,12 @@ mod tests {
         let mut model = Smart::default();
         let mut entry = Domain::new("example.com");
         entry.state = state;
+        // `Domain::new` selects both families and no tunnel; a tunnel-state
+        // row needs the tunnel selected before `decide` can answer stage 3.
+        entry.exits = Some(sv_smart::Exits::new(
+            vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            true,
+        ));
         model.domains.push(entry);
         model
     }
@@ -680,16 +688,34 @@ mod tests {
     fn forced_family_states_are_direct_with_their_own_label() {
         let v4 = hit(&smart(State::ForceV4), "example.com").unwrap();
         assert_eq!(v4.target, Target::Direct);
-        assert!(v4.step.contains("直连(强制 v4)"), "{}", v4.step);
+        assert!(v4.step.contains("直连 v4"), "{}", v4.step);
         let v6 = hit(&smart(State::ForceV6), "example.com").unwrap();
-        assert!(v6.step.contains("直连(强制 v6)"), "{}", v6.step);
+        assert!(v6.step.contains("直连 v6"), "{}", v6.step);
     }
 
     #[test]
     fn a_free_state_is_direct() {
         let free = hit(&smart(State::Free), "example.com").unwrap();
         assert_eq!(free.target, Target::Direct);
-        assert!(free.step.contains("直连(自由)"), "{}", free.step);
+        assert!(free.step.contains("直连"), "{}", free.step);
+        assert!(!free.step.contains(" v4") && !free.step.contains(" v6"), "{}", free.step);
+    }
+
+    #[test]
+    fn changing_the_exit_set_prompts_a_probe() {
+        let _guard = lock();
+        let make = |exits| {
+            let mut model = Smart::default();
+            let mut row = Domain::new("exit-change.example.com");
+            row.exits = Some(exits);
+            row.next_check_ms = 42_000;
+            model.domains.push(row);
+            model
+        };
+        let old = make(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
+        let next = make(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        let prompted = carry_hysteresis(&old, "A", "A", std::sync::Arc::new(next));
+        assert_eq!(prompted.domains[0].next_check_ms, 0);
     }
 
     #[test]
@@ -1025,24 +1051,25 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_forced_family_still_gets_a_passive_probe() {
+    fn a_forced_family_still_gets_a_passive_probe() {
         let name = "manual-force-passive.example";
         let mut model = slow_entry(name);
-        model.domains[0].manual = true;
+        model.domains[0].exits =
+            Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
         model.domains[0].state = sv_smart::State::ForceV4;
         let mut map = HashMap::new();
         let sample = obs(10, 0, 10, Outcome::ZeroByte);
-        // The user locked the family, not the address: a failed flow must
+        // The user selected a family, not an address: a failed flow must
         // still trigger a probe so the pinned address can be refreshed.
         assert_eq!(record(&mut map, &model, name, 1_000, sample), Some(true));
         assert_eq!(map[name].len(1_000), 1);
     }
 
     #[test]
-    fn a_manual_tunnel_records_samples_but_never_asks_for_a_probe() {
+    fn a_tunnel_only_row_records_samples_but_never_asks_for_a_probe() {
         let name = "manual-tunnel-passive.example";
         let mut model = slow_entry(name);
-        model.domains[0].manual = true;
+        model.domains[0].exits = Some(sv_smart::Exits::new(vec![], true));
         model.domains[0].state = sv_smart::State::Tunnel;
         let mut map = HashMap::new();
         let sample = obs(10, 0, 10, Outcome::ZeroByte);
@@ -1138,7 +1165,7 @@ mod tests {
     }
 
     #[test]
-    fn a_state_change_lands_on_the_prompt_channel() {
+    fn an_exit_change_lands_on_the_prompt_channel() {
         let _guard = lock();
         let name = "state-prompt.example";
         crate::probe::clear_prompt(name);
@@ -1151,12 +1178,13 @@ mod tests {
         );
 
         let mut changed = configured(&[name]);
-        changed.domains[0].state = State::ForceV4;
+        changed.domains[0].exits =
+            Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
         install(Arc::new(changed), "A");
         assert_eq!(
             crate::probe::prompt_count(name),
             1,
-            "a state change must be queued on the prompt channel"
+            "an exit-set change must be queued on the prompt channel"
         );
         assert_eq!(
             crate::probe::pending_count(name),
