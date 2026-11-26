@@ -1662,7 +1662,9 @@ async fn smart_test(body: Result<Json<Value>, JsonRejection>) -> Response {
         }
     }
     let resolvers = smart_test_resolvers();
-    let report = sv_net::probe::test(&domain, method, &request, auto_http, &resolvers).await;
+    let families = smart_test_families(&domain);
+    let report = sv_net::probe::test(&domain, method, &request, auto_http, &resolvers, &families)
+        .await;
     Json(report).into_response()
 }
 
@@ -1740,6 +1742,31 @@ fn smart_test_resolvers() -> Vec<String> {
         .and_then(|file| file.profile_smart(&group).ok())
         .map(|smart| smart.resolvers)
         .unwrap_or_default()
+}
+
+/// The families a manual test may touch: exactly the matching row's selected
+/// exits. An unconfigured ad-hoc name is the only case that probes both.
+fn smart_test_families(domain: &str) -> Vec<sv_smart::Family> {
+    let from_smart = |smart: &sv_smart::Smart| {
+        smart
+            .matches(domain)
+            .map(|i| smart.domains[i].exit_set().families)
+    };
+    if let Some(snapshot) = sv_net::smart_snapshot() {
+        if let Some(families) = from_smart(&snapshot) {
+            return families;
+        }
+    }
+    if let Some(group) = active_group() {
+        if let Ok(file) = read_smart_file() {
+            if let Ok(smart) = file.profile_smart(&group) {
+                if let Some(families) = from_smart(&smart) {
+                    return families;
+                }
+            }
+        }
+    }
+    vec![sv_smart::Family::V4, sv_smart::Family::V6]
 }
 
 async fn probe_now(State(ctx): State<Arc<Ctx>>, body: Option<Json<Value>>) -> Response {
@@ -3867,7 +3894,7 @@ ANY:  -> tunnel 1
     }
 
     #[tokio::test]
-    async fn smart_test_answers_both_families_without_writing_or_applying() {
+    async fn smart_test_uses_the_rows_selected_families_without_writing_or_applying() {
         let _serial = SMART_ENV.lock().await;
         let dir = smart_temp_dir("test-probe");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3881,6 +3908,7 @@ ANY:  -> tunnel 1
                     "domain": "example.com",
                     "method": "tls",
                     "interval_s": 300,
+                    "exits": {"families": ["v4"], "tunnel": false},
                     "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
                 }]
             }]
@@ -3919,15 +3947,16 @@ ANY:  -> tunnel 1
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["domain"], "example.com");
-        for family in ["v4", "v6"] {
-            assert_eq!(body[family]["sample"], "inconclusive", "{body}");
-            assert_eq!(body[family]["candidates"], json!([]), "{body}");
-            assert!(body[family]["chosen"].is_null(), "{body}");
-            assert!(
-                body[family]["reason"].as_str().is_some_and(|r| !r.is_empty()),
-                "a refused probe must say why: {body}"
-            );
-        }
+        assert_eq!(body["v4"]["sample"], "inconclusive", "{body}");
+        assert_eq!(body["v4"]["candidates"], json!([]), "{body}");
+        assert!(body["v4"]["chosen"].is_null(), "{body}");
+        assert!(
+            body["v4"]["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "a refused probe must say why: {body}"
+        );
+        assert_eq!(body["v6"]["sample"], "not_measured", "{body}");
+        assert_eq!(body["v6"]["candidates"], json!([]), "{body}");
+        assert!(body["v6"]["chosen"].is_null(), "{body}");
         assert!(body["elapsed_ms"].is_u64(), "{body}");
         assert!(
             body["elapsed_ms"].as_u64().unwrap() < 2_000,
@@ -3947,6 +3976,7 @@ ANY:  -> tunnel 1
         let defaults: Value = defaults.json().await.unwrap();
         assert_eq!(defaults["domain"], "example.com");
         assert_eq!(defaults["v4"]["sample"], "inconclusive", "{defaults}");
+        assert_eq!(defaults["v6"]["sample"], "not_measured", "{defaults}");
 
         // Read-only: the file bytes and the published snapshot both survive.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);

@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.5"
+  version: "0.6.6"
   draft: true
 ---
 
@@ -759,17 +759,18 @@ Configure 2–3 **IPv4** DNS servers from different providers (for example
 whichever group is active uses its own set. IPv6 resolvers are skipped on a fixed
 egress.
 
-How it works: the engine **queries every IPv4 resolver in parallel**, merges
-candidates per address family and **runs the configured TLS/HTTP method on every
-candidate concurrently**. The first method success is evaluated by its **TCP
-connect time** (`tcp_ms`) against `max(150ms, direct baseline × 1.5)`: within
-budget it is chosen and the rest are cancelled; over budget the round fails and
-the rest are cancelled too. The full TLS/HTTP time (`method_ms`) only proves the
-method succeeded; it never feeds the direct baseline. A fast
-TCP connect that drops TLS is not "available"; the report's `method_ok`, `ok`,
-`chosen` and `attempts` show which address was accepted, which method-succeeded
-but was over budget, and which failed or was cancelled. The manual `/api/smart/test` is
-read-only: it reports this evidence but never changes state, pins or hosts.
+How it works: the engine **queries every resolver in parallel**, merges unique
+candidates per selected address family, and **runs the configured TLS/HTTP
+method on every candidate concurrently**. Every candidate completes before a
+choice: among method successes whose **TCP connect time** (`tcp_ms`) is within
+`max(150ms, direct baseline × 1.5)`, the fastest is chosen. There is no fixed
+candidate cap and no “first success cancels the rest”. The full TLS/HTTP time
+(`method_ms`) only proves the method succeeded; it never feeds the direct
+baseline. A fast TCP connect that drops TLS is not "available"; the report's
+`method_ok`, `ok`, `chosen` and `attempts` show every tested address, the
+accepted one, and any over-budget/method failure. The manual `/api/smart/test`
+is read-only and probes only the matching row's selected families; an
+unconfigured ad-hoc name is the only case that probes both families.
 Several independent providers reduce single-point failure and the impact of a
 single polluted DNS at the same time.
 

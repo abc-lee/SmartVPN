@@ -147,17 +147,6 @@ pub fn timed_probe_suppressed(_: &str) -> bool {
 pub const MIN_GAP_MS: u64 = 60_000;
 /// At most this many domain probes run at once.
 pub const CONCURRENCY: usize = 4;
-/// Rank at most this many resolved addresses per family. Every extra candidate
-/// multiplies dials inside the same ranking budget (spec §8.3).
-pub const MAX_RANKED_CANDIDATES: usize = 4;
-
-/// Truncates a family's resolved addresses to [`MAX_RANKED_CANDIDATES`].
-const MAX_METHOD_CANDIDATES: usize = 4;
-
-fn cap_candidates<T>(mut candidates: Vec<T>) -> Vec<T> {
-    candidates.truncate(MAX_RANKED_CANDIDATES);
-    candidates
-}
 
 /// The configured interval with the model's 60 s floor applied.
 pub fn interval_ms(interval_s: u64) -> u64 {
@@ -1178,8 +1167,9 @@ pub async fn test(
     request: &str,
     auto_http: bool,
     resolvers: &[String],
+    families: &[sv_smart::Family],
 ) -> TestReport {
-    imp::probe_test(domain, method, request, auto_http, resolvers).await
+    imp::probe_test(domain, method, request, auto_http, resolvers, families).await
 }
 
 /// The one-packet diagnostic behind `POST /api/smart/packet-test`: parse the
@@ -1874,6 +1864,7 @@ mod imp {
         request: &str,
         auto_http: bool,
         resolvers: &[String],
+        families: &[sv_smart::Family],
     ) -> TestReport {
         let started = Instant::now();
         let routing = crate::routing::routing_snapshot();
@@ -1888,11 +1879,23 @@ mod imp {
             generation: 0,
             profile: routing.profile.clone(),
             epoch: routing.epoch,
-            families: vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            families: families.to_vec(),
         };
         let (v4, v6) = tokio::join!(
-            probe_family(&spec, Family::V4),
-            probe_family(&spec, Family::V6)
+            async {
+                if families.contains(&sv_smart::Family::V4) {
+                    probe_family(&spec, Family::V4).await
+                } else {
+                    FamilyOutcome::not_measured()
+                }
+            },
+            async {
+                if families.contains(&sv_smart::Family::V6) {
+                    probe_family(&spec, Family::V6).await
+                } else {
+                    FamilyOutcome::not_measured()
+                }
+            }
         );
         TestReport {
             ok: true,
@@ -1981,7 +1984,7 @@ mod imp {
             let mut resolve_errors = Vec::new();
             for answer in [v4, v6] {
                 match answer {
-                    Ok(resolved) => addrs.extend(cap_candidates(resolved.addrs)),
+                    Ok(resolved) => addrs.extend(resolved.addrs),
                     Err(err) => resolve_errors.push(err.to_string()),
                 }
             }
@@ -2227,7 +2230,9 @@ mod imp {
         }
 
         // No TCP pre-ranking. Every DNS candidate runs the configured method
-        // concurrently; the first method success decides against accept_ms.
+        // concurrently; all of them finish before one is chosen, so a fast
+        // success cannot hide a better address or an address the live flow
+        // already proved bad.
         let mut attempts: Vec<MethodAttempt> = candidates
             .iter()
             .map(|candidate| MethodAttempt {
@@ -2257,7 +2262,7 @@ mod imp {
         // so a timed-out task can return its already-measured tcp_ms instead of
         // being aborted with both timings lost.
         let deadline = tokio::time::Instant::now() + Duration::from_millis(4250);
-        let mut accepted: Option<(std::net::IpAddr, u64, u64)> = None;
+        let mut successes: Vec<(usize, u64, u64)> = Vec::new();
         let mut timed_out = false;
         while !set.is_empty() {
             let joined = match tokio::time::timeout_at(deadline, set.join_next()).await {
@@ -2278,48 +2283,27 @@ mod imp {
             attempt.ok = ok;
             attempt.tcp_ms = tcp_ms;
             attempt.method_ms = Some(total_ms);
-            if !ok {
-                attempt.reason = Some("TLS/HTTP 方法失败".to_string());
-                continue;
-            }
-
-            // A success arrived. Drain every result already ready in this
-            // batch and choose the fastest success; two ready successes must
-            // not depend on JoinSet polling order.
-            let mut ready = vec![(idx, tcp_ms.unwrap_or(u64::MAX), total_ms)];
-            while let Some(joined) = set.try_join_next() {
-                if let Ok((idx, ok, tcp_ms, total_ms)) = joined {
-                    if let Some(attempt) = attempts.get_mut(idx) {
-                        attempt.tested = true;
-                        attempt.ok = ok;
-                        attempt.tcp_ms = tcp_ms;
-                        attempt.method_ms = Some(total_ms);
-                        if !ok {
-                            attempt.reason = Some("TLS/HTTP 方法失败".to_string());
-                        }
-                    }
-                    if ok {
-                        ready.push((idx, tcp_ms.unwrap_or(u64::MAX), total_ms));
-                    }
-                }
-            }
-            let (best_idx, best_tcp, best_total) = ready
-                .into_iter()
-                .min_by_key(|(_, tcp, _)| *tcp)
-                .unwrap_or((idx, tcp_ms.unwrap_or(u64::MAX), total_ms));
-            let (take, reason) = accept_decision(Some(best_tcp), accept_ms);
-            if take {
-                attempts[best_idx].accepted = true;
-                accepted = Some((candidates[best_idx].addr, best_tcp, best_total));
+            if ok {
+                successes.push((idx, tcp_ms.unwrap_or(u64::MAX), total_ms));
             } else {
-                attempts[best_idx].reason = reason;
+                attempt.reason = Some("TLS/HTTP 方法失败".to_string());
             }
-            break;
         }
 
         set.abort_all();
         while set.join_next().await.is_some() {}
         mark_unfinished(&mut attempts, timed_out);
+
+        let mut accepted: Option<(std::net::IpAddr, u64, u64)> = None;
+        if let Some((best_idx, best_tcp, best_total)) = choose_success(&successes, accept_ms) {
+            attempts[best_idx].accepted = true;
+            accepted = Some((candidates[best_idx].addr, best_tcp, best_total));
+        } else if let Some((best_idx, best_tcp, _)) =
+            successes.iter().copied().min_by_key(|(_, tcp, _)| *tcp)
+        {
+            attempts[best_idx].reason =
+                accept_decision(Some(best_tcp), accept_ms).1;
+        }
 
         if crate::egress_if() != if_index
             || precondition_sample(crate::takeover_up(), if_index).is_some()
@@ -2372,6 +2356,20 @@ mod imp {
         crate::smart::accept_ms_for(domain, crate::local_minute() as u16)
     }
 
+    /// The fastest success inside the budget. All candidates have already
+    /// finished by the time this runs, so the first success can no longer hide
+    /// a better address or one the live flow proved stale.
+    pub(super) fn choose_success(
+        successes: &[(usize, u64, u64)],
+        accept_ms: u64,
+    ) -> Option<(usize, u64, u64)> {
+        successes
+            .iter()
+            .copied()
+            .filter(|(_, tcp, _)| accept_decision(Some(*tcp), accept_ms).0)
+            .min_by_key(|(_, tcp, _)| *tcp)
+    }
+
     pub(super) fn accept_decision(tcp_ms: Option<u64>, accept_ms: u64) -> (bool, Option<String>) {
         match tcp_ms {
             None => (false, Some("TCP 建连失败".to_string())),
@@ -2395,7 +2393,7 @@ mod imp {
                 attempt.reason = Some("方法超时".to_string());
             } else {
                 attempt.tested = false;
-                attempt.reason = Some("第一个成功已判定，取消".to_string());
+                attempt.reason = Some("探测未完成".to_string());
             }
         }
     }
@@ -2676,6 +2674,7 @@ mod imp {
         _request: &str,
         _auto_http: bool,
         _resolvers: &[String],
+        _families: &[sv_smart::Family],
     ) -> TestReport {
         let reason = Some("主动探测只在 Windows 上可用".to_string());
         let target = target_of(domain, _request, _method);
@@ -3123,7 +3122,18 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_is_not_a_failure_but_deadline_is() {
+    fn choice_uses_the_fastest_success_after_all_candidates() {
+        let successes = [(0usize, 120u64, 300u64), (1, 40, 200), (2, 500, 600)];
+        assert_eq!(super::imp::choose_success(&successes, 150), Some((1, 40, 200)));
+        assert_eq!(
+            super::imp::choose_success(&[(0, 200, 300)], 150),
+            None,
+            "a success over budget is not accepted"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_candidate_is_only_marked_by_a_deadline() {
         let make = || MethodAttempt {
             addr: "203.0.113.9".into(),
             source: "223.5.5.5".into(),
@@ -3134,11 +3144,6 @@ mod tests {
             method_ms: None,
             reason: None,
         };
-        let mut cancelled = vec![make()];
-        super::imp::mark_unfinished(&mut cancelled, false);
-        assert!(!cancelled[0].tested, "a cancelled candidate was not tested");
-        assert!(cancelled[0].reason.as_deref().unwrap_or("").contains("取消"));
-
         let mut timed_out = vec![make()];
         super::imp::mark_unfinished(&mut timed_out, true);
         assert!(timed_out[0].tested, "a deadline miss is a tested failure");
@@ -4048,23 +4053,6 @@ mod tests {
             ok: true,
         };
         assert_eq!(usable.measured_addr(), Some("203.0.113.9"));
-    }
-
-    #[test]
-    fn at_most_four_candidates_are_ranked_per_family() {
-        let addrs: Vec<crate::resolve::ResolvedAddr> = (1..=5)
-            .map(|last| crate::resolve::ResolvedAddr {
-                addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, last)),
-                source: "223.5.5.5".to_string(),
-            })
-            .collect();
-        let capped = cap_candidates(addrs);
-        assert_eq!(capped.len(), MAX_RANKED_CANDIDATES);
-        assert_eq!(
-            capped.last().map(|resolved| resolved.addr),
-            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 4))),
-            "the first four stay in resolver order"
-        );
     }
 
     #[test]
