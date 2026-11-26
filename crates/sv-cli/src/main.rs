@@ -266,6 +266,83 @@ fn open_panel(url: &str) {
     println!("panel: {url}");
 }
 
+/// The wintun driver, compiled into the exe: a release is one executable, and
+/// Wintun insists on loading from a file on disk. [`stage_wintun`] puts this
+/// copy where the loader looks, before anything can reach TUN.
+#[cfg(windows)]
+const WINTUN_DLL: &[u8] = include_bytes!("../../../vendor/wintun/wintun.dll");
+
+/// SHA256 of that vendored build (wintun 0.14.1, amd64) — the number
+/// `THIRD-PARTY-NOTICES.txt` carries. The copy inside the exe has to be this
+/// file before it is trusted enough to write out.
+#[cfg(windows)]
+const WINTUN_SHA256: &str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+
+#[cfg(windows)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The machine-wide directory the wintun loader scans, which is also where the
+/// engine's other data files live.
+#[cfg(windows)]
+fn wintun_dir() -> std::path::PathBuf {
+    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:\\ProgramData".into());
+    std::path::PathBuf::from(base).join("SmartVPN")
+}
+
+/// Extract the embedded driver into `dir`; `Some(path)` means this start is the
+/// one that wrote it.
+///
+/// A copy that already hashes to the embedded one is left alone — renaming over
+/// a driver some other process has mapped would fail, and there is nothing to
+/// gain. Anything else goes through the temp-and-rename helper and is read back
+/// and hashed, so a half-written driver never becomes the one the engine loads.
+#[cfg(windows)]
+fn stage_wintun(dir: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
+    let embedded = sha256_hex(WINTUN_DLL);
+    if embedded != WINTUN_SHA256 {
+        return Err(format!(
+            "the wintun.dll inside this exe is {embedded}, not the vendored {WINTUN_SHA256}"
+        ));
+    }
+    let target = dir.join("wintun.dll");
+    if std::fs::read(&target)
+        .map(|on_disk| sha256_hex(&on_disk) == embedded)
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    sv_model::atomic_file::write(&target, WINTUN_DLL)
+        .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    let on_disk =
+        std::fs::read(&target).map_err(|e| format!("cannot read {} back: {e}", target.display()))?;
+    let written = sha256_hex(&on_disk);
+    if written != embedded {
+        return Err(format!("{} reads back as {written}, not {embedded}", target.display()));
+    }
+    Ok(Some(target))
+}
+
+/// Put the driver in place once per process, before the command dispatch, so
+/// `serve`, `repair`, the two `tun` commands and an install all find it —
+/// whatever the profile of the account that happens to start us.
+#[cfg(windows)]
+fn stage_wintun_at_startup() {
+    let dir = wintun_dir();
+    match stage_wintun(&dir) {
+        Ok(Some(path)) => {
+            tracing::info!("wintun: the embedded driver was extracted to {}", path.display())
+        }
+        Ok(None) => tracing::debug!(
+            "wintun: {} is already the embedded driver",
+            dir.join("wintun.dll").display()
+        ),
+        Err(e) => tracing::warn!("wintun: {e}"),
+    }
+}
+
 /// The one long-running process: the relay, the control plane and the tray.
 /// It publishes `%PROGRAMDATA%\SmartVPN\engine.json` (serve does that for an
 /// elevated run), so a later no-argument start can find the panel instead of
@@ -339,6 +416,10 @@ async fn main() -> Result<()> {
             .init();
     }
     let cli = Cli::parse();
+    // One exe carries its wintun driver, and Wintun needs a file: put it in
+    // ProgramData before any command can reach TUN, repair, serve or an update.
+    #[cfg(windows)]
+    stage_wintun_at_startup();
     let cmd = match cli.cmd {
         Some(c) => c,
         // What the logon task and the elevation relaunch ask for.
@@ -444,8 +525,8 @@ async fn main() -> Result<()> {
             seconds,
             report,
         } => {
-            // reqwest::blocking (used only when wintun.dll must be fetched)
-            // panics if dropped inside a tokio runtime.
+            // reqwest::blocking (the relay's own subscription fetch) panics if
+            // dropped inside a tokio runtime.
             tokio::task::spawn_blocking(move || tun_smoke(dest, seconds, report)).await?
         }
         Cmd::TunRelay {
@@ -2636,7 +2717,9 @@ fn install(uninstall: bool) -> Result<()> {
     if let Err(e) = sv_model::atomic_file::write(&cn_dst, sv_rules::cn::seed_text().as_bytes()) {
         println!("install: CN table refresh failed: {e}");
     }
-    for name in ["wintun.dll", "nodegroups.json", "subscription.url", "sub-attempt.ts"] {
+    // `wintun.dll` is not here: the exe carries it and every start extracts it
+    // to this same directory, so install never has to move a driver.
+    for name in ["nodegroups.json", "subscription.url", "sub-attempt.ts"] {
         let dst = dir.join(name);
         if dst.exists() {
             continue;
@@ -5761,6 +5844,54 @@ mod tests {
         let xml = engine_task_xml(exe, "S-1-5-21-1-2-3-1001");
         assert!(!xml.contains("Startup"), "the task must not point at Startup: {xml}");
         assert!(!xml.contains(".lnk"), "{xml}");
+    }
+
+    /// The release is one executable: the wintun driver it runs must be the one
+    /// in `vendor/`, not whatever happened to sit in a directory.
+    #[test]
+    #[cfg(windows)]
+    fn the_wintun_dll_ships_inside_the_exe() {
+        let vendored =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/wintun/wintun.dll");
+        let bytes = std::fs::read(&vendored).expect("the vendored driver is readable");
+        assert_eq!(WINTUN_DLL, bytes.as_slice(), "the embedded copy is the vendored file");
+        assert_eq!(
+            sha256_hex(WINTUN_DLL),
+            WINTUN_SHA256,
+            "the pinned hash is the hash of the embedded driver"
+        );
+    }
+
+    /// A directory with no driver of its own gets the embedded one, hashed to the
+    /// pinned value; a second start leaves the good file alone.
+    #[test]
+    #[cfg(windows)]
+    fn a_clean_directory_gets_the_embedded_driver() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wrote = stage_wintun(dir.path())
+            .expect("extraction")
+            .expect("nothing was there, so it is written");
+        assert_eq!(wrote, dir.path().join("wintun.dll"));
+        assert_eq!(sha256_hex(&std::fs::read(&wrote).unwrap()), WINTUN_SHA256);
+        assert!(stage_wintun(dir.path()).unwrap().is_none(), "an exact copy is not rewritten");
+        let litter: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(litter.is_empty(), "the temp name went away with the rename");
+    }
+
+    /// An old or unrelated `wintun.dll` in the machine-wide directory is not
+    /// trusted: the embedded build replaces it.
+    #[test]
+    #[cfg(windows)]
+    fn a_foreign_driver_in_the_data_directory_is_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("wintun.dll");
+        std::fs::write(&target, b"not wintun at all").unwrap();
+        assert!(stage_wintun(dir.path()).unwrap().is_some(), "the foreign file is replaced");
+        assert_eq!(sha256_hex(&std::fs::read(&target).unwrap()), WINTUN_SHA256);
     }
 
     #[test]

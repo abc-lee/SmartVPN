@@ -778,20 +778,6 @@ mod imp {
             .unwrap_or(false)
     }
 
-    fn ensure_dll(notes: &mut Vec<String>) -> Option<std::path::PathBuf> {
-        // One candidate list for the whole crate: the engine runs as SYSTEM,
-        // whose LOCALAPPDATA is a profile nobody populated, so ProgramData and
-        // the executable's folder must be considered too.
-        for path in crate::imp::dll_candidates() {
-            if path.exists() {
-                return Some(path);
-            }
-        }
-        notes
-            .push("wintun.dll not found next to the exe, in LOCALAPPDATA or in PROGRAMDATA".into());
-        None
-    }
-
     static RELAY_HELD: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
 
     pub(super) fn already_running() -> bool {
@@ -872,7 +858,7 @@ mod imp {
             return report;
         }
         let _lock = LockGuard;
-        let Some(dll) = ensure_dll(&mut report.notes) else {
+        let Some(dll) = crate::imp::ensure_dll(&mut report.notes) else {
             return report;
         };
         let Ok(wintun) = (unsafe { wintun::load_from_path(&dll) }) else {

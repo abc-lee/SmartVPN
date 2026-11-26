@@ -867,42 +867,26 @@ mod imp {
         out
     }
 
-    /// Fetch the official signed wintun.dll once if it is missing.
-    fn ensure_dll(notes: &mut Vec<String>) -> Option<PathBuf> {
-        for p in dll_candidates() {
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        let dir = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?)
-            .join("SmartVPN");
-        std::fs::create_dir_all(&dir).ok()?;
-        let zip = dir.join("wintun.zip");
-        let body = reqwest::blocking::get("https://www.wintun.net/builds/wintun-0.14.1.zip")
-            .ok()?
-            .bytes()
-            .ok()?;
-        std::fs::write(&zip, &body).ok()?;
-        let status = std::process::Command::new("tar")
-            .args(["-xf"])
-            .arg(&zip)
-            .arg("-C")
-            .arg(&dir)
-            .status()
-            .ok()?;
-        if !status.success() {
-            notes.push("tar failed to extract wintun zip".into());
-            return None;
-        }
-        let src = dir.join("wintun").join("bin").join("amd64").join("wintun.dll");
-        if !src.exists() {
-            notes.push(format!("wintun.dll not found in archive at {}", src.display()));
-            return None;
-        }
-        let dst = dir.join("wintun.dll");
-        std::fs::copy(&src, &dst).ok()?;
-        notes.push(format!("downloaded wintun.dll to {}", dst.display()));
-        Some(dst)
+    /// The driver Wintun will load, or nothing. The exe carries its own copy
+    /// and `main` extracts it to `%ProgramData%\SmartVPN` at every start, so a
+    /// machine with no candidate has a broken install — there is nothing here
+    /// to fetch over the network, and nothing is.
+    pub(crate) fn ensure_dll(notes: &mut Vec<String>) -> Option<PathBuf> {
+        existing_dll(&dll_candidates(), notes)
+    }
+
+    pub(crate) fn existing_dll(
+        candidates: &[PathBuf],
+        notes: &mut Vec<String>,
+    ) -> Option<PathBuf> {
+        candidates.iter().find(|p| p.exists()).cloned().or_else(|| {
+            notes.push(
+                "wintun.dll was not found next to the exe, in LOCALAPPDATA or in PROGRAMDATA; \
+                 start `smartvpn` once to extract the copy the exe carries"
+                    .into(),
+            );
+            None
+        })
     }
 
     fn external_ok() -> bool {
@@ -1025,6 +1009,47 @@ mod imp {
         report.cleanup_ok = cleanup.delete();
         report.ok = report.captured_to_dest > 0 && report.external_ok && report.cleanup_ok;
         report
+    }
+}
+
+/// The driver comes from the exe now, so a run whose candidate list is empty is
+/// a broken install: it is reported, and no archive is fetched or unpacked.
+#[cfg(all(test, windows))]
+mod wintun_dll_tests {
+    use super::imp;
+
+    #[test]
+    fn a_missing_wintun_is_reported_and_never_fetched() {
+        use std::path::PathBuf;
+
+        let scratch =
+            std::env::temp_dir().join(format!("smartvpn-no-wintun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let absent = scratch.join("SmartVPN").join("wintun.dll");
+
+        let mut notes = Vec::new();
+        assert_eq!(imp::existing_dll(std::slice::from_ref(&absent), &mut notes), None);
+        assert!(notes.iter().any(|n| n.contains("wintun.dll")), "{notes:?}");
+        assert!(!absent.exists(), "no driver appeared");
+        assert!(
+            std::fs::read_dir(&scratch).unwrap().next().is_none(),
+            "and nothing was fetched or unpacked into the profile directory"
+        );
+
+        // The first candidate that exists wins, in the order the loader scans.
+        let live = scratch.join("live.dll");
+        std::fs::write(&live, b"MZ not really wintun").unwrap();
+        let candidates = [absent.clone(), live.clone()];
+        assert_eq!(imp::existing_dll(&candidates, &mut notes), Some(live));
+
+        // ProgramData is one of the places it looks, so the copy `main` extracts
+        // is found by a run whose own profile directory never had a driver.
+        if let Ok(pd) = std::env::var("PROGRAMDATA") {
+            let shared = PathBuf::from(pd).join("SmartVPN").join("wintun.dll");
+            assert!(imp::dll_candidates().contains(&shared), "{:?}", imp::dll_candidates());
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
 

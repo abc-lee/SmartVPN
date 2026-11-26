@@ -31,7 +31,9 @@ getrandom = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
+# A non-Windows test build still runs the updater tests, which hash fixtures.
 sha2 = { workspace = true }
 tempfile = "3.27.0"
