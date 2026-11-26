@@ -24,6 +24,17 @@ pub use smart::{route_id, smart_active, smart_snapshot, RouteId};
 use serde::Serialize;
 use std::sync::{Arc, OnceLock};
 
+/// Spawn a console helper without a console window. A GUI-subsystem parent
+/// otherwise gives every `route`/`netsh`/`fltmc`/`ping` a fresh console.
+#[cfg(windows)]
+pub(crate) fn no_window(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+pub(crate) fn no_window(_cmd: &mut std::process::Command) {}
+
 /// The forwarding path publishes its accounting here; the control plane reads
 /// it. One engine per process, so a global is enough and keeps the long
 /// `run_relay` signature untouched.
@@ -841,7 +852,9 @@ mod imp {
         // `fltmc` only succeeds for elevated processes and does not depend on
         // any optional service (unlike `net session`, which needs the Server
         // service and yields false negatives when it is stopped).
-        std::process::Command::new("fltmc")
+        let mut command = std::process::Command::new("fltmc");
+        crate::no_window(&mut command);
+        command
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -991,7 +1004,9 @@ mod imp {
         let deadline = Instant::now() + Duration::from_secs(seconds.min(30));
         report.ping_spawned = true;
         while Instant::now() < deadline {
-            let st = std::process::Command::new("ping")
+            let mut ping = std::process::Command::new("ping");
+            crate::no_window(&mut ping);
+            let st = ping
                 .args(["-n", "1", "-w", "800", dest])
                 .status();
             report.ping_succeeded |= st.map(|s| s.success()).unwrap_or(false);

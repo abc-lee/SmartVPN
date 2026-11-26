@@ -770,7 +770,9 @@ mod imp {
     }
 
     fn is_admin() -> bool {
-        std::process::Command::new("fltmc")
+        let mut command = std::process::Command::new("fltmc");
+        crate::no_window(&mut command);
+        command
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -3249,7 +3251,9 @@ pub fn run_bounded(
     args: &[String],
     budget: Duration,
 ) -> Result<std::process::Output, String> {
-    let mut child = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    crate::no_window(&mut command);
+    let mut child = command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
