@@ -2484,8 +2484,7 @@ mod imp {
                                         let _live = crate::live::LiveGuard::new(live_id);
                                         let mut stream = crate::live::Counted::new(
                                             super::Prefixed::new(head, stream),
-                                            live.from_client.clone(),
-                                            live.to_client.clone(),
+                                            live.clone(),
                                         );
                                         // The node leg is a real TCP connection
                                         // we own: the TLS stream sits on top of
@@ -2702,8 +2701,7 @@ mod imp {
                                     let live_guard = crate::live::LiveGuard::new(live_id);
                                     let mut stream = crate::live::Counted::new(
                                         super::Prefixed::new(head, stream),
-                                        live.from_client.clone(),
-                                        live.to_client.clone(),
+                                        live.clone(),
                                     );
                                     // A direct flow is the one path where we are
                                     // the TCP endpoint *and* there is no node to

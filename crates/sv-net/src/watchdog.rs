@@ -1,4 +1,4 @@
-// Per-flow watchdog: B (no upstream byte after a client request), C
+// Per-flow watchdog: B (no upstream application data after a client request), C
 // (in-flight bytes frozen), and sustained RTT above the mode threshold.
 
 use crate::live::LiveBytes;
@@ -46,10 +46,12 @@ pub struct Watchdog {
     #[allow(dead_code)]
     mode: Mode,
     threshold_ms: u32,
+    /// The instant the client's newest application payload left, and the instant
+    /// the upstream's newest application payload arrived. Both `None` until that
+    /// direction has carried payload at all. These are arrival instants, not tick
+    /// times: a request that went unanswered a minute ago is still unanswered.
     last_client_at: Option<Instant>,
     last_upstream_at: Option<Instant>,
-    last_from_client: u64,
-    last_to_client: u64,
     last_in_flight: u32,
     last_bytes_in: u64,
     last_bytes_out: u64,
@@ -66,7 +68,6 @@ impl Watchdog {
         Self {
             mode, threshold_ms,
             last_client_at: None, last_upstream_at: None,
-            last_from_client: 0, last_to_client: 0,
             last_in_flight: 0, last_bytes_in: 0, last_bytes_out: 0,
             progress_at: now, rtt_since: None, last_sample: None,
         }
@@ -79,20 +80,41 @@ impl Watchdog {
         self.last_sample
     }
 
-    pub fn note_bytes(&mut self, from_client: u64, to_client: u64, now: Instant) {
-        if from_client > self.last_from_client {
-            self.last_client_at = Some(now);
+    /// B's feed: each direction's **application payload** total and the instant
+    /// it last carried any, as [`crate::live::LiveBytes`] counted them.
+    ///
+    /// Application payload only, and that is the whole point. A TLS handshake
+    /// record, an alert, a NewSessionTicket, a change-cipher-spec byte or the
+    /// header of a half-read record are bytes the peer sent; none of them is an
+    /// answer to what the client asked, and none of them may restart the clock
+    /// on a request that is still unanswered. A `None` clock means that direction
+    /// has never carried payload, which is not evidence that it stopped carrying
+    /// it, so it never clears a clock the other direction already set.
+    pub fn note_app_bytes(
+        &mut self,
+        from_app: u64,
+        to_app: u64,
+        client_at: Option<Instant>,
+        upstream_at: Option<Instant>,
+    ) {
+        // A total of zero says no payload ever passed, so the matching clock has
+        // nothing behind it and is not believed.
+        if from_app > 0 {
+            if let Some(c) = client_at {
+                self.last_client_at = Some(c);
+            }
         }
-        if to_client > self.last_to_client {
-            self.last_upstream_at = Some(now);
+        if to_app > 0 {
+            if let Some(u) = upstream_at {
+                self.last_upstream_at = Some(u);
+            }
         }
-        self.last_from_client = from_client;
-        self.last_to_client = to_client;
     }
 
-    /// B: a request was sent, the client has stopped sending, and no upstream
-    /// byte came back. This is byte-only evidence — it needs no TCP_INFO at all,
-    /// so it stays valid when the sample fails or reports `RttUs == 0`.
+    /// B: application payload was sent, the client has sent no newer payload, and
+    /// no upstream payload came back after it. This is byte-only evidence — it
+    /// needs no TCP_INFO at all, so it stays valid when the sample fails or
+    /// reports `RttUs == 0`.
     pub fn check_no_response(&self, now: Instant) -> Trigger {
         if let Some(c) = self.last_client_at {
             let outstanding = match self.last_upstream_at {
@@ -486,11 +508,12 @@ pub enum CopyOutcome {
 /// which is a degraded flow, not a dead one. A full intent channel defers the
 /// intent to a later tick; it never blocks the copy. The watchdog is borrowed so
 /// the caller keeps it — [`Watchdog::last_sample`] carries the RTT/in-flight
-/// numbers into the flow record. B is judged from the byte counters alone, so it
-/// fires even when TCP_INFO cannot be read, and any trigger clears the flow's
-/// healthy flag so it stops counting towards [`active_domain_count`], recording
-/// that trigger as the flow's current breach; a tick that finds nothing clears
-/// the current breach without restoring the flag. Every tick also refreshes the
+/// numbers into the flow record. B is judged from the application-payload
+/// counters alone, so it fires even when TCP_INFO cannot be read and stays armed
+/// while the peer answers with nothing but protocol bytes, and any trigger clears
+/// the flow's healthy flag so it stops counting towards [`active_domain_count`],
+/// recording that trigger as the flow's current breach; a tick that finds nothing
+/// clears the current breach without restoring the flag. Every tick also refreshes the
 /// flow record ([`crate::flows::refresh`]) with the newest sample and the
 /// current verdict — `stalled` while a breach is current, `open` once the ticks
 /// stop blaming it: the latch is evidence for the probe gate, not a statement
@@ -529,11 +552,17 @@ where
             }
             _ = tick.tick() => {
                 let now = Instant::now();
-                let (from, to) = live.totals();
-                watchdog.note_bytes(from, to, now);
-                // B is byte-only: it is checked every tick, whatever the sample
-                // says. A socket whose TCP_INFO cannot be read (or whose RttUs
-                // is 0) still owes the client an answer.
+                // B reads the application-payload counters, never the raw ones:
+                // the flow's raw side can be busy with handshake and control
+                // records while its request still sits unanswered. Each counter
+                // comes with the instant its payload passed, so the request clock
+                // is the request's own age rather than this tick's.
+                let (from_app, to_app) = live.app_totals();
+                let (client_at, upstream_at) = live.app_times();
+                watchdog.note_app_bytes(from_app, to_app, client_at, upstream_at);
+                // B is payload-only, not sample-based: it is checked every tick,
+                // whatever the sample says. A socket whose TCP_INFO cannot be read
+                // (or whose RttUs is 0) still owes the client an answer.
                 let b = watchdog.check_no_response(now);
                 let mut trigger = b;
                 if let Ok(sample) = source.sample(socket) {
@@ -613,7 +642,7 @@ mod tests {
     fn b_triggers_after_sixty_seconds_without_an_upstream_byte() {
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::IpDirect, 300, t0);
-        w.note_bytes(10, 0, t0);
+        w.note_app_bytes(10, 0, Some(t0), None);
         assert_eq!(w.observe(&sample(1000, 0, 0, 10), t0 + Duration::from_secs(59)), Trigger::None);
         assert_eq!(w.observe(&sample(1000, 0, 0, 10), t0 + Duration::from_secs(60)), Trigger::NoResponse);
     }
@@ -622,18 +651,29 @@ mod tests {
     fn b_clears_when_the_upstream_answers() {
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::IpDirect, 300, t0);
-        w.note_bytes(10, 0, t0);
-        w.note_bytes(10, 1, t0 + Duration::from_secs(5));
+        w.note_app_bytes(10, 0, Some(t0), None);
+        w.note_app_bytes(10, 1, Some(t0), Some(t0 + Duration::from_secs(5)));
         assert_eq!(w.observe(&sample(1000, 0, 1, 10), t0 + Duration::from_secs(70)), Trigger::None);
     }
 
     #[test]
+    fn a_protocol_byte_clock_without_app_payload_does_not_arm_b() {
+        // The counters are what make a clock mean anything: no application
+        // payload has left this flow, so nothing is waiting for an answer and the
+        // flow is idle rather than stalled.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::Node, 500, t0);
+        w.note_app_bytes(0, 0, Some(t0), Some(t0));
+        assert_eq!(w.check_no_response(t0 + Duration::from_secs(3600)), Trigger::None);
+    }
+
+    #[test]
     fn b_fires_without_tcp_info() {
-        // B is byte-only: a flow whose TCP_INFO cannot be read (or whose
+        // B is payload-only: a flow whose TCP_INFO cannot be read (or whose
         // RttUs is 0) must still be recognised as unanswered.
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::Node, 500, t0);
-        w.note_bytes(10, 0, t0);
+        w.note_app_bytes(10, 0, Some(t0), None);
         assert_eq!(w.check_no_response(t0 + Duration::from_secs(60)), Trigger::NoResponse);
     }
 
@@ -641,7 +681,7 @@ mod tests {
     fn idle_flow_does_not_trigger_b() {
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
-        w.note_bytes(0, 10, t0);
+        w.note_app_bytes(0, 10, None, Some(t0));
         assert_eq!(w.observe(&sample(1000, 0, 10, 0), t0 + Duration::from_secs(3600)), Trigger::None);
     }
 
@@ -1523,15 +1563,16 @@ mod tests {
         // a flow that sent and got nothing back is unhealthy even when the OS
         // refuses to describe the socket.
         let t0 = Instant::now();
-        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0 - Duration::from_secs(61));
-        w.note_bytes(10, 0, t0 - Duration::from_secs(61));
+        let asked = t0 - Duration::from_secs(61);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, asked);
+        w.note_app_bytes(10, 0, Some(asked), None);
 
         let (mut client, _client_peer) = tokio::io::duplex(64);
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
         let (_guard, control) = register_flow(direct_meta(Some("b.example")));
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
         let live = Arc::new(LiveBytes::default());
-        live.from_client.store(10, Ordering::Relaxed);
+        live.note_app_from_client(10, asked);
         let source = BrokenSource { calls: AtomicU64::new(0) };
 
         let outcome = {
@@ -1568,6 +1609,130 @@ mod tests {
             other => panic!("the stop must carry the breach, got {other:?}"),
         }
         assert!(w.last_sample().is_none(), "a source that cannot sample records nothing");
+    }
+
+    /// A TLS record: content type, version 0x0303, length, body.
+    fn tls_record(kind: u8, body: &[u8]) -> Vec<u8> {
+        let n = body.len() as u16;
+        let mut v = vec![kind, 0x03, 0x03, (n >> 8) as u8, (n & 0xff) as u8];
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[tokio::test]
+    async fn guarded_copy_does_not_read_a_tls_handshake_as_an_answer() {
+        // R7: the client sent its request a minute ago and the peer has been
+        // answering with TLS protocol records ever since. The raw counters say
+        // the upstream is talking; the application counters say nothing has come
+        // back, and B has to believe the application counters.
+        let t0 = Instant::now();
+        let asked = t0 - Duration::from_secs(61);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+
+        let (client, _client_peer) = tokio::io::duplex(4096);
+        let (mut upstream, mut upstream_peer) = tokio::io::duplex(4096);
+        let live = Arc::new(LiveBytes::default());
+        // The request itself, counted when it left: 28 bytes on the wire, 23 of
+        // them the body of one application_data record.
+        live.from_client.store(28, Ordering::Relaxed);
+        live.note_app_from_client(23, asked);
+
+        let answer = [
+            tls_record(22, b"ServerHello"),
+            tls_record(20, &[0x01]),
+            tls_record(21, &[0x01, 0x00]),
+        ]
+        .concat();
+        let (_guard, control) = register_flow(direct_meta(Some("r7-handshake.example")));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let mut counted = crate::live::Counted::new(client, live.clone());
+        let source = FixedSource::new(sample(10_000, 0, 0, 0));
+        // Already queued on the upstream leg: a server that only ever sends
+        // handshake, change-cipher-spec and alert records.
+        upstream_peer.write_all(&answer).await.unwrap();
+
+        let outcome = {
+            let copy = copy_with_watchdog(
+                &mut counted, &mut upstream, 0 as RawSocket, &source,
+                live.clone(), &mut w, control.clone(), Some(&tx),
+            );
+            tokio::pin!(copy);
+            tokio::select! {
+                r = &mut copy => panic!("the copy must keep running: {r:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+            }
+            match rx.try_recv() {
+                Ok(ResetIntent::NoResponse(ResetScope::Smart { domain, .. })) => {
+                    assert_eq!(domain.as_str(), "r7-handshake.example");
+                }
+                other => panic!("an unanswered request must still fire B, got {other:?}"),
+            }
+            assert_eq!(live.app_totals().1, 0, "a handshake record is not an answer");
+            assert_eq!(live.totals().1, answer.len() as u64, "the raw upstream bytes did move");
+            assert_eq!(
+                control.current(),
+                Some(Trigger::NoResponse),
+                "protocol records cannot answer the request, so the breach stays current",
+            );
+
+            control.cancel();
+            copy.await
+        };
+        match outcome {
+            CopyOutcome::Stopped(Trigger::NoResponse) => {}
+            other => panic!("the stop must carry the breach, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_copy_clears_b_once_the_upstream_sends_application_data() {
+        // The mirror image: the same armed request, but this time the peer does
+        // answer with an application_data record, so the tick after it passes
+        // through the counter blames nothing.
+        let t0 = Instant::now();
+        let asked = t0 - Duration::from_secs(61);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+
+        let (client, _client_peer) = tokio::io::duplex(4096);
+        let (mut upstream, mut upstream_peer) = tokio::io::duplex(4096);
+        let live = Arc::new(LiveBytes::default());
+        live.from_client.store(28, Ordering::Relaxed);
+        live.note_app_from_client(23, asked);
+
+        let (_guard, control) = register_flow(direct_meta(Some("r7-answered.example")));
+        let (tx, _rx) = mpsc::channel::<ResetIntent>(8);
+        let mut counted = crate::live::Counted::new(client, live.clone());
+        let source = FixedSource::new(sample(10_000, 0, 0, 0));
+        let answer = tls_record(23, b"HTTP/1.1 200 OK");
+
+        let feed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            upstream_peer.write_all(&answer).await.unwrap();
+        });
+
+        let outcome = {
+            let copy = copy_with_watchdog(
+                &mut counted, &mut upstream, 0 as RawSocket, &source,
+                live.clone(), &mut w, control.clone(), Some(&tx),
+            );
+            tokio::pin!(copy);
+            tokio::select! {
+                r = &mut copy => panic!("the copy must keep running: {r:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+            }
+            assert_eq!(live.app_totals().1, 15, "the answer is application payload");
+            assert!(control.current().is_none(), "the newest tick must blame nothing");
+            assert_eq!(control.last_trigger(), Some(Trigger::NoResponse), "the breach it did blame stays recorded");
+            assert!(!control.is_healthy(), "one quiet tick does not restore the probe gate");
+
+            control.cancel();
+            copy.await
+        };
+        feed.await.unwrap();
+        match outcome {
+            CopyOutcome::Stopped(Trigger::NoResponse) => {}
+            other => panic!("the stop must carry the breach, got {other:?}"),
+        }
     }
 
     // ---- Task 4 fix: the intent channel is optional, the sample survives ----
@@ -1663,7 +1828,7 @@ mod tests {
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::Node, 500, t0);
         assert!(w.last_sample().is_none(), "no sample has been read yet");
-        w.note_bytes(10, 0, t0);
+        w.note_app_bytes(10, 0, Some(t0), None);
         let stuck = TcpSample { state: 4, rtt_us: 12_345, bytes_in_flight: 8192,
             bytes_retrans: 77, timeout_episodes: 1, bytes_in: 100, bytes_out: 200 };
         assert_eq!(w.observe(&stuck, t0 + Duration::from_secs(60)), Trigger::NoResponse);

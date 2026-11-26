@@ -67,22 +67,44 @@ Rules:
 
 ## Trigger B: client waiting for a response
 
-B is armed only when the client has stopped sending:
+B is armed only when the client has stopped sending, and it counts
+**application payload**, never "any byte that moved" (R7):
 
-1. Record `last_client_byte_at` and `last_upstream_byte_at`.
-2. B is pending only if `last_client_byte_at > last_upstream_byte_at`.
-3. Trigger when `now - last_client_byte_at >= 60s` and no upstream byte arrived.
-4. Any upstream byte clears B.
-5. Any new client byte restarts the timer.
+1. Record `last_client_payload_at` and `last_upstream_payload_at` per direction —
+   the instant each direction last carried application payload
+   (`live::LiveBytes::app_times`, fed by `live::TlsSniff`).
+2. B is pending only if `last_client_payload_at > last_upstream_payload_at`, and
+   only if that direction's payload counter actually says something was sent.
+3. Trigger when `now - last_client_payload_at >= 60s` and no upstream payload
+   arrived after it.
+4. Upstream application data clears B. Protocol bytes do not: a TLS record header,
+   a handshake record (which in TLS 1.3 also carries the NewSessionTicket), an
+   alert, a change-cipher-spec byte or the half of a record that has not been read
+   yet are what the peer sent, not what the client asked for. A node that keeps
+   renegotiating or handing out tickets is still "talking", and counting those
+   bytes kept a dead flow open forever.
+5. New client payload restarts the timer, from the instant that payload left — not
+   from the instant of the tick that noticed it.
+
+The payload counters come from one `TlsSniff` per direction: the first two bytes
+classify the stream (content type `0x14..=0x17` with version major 3 is TLS,
+anything else is plaintext, and a single leading byte is held until the second
+arrives), the five-byte record header is followed across fragmented writes, and
+only `application_data` (23) bodies count. A plaintext stream counts every byte.
+The raw byte counters are unchanged and still book the flow record's byte totals;
+they are simply no longer evidence about whether a request was answered.
 
 Consequences:
 
 - A completed request/response is not pending; idle WebSocket/SSE flows are not
   pending.
 - A long upload is not pending while the client keeps sending.
-- A request that was fully sent and gets no response for 60s triggers.
+- A request that was fully sent and gets no response for 60s triggers, whatever
+  protocol traffic the peer produces in the meantime.
 - Flow-level only: an HTTP/2 connection with one stalled stream but other
-  streams receiving bytes will not trigger. This is a known limitation.
+  streams receiving bytes will not trigger. A SETTINGS, PING or WINDOW_UPDATE
+  frame sits inside `application_data`, so this layer cannot tell it from payload
+  either. Both are known limitations.
 
 ## Trigger C: in-flight bytes stop moving
 
@@ -256,10 +278,13 @@ Aggregate counters:
 
 Unit:
 
-- B: client sends, no upstream bytes for 60s -> trigger
-- B: upstream byte arrives -> clear
-- B: client keeps sending -> no trigger
+- B: client sends application payload, no upstream payload for 60s -> trigger
+- B: upstream application data arrives -> clear
+- B: upstream sends nothing but TLS protocol records -> still armed (R7)
+- B: client keeps sending payload -> no trigger
 - B: idle WebSocket/SSE -> no trigger
+- TLS sniff: only `application_data` bodies count; a record header or body split
+  across writes is still followed; a plaintext stream counts every byte
 - C: in-flight/bytes unchanged 60s -> trigger
 - C: in-flight constant but bytes progress -> no trigger
 - RTT sustained 30s -> trigger; one spike -> no trigger
