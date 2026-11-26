@@ -2640,16 +2640,70 @@ fn smart_route_confirmed(
 const SMART_CONFIRM_BUDGET: Duration = Duration::from_secs(10);
 const SMART_CONFIRM_POLL: Duration = Duration::from_millis(250);
 
+/// The cooldown key for a scope: the endpoint or the route it names, never a
+/// fingerprint or a route *identity* — both move every time the route does, and
+/// a key that moves with them restarts the backoff ladder on every refresh.
+#[cfg(windows)]
+fn reset_gate_key(scope: &sv_net::watchdog::ResetScope) -> String {
+    use sv_net::watchdog::ResetScope;
+    match scope {
+        ResetScope::Node { node, .. } => format!("node:{node}"),
+        ResetScope::Smart { profile, domain, .. } => format!("smart:{profile}:{domain}"),
+        ResetScope::Target(addr) => format!("target:{addr}"),
+    }
+}
+
+/// The close every pass ends with, once it is entitled to close: read the gate
+/// without consuming it, then cancel only the flows the watchdog actually
+/// blamed inside `scope`. The cooldown is spent only if something really
+/// closed, so a pass that found nothing leaves the ladder exactly where it was.
+/// `None` means the gate refused this pass.
+#[cfg(windows)]
+fn close_after_gate(
+    gate: &sv_net::watchdog::ResetGate,
+    key: &str,
+    scope: &sv_net::watchdog::ResetScope,
+) -> Option<usize> {
+    if !gate.ready(key, Instant::now()) {
+        return None;
+    }
+    let n = sv_net::watchdog::cancel_unhealthy_scope(scope, sv_net::watchdog::RESET_CAP);
+    if n > 0 {
+        gate.commit(key, Instant::now());
+    }
+    Some(n)
+}
+
+/// B's pass. The flow reported the whole case itself — it sent a request and no
+/// upstream byte came back for a full [`NO_PROGRESS`](sv_net::watchdog::NO_PROGRESS)
+/// window — so there is nothing to confirm it against: another node working says
+/// nothing about this leg, and a route that has not moved yet says nothing about
+/// a request that was never answered. Waiting for either only keeps a flow that
+/// is already dead open for the confirmation budget. What bounds this pass
+/// instead is the scope: the flows the watchdog blamed, the route or target this
+/// flow was dialling, `RESET_CAP` per pass, and the same cooldown ladder.
+#[cfg(windows)]
+fn close_no_response_flows(
+    gate: &sv_net::watchdog::ResetGate,
+    scope: &sv_net::watchdog::ResetScope,
+) -> Option<usize> {
+    let key = reset_gate_key(scope);
+    close_after_gate(gate, &key, scope)
+}
+
 /// Installs the flow registry's intent channel and starts the coordinator that
 /// turns an accusation into a verdict. Must run before `run_relay`: a flow that
 /// starts first has no channel and can only report itself unhealthy.
 ///
-/// Every pass is **confirm → `ready` → cancel → `commit`**. An independent
+/// A confirmed pass is **confirm → `ready` → cancel → `commit`**: an independent
 /// measurement first (another node working, or the smart route having moved),
 /// then the gate read without consuming it, then only the flows the watchdog
 /// actually blamed, and the cooldown is spent only if something was really
-/// closed. Target intents are logged and never reset anything: no target canary
-/// exists, so an IP-only stall has nothing to confirm against.
+/// closed. B (`NoResponse`) is the exception: the flow is its own witness, so
+/// that pass skips the confirmation and goes straight to `ready` → cancel →
+/// `commit` on the same scope. Target intents are logged and never reset
+/// anything: no target canary exists, so an IP-only stall has nothing to confirm
+/// against.
 #[cfg(windows)]
 fn spawn_reset_coordinator(engine: Arc<EngineState>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
@@ -2662,10 +2716,10 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     let sv_net::watchdog::ResetScope::Node { ref node, .. } = scope else {
                         continue;
                     };
-                    // The node name, not its endpoint: the fingerprint moves
+                    // The node name, not its fingerprint: the fingerprint moves
                     // when the node's address does, and the cooldown exists to
                     // bound how often one node may be reset.
-                    let key = format!("node:{node}");
+                    let key = reset_gate_key(&scope);
                     let dash = engine.clone();
                     let failed = node.clone();
                     // A routine round, on a blocking task: it dials every
@@ -2683,24 +2737,21 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                         );
                         continue;
                     }
-                    if !gate.ready(&key, Instant::now()) {
-                        tracing::info!(
-                            "watchdog: node {node} confirmed, but its reset is still inside the cooldown"
-                        );
-                        continue;
-                    }
                     // The scope as the flow reported it: node + fingerprint +
                     // peer, intersected with the flow's own domain/state when it
                     // has one, so a neighbour multiplexed onto the same endpoint
                     // survives.
-                    let n = sv_net::watchdog::cancel_unhealthy_scope(
-                        &scope,
-                        sv_net::watchdog::RESET_CAP,
-                    );
-                    if n > 0 {
-                        gate.commit(&key, Instant::now());
+                    match close_after_gate(&gate, &key, &scope) {
+                        None => {
+                            tracing::info!(
+                                "watchdog: node {node} confirmed, but its reset is still inside the cooldown"
+                            );
+                            continue;
+                        }
+                        Some(n) => {
+                            tracing::info!("watchdog: node {node} confirmed: closed {n} stalled flow(s)")
+                        }
                     }
-                    tracing::info!("watchdog: node {node} confirmed: closed {n} stalled flow(s)");
                 }
                 sv_net::watchdog::ResetIntent::Smart(scope) => {
                     let sv_net::watchdog::ResetScope::Smart {
@@ -2714,7 +2765,7 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     // Profile + domain: the route identity moves every time the
                     // route does, so a gate keyed on it would restart the
                     // backoff ladder on every pin refresh.
-                    let key = format!("smart:{profile}:{domain}");
+                    let key = reset_gate_key(&scope);
                     // The prompt channel, not `request_now`: a route change is
                     // not a passive trigger and must not wait out the backoff.
                     sv_net::probe::request_prompt(domain);
@@ -2737,20 +2788,33 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                         );
                         continue;
                     }
-                    if !gate.ready(&key, Instant::now()) {
-                        tracing::info!(
-                            "watchdog: smart {domain} confirmed, but its reset is still inside the cooldown"
-                        );
-                        continue;
+                    match close_after_gate(&gate, &key, &scope) {
+                        None => {
+                            tracing::info!(
+                                "watchdog: smart {domain} confirmed, but its reset is still inside the cooldown"
+                            );
+                            continue;
+                        }
+                        Some(n) => {
+                            tracing::info!("watchdog: smart {domain} route moved: closed {n} stalled flow(s)")
+                        }
                     }
-                    let n = sv_net::watchdog::cancel_unhealthy_scope(
-                        &scope,
-                        sv_net::watchdog::RESET_CAP,
-                    );
-                    if n > 0 {
-                        gate.commit(&key, Instant::now());
+                }
+                sv_net::watchdog::ResetIntent::NoResponse(scope) => {
+                    // B: no probe, no route movement, no waiting. The flow
+                    // reported the whole case itself and it is already dead, so
+                    // the pass closes the scope it named — which is never the
+                    // node, and only ever the flows the watchdog blamed.
+                    match close_no_response_flows(&gate, &scope) {
+                        None => {
+                            tracing::info!(
+                                "watchdog: no response on {scope:?}, but its reset is still inside the cooldown"
+                            );
+                        }
+                        Some(n) => {
+                            tracing::info!("watchdog: no response on {scope:?}: closed {n} stalled flow(s)")
+                        }
                     }
-                    tracing::info!("watchdog: smart {domain} route moved: closed {n} stalled flow(s)");
                 }
                 sv_net::watchdog::ResetIntent::Target(scope) => {
                     // Deferred until a target canary exists: nothing here can
@@ -5630,6 +5694,121 @@ mod tests {
                 "another profile's or another route's flow survives"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_no_response_stall_closes_its_route_with_no_probe_and_no_move() {
+        // R6: B is the stalled flow's own whole case — it sent a request and no
+        // upstream byte came back for a full window. No other node's probe
+        // confirms or refutes that, and a route that has not moved says nothing
+        // about it, so this pass must not wait for either: it closes the stalled
+        // flows on the route the flow was dialling, and nothing else.
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{register_flow, FlowMeta, ResetGate, ResetScope, Trigger};
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 7 };
+        let scope = ResetScope::Smart {
+            domain: "no-response.example".into(),
+            profile: "A".into(),
+            route,
+        };
+        let meta = |route: RouteId| FlowMeta {
+            id: 0, key: "no-response.example:443".into(),
+            domain: Some("no-response.example".into()),
+            state: Some(sv_smart::State::Free),
+            profile: "A".into(), route: Some(route),
+            node: None, endpoint_fp: 0, peer: None,
+            target: "203.0.113.31:443".parse().unwrap(), via: "direct",
+        };
+        let (_guard_stalled, stalled) = register_flow(meta(route));
+        // A healthy flow on the very same route, and a stalled flow that opened
+        // after the pin refresh, so on a route this scope does not name.
+        let (_guard_healthy, healthy) = register_flow(meta(route));
+        let (_guard_moved, moved) = register_flow(meta(RouteId { state: sv_smart::State::Free, pin_fp: 8 }));
+        for ctl in [&stalled, &moved] {
+            ctl.mark_breach(Trigger::NoResponse);
+        }
+
+        let gate = ResetGate::default();
+        let started = Instant::now();
+        assert_eq!(close_no_response_flows(&gate, &scope), Some(1));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "no probe and no confirm budget to wait out: {:?}",
+            started.elapsed(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_ok(),
+            "the stalled flow on the route is closed"
+        );
+        for ctl in [&healthy, &moved] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "a healthy flow or a flow on another route survives"
+            );
+        }
+        // Something really closed, so the cooldown ladder moved on.
+        assert!(!gate.ready(&reset_gate_key(&scope), Instant::now()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_no_response_stall_on_a_bare_target_closes_that_flow() {
+        // A C/RTT stall on a flow with no route identity is only reported: no
+        // target canary exists, so nothing tells a dead destination from an app
+        // that stopped talking. B is the exception — the flow itself is the
+        // evidence, and it is already dead, so its own target scope closes.
+        use sv_net::watchdog::{register_flow, FlowMeta, ResetGate, ResetScope, Trigger};
+        let scope = ResetScope::Target("203.0.113.32:443".parse().unwrap());
+        let meta = |addr: &str| FlowMeta {
+            id: 0, key: addr.into(), domain: None, state: None,
+            profile: "A".into(), route: None,
+            node: None, endpoint_fp: 0, peer: None,
+            target: addr.parse().unwrap(), via: "direct",
+        };
+        let (_guard_stalled, stalled) = register_flow(meta("203.0.113.32:443"));
+        let (_guard_healthy, healthy) = register_flow(meta("203.0.113.32:443"));
+        let (_guard_elsewhere, elsewhere) = register_flow(meta("203.0.113.33:443"));
+        for ctl in [&stalled, &elsewhere] {
+            ctl.mark_breach(Trigger::NoResponse);
+        }
+
+        let gate = ResetGate::default();
+        assert_eq!(close_no_response_flows(&gate, &scope), Some(1));
+        assert!(tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_ok());
+        for ctl in [&healthy, &elsewhere] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "a healthy flow on the same target, or a stalled flow on another one, survives"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_no_response_pass_spends_the_cooldown_only_when_it_closed_something() {
+        // Two flows on one target report B a second apart: the first pass closes
+        // the first one, the second finds nothing left to close and must leave
+        // the gate exactly where it was.
+        use sv_net::watchdog::{register_flow, FlowMeta, ResetGate, ResetScope, Trigger};
+        let scope = ResetScope::Target("203.0.113.34:443".parse().unwrap());
+        let key = reset_gate_key(&scope);
+        let gate = ResetGate::default();
+        let meta = || FlowMeta {
+            id: 0, key: "203.0.113.34:443".into(), domain: None, state: None,
+            profile: "A".into(), route: None,
+            node: None, endpoint_fp: 0, peer: None,
+            target: "203.0.113.34:443".parse().unwrap(), via: "direct",
+        };
+
+        assert_eq!(close_no_response_flows(&gate, &scope), Some(0), "nothing stalled in scope");
+        assert!(gate.ready(&key, Instant::now()), "a pass that closed nothing spent no cooldown");
+
+        let (_guard, stalled) = register_flow(meta());
+        stalled.mark_breach(Trigger::NoResponse);
+        assert_eq!(close_no_response_flows(&gate, &scope), Some(1));
+        assert!(!gate.ready(&key, Instant::now()), "the pass that closed a flow spent one step");
+        assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "and it is the normal ladder");
     }
 }
 

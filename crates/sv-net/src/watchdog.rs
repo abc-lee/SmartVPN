@@ -283,6 +283,13 @@ impl FlowControl {
 pub enum ResetIntent {
     Node(ResetScope),
     Smart(ResetScope),
+    /// B: the flow sent a request and no upstream byte came back for a whole
+    /// [`NO_PROGRESS`] window. That is the flow's own whole evidence — no other
+    /// node and no route change can confirm or refute it — so the coordinator
+    /// closes the scope straight away instead of looking for a witness. The
+    /// scope is the same route-or-target scope a smart flow would name; B is
+    /// never evidence about a node leg, so this is never a node scope.
+    NoResponse(ResetScope),
     Target(ResetScope),
 }
 
@@ -426,25 +433,38 @@ pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
 /// and sustained RTT, which are evidence about the connection itself, may name
 /// the node. A flow that carries no route identity has no route to reset,
 /// however managed its name is.
+///
+/// B asks for it as `ResetIntent::NoResponse`: the scope is the same route or
+/// target, but the coordinator must not go looking for a witness. Another node
+/// working, or the route not having moved yet, says nothing about a request that
+/// went unanswered — and waiting for either keeps a flow that is already dead
+/// open for the whole confirmation budget.
 fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
+    // Only C and sustained RTT describe the connection itself, so only they may
+    // name the node leg.
+    if matches!(trigger, Trigger::InFlightStall | Trigger::RttSustained) && meta.via == "node" {
+        return ResetIntent::Node(ResetScope::Node {
+            node: meta.node.clone().unwrap_or_default(),
+            endpoint_fp: meta.endpoint_fp,
+            peer: meta.peer.unwrap_or(meta.target),
+            // Node evidence says nothing about the other domains that share
+            // this endpoint, so the scope stays inside this flow's route.
+            domain: meta.domain.clone(),
+            state: meta.state,
+        });
+    }
+    let scope = match (meta.domain.clone(), meta.route) {
+        (Some(domain), Some(route)) => ResetScope::Smart {
+            domain,
+            profile: meta.profile.clone(),
+            route,
+        },
+        _ => ResetScope::Target(meta.target),
+    };
     match trigger {
-        Trigger::InFlightStall | Trigger::RttSustained if meta.via == "node" =>
-            ResetIntent::Node(ResetScope::Node {
-                node: meta.node.clone().unwrap_or_default(),
-                endpoint_fp: meta.endpoint_fp,
-                peer: meta.peer.unwrap_or(meta.target),
-                // Node evidence says nothing about the other domains that share
-                // this endpoint, so the scope stays inside this flow's route.
-                domain: meta.domain.clone(),
-                state: meta.state,
-            }),
-        _ if meta.domain.is_some() && meta.route.is_some() =>
-            ResetIntent::Smart(ResetScope::Smart {
-                domain: meta.domain.clone().unwrap(),
-                profile: meta.profile.clone(),
-                route: meta.route.unwrap(),
-            }),
-        _ => ResetIntent::Target(ResetScope::Target(meta.target)),
+        Trigger::NoResponse => ResetIntent::NoResponse(scope),
+        _ if matches!(scope, ResetScope::Smart { .. }) => ResetIntent::Smart(scope),
+        _ => ResetIntent::Target(scope),
     }
 }
 
@@ -858,10 +878,11 @@ mod tests {
     #[test]
     fn no_response_never_names_the_node() {
         // B means the node leg looked healthy and nothing came back: the only
-        // recovery is a route change, or the flow's own target.
+        // recovery is closing this flow's own route or target, and it needs no
+        // witness, so it arrives as its own intent.
         assert_eq!(
             reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse),
-            ResetIntent::Smart(ResetScope::Smart {
+            ResetIntent::NoResponse(ResetScope::Smart {
                 domain: "example.com".into(),
                 profile: "A".into(),
                 route: RouteId { state: sv_smart::State::Free, pin_fp: 6 },
@@ -869,7 +890,7 @@ mod tests {
         );
         assert_eq!(
             reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse),
-            ResetIntent::Target(ResetScope::Target("203.0.113.7:443".parse().unwrap())),
+            ResetIntent::NoResponse(ResetScope::Target("203.0.113.7:443".parse().unwrap())),
         );
     }
 
@@ -879,12 +900,16 @@ mod tests {
         // flow registered. Nothing names a route, so nothing may be reset as
         // one: the stall is reported against the flow's own target.
         let meta = FlowMeta { route: None, ..direct_meta(Some("example.com")) };
-        for trigger in [Trigger::NoResponse, Trigger::InFlightStall, Trigger::RttSustained] {
+        for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
             assert!(matches!(
                 reset_intent(&meta, trigger),
                 ResetIntent::Target(ResetScope::Target(_)),
             ), "no route identity + {trigger:?}");
         }
+        assert!(matches!(
+            reset_intent(&meta, Trigger::NoResponse),
+            ResetIntent::NoResponse(ResetScope::Target(_)),
+        ), "no route identity + NoResponse");
         // A node flow with C or sustained RTT still names its own endpoint,
         // route identity or no route identity.
         let node = FlowMeta { route: None, ..smart_node_meta(9014, "hk") };
@@ -920,7 +945,7 @@ mod tests {
 
     #[test]
     fn direct_flows_take_the_smart_scope_or_the_target() {
-        for trigger in [Trigger::NoResponse, Trigger::InFlightStall, Trigger::RttSustained] {
+        for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
             assert!(matches!(
                 reset_intent(&direct_meta(Some("example.com")), trigger),
                 ResetIntent::Smart(ResetScope::Smart { .. }),
@@ -930,6 +955,16 @@ mod tests {
                 ResetIntent::Target(ResetScope::Target(_)),
             ), "direct flow + {trigger:?} without domain/state");
         }
+        // B keeps the same scope, but arrives as its own intent: the coordinator
+        // must not go looking for a route change to confirm it.
+        assert!(matches!(
+            reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse),
+            ResetIntent::NoResponse(ResetScope::Smart { .. }),
+        ));
+        assert!(matches!(
+            reset_intent(&direct_meta(None), Trigger::NoResponse),
+            ResetIntent::NoResponse(ResetScope::Target(_)),
+        ));
     }
 
     #[test]
@@ -1511,7 +1546,7 @@ mod tests {
             }
             assert!(source.calls() >= 1, "the tick must still try TCP_INFO, got {}", source.calls());
             match rx.try_recv().expect("B must fire without TCP_INFO") {
-                ResetIntent::Smart(ResetScope::Smart { domain, profile, route }) => {
+                ResetIntent::NoResponse(ResetScope::Smart { domain, profile, route }) => {
                     assert_eq!(
                         (domain.as_str(), profile.as_str(), route),
                         (
@@ -1521,7 +1556,7 @@ mod tests {
                         ),
                     );
                 }
-                other => panic!("a smart-managed flow must emit a smart intent, got {other:?}"),
+                other => panic!("B on a smart-managed flow must emit a no-response smart intent, got {other:?}"),
             }
             assert!(!control.is_healthy(), "a triggered flow must stop suppressing probes");
 

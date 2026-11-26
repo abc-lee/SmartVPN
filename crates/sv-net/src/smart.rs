@@ -209,11 +209,14 @@ pub fn route_id_for(entry: &sv_smart::Domain) -> RouteId {
     }
 }
 
-/// The address half of a route: the family, the published addresses, where they
-/// came from and the name they were resolved for. `at_ms` is deliberately left
-/// out — a refresh that only re-stamps a pin is the same route — and the address
-/// list is sorted, so republishing the same set in the other order is the same
-/// route too.
+/// The address half of a route: the family and the published addresses.
+/// `at_ms` is deliberately left out — a refresh that only re-stamps a pin is the
+/// same route — and the address list is sorted, so republishing the same set in
+/// the other order is the same route too. So is `source`: the same addresses
+/// learned another way are the same places to dial. And so is `target`, the name
+/// the pin happens to have been measured for — a stored pin written before that
+/// field existed, and the same row re-measured with it filled in, describe one
+/// route. Where a pin came from is bookkeeping; where it goes is the route.
 fn pin_fp(pin: &sv_smart::Pin) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -224,8 +227,6 @@ fn pin_fp(pin: &sv_smart::Pin) -> u64 {
     for ip in ips {
         ip.hash(&mut h);
     }
-    pin.source.hash(&mut h);
-    pin.target.hash(&mut h);
     h.finish()
 }
 
@@ -737,15 +738,30 @@ mod tests {
 
     /// One managed row with a pin, the way a probe refresh writes one.
     fn pinned(name: &str, state: State, at_ms: u64, ips: &[&str]) -> Smart {
+        pinned_pin(name, state, at_ms, ips, name, "tls", sv_smart::Family::V4)
+    }
+
+    /// The same row with the pin's own fields named by the test: `target` is the
+    /// name the addresses were measured for (empty on a legacy pin), `source`
+    /// where they came from, `family` which stack they were measured on.
+    fn pinned_pin(
+        name: &str,
+        state: State,
+        at_ms: u64,
+        ips: &[&str],
+        target: &str,
+        source: &str,
+        family: sv_smart::Family,
+    ) -> Smart {
         let mut model = Smart::default();
         let mut entry = Domain::new(name);
         entry.state = state;
         entry.pin = Some(sv_smart::Pin {
-            family: sv_smart::Family::V4,
+            family,
             ips: ips.iter().map(|s| s.to_string()).collect(),
-            source: "tls".into(),
+            source: source.into(),
             at_ms,
-            target: name.into(),
+            target: target.into(),
         });
         model.domains.push(entry);
         model
@@ -815,6 +831,67 @@ mod tests {
         let before = route_id(name).unwrap();
         install(Arc::new(pinned(name, State::Free, 1, &["2.2.2.2", "1.1.1.1"])), "A");
         assert_eq!(before, route_id(name).unwrap());
+        clear_route(name);
+    }
+
+    #[test]
+    fn a_legacy_pin_and_a_resolved_pin_are_the_same_route() {
+        // A pin grew a `target` (the exact name its addresses were measured
+        // for); the rows written before that field exists carry an empty one.
+        // The route is the addresses, so re-measuring a stored legacy row for
+        // its own name must not move the route: a stalled flow registered under
+        // the legacy row would otherwise name a scope nothing matches, and its
+        // reset would never be confirmed.
+        let _guard = lock();
+        let name = "route-legacy-pin.example";
+        install(Arc::new(pinned_pin(name, State::Free, 1, &["1.1.1.1"], "", "tls", sv_smart::Family::V4)), "A");
+        let legacy = route_id(name).expect("the row is managed");
+        install(Arc::new(pinned(name, State::Free, 1, &["1.1.1.1"])), "A");
+        assert_eq!(
+            legacy,
+            route_id(name).unwrap(),
+            "the same addresses with the target filled in are the same route"
+        );
+        clear_route(name);
+    }
+
+    #[test]
+    fn the_pin_target_is_not_part_of_the_route() {
+        // The same addresses published for a resolution measured under another
+        // name (a shared/CNAME target) still describe one place to dial.
+        let _guard = lock();
+        let name = "route-pin-target.example";
+        install(Arc::new(pinned_pin(name, State::Free, 1, &["1.1.1.1"], name, "tls", sv_smart::Family::V4)), "A");
+        let before = route_id(name).unwrap();
+        install(Arc::new(pinned_pin(name, State::Free, 1, &["1.1.1.1"], "other.example", "tls", sv_smart::Family::V4)), "A");
+        assert_eq!(before, route_id(name).unwrap(), "where the pin was measured is not the route");
+        clear_route(name);
+    }
+
+    #[test]
+    fn the_pin_source_is_not_part_of_the_route() {
+        // The same address set learned another way (tls sniff instead of system
+        // resolution) is the same set of places to dial.
+        let _guard = lock();
+        let name = "route-pin-source.example";
+        install(Arc::new(pinned_pin(name, State::Free, 1, &["1.1.1.1"], name, "tls", sv_smart::Family::V4)), "A");
+        let before = route_id(name).unwrap();
+        install(Arc::new(pinned_pin(name, State::Free, 1, &["1.1.1.1"], name, "system", sv_smart::Family::V4)), "A");
+        assert_eq!(before, route_id(name).unwrap(), "who published the addresses is not the route");
+        clear_route(name);
+    }
+
+    #[test]
+    fn the_pin_family_is_part_of_the_route() {
+        // What is left in the fingerprint is the route: family plus the address
+        // set. The same digits under the other family mean a different stack is
+        // dialed, so that is a different route.
+        let _guard = lock();
+        let name = "route-pin-family.example";
+        install(Arc::new(pinned_pin(name, State::Free, 1, &["::1"], name, "tls", sv_smart::Family::V4)), "A");
+        let before = route_id(name).unwrap();
+        install(Arc::new(pinned_pin(name, State::Free, 1, &["::1"], name, "tls", sv_smart::Family::V6)), "A");
+        assert_ne!(before, route_id(name).unwrap(), "another family is another route");
         clear_route(name);
     }
 
