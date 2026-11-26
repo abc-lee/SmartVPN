@@ -36,9 +36,8 @@ if (-not $SkipBuild) {
 }
 
 $exe = Join-Path $root "target/release/smartvpn.exe"
-$dll = Join-Path $root "vendor/wintun/wintun.dll"
 $dllLicense = Join-Path $root "vendor/wintun/LICENSE.txt"
-foreach ($required in @($exe, $dll, $dllLicense, "README.md", "skill/SKILL.md")) {
+foreach ($required in @($exe, $dllLicense, "README.md", "skill/SKILL.md")) {
     if (-not (Test-Path $required)) { throw "missing release input: $required" }
 }
 
@@ -47,7 +46,6 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "skill") | Out-Null
 
 Copy-Item $exe (Join-Path $stage "smartvpn.exe")
-Copy-Item $dll (Join-Path $stage "wintun.dll")
 Copy-Item $dllLicense (Join-Path $stage "wintun-LICENSE.txt")
 Copy-Item "README.md" (Join-Path $stage "README.md")
 Copy-Item "skill/SKILL.md" (Join-Path $stage "skill/SKILL.md")

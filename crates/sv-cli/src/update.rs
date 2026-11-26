@@ -5,7 +5,7 @@
 //! single-instance mutex or touches wintun: the new engine has to be able to
 //! claim both while the old one only watches. There is no installer and no
 //! helper binary — the running exe renames itself out of the way, the staged
-//! pair is copied into place, and the new process is supervised before this one
+//! exe is copied into place, and the new process is supervised before this one
 //! exits. Every failure path puts the previous build back.
 
 use std::ffi::OsString;
@@ -28,13 +28,15 @@ use crate::{
 /// a second time.
 pub const APPLYING_ENV: &str = "SMARTVPN_UPDATE_APPLYING";
 
-/// The names the previous build is parked under while the new one is tried.
+/// The name the previous build is parked under while the new one is tried.
 const OLD_EXE: &str = "smartvpn_old.exe";
-const OLD_DLL: &str = "wintun_old.dll";
-/// The two files a swap moves, spelled as `scripts/package-release.ps1` puts
-/// them in the package.
+/// A build that shipped its wintun driver next to the exe parked that file as
+/// it swapped. This build never makes one, but an upgrade from that build can
+/// find it in the directory, and nothing else would ever clear it away.
+const RETIRED_DLL: &str = "wintun_old.dll";
+/// The one file a swap moves, spelled as `scripts/package-release.ps1` puts it
+/// in the package.
 const EXE_NAME: &str = "smartvpn.exe";
-const DLL_NAME: &str = "wintun.dll";
 
 /// How long the new engine gets to publish itself and answer `/api/state`.
 /// Creating the adapter and the managed hosts block is the slow part; a start
@@ -119,7 +121,7 @@ pub fn apply_pending(publish: Option<PathBuf>, tun: bool) -> Applied {
     let Some(root) = exe.parent().map(|p| p.to_path_buf()) else {
         return Applied::Continue;
     };
-    // A previous start may have left the parked pair behind: it is this
+    // A previous start may have left the parked exe behind: it is this
     // process's own image only when a rollback failed to rename it back.
     sweep_leftovers(&root, &exe);
 
@@ -162,7 +164,7 @@ pub fn apply_pending(publish: Option<PathBuf>, tun: bool) -> Applied {
         );
         return Applied::Continue;
     }
-    let slots = match slots(&root, &exe, &pending) {
+    let slot = match install_slot(&root, &exe, &pending) {
         Ok(s) => s,
         Err(e) => {
             warn!("update: {e}");
@@ -177,17 +179,17 @@ pub fn apply_pending(publish: Option<PathBuf>, tun: bool) -> Applied {
         health: &|publish, child, want, want_tun| wait_healthy(publish, child, want, want_tun, HEALTH_WAIT),
         kill: &stop_child,
     };
-    match install(&slots[0].live, &pending, &slots, &args, publish, tun, &fx) {
+    match install(&slot, &pending, &args, publish, tun, &fx) {
         Ok(()) => {
             // The new engine is answering as v{pending.version}: the marker and
-            // the package it pointed at are spent. The parked pair goes on the
+            // the package it pointed at are spent. The parked exe goes on the
             // next start — this process is still running that exe.
             if let Err(e) = sv_update::staging::clear_pending(&root) {
                 warn!("update: installed v{}, but the marker could not be cleared: {e}", pending.version);
             }
             clear_attempts(&root);
-            // `slots` proved the marker names `updates/<version>/package`, so
-            // this is the one version directory that marker could point at.
+            // `install_slot` proved the marker names `updates/<version>/package`,
+            // so this is the one version directory that marker could point at.
             let spent = root
                 .join(sv_update::staging::UPDATES_DIR)
                 .join(&pending.version);
@@ -264,10 +266,11 @@ fn label(slot: &Slot, step: Step) -> String {
     }
 }
 
-/// The two files this install may move, always the exe first: the plan parks
-/// every live file before it installs any, so a failed copy can never leave the
-/// exe new and the dll old.
-fn slots(root: &Path, exe: &Path, pending: &Pending) -> Result<Vec<Slot>, String> {
+/// The one file this install may move: the executable this process is running.
+/// The wintun driver is inside that exe, so there is no second file to park and
+/// no half-swap to fear — a build that found its driver in ProgramData keeps
+/// using it, and the new exe extracts its own copy before it needs one.
+fn install_slot(root: &Path, exe: &Path, pending: &Pending) -> Result<Slot, String> {
     // `read_pending` already proved the marker names `updates/<version>/package`
     // for a semver version. The install writes next to the running exe, so the
     // shape is proved again here rather than trusted across a module boundary:
@@ -295,48 +298,41 @@ fn slots(root: &Path, exe: &Path, pending: &Pending) -> Result<Vec<Slot>, String
             pending.staged_dir, expected
         ));
     }
-    let package = root.join(rel);
-    let slot = |name: &str, live: PathBuf, parked: &str| Slot {
-        staged: package.join(name),
-        backup: root.join(parked),
-        live_existed: live.exists(),
-        live,
-    };
-    // The dll is always a slot, even when this install directory never had one:
-    // a build that found its `wintun.dll` in ProgramData would otherwise keep
-    // running the machine's old copy next to the new exe.
-    Ok(vec![
-        slot(EXE_NAME, exe.to_path_buf(), OLD_EXE),
-        slot(DLL_NAME, root.join(DLL_NAME), OLD_DLL),
-    ])
+    let staged = root.join(rel).join(EXE_NAME);
+    Ok(Slot {
+        staged,
+        backup: root.join(OLD_EXE),
+        live_existed: exe.exists(),
+        live: exe.to_path_buf(),
+    })
 }
 
-/// The ordered plan: park every live file, then install every staged one. A
-/// name that was never occupied has no Backup step — and so no Restore either,
-/// which is why its undo is the plain `Uninstall` of what was copied in.
-fn plan(slots: &[Slot]) -> Vec<(usize, Step)> {
-    slots
-        .iter()
-        .enumerate()
-        .filter(|(_, slot)| slot.live_existed)
-        .map(|(i, _)| (i, Step::Backup))
-        .chain(slots.iter().enumerate().map(|(i, _)| (i, Step::Install)))
-        .collect()
+/// The ordered plan: park the running exe, then put the staged one in its
+/// place. A name that was never occupied has no Backup step — and so no
+/// Restore either, which is why its undo is the plain `Uninstall` of what was
+/// copied in.
+fn plan(slot: &Slot) -> Vec<Step> {
+    let mut steps = Vec::new();
+    if slot.live_existed {
+        steps.push(Step::Backup);
+    }
+    steps.push(Step::Install);
+    steps
 }
 
 /// Run the plan; on failure undo every step that completed, in reverse. A copy
 /// can die halfway and leave half a file under the live name, so the step that
-/// failed is undone as well — which is the only way a dll that was never there
-/// before is guaranteed not to be there afterwards.
-fn swap(slots: &[Slot], run: &dyn Fn(&Slot, Step) -> Result<(), String>) -> Result<(), String> {
-    let steps = plan(slots);
-    for (n, &(i, step)) in steps.iter().enumerate() {
-        if let Err(e) = run(&slots[i], step) {
+/// failed is undone as well — the only way an exe that was never there before
+/// is guaranteed not to be there afterwards.
+fn swap(slot: &Slot, run: &dyn Fn(&Slot, Step) -> Result<(), String>) -> Result<(), String> {
+    let steps = plan(slot);
+    for (n, &step) in steps.iter().enumerate() {
+        if let Err(e) = run(slot, step) {
             let mut done = steps[..n].to_vec();
             if step == Step::Install {
-                done.push((i, step));
+                done.push(step);
             }
-            let problems = undo(&done, slots, run);
+            let problems = undo(&done, slot, run);
             if problems.is_empty() {
                 return Err(format!("{e}; nothing was left changed"));
             }
@@ -347,20 +343,20 @@ fn swap(slots: &[Slot], run: &dyn Fn(&Slot, Step) -> Result<(), String>) -> Resu
 }
 
 /// Undo a swap that succeeded on disk but produced an unhealthy engine.
-fn revert(slots: &[Slot], run: &dyn Fn(&Slot, Step) -> Result<(), String>) -> Vec<String> {
-    undo(&plan(slots), slots, run)
+fn revert(slot: &Slot, run: &dyn Fn(&Slot, Step) -> Result<(), String>) -> Vec<String> {
+    undo(&plan(slot), slot, run)
 }
 
 fn undo(
-    done: &[(usize, Step)],
-    slots: &[Slot],
+    done: &[Step],
+    slot: &Slot,
     run: &dyn Fn(&Slot, Step) -> Result<(), String>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    for &(i, step) in done.iter().rev() {
+    for &step in done.iter().rev() {
         let back = step.inverse();
-        if let Err(e) = run(&slots[i], back) {
-            problems.push(format!("{}: {e}", label(&slots[i], back)));
+        if let Err(e) = run(slot, back) {
+            problems.push(format!("{}: {e}", label(slot, back)));
         }
     }
     problems
@@ -392,32 +388,31 @@ struct Effects<'a> {
     kill: &'a dyn Fn(&Path, u32) -> Result<(), String>,
 }
 
-/// Swap the pair, start the new exe, and prove it is healthy. On any failure
+/// Swap the exe, start the new one, and prove it is healthy. On any failure
 /// the previous build is back in place when this returns.
 fn install(
-    live_exe: &Path,
+    slot: &Slot,
     pending: &Pending,
-    slots: &[Slot],
     args: &[OsString],
     publish: &Path,
     tun: bool,
     fx: &Effects,
 ) -> Result<(), String> {
-    swap(slots, fx.step)?;
-    let child = match (fx.spawn)(live_exe, args) {
+    swap(slot, fx.step)?;
+    let child = match (fx.spawn)(&slot.live, args) {
         Ok(pid) => pid,
         Err(e) => {
-            let problems = revert(slots, fx.step);
+            let problems = revert(slot, fx.step);
             let how = rollback_note(problems);
             return Err(format!("{e}; the previous build was restored{how}"));
         }
     };
     if let Err(why) = (fx.health)(publish, child, &pending.version, tun) {
-        let stopped = match (fx.kill)(live_exe, child) {
+        let stopped = match (fx.kill)(&slot.live, child) {
             Ok(()) => "the new process was stopped".to_string(),
             Err(e) => format!("the new process could NOT be stopped: {e}"),
         };
-        let problems = revert(slots, fx.step);
+        let problems = revert(slot, fx.step);
         return Err(format!(
             "{why}; {stopped}; the previous build was restored{}",
             rollback_note(problems)
@@ -621,10 +616,11 @@ fn stop_child(exe: &Path, pid: u32) -> Result<(), String> {
     }
 }
 
-/// Remove the parked pair a previous start left, unless this very process is
-/// running from it.
+/// Remove the parked exe a previous start left, unless this very process is
+/// running from it, and the parked driver an older build may have left beside
+/// it. Nothing else on a single-exe machine would ever clear those away.
 fn sweep_leftovers(root: &Path, exe: &Path) {
-    for name in [OLD_EXE, OLD_DLL] {
+    for name in [OLD_EXE, RETIRED_DLL] {
         let path = root.join(name);
         if !path.exists() {
             continue;

@@ -51,7 +51,9 @@ fn version_json(version: &str, product: &str) -> String {
     )
 }
 
-/// The seven paths `scripts/package-release.ps1` puts in a release zip.
+/// The six paths `scripts/package-release.ps1` puts in a release zip: one
+/// executable plus the text that documents it. The wintun driver the exe
+/// carries never appears as a package entry.
 fn valid_entries() -> Vec<Entry> {
     vec![
         f("skill/SKILL.md", b"# skill"),
@@ -60,7 +62,6 @@ fn valid_entries() -> Vec<Entry> {
         f("THIRD-PARTY-NOTICES.txt", b"notices"),
         f("VERSION.json", version_json(VERSION, PRODUCT).as_bytes()),
         f("wintun-LICENSE.txt", b"license"),
-        f("wintun.dll", DLL),
     ]
 }
 
@@ -135,13 +136,15 @@ fn a_valid_package_stages_and_writes_pending() {
         );
     }
     assert_eq!(staged.exe_sha256, sha256_hex(EXE));
-    assert_eq!(staged.dll_sha256, sha256_hex(DLL));
+    assert!(
+        !package.join("wintun.dll").exists(),
+        "a single-exe package never carries a driver of its own"
+    );
 
     let pending = read_pending(root.path()).unwrap().expect("pending marker");
     assert_eq!(pending.version, VERSION);
     assert_eq!(pending.commit, COMMIT);
     assert_eq!(pending.exe_sha256, sha256_hex(EXE));
-    assert_eq!(pending.dll_sha256, sha256_hex(DLL));
     assert!(!pending.created_at.is_empty());
     assert_eq!(pending.staged_dir, format!("{UPDATES_DIR}/{VERSION}/{PACKAGE_DIR}"));
 }
@@ -280,8 +283,8 @@ fn a_directory_entry_is_rejected() {
 fn a_symlink_entry_is_rejected() {
     let root = TempDir::new().unwrap();
     let mut entries = valid_entries();
-    entries.retain(|e| e.name != "wintun.dll");
-    entries.push(link("wintun.dll", "C:\\Windows\\System32\\evil.dll"));
+    entries.retain(|e| e.name != "smartvpn.exe");
+    entries.push(link("smartvpn.exe", "C:\\Windows\\System32\\evil.dll"));
 
     let err = stage(root.path(), &zip_from(&entries)).unwrap_err();
 
@@ -290,14 +293,29 @@ fn a_symlink_entry_is_rejected() {
 }
 
 #[test]
-fn a_package_without_wintun_is_rejected() {
+fn a_package_without_an_exe_is_rejected() {
     let root = TempDir::new().unwrap();
     let mut entries = valid_entries();
-    entries.retain(|e| e.name != "wintun.dll");
+    entries.retain(|e| e.name != "smartvpn.exe");
 
     let err = stage(root.path(), &zip_from(&entries)).unwrap_err();
 
     assert!(matches!(err, Error::MissingEntry { .. }), "{err:?}");
+    assert_no_trace(root.path());
+}
+
+/// A release is one executable. A package that still carries a `wintun.dll` is
+/// the old layout — either built by an old script or tampered with — and the
+/// driver inside the exe is the only one this build may run with.
+#[test]
+fn a_package_that_carries_wintun_is_rejected() {
+    let root = TempDir::new().unwrap();
+    let mut entries = valid_entries();
+    entries.push(f("wintun.dll", DLL));
+
+    let err = stage(root.path(), &zip_from(&entries)).unwrap_err();
+
+    assert!(matches!(err, Error::NotAllowed { .. }), "{err:?}");
     assert_no_trace(root.path());
 }
 
@@ -436,14 +454,24 @@ fn a_modified_staged_exe_self_heals() {
     assert!(!root.path().join(PENDING_FILE).exists(), "the marker must be removed");
 }
 
+/// A marker written by a build that staged a pair names a `dll_sha256` this
+/// build has no use for. It is discarded, not half-understood: the old package
+/// is left for the next start to re-stage as a single exe.
 #[test]
-fn a_modified_staged_dll_self_heals() {
+fn an_old_marker_that_still_names_a_dll_self_heals() {
     let root = TempDir::new().unwrap();
-    let staged = stage(root.path(), &zip_from(&valid_entries())).unwrap();
-    fs::write(staged.staged_dir.join("wintun.dll"), b"swapped").unwrap();
+    stage(root.path(), &zip_from(&valid_entries())).unwrap();
+    let marker = root.path().join(PENDING_FILE);
+    let text = fs::read_to_string(&marker).unwrap();
+    let old = text.replace(
+        "\"created_at\":",
+        &format!("\"dll_sha256\":\"{}\",\"created_at\":", sha256_hex(DLL)),
+    );
+    assert_ne!(text, old, "the marker must carry the created_at field");
+    fs::write(&marker, old).unwrap();
 
     assert!(read_pending(root.path()).unwrap().is_none());
-    assert!(!root.path().join(PENDING_FILE).exists(), "the marker must be removed");
+    assert!(!marker.exists(), "the marker must be removed");
 }
 
 #[test]

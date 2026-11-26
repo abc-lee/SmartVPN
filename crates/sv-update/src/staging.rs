@@ -30,10 +30,11 @@ pub const MAX_TOTAL_UNCOMPRESSED: u64 = MAX_ASSET_SIZE;
 pub const MAX_ENTRY_UNCOMPRESSED: u64 = 256 * 1024 * 1024;
 
 /// The exact paths `scripts/package-release.ps1` puts in a release zip. An
-/// entry that is not one of these is rejected, whatever it claims to be.
-pub const ALLOWED_PATHS: [&str; 7] = [
+/// entry that is not one of these is rejected, whatever it claims to be —
+/// including a `wintun.dll`: the driver is inside the exe now, so a package
+/// that carries one is an old or a tampered archive.
+pub const ALLOWED_PATHS: [&str; 6] = [
     "smartvpn.exe",
-    "wintun.dll",
     "wintun-LICENSE.txt",
     "README.md",
     "skill/SKILL.md",
@@ -42,7 +43,7 @@ pub const ALLOWED_PATHS: [&str; 7] = [
 ];
 
 /// A package without these cannot run, so it is not worth installing.
-pub const REQUIRED_PATHS: [&str; 3] = ["smartvpn.exe", "wintun.dll", "VERSION.json"];
+pub const REQUIRED_PATHS: [&str; 2] = ["smartvpn.exe", "VERSION.json"];
 
 /// What `stage_package` put on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +53,6 @@ pub struct Staged {
     /// Absolute path of `root/updates/<version>/package`.
     pub staged_dir: PathBuf,
     pub exe_sha256: String,
-    pub dll_sha256: String,
     pub total_bytes: u64,
 }
 
@@ -66,7 +66,6 @@ pub struct Pending {
     pub commit: String,
     pub staged_dir: String,
     pub exe_sha256: String,
-    pub dll_sha256: String,
     pub created_at: String,
 }
 
@@ -144,9 +143,9 @@ pub fn stage_package(
 /// Read the marker and prove the staged package is still the one we wrote.
 ///
 /// Anything wrong with it - unreadable JSON, a `staged_dir` that does not
-/// match the version, a missing or modified exe/dll - deletes the marker and
-/// reports "no update pending", so a corrupt staging tree can never brick
-/// startup.
+/// match the version, a marker from an older layout that also names a DLL, a
+/// missing or modified exe - deletes the marker and reports "no update
+/// pending", so a corrupt staging tree can never brick startup.
 pub fn read_pending(root: &Path) -> Result<Option<Pending>, Error> {
     let path = root.join(PENDING_FILE);
     let bytes = match fs::read(&path) {
@@ -182,10 +181,8 @@ fn check_pending(root: &Path, bytes: &[u8]) -> Result<Pending, Error> {
     if pending.version != version {
         return Err(Error::PendingPath { version, staged_dir: pending.staged_dir });
     }
-    for digest in [&pending.exe_sha256, &pending.dll_sha256] {
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Error::Hash);
-        }
+    if pending.exe_sha256.len() != 64 || !pending.exe_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Hash);
     }
 
     // The marker may only name the one directory this version was staged in.
@@ -194,15 +191,10 @@ fn check_pending(root: &Path, bytes: &[u8]) -> Result<Pending, Error> {
         return Err(Error::PendingPath { version, staged_dir: pending.staged_dir });
     }
     let package_dir = root.join(&pending.staged_dir);
-    for (name, expected_sha) in [
-        ("smartvpn.exe", &pending.exe_sha256),
-        ("wintun.dll", &pending.dll_sha256),
-    ] {
-        let path = package_dir.join(name);
-        let actual = sha256_of(&path)?;
-        if &actual != expected_sha {
-            return Err(Error::PendingHash { path });
-        }
+    let path = package_dir.join("smartvpn.exe");
+    let actual = sha256_of(&path)?;
+    if actual != pending.exe_sha256 {
+        return Err(Error::PendingHash { path });
     }
     Ok(pending)
 }
@@ -213,7 +205,6 @@ fn write_pending(root: &Path, staged: &Staged) -> Result<(), Error> {
         commit: staged.commit.clone(),
         staged_dir: format!("{UPDATES_DIR}/{}/{PACKAGE_DIR}", staged.version),
         exe_sha256: staged.exe_sha256.clone(),
-        dll_sha256: staged.dll_sha256.clone(),
         created_at: rfc3339_utc(SystemTime::now()),
     };
     let path = root.join(PENDING_FILE);
@@ -275,7 +266,6 @@ pub(crate) fn extract(
         }
     }
     let exe_sha256 = digests["smartvpn.exe"].clone();
-    let dll_sha256 = digests["wintun.dll"].clone();
 
     let version_file: VersionFile =
         serde_json::from_slice(&fs::read(package_dir.join("VERSION.json")).map_err(|e| Error::Io {
@@ -293,7 +283,6 @@ pub(crate) fn extract(
         commit: version_file.commit,
         staged_dir: package_dir.to_path_buf(),
         exe_sha256,
-        dll_sha256,
         total_bytes: total,
     })
 }

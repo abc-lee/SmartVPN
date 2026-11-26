@@ -34,7 +34,7 @@ SmartVPN 直接创建 Wintun 虚拟网卡，从 IP 层接走整机流量，再�
 
 ### 下载
 
-从 [Releases](https://github.com/abc-lee/SmartVPN/releases) 下载 `SmartVPN-v<version>-win-x64.zip`，解压到固定目录。包内已带 `wintun.dll`，不需要另外安装。
+从 [Releases](https://github.com/abc-lee/SmartVPN/releases) 下载 `SmartVPN-v<version>-win-x64.zip`，解压到固定目录。包内只有 `smartvpn.exe`；`wintun.dll` 已内嵌，启动时释放到 `%ProgramData%\SmartVPN`，不需要另外安装。
 
 右键 `smartvpn.exe`，以管理员身份运行。首次启动会：
 

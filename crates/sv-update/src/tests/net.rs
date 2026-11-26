@@ -32,7 +32,6 @@ use crate::{Asset, Error, Manifest, PRODUCT};
 
 const VERSION: &str = "0.2.0";
 const EXE: &[u8] = b"MZ\x90\x00 fake smartvpn image";
-const DLL: &[u8] = b"MZ\x90\x00 fake wintun image";
 
 // ------------------------------------------------------------- fake servers
 
@@ -244,7 +243,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// The smallest archive `stage_package` accepts: the three required paths,
+/// The smallest archive `stage_package` accepts: the two required paths,
 /// spelled exactly, with a VERSION.json that names this product and version.
 fn package_zip(version: &str) -> Vec<u8> {
     let version_json =
@@ -252,7 +251,7 @@ fn package_zip(version: &str) -> Vec<u8> {
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, body) in
-        [("smartvpn.exe", EXE), ("wintun.dll", DLL), ("VERSION.json", version_json.as_bytes())]
+        [("smartvpn.exe", EXE), ("VERSION.json", version_json.as_bytes())]
     {
         zip.start_file(name, options).unwrap();
         std::io::Write::write_all(&mut zip, body).unwrap();

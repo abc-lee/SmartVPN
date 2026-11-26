@@ -17,9 +17,9 @@ use tempfile::TempDir;
 use super::*;
 
 const OLD_EXE: &[u8] = b"MZ the image that is running now";
-const OLD_DLL: &[u8] = b"MZ the dll that is loaded now";
 const NEW_EXE: &[u8] = b"MZ the image we staged";
-const NEW_DLL: &[u8] = b"MZ the dll we staged";
+/// A driver an older build parked next to the exe while it swapped.
+const PARKED_DLL: &[u8] = b"MZ the dll an older build parked";
 const VERSION: &str = "0.2.0";
 
 fn sha256(bytes: &[u8]) -> String {
@@ -27,23 +27,20 @@ fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// An exe directory with a live pair, a staged v0.2.0 package and the marker
-/// that points at it: the exact shape `sv-update` leaves behind.
+/// An exe directory with the running exe, a staged v0.2.0 package and the
+/// marker that points at it: the exact shape `sv-update` leaves behind.
 fn staged_root() -> TempDir {
     let root = TempDir::new().expect("temp dir");
     let package = root.path().join("updates").join(VERSION).join("package");
     fs::create_dir_all(&package).unwrap();
     fs::write(root.path().join("smartvpn.exe"), OLD_EXE).unwrap();
-    fs::write(root.path().join("wintun.dll"), OLD_DLL).unwrap();
     fs::write(package.join("smartvpn.exe"), NEW_EXE).unwrap();
-    fs::write(package.join("wintun.dll"), NEW_DLL).unwrap();
     fs::write(package.join("VERSION.json"), "{}").unwrap();
     let marker = json!({
         "version": VERSION,
         "commit": "9ee4e93268c6",
         "staged_dir": format!("updates/{VERSION}/package"),
         "exe_sha256": sha256(NEW_EXE),
-        "dll_sha256": sha256(NEW_DLL),
         "created_at": "2026-11-25T05:47:32Z",
     });
     fs::write(root.path().join("pending.json"), marker.to_string()).unwrap();
@@ -64,58 +61,43 @@ fn pending(root: &Path) -> Pending {
         .expect("a staged package is pending")
 }
 
-fn slots_of(root: &Path) -> (Vec<Slot>, Pending) {
+fn slot_of(root: &Path) -> (Slot, Pending) {
     let p = pending(root);
-    let list = slots(root, &root.join("smartvpn.exe"), &p).expect("the fixture marker is well shaped");
-    (list, p)
+    let slot = install_slot(root, &root.join("smartvpn.exe"), &p)
+        .expect("the fixture marker is well shaped");
+    (slot, p)
 }
 
-/// The plan parks every live file before it installs any, so a failed copy can
-/// never leave the exe new and the dll old.
+/// The plan parks the running exe before the staged one takes its place, so a
+/// copy that dies halfway always has the previous image to go back to.
 #[test]
-fn the_plan_parks_every_file_before_it_installs_any() {
+fn the_plan_parks_the_running_exe_before_the_new_one_is_installed() {
     let root = staged_root();
-    let (list, _) = slots_of(root.path());
-    assert_eq!(
-        plan(&list),
-        vec![
-            (0, Step::Backup),
-            (1, Step::Backup),
-            (0, Step::Install),
-            (1, Step::Install),
-        ]
-    );
-    assert_eq!(list[0].backup.file_name().unwrap(), "smartvpn_old.exe");
-    assert_eq!(list[1].backup.file_name().unwrap(), "wintun_old.dll");
-    assert!(list[0].live_existed && list[1].live_existed, "the fixture has both");
+    let (slot, _) = slot_of(root.path());
+    assert_eq!(plan(&slot), vec![Step::Backup, Step::Install]);
+    assert_eq!(slot.backup.file_name().unwrap(), "smartvpn_old.exe");
+    assert!(slot.live_existed, "the fixture has a running exe");
 }
 
-/// The exe directory may never have had a `wintun.dll` of its own — a build can
-/// find the machine's copy in ProgramData. The staged dll is installed anyway,
-/// and when the swap fails it has to be deleted again: there is no parked copy
-/// of a file that was never there to put back.
+/// The name may be unoccupied — a rollback that deleted the copy it had just
+/// installed, or a run from a directory where the exe went missing. There is
+/// nothing to park then, so the only undo of a failed install is removing what
+/// was copied in.
 #[test]
-fn a_missing_wintun_dll_is_installed_and_removed_again_when_the_swap_fails() {
+fn a_missing_exe_has_nothing_to_park_and_is_removed_again_when_the_copy_fails() {
     let root = staged_root();
-    fs::remove_file(root.path().join("wintun.dll")).unwrap();
-    let (list, p) = slots_of(root.path());
-    assert_eq!(list.len(), 2, "the dll is a slot even with no live file");
-    assert!(!list[1].live_existed);
-    assert_eq!(list[1].backup.file_name().unwrap(), "wintun_old.dll");
-    // No Backup for a name that was never occupied, so its only undo is the
-    // removal of what was copied in.
-    assert_eq!(
-        plan(&list),
-        vec![(0, Step::Backup), (0, Step::Install), (1, Step::Install)]
-    );
+    fs::remove_file(root.path().join("smartvpn.exe")).unwrap();
+    let (slot, p) = slot_of(root.path());
+    assert!(!slot.live_existed);
+    assert_eq!(plan(&slot), vec![Step::Install]);
     let calls = Cell::new(0usize);
     let step = |slot: &Slot, s: Step| -> Result<(), String> {
         let n = calls.get();
         calls.set(n + 1);
-        if n == 2 {
+        if n == 0 {
             // A copy that dies halfway leaves half a file under the live name.
-            fs::write(&slot.live, b"half a dll").unwrap();
-            return Err("simulated failure at step 2".to_string());
+            fs::write(&slot.live, b"half an exe").unwrap();
+            return Err("simulated failure at step 0".to_string());
         }
         fs_step(slot, s)
     };
@@ -125,63 +107,42 @@ fn a_missing_wintun_dll_is_installed_and_removed_again_when_the_swap_fails() {
         health: &|_publish, _pid, _want, _tun| Ok(()),
         kill: &|_exe, _pid| Ok(()),
     };
-    let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
-        .expect_err("a failed dll copy is a failed install");
+    let why = install(&slot, &p, &[], &root.path().join("engine.json"), false, &fx)
+        .expect_err("a failed copy is a failed install");
     assert!(why.contains("simulated failure"), "{why}");
     let root = root.path();
-    assert!(!root.join("wintun.dll").exists(), "the half-copied dll went back out");
-    assert!(!root.join("wintun_old.dll").exists(), "there was never anything to park");
-    assert_eq!(live(root, "smartvpn.exe"), OLD_EXE, "the exe is back");
+    assert!(!root.join("smartvpn.exe").exists(), "the half-copied exe went back out");
+    assert!(!root.join("smartvpn_old.exe").exists(), "there was never anything to park");
 }
 
-/// And when the swap works, the missing dll is simply there afterwards — with
-/// no parked copy of a file that never existed.
+/// The same shape with a healthy engine: the exe that was never there is simply
+/// there afterwards, with no parked copy of a file that never existed.
 #[test]
-fn a_missing_wintun_dll_is_installed_from_the_package() {
+fn a_missing_exe_is_installed_from_the_package() {
     let root = staged_root();
-    fs::remove_file(root.path().join("wintun.dll")).unwrap();
-    let (list, p) = slots_of(root.path());
+    fs::remove_file(root.path().join("smartvpn.exe")).unwrap();
+    let (slot, p) = slot_of(root.path());
     let fx = Effects {
         step: &fs_step,
         spawn: &|_exe, _args| Ok(4321),
         health: &|_publish, _pid, _want, _tun| Ok(()),
         kill: &|_exe, _pid| Ok(()),
     };
-    install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
+    install(&slot, &p, &[], &root.path().join("engine.json"), false, &fx)
         .expect("a healthy install");
     let root = root.path();
-    assert_eq!(live(root, "wintun.dll"), NEW_DLL, "the staged dll is the live one now");
-    assert!(!root.join("wintun_old.dll").exists());
-    assert_eq!(live(root, "smartvpn.exe"), NEW_EXE);
+    assert_eq!(live(root, "smartvpn.exe"), NEW_EXE, "the staged exe is the live one now");
+    assert!(!root.join("smartvpn_old.exe").exists());
 }
 
-/// A healthy swap that then fails its health gate rolls the missing-dll case
-/// back the same way: the installed dll is removed, not renamed.
+/// The healthy path: the new exe is in place, the old one is parked beside it,
+/// nothing was stopped, and a driver an older release left next to the exe is
+/// left exactly where it was — the swap's business is the image, not the DLL.
 #[test]
-fn an_unhealthy_swap_that_installed_a_missing_dll_removes_it() {
+fn a_healthy_new_engine_leaves_the_new_exe_installed() {
     let root = staged_root();
-    fs::remove_file(root.path().join("wintun.dll")).unwrap();
-    let (list, p) = slots_of(root.path());
-    let fx = Effects {
-        step: &fs_step,
-        spawn: &|_exe, _args| Ok(std::process::id()),
-        health: &|_publish, _pid, _want, _tun| Err("the new engine never took over traffic".to_string()),
-        kill: &|_exe, _pid| Ok(()),
-    };
-    install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), true, &fx)
-        .expect_err("an unhealthy engine is a failed install");
-    let root = root.path();
-    assert!(!root.join("wintun.dll").exists());
-    assert!(!root.join("wintun_old.dll").exists());
-    assert_eq!(live(root, "smartvpn.exe"), OLD_EXE);
-}
-
-/// The happy path: the new pair is in place, the old one is parked beside it,
-/// and nothing was stopped.
-#[test]
-fn a_healthy_new_engine_leaves_the_new_pair_installed() {
-    let root = staged_root();
-    let (list, p) = slots_of(root.path());
+    fs::write(root.path().join("wintun.dll"), PARKED_DLL).unwrap();
+    let (slot, p) = slot_of(root.path());
     let killed = RefCell::new(Vec::new());
     let fx = Effects {
         step: &fs_step,
@@ -197,60 +158,75 @@ fn a_healthy_new_engine_leaves_the_new_pair_installed() {
             Ok(())
         },
     };
-    install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
+    install(&slot, &p, &[], &root.path().join("engine.json"), false, &fx)
         .expect("a healthy install");
     let root = root.path();
     assert_eq!(live(root, "smartvpn.exe"), NEW_EXE);
-    assert_eq!(live(root, "wintun.dll"), NEW_DLL);
     assert_eq!(live(root, "smartvpn_old.exe"), OLD_EXE);
-    assert_eq!(live(root, "wintun_old.dll"), OLD_DLL);
+    assert_eq!(live(root, "wintun.dll"), PARKED_DLL, "the driver is not the swap to move");
     assert!(killed.borrow().is_empty(), "a healthy engine is never stopped");
+}
+
+/// A swap that only moved the exe is a swap an unhealthy engine can put back in
+/// one step: the installed exe is removed and the parked one renamed back.
+#[test]
+fn an_unhealthy_swap_of_a_missing_exe_removes_it_again() {
+    let root = staged_root();
+    fs::remove_file(root.path().join("smartvpn.exe")).unwrap();
+    let (slot, p) = slot_of(root.path());
+    let fx = Effects {
+        step: &fs_step,
+        spawn: &|_exe, _args| Ok(std::process::id()),
+        health: &|_publish, _pid, _want, _tun| Err("the new engine never took over traffic".to_string()),
+        kill: &|_exe, _pid| Ok(()),
+    };
+    install(&slot, &p, &[], &root.path().join("engine.json"), true, &fx)
+        .expect_err("an unhealthy engine is a failed install");
+    let root = root.path();
+    assert!(!root.join("smartvpn.exe").exists());
+    assert!(!root.join("smartvpn_old.exe").exists());
 }
 
 /// A copy that fails halfway: everything already moved goes back, so the
 /// machine keeps the build it had and the package stays retryable.
 #[test]
-fn a_failed_copy_puts_the_old_pair_back() {
-    for fail_at in [2usize, 3] {
-        let root = staged_root();
-        let (list, p) = slots_of(root.path());
-        let calls = Cell::new(0usize);
-        let step = |slot: &Slot, s: Step| -> Result<(), String> {
-            let n = calls.get();
-            calls.set(n + 1);
-            if n == fail_at {
-                return Err(format!("simulated failure at step {n}"));
-            }
-            fs_step(slot, s)
-        };
-        let fx = Effects {
-            step: &step,
-            spawn: &|_exe, _args| Ok(4321),
-            health: &|_publish, _pid, _want, _tun| Ok(()),
-            kill: &|_exe, _pid| Ok(()),
-        };
-        let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
-            .expect_err("a failed copy is a failed install");
-        assert!(why.contains("simulated failure"), "{why}");
-        let root = root.path();
-        assert_eq!(live(root, "smartvpn.exe"), OLD_EXE, "step {fail_at}");
-        assert_eq!(live(root, "wintun.dll"), OLD_DLL, "step {fail_at}");
-        assert!(!root.join("smartvpn_old.exe").exists(), "step {fail_at}");
-        assert!(!root.join("wintun_old.dll").exists(), "step {fail_at}");
-        // The staged package is untouched, so the next start can retry.
-        assert_eq!(
-            read(&root.join("updates").join(VERSION).join("package").join("smartvpn.exe")),
-            NEW_EXE
-        );
-    }
+fn a_failed_copy_puts_the_old_exe_back() {
+    let root = staged_root();
+    let (slot, p) = slot_of(root.path());
+    let calls = Cell::new(0usize);
+    let step = |slot: &Slot, s: Step| -> Result<(), String> {
+        let n = calls.get();
+        calls.set(n + 1);
+        if n == 1 {
+            return Err(format!("simulated failure at step {n}"));
+        }
+        fs_step(slot, s)
+    };
+    let fx = Effects {
+        step: &step,
+        spawn: &|_exe, _args| Ok(4321),
+        health: &|_publish, _pid, _want, _tun| Ok(()),
+        kill: &|_exe, _pid| Ok(()),
+    };
+    let why = install(&slot, &p, &[], &root.path().join("engine.json"), false, &fx)
+        .expect_err("a failed copy is a failed install");
+    assert!(why.contains("simulated failure"), "{why}");
+    let root = root.path();
+    assert_eq!(live(root, "smartvpn.exe"), OLD_EXE, "the running build is back");
+    assert!(!root.join("smartvpn_old.exe").exists(), "nothing stays parked");
+    // The staged package is untouched, so the next start can retry.
+    assert_eq!(
+        read(&root.join("updates").join(VERSION).join("package").join("smartvpn.exe")),
+        NEW_EXE
+    );
 }
 
 /// The new process runs, but never answers as the version we installed: it is
 /// stopped by pid, and the previous build goes back.
 #[test]
-fn an_unhealthy_new_engine_is_stopped_and_the_old_pair_returns() {
+fn an_unhealthy_new_engine_is_stopped_and_the_old_exe_returns() {
     let root = staged_root();
-    let (list, p) = slots_of(root.path());
+    let (slot, p) = slot_of(root.path());
     let me = std::process::id();
     let killed = RefCell::new(Vec::new());
     let fx = Effects {
@@ -266,34 +242,31 @@ fn an_unhealthy_new_engine_is_stopped_and_the_old_pair_returns() {
             Ok(())
         },
     };
-    let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), true, &fx)
+    let why = install(&slot, &p, &[], &root.path().join("engine.json"), true, &fx)
         .expect_err("an unhealthy engine is a failed install");
     assert!(why.contains("the new process was stopped"), "{why}");
     assert_eq!(*killed.borrow(), vec![me], "the pid we started is the pid we stop");
     let root = root.path();
     assert_eq!(live(root, "smartvpn.exe"), OLD_EXE);
-    assert_eq!(live(root, "wintun.dll"), OLD_DLL);
     assert!(!root.join("smartvpn_old.exe").exists());
-    assert!(!root.join("wintun_old.dll").exists());
 }
 
 /// A process that will not start at all must not leave the exe missing.
 #[test]
 fn a_new_process_that_will_not_start_leaves_the_old_one_in_place() {
     let root = staged_root();
-    let (list, p) = slots_of(root.path());
+    let (slot, p) = slot_of(root.path());
     let fx = Effects {
         step: &fs_step,
         spawn: &|exe, _args| Err(format!("cannot start {}", exe.display())),
         health: &|_publish, _pid, _want, _tun| Ok(()),
         kill: &|_exe, _pid| Ok(()),
     };
-    let why = install(&list[0].live, &p, &list, &[], &root.path().join("engine.json"), false, &fx)
+    let why = install(&slot, &p, &[], &root.path().join("engine.json"), false, &fx)
         .expect_err("no process, no update");
     assert!(why.contains("the previous build was restored"), "{why}");
     let root = root.path();
     assert_eq!(live(root, "smartvpn.exe"), OLD_EXE);
-    assert_eq!(live(root, "wintun.dll"), OLD_DLL);
 }
 
 /// The install writes next to the running exe, so a marker that names anything
@@ -301,35 +274,49 @@ fn a_new_process_that_will_not_start_leaves_the_old_one_in_place() {
 #[test]
 fn a_marker_that_walks_out_of_the_exe_directory_is_refused() {
     let root = staged_root();
+    let marker = |staged_dir: &str| Pending {
+        version: VERSION.into(),
+        commit: "9ee4e93268c6".into(),
+        staged_dir: staged_dir.into(),
+        exe_sha256: sha256(NEW_EXE),
+        created_at: "2026-11-25T05:47:32Z".into(),
+    };
     for bad in ["..", r"..\", r"C:\Windows", "/etc", "updates/../0.2.0/package"] {
-        let p = Pending {
-            version: VERSION.into(),
-            commit: "9ee4e93268c6".into(),
-            staged_dir: bad.into(),
-            exe_sha256: sha256(NEW_EXE),
-            dll_sha256: sha256(NEW_DLL),
-            created_at: "2026-11-25T05:47:32Z".into(),
-        };
-        let why = slots(root.path(), &root.path().join("smartvpn.exe"), &p)
+        let why = install_slot(root.path(), &root.path().join("smartvpn.exe"), &marker(bad))
             .expect_err("{bad} must not be installable");
         assert!(why.contains("not a directory under"), "{bad}: {why}");
     }
     // A well-shaped marker for some other directory is refused too: the success
     // path deletes the directory it names.
     for wrong in ["updates", "updates/0.2.0", "updates/9.9.9/package"] {
-        let p = Pending {
-            version: VERSION.into(),
-            commit: "9ee4e93268c6".into(),
-            staged_dir: wrong.into(),
-            exe_sha256: sha256(NEW_EXE),
-            dll_sha256: sha256(NEW_DLL),
-            created_at: "2026-11-25T05:47:32Z".into(),
-        };
-        let why = slots(root.path(), &root.path().join("smartvpn.exe"), &p)
+        let why = install_slot(root.path(), &root.path().join("smartvpn.exe"), &marker(wrong))
             .expect_err("{wrong} must not be installable");
         assert!(why.contains("not the updates/0.2.0/package directory"), "{wrong}: {why}");
     }
-    assert!(slots(root.path(), &root.path().join("smartvpn.exe"), &pending(root.path())).is_ok());
+    assert!(
+        install_slot(root.path(), &root.path().join("smartvpn.exe"), &pending(root.path())).is_ok()
+    );
+}
+
+/// A build that swapped a pair parked the exe and the driver it moved. The
+/// single-exe build only ever parks the exe, but an upgrade from that build can
+/// start in a directory where an interrupted swap left `wintun_old.dll`, and
+/// nothing else would ever clear it. The parked exe is only ever removed when
+/// this process is not running from it.
+#[test]
+fn the_files_a_previous_build_parked_are_swept() {
+    let root = staged_root();
+    let root = root.path();
+    fs::write(root.join("smartvpn_old.exe"), OLD_EXE).unwrap();
+    fs::write(root.join("wintun_old.dll"), PARKED_DLL).unwrap();
+    sweep_leftovers(root, &root.join("smartvpn.exe"));
+    assert!(!root.join("smartvpn_old.exe").exists());
+    assert!(!root.join("wintun_old.dll").exists());
+    // A rollback that failed to rename the parked exe back leaves this process
+    // running from it: deleting it would delete the running image's own name.
+    fs::write(root.join("smartvpn_old.exe"), OLD_EXE).unwrap();
+    sweep_leftovers(root, &root.join("smartvpn_old.exe"));
+    assert!(root.join("smartvpn_old.exe").exists(), "it never removes its own image");
 }
 
 #[test]
@@ -528,7 +515,7 @@ fn three_failed_attempts_drop_the_marker() {
 #[test]
 fn the_new_process_is_started_with_this_process_s_own_arguments() {
     let root = staged_root();
-    let (list, p) = slots_of(root.path());
+    let (slot, p) = slot_of(root.path());
     let seen = RefCell::new(Vec::new());
     let fx = Effects {
         step: &|_slot, _step| Ok(()),
@@ -542,8 +529,8 @@ fn the_new_process_is_started_with_this_process_s_own_arguments() {
         kill: &|_exe, _pid| Ok(()),
     };
     let args = vec![OsString::from("--tun"), OsString::from("--port")];
-    install(&list[0].live, &p, &list, &args, &root.path().join("engine.json"), false, &fx).unwrap();
+    install(&slot, &p, &args, &root.path().join("engine.json"), false, &fx).unwrap();
     let seen = seen.borrow();
-    assert_eq!(seen[0], list[0].live);
+    assert_eq!(seen[0], slot.live);
     assert_eq!(&seen[1..], &[Path::new("--tun"), Path::new("--port")]);
 }
