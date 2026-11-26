@@ -1,3 +1,8 @@
+// One exe, double-clicked or started by the logon task: no console window of
+// its own. A CLI run launched from a terminal attaches to that terminal's
+// console instead (see `attach_parent_console`), which is why nothing here
+// ever calls `AllocConsole`.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -19,6 +24,10 @@ use sv_sub::source::{RefreshPolicy, Source};
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
+    /// Start the single logon-task process. The task XML and the elevation
+    /// relaunch both pass `--boot`; `boot` as a subcommand is the same command.
+    #[arg(long)]
+    boot: bool,
 }
 
 #[derive(Subcommand)]
@@ -60,13 +69,16 @@ enum Cmd {
         /// Fixed port for the control plane (0 lets the OS choose).
         #[arg(long, default_value_t = 0)]
         port: u16,
-        /// Write {url, port, token, pid} here so an unelevated tray can find us.
+        /// Write {url, port, token, pid} here so a plain `smartvpn` can find us.
         #[arg(long)]
         publish: Option<std::path::PathBuf>,
     },
+    /// The one logon-task process: engine, control plane and tray in it.
+    Boot,
     /// Ask a running engine to stop (it removes its routes and adapter).
     Quit,
-    /// Register the elevated engine as a boot task, so the tray never needs UAC.
+    /// Register the single logon task that runs `--boot`, so nothing here ever
+    /// needs UAC again.
     Install {
         #[arg(long, default_value_t = false)]
         uninstall: bool,
@@ -123,39 +135,90 @@ enum Cmd {
     },
 }
 
-/// A double-clicked console-subsystem exe gets its own console window. Hide it
-/// only when this process is the sole owner; when launched from an existing
-/// terminal the console belongs to the parent and must stay visible.
+/// A windows-subsystem exe starts with no console, so a CLI run launched from a
+/// terminal would write into nothing. Attach to the parent's console when there
+/// is one and the output lands in that terminal. `AllocConsole` is never called:
+/// the double-clicked exe and the logon task must not pop a window, and every
+/// log already goes to `run.log`.
 #[cfg(windows)]
-fn hide_own_console() {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetConsoleWindow};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     unsafe {
-        let mut pids = [0u32; 2];
-        if GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 {
-            let window = GetConsoleWindow();
-            if !window.is_null() {
-                ShowWindow(window, SW_HIDE);
-            }
-        }
-        // ShowWindow only hides the console window; a Windows Terminal tab is
-        // owned by the terminal host and survives. Detaching closes a console
-        // this process owns and leaves a parent shell's tab alone.
-        FreeConsole();
+        // Failure just means there is no parent console (double-click, the
+        // scheduled task); the log file is the output in that case.
+        AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 
 #[cfg(not(windows))]
-fn hide_own_console() {}
+fn attach_parent_console() {}
+
+/// What a no-argument start does, decided from what the machine already has.
+/// The logon-task process owns the engine, the panel and the tray, so a
+/// double-click never starts a second tray and never stops an engine it did not
+/// start: it opens the panel and gets out of the way.
+enum StartAction {
+    OpenPanel(String),
+    Boot,
+    Elevate,
+}
+
+fn decide_no_arg_start(published: Option<String>, admin: bool) -> StartAction {
+    match published {
+        Some(url) => StartAction::OpenPanel(url),
+        None if admin => StartAction::Boot,
+        None => StartAction::Elevate,
+    }
+}
+
+/// Point the default browser at a published panel. Nothing else happens in this
+/// process: the engine keeps the tray, the routes and the panel.
+#[cfg(windows)]
+fn open_panel(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = wide("open");
+    let target = wide(url);
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn open_panel(url: &str) {
+    println!("panel: {url}");
+}
+
+/// The one long-running process: the relay, the control plane and the tray.
+/// It publishes `%PROGRAMDATA%\SmartVPN\engine.json` (serve does that for an
+/// elevated run), so a later no-argument start can find the panel instead of
+/// starting a second engine.
+async fn boot() -> Result<()> {
+    // The task has no shell to set the scope, and the takeover is machine-wide
+    // by intent: every process the user starts goes through the tunnel.
+    std::env::set_var("SMARTVPN_SCOPE", "all");
+    serve(None, 0, true, false, true, 0, None).await
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Every CLI path prints: do it before the first line of output exists.
+    attach_parent_console();
     // wintun logs an ERROR when `Adapter::open` misses before we create the
     // adapter, and its ANSI colour codes turn into garbage in cmd.exe.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,wintun=off,wintun::log=off".into());
-    // The tray path self-elevates with SW_HIDE, so stderr is unreachable there:
-    // keep a copy on disk. `SMARTVPN_LOG_FILE` overrides the default location.
+    // A double-clicked exe has no console at all, and the logon task has none
+    // either, so stderr is unreachable there: keep a copy on disk.
+    // `SMARTVPN_LOG_FILE` overrides the default location.
     let log_path = std::env::var_os("SMARTVPN_LOG_FILE")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -197,49 +260,45 @@ async fn main() -> Result<()> {
             .with(file_layer)
             .init();
     }
-    let cmd = match Cli::parse().cmd {
+    let cli = Cli::parse();
+    let cmd = match cli.cmd {
         Some(c) => c,
-        // Double-click with no arguments: the tray is the product.
+        // What the logon task and the elevation relaunch ask for.
+        None if cli.boot => Cmd::Boot,
+        // Double-click with no arguments.
         None => {
             // The process that just installed this build started us: go
-            // straight to the engine. A thin-client tray here would watch the
-            // panel of an engine that no longer exists, and asking for elevation
-            // again would hand the machine to a third copy of the same build.
+            // straight to the engine. Waiting for a published endpoint here
+            // would watch a panel that does not exist yet, and asking for
+            // elevation again would hand the machine to a third copy.
             if update::applying() {
                 skill::sync_current_user();
-                return serve(None, 0, true, false, true, 0, None).await;
+                return boot().await;
             }
             skill::sync_current_user();
-            hide_own_console();
-            // The boot task and the logon shortcut race: at login the engine
-            // may still be installing routes before it publishes engine.json.
-            // Without this wait the tray sees no endpoint, tries to elevate,
-            // and exits; the desktop then has no tray for the whole session.
+            // The logon task fires 10s after logon and can still be bringing the
+            // adapter up when a click lands. Without this wait the click would
+            // see no endpoint, elevate, and leave a second engine behind.
             if published_engine().is_none() {
                 let _ = wait_for_published_engine(Duration::from_secs(20));
             }
-            // The tray is a thin client when an elevated engine published
-            // itself: reuse that panel instead of starting a second, powerless
-            // one that would show IPs only.
-            if let Some(url) = published_engine() {
-                let for_quit = url.clone();
-                tray::run(url, "SmartVPN - 右键打开设置".to_string());
-                // The engine outlives this thin client: without asking it to
-                // stop, 退出 leaves the machine captured. Wait for it to die so
-                // a lingering hosts writer is not reported as stopped.
-                if let Err(e) = stop_external_engine(&for_quit) {
-                    eprintln!("quit: {e}");
+            return match decide_no_arg_start(published_engine(), running_as_admin()) {
+                // The engine owns the tray, the routes and the panel already:
+                // show its page and get out of the way. A second tray would
+                // duplicate the icon, and a tray that quits must not stop an
+                // engine this process never started.
+                StartAction::OpenPanel(url) => {
+                    open_panel(&url);
+                    Ok(())
                 }
-                return Ok(());
-            }
-            // No installer, no service: a double-click asks for elevation once
-            // and the elevated copy is the one that runs. Everything else in
-            // this product works unprivileged.
-            if !running_as_admin() {
-                match relaunch_elevated() {
+                // Already elevated — the task, or a hand run: take the machine.
+                StartAction::Boot => boot().await,
+                // Nothing is running: one elevation, and the elevated copy is
+                // the process that runs. Everything else stays unprivileged.
+                StartAction::Elevate => match relaunch_elevated("--boot") {
                     Ok(true) => {
                         eprintln!("elevation: a second, elevated instance is starting");
-                        return Ok(());
+                        Ok(())
                     }
                     Ok(false) => {
                         eprintln!("elevation: declined or unavailable — the panel alone cannot capture traffic");
@@ -249,9 +308,8 @@ async fn main() -> Result<()> {
                         eprintln!("elevation: cannot relaunch: {e}");
                         std::process::exit(1);
                     }
-                }
-            }
-            return serve(None, 0, true, false, true, 0, None).await;
+                },
+            };
         }
     };
     match cmd {
@@ -298,6 +356,10 @@ async fn main() -> Result<()> {
         Cmd::Serve { url, idle, tun, fake_node, tray, port, publish } => {
             skill::sync_current_user();
             serve(url, idle, tun, fake_node, tray, port, publish).await
+        }
+        Cmd::Boot => {
+            skill::sync_current_user();
+            boot().await
         }
         Cmd::TunSmoke {
             dest,
@@ -1414,9 +1476,6 @@ impl Dashboard for EngineState {
 
 }
 
-/// %PROGRAMDATA%\SmartVPN\engine.json — written by the elevated engine, read
-/// by the tray. ProgramData is world-readable, so no elevation is needed to
-/// discover the panel; the token inside is the capability.
 /// Same test the relay uses: `fltmc` succeeds only for an elevated process and
 /// does not depend on an optional service.
 fn running_as_admin() -> bool {
@@ -1430,10 +1489,10 @@ fn running_as_admin() -> bool {
         .unwrap_or(false)
 }
 
-/// Asks Windows to start this executable again with the "runas" verb. Returns
-/// true when the request was accepted, so the caller can exit and leave the
-/// machine to the elevated instance.
-fn relaunch_elevated() -> Result<bool> {
+/// Asks Windows to start this executable again with the "runas" verb and the
+/// given arguments. Returns true when the request was accepted, so the caller
+/// can exit and leave the machine to the elevated instance.
+fn relaunch_elevated(args: &str) -> Result<bool> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let exe = std::env::current_exe()?;
@@ -1443,12 +1502,13 @@ fn relaunch_elevated() -> Result<bool> {
     };
     let file = wide(exe.as_os_str());
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let parameters: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            std::ptr::null(),
+            parameters.as_ptr(),
             std::ptr::null(),
             SW_HIDE,
         )
@@ -1918,6 +1978,11 @@ fn watch_smart(path: &std::path::Path, baseline_path: std::path::PathBuf, mut wa
     }
 }
 
+/// %PROGRAMDATA%\SmartVPN\engine.json — written by the engine, read by every
+/// later start: a no-argument run opens that panel instead of hosting a second
+/// one, and the CLI uses it to find the engine to stop. ProgramData is
+/// world-readable, so no elevation is needed to discover the panel; the token
+/// inside is the capability.
 fn publish_path() -> std::path::PathBuf {
     let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:\\ProgramData".into());
     std::path::PathBuf::from(base).join("SmartVPN").join("engine.json")
@@ -2260,33 +2325,35 @@ fn published_engine() -> Option<String> {
     (engine_port_open(port) && pid_alive(pid)).then_some(url)
 }
 
-/// The logon task that owns the engine.
+/// The one scheduled task: the user logon task that runs the engine, the
+/// control plane and the tray in a single process.
 const ENGINE_TASK: &str = "SmartVPN Engine";
 
-/// The engine task's command line. `repair` runs first, before any TUN start: a
-/// force-killed process runs no destructors, so its half-default routes can still
-/// be on the adapter when the next start comes up, and a second takeover on top
-/// of the first is exactly the "network is dead but the panel says captured"
-/// state. `&` rather than `&&`: a sweep that fails must not cost the user the
-/// VPN. This prefix is cleanup inside the engine task, not a separate scheduled
-/// task: the routes the engine adds are volatile, so a reboot clears them on its
-/// own and there is nothing a boot-time task would have left to sweep.
-fn engine_task_command(
-    exe: &std::path::Path,
-    publish: &std::path::Path,
-    log: &std::path::Path,
-) -> String {
-    // The task runs this through cmd.exe; the task XML supplies `/c` and the
-    // outer quotes. Keeping `cmd /c` out of this string is what lets the XML
-    // carry a command line that `/TR` cannot: nested quotes and `&` are legal
-    // XML text once escaped, and there is no 261-character `/TR` limit.
-    format!(
-        "set SMARTVPN_SCOPE=all&& \"{}\" repair& \"{}\" serve --tun --idle 0 --port 17890 --publish \"{}\" > \"{}\" 2>&1",
-        exe.display(),
-        exe.display(),
-        publish.display(),
-        log.display()
-    )
+/// `whoami /user /fo csv /nh` answers `"DOMAIN\\User","S-1-5-..."`, so the SID
+/// is the last CSV field. The task principal must be a SID: install runs
+/// elevated, and the SID is how the XML names the interactive user.
+fn parse_whoami_sid(output: &str) -> Option<String> {
+    let line = output.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let field = line.split(',').rev().map(str::trim).find(|f| !f.is_empty())?;
+    let sid = field.trim_matches('"').trim();
+    sid.starts_with("S-1-").then(|| sid.to_string())
+}
+
+fn current_user_sid() -> Result<String> {
+    let mut command = std::process::Command::new("whoami");
+    no_window(&mut command);
+    let out = command
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .context("cannot run whoami /user to find the current user SID")?;
+    match parse_whoami_sid(&String::from_utf8_lossy(&out.stdout)) {
+        Some(sid) => Ok(sid),
+        None => anyhow::bail!(
+            "whoami /user /fo csv /nh gave no SID: {}{}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 fn xml_escape(text: &str) -> String {
@@ -2304,25 +2371,37 @@ fn xml_escape(text: &str) -> String {
     out
 }
 
-/// The engine task is registered from XML, not `/TR`: the command contains
-/// nested quotes and `&`, and `/TR` also has a 261-character limit. The XML
-/// principal is SYSTEM at the highest level; the boot trigger waits 10s for
-/// the network stack, then runs `repair` and `serve`.
-fn engine_task_xml(command: &str) -> String {
+/// One task, one process: the logon task starts this exe directly with
+/// `--boot`, and that process owns the engine, the control plane and the tray.
+/// There is no `cmd.exe` in the action and no redirect — the engine writes its
+/// own `run.log` — and there is no second Startup entry, because the old task
+/// ran as SYSTEM and had no desktop to put a tray on. Registered from XML, not
+/// `/TR`: the principal is a SID and the action carries arguments, neither of
+/// which `/TR` can express.
+/// `InteractiveToken` at `HighestAvailable` puts the tray on the user's desktop
+/// and still lets the adapter be created; the trigger names the same SID, so
+/// only this user's logon starts it; the 10s delay waits out the network stack;
+/// `Hidden` + `IgnoreNew` because this is a long-running process, not a job;
+/// `PT0S` so the scheduler never kills a working tunnel.
+fn engine_task_xml(exe: &std::path::Path, sid: &str) -> String {
+    let sid = xml_escape(sid);
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
 <RegistrationInfo><Description>SmartVPN Engine</Description></RegistrationInfo>
-<Triggers><BootTrigger><Enabled>true</Enabled><Delay>PT10S</Delay></BootTrigger></Triggers>
-<Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>
-<Actions Context="Author"><Exec><Command>cmd.exe</Command><Arguments>/c "{}"</Arguments></Exec></Actions>
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers>
+<Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>true</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>
+<Actions Context="Author"><Exec><Command>{}</Command><Arguments>--boot</Arguments></Exec></Actions>
 </Task>"#,
-        xml_escape(command)
+        xml_escape(&exe.display().to_string())
     )
 }
 
-fn tray_shortcut_path() -> Option<std::path::PathBuf> {
+/// The Startup shortcut the previous build wrote so its thin tray would come
+/// back at logon. The logon task carries the tray now, so install and uninstall
+/// only ever delete this name; nothing writes it again.
+fn legacy_shortcut_path() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|base| {
         std::path::PathBuf::from(base)
             .join("Microsoft")
@@ -2334,43 +2413,15 @@ fn tray_shortcut_path() -> Option<std::path::PathBuf> {
     })
 }
 
-fn powershell_literal(text: &str) -> String {
-    text.replace('\'', "''")
-}
-
-/// Put the tray in the current user's Startup folder. The engine task runs as
-/// SYSTEM and cannot show a tray in the interactive session; the tray is the
-/// same `smartvpn.exe` with no arguments, and attaches to the published engine.
-fn install_tray_shortcut(exe: &std::path::Path) -> Result<std::path::PathBuf> {
-    let path = tray_shortcut_path().context("APPDATA is not set")?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+fn remove_legacy_shortcut() {
+    let Some(path) = legacy_shortcut_path() else {
+        return;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => println!("startup: removed {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => println!("startup: cannot remove {}: {e}", path.display()),
     }
-    let exe_text = exe.display().to_string();
-    let work = exe
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $s=New-Object -ComObject WScript.Shell; $sc=$s.CreateShortcut('{}'); $sc.TargetPath='{}'; $sc.WorkingDirectory='{}'; $sc.IconLocation='{},0'; $sc.Description='SmartVPN tray'; $sc.WindowStyle=7; $sc.Save()",
-        powershell_literal(&path.display().to_string()),
-        powershell_literal(&exe_text),
-        powershell_literal(&work),
-        powershell_literal(&exe_text)
-    );
-    let mut command = std::process::Command::new("powershell");
-    no_window(&mut command);
-    let out = command
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "tray shortcut failed: {}{}",
-            String::from_utf8_lossy(&out.stdout).trim(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(path)
 }
 
 fn wait_for_published_engine(timeout: Duration) -> bool {
@@ -2386,15 +2437,28 @@ fn wait_for_published_engine(timeout: Duration) -> bool {
     }
 }
 
-/// Launch the tray in the interactive desktop, not inside the elevated install
-/// process. Explorer already runs as the logged-on user, so handing it the exe
-/// avoids an elevated tray and a second UAC prompt.
-fn launch_user_tray(exe: &std::path::Path) {
-    let mut command = std::process::Command::new("explorer.exe");
+/// One place to reach the scheduler: install and uninstall both end, delete and
+/// create the same task name.
+fn schtasks(args: &[&str]) -> Result<std::process::Output> {
+    let mut command = std::process::Command::new("schtasks");
     no_window(&mut command);
-    command.arg(exe);
-    if let Err(e) = command.spawn() {
-        println!("tray: launch failed: {e}");
+    Ok(command.args(args).output()?)
+}
+
+/// Delete the task the previous build registered — a SYSTEM principal running a
+/// `cmd.exe` action — so what is left on the machine is exactly the one logon
+/// task this build owns.
+fn delete_engine_task(task: &str) {
+    let _ = schtasks(&["/End", "/TN", task]);
+    match schtasks(&["/Delete", "/TN", task, "/F"]) {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let line = text.trim();
+            if !line.is_empty() {
+                println!("task: {line}");
+            }
+        }
+        Err(e) => println!("task: delete failed: {e}"),
     }
 }
 
@@ -2415,34 +2479,29 @@ fn install(uninstall: bool) -> Result<()> {
                 eprintln!("uninstall: hosts cleanup: {error}");
             }
         }
-        if let Some(shortcut) = tray_shortcut_path() {
-            let _ = std::fs::remove_file(&shortcut);
-            println!("uninstall: removed {}", shortcut.display());
-        }
-        let mut end = std::process::Command::new("schtasks");
-        no_window(&mut end);
-        let _ = end.args(["/End", "/TN", task]).output();
-        let mut delete = std::process::Command::new("schtasks");
-        no_window(&mut delete);
-        let out = delete.args(["/Delete", "/TN", task, "/F"]).output()?;
+        remove_legacy_shortcut();
+        delete_engine_task(task);
         let _ = std::fs::remove_file(publish_path());
-        println!("uninstall: {}", String::from_utf8_lossy(&out.stdout).trim());
+        println!("uninstall: task {task} removed, engine.json removed");
         return Ok(());
     }
-    // Installing over a live engine must not let the new task's `repair` tear
-    // down the old engine's routes while it is still serving traffic.
+    // Installing over a live engine must not let the new process tear down the
+    // old engine's routes while it is still serving traffic.
     if let Some(url) = published_engine() {
         stop_external_engine(&url).map_err(anyhow::Error::msg)?;
     }
+    // The logon task carries the tray now: the Startup entry the previous build
+    // wrote would only start a second one.
+    remove_legacy_shortcut();
+    let sid = current_user_sid()?;
     let publish = publish_path();
-    let log = publish.with_file_name("engine.log");
-    let tr = engine_task_command(&exe, &publish, &log);
     let Some(dir) = publish.parent().map(|d| d.to_path_buf()) else {
         return Ok(());
     };
     let _ = std::fs::create_dir_all(&dir);
-    // The engine runs as SYSTEM with its own empty profile: give it the data
-    // files and the policy, once, in a location both accounts can read.
+    // The engine works from the machine-wide directory, so the logon task, an
+    // elevated hand run and an unelevated panel all read the same data: give it
+    // the data files and the policy, once, where all of them can read them.
     let user_dir = sv_sub::cache::dir();
     let exe_dir = exe.parent().map(|p| p.to_path_buf());
     // A profile has to come from somewhere the user already blessed. The local
@@ -2515,8 +2574,8 @@ fn install(uninstall: bool) -> Result<()> {
         }
     }
     // A fresh install gets the built-in split in the machine-wide file, not
-    // whatever a stale per-user `policy.cfg` happens to hold: the engine runs as
-    // SYSTEM and reads `%ProgramData%\SmartVPN\policy.cfg` when it exists.
+    // whatever a stale per-user `policy.cfg` happens to hold: the engine reads
+    // `%ProgramData%\SmartVPN\policy.cfg` when it exists.
     let shared_policy = dir.join("policy.cfg");
     match sv_rules::policy::seed_shared_policy() {
         Ok(Some(p)) => println!("install: policy seeded {}", p.display()),
@@ -2527,7 +2586,7 @@ fn install(uninstall: bool) -> Result<()> {
         let _ = std::fs::copy(sv_rules::policy::resolve_path(), &shared_policy);
     }
     let task_xml = dir.join("engine-task.xml");
-    let xml = engine_task_xml(&tr);
+    let xml = engine_task_xml(&exe, &sid);
     let mut utf16 = Vec::with_capacity(2 + xml.len() * 2);
     utf16.extend_from_slice(&[0xFF, 0xFE]);
     for unit in xml.encode_utf16() {
@@ -2535,11 +2594,10 @@ fn install(uninstall: bool) -> Result<()> {
     }
     std::fs::write(&task_xml, utf16)?;
     let task_xml_arg = task_xml.to_string_lossy().into_owned();
-    let mut create = std::process::Command::new("schtasks");
-    no_window(&mut create);
-    let out = create
-        .args(["/Create", "/TN", task, "/XML", &task_xml_arg, "/F"])
-        .output()?;
+    // The task the previous build registered goes first, then this one takes the
+    // name: what is left on the machine is exactly the logon task.
+    delete_engine_task(task);
+    let out = schtasks(&["/Create", "/TN", task, "/XML", &task_xml_arg, "/F"])?;
     let _ = std::fs::remove_file(&task_xml);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2551,23 +2609,15 @@ fn install(uninstall: bool) -> Result<()> {
         );
     }
     println!("install: {}", stdout.trim());
-    let mut run = std::process::Command::new("schtasks");
-    no_window(&mut run);
-    let run = run.args(["/Run", "/TN", task]).output()?;
+    // `/Run` starts the task in this very session, so the engine, the panel and
+    // the tray come up now — no shortcut, no second process, no UAC prompt.
+    let run = schtasks(&["/Run", "/TN", task])?;
     println!("start: {}", String::from_utf8_lossy(&run.stdout).trim());
     let ready = wait_for_published_engine(Duration::from_secs(45));
     println!(
         "engine: {}",
         if ready { "ready" } else { "not ready after 45s" }
     );
-    match install_tray_shortcut(&exe) {
-        Ok(path) => println!("tray: {}", path.display()),
-        Err(e) => println!("tray: shortcut failed: {e}"),
-    }
-    if ready {
-        launch_user_tray(&exe);
-        println!("tray: launch requested");
-    }
     Ok(())
 }
 
@@ -2578,9 +2628,9 @@ fn install(uninstall: bool) -> Result<()> {
 fn claim_single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    // `Global\` so the SYSTEM logon task (session 0) and an elevated user
-    // engine see the same mutex: with `Local\` the second one passed the check
-    // and its `repair()` tore down the live engine's routes.
+    // `Global\` so a second copy with a different token or in another session
+    // sees the same mutex: with `Local\` the second one passed the check and its
+    // `repair()` tore down the live engine's routes.
     for name in ["Global\\SmartVPN-Serve\0", "Local\\SmartVPN-Serve\0"] {
         let wide: Vec<u16> = name.encode_utf16().collect();
         unsafe {
@@ -3584,8 +3634,8 @@ async fn serve(
     if tray {
         let url = format!("http://127.0.0.1:{}/#t={}", addr.port(), token);
         eprintln!("tray: starting with {url}");
-        // A thin tray (or the panel) asks for shutdown over HTTP; the tray's
-        // own menu closes this window. Both end the same loop.
+        // A quit request (CLI or panel) arrives over HTTP; the tray's own menu
+        // closes this window. Both end the same loop.
         tokio::spawn(async move {
             loop {
                 if QUIT_REQ.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3599,17 +3649,17 @@ async fn serve(
             tray::run(url, "SmartVPN - 右键打开设置".to_string())
         });
         // Do not depend on the tray window delivering WM_DESTROY: if the engine
-        // is asked to quit (thin tray, CLI, panel) the shutdown must happen even
-        // when the message loop never returns.
+        // is asked to quit (CLI, panel) the shutdown must happen even when the
+        // message loop never returns.
         tokio::select! {
             _ = tray_loop => {}
             _ = wait_for_quit() => {}
         }
     } else {
-        // The installed logon task runs without --tray and nobody owns the
-        // panel, so "stop because the panel closed" never fires. A thin tray's
-        // POST /api/quit must end it as well, otherwise 退出 leaves the machine
-        // captured in exactly the way the user just saw.
+        // A hand run without `--tray` has no tray loop, and nobody owns the
+        // panel either, so "stop because the panel closed" must still not fire.
+        // A POST /api/quit has to end it as well, otherwise a quit leaves the
+        // machine captured in exactly the way the user just saw.
         // Poll instead of blocking on `wait_stopped`: a spawn_blocking task
         // cannot be cancelled, and tokio waits for the blocking pool before the
         // process exits — that is what kept the engine alive after /api/quit
@@ -5573,34 +5623,105 @@ mod tests {
         );
     }
 
-    /// The engine task itself runs `repair` before any TUN start; that prefix
-    /// is cleanup inside the engine task, not a separate scheduled task.
+    /// One task, one process: the logon task starts this same exe with
+    /// `--boot`, and that process owns the engine, the panel and the tray.
+    /// Nothing between the scheduler and the engine goes through a shell.
     #[test]
-    fn the_engine_task_runs_repair_before_the_tun_starts() {
-        let exe = std::path::Path::new("C:\\SmartVPN\\smartvpn.exe");
-        let publish = publish_path();
-        let log = publish.with_file_name("engine.log");
-        let tr = engine_task_command(exe, &publish, &log);
-        let repair_at = tr.find("repair").expect("the engine line runs repair");
-        let serve_at = tr.find("serve --tun").expect("the engine line starts the relay");
+    fn the_logon_task_starts_the_exe_directly_with_boot() {
+        let exe = std::path::Path::new("C:\\Program Files\\SmartVPN\\smartvpn.exe");
+        let xml = engine_task_xml(exe, "S-1-5-21-1-2-3-1001");
         assert!(
-            repair_at < serve_at,
-            "repair must come before any TUN start: {tr}"
+            xml.contains(r#"<Command>C:\Program Files\SmartVPN\smartvpn.exe</Command>"#),
+            "{xml}"
         );
-        assert!(!tr.starts_with("cmd "), "cmd.exe is supplied by the task XML");
+        assert!(xml.contains("<Arguments>--boot</Arguments>"), "{xml}");
+        assert!(!xml.contains("cmd.exe"), "no cmd.exe may start the engine: {xml}");
+        assert!(!xml.contains("repair"), "repair stays manual: {xml}");
+        assert!(!xml.contains("--publish"), "--boot publishes on its own: {xml}");
+        assert!(!xml.contains("&amp;"), "no shell chaining left to escape: {xml}");
+        assert!(!xml.contains("2>&1"), "no shell redirect: logs go to run.log: {xml}");
     }
 
     #[test]
-    fn the_engine_task_xml_escapes_and_carries_the_whole_command() {
-        let command = r#"set SMARTVPN_SCOPE=all&& "C:\Program Files\SmartVPN\smartvpn.exe" repair& "C:\Program Files\SmartVPN\smartvpn.exe" serve --tun --idle 0 --port 17890 --publish "C:\ProgramData\SmartVPN\engine.json" > "C:\ProgramData\SmartVPN\engine.log" 2>&1"#;
-        let xml = engine_task_xml(command);
-        assert!(xml.contains("<Command>cmd.exe</Command>"));
-        assert!(xml.contains("<Arguments>/c \"set SMARTVPN_SCOPE=all&amp;&amp;"));
-        assert!(xml.contains("&quot;C:\\Program Files\\SmartVPN\\smartvpn.exe&quot;"));
-        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
-        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
-        assert!(xml.contains("<BootTrigger>"));
-        assert!(!xml.contains("2>&1"), "raw shell operators must be escaped");
+    fn the_logon_task_runs_hidden_once_in_the_users_own_session() {
+        let exe = std::path::Path::new("C:\\SmartVPN\\smartvpn.exe");
+        let xml = engine_task_xml(exe, "S-1-5-21-1-2-3-1001");
+        assert!(xml.contains("<LogonTrigger>"), "{xml}");
+        assert!(!xml.contains("<BootTrigger>"), "a session-0 process has no tray to show: {xml}");
+        assert!(!xml.contains("S-1-5-18"), "no SYSTEM principal: {xml}");
+        // The element inside a logon trigger is `UserId` with the SID: the shape
+        // Task Scheduler itself stores for the logon tasks on this machine.
+        assert!(
+            xml.contains(
+                "<LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-1-2-3-1001</UserId><Delay>PT10S</Delay></LogonTrigger>"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                r#"<Principal id="Author"><UserId>S-1-5-21-1-2-3-1001</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>"#
+            ),
+            "{xml}"
+        );
+        assert!(xml.contains("<Hidden>true</Hidden>"), "{xml}");
+        assert!(
+            xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"), "{xml}");
+    }
+
+    /// Install and uninstall touch the one task name and the Startup shortcut
+    /// the previous build wrote. Nothing puts a shortcut back: the logon task
+    /// carries the tray, so a Startup entry would only start a second one.
+    #[test]
+    #[cfg(windows)]
+    fn the_startup_shortcut_is_only_ever_deleted() {
+        let shortcut = legacy_shortcut_path().expect("APPDATA is set for a Windows test run");
+        assert!(shortcut.ends_with(r"Startup\SmartVPN.lnk"), "{shortcut:?}");
+        let exe = std::path::Path::new("C:\\SmartVPN\\smartvpn.exe");
+        let xml = engine_task_xml(exe, "S-1-5-21-1-2-3-1001");
+        assert!(!xml.contains("Startup"), "the task must not point at Startup: {xml}");
+        assert!(!xml.contains(".lnk"), "{xml}");
+    }
+
+    #[test]
+    fn the_user_sid_is_the_last_field_of_whoami_user() {
+        let out = "\"DESKTOP-1\\user\",\"S-1-5-21-3623811387-3361336748-1772346260-1001\"\r\n";
+        assert_eq!(
+            parse_whoami_sid(out).as_deref(),
+            Some("S-1-5-21-3623811387-3361336748-1772346260-1001")
+        );
+    }
+
+    #[test]
+    fn a_whoami_answer_without_a_sid_is_refused() {
+        assert_eq!(parse_whoami_sid("\"DESKTOP-1\\user\",\r\n"), None);
+        assert_eq!(parse_whoami_sid(""), None);
+    }
+
+    /// `--boot` is what the task XML and the elevation relaunch pass; clap's
+    /// subcommand spelling reaches the same handler.
+    #[test]
+    fn boot_is_a_command_on_both_spellings() {
+        let flag = Cli::try_parse_from(["smartvpn", "--boot"]).expect("`--boot` parses");
+        assert!(flag.boot && flag.cmd.is_none(), "the flag carries the command");
+        let sub = Cli::try_parse_from(["smartvpn", "boot"]).expect("`boot` parses");
+        assert!(matches!(sub.cmd, Some(Cmd::Boot)));
+    }
+
+    /// A double-click must not put a second tray on the desktop next to the
+    /// engine's own, and must not stop an engine it did not start. With
+    /// nothing running it asks for elevation exactly once.
+    #[test]
+    fn a_double_click_reuses_the_running_engine_or_asks_for_one_boot() {
+        let url = "http://127.0.0.1:17890/#t=t";
+        assert!(
+            matches!(decide_no_arg_start(Some(url.into()), false), StartAction::OpenPanel(u) if u == url),
+            "the panel is opened, not re-hosted, and the engine stays up"
+        );
+        assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
+        assert!(matches!(decide_no_arg_start(None, false), StartAction::Elevate));
     }
 
     // ---- Task 6: the reset coordinator's two confirmations ----
