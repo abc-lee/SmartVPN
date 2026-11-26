@@ -52,6 +52,16 @@ pub fn mark_pin_bad(domain: &str) -> bool {
     true
 }
 
+/// Quarantines the exact peer a live flow was using, even when it does not
+/// match the persisted pin (for example a v4-only row whose app chose IPv6).
+pub fn mark_address_bad(domain: &str, addr: IpAddr) {
+    let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = pins.entry(pin_domain(domain)).or_default();
+    if !entry.contains(&addr) {
+        entry.push(addr);
+    }
+}
+
 pub fn clear_bad_pin(domain: &str) {
     bad_pins().lock().unwrap_or_else(|e| e.into_inner()).remove(&pin_domain(domain));
 }

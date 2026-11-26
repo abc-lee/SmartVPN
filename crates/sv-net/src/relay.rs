@@ -2293,7 +2293,24 @@ mod imp {
                     // would send the flow out directly.
                     let nodes = super::dial_nodes(&nodes);
                     let groups = crate::select::installed_groups();
-                    let action = super::resolve_action(&trace.decision, &nodes, &groups);
+                    let mut action = super::resolve_action(&trace.decision, &nodes, &groups);
+                    // A smart-direct hit must honour the selected address
+                    // families. A v4-only row whose application chose an IPv6
+                    // destination has no usable direct exit; reject it so the
+                    // client retries the selected family instead of silently
+                    // bypassing the choice.
+                    if let Some(entry) = smart_entry {
+                        if !super::smart_family_selected(entry, target)
+                            && entry.state != sv_smart::State::Tunnel
+                        {
+                            trace.steps.push(format!(
+                                "智能路由: 目标 {} 未勾选 → 拒绝",
+                                if target.is_ipv4() { "IPv4" } else { "IPv6" }
+                            ));
+                            trace.decision = sv_rules::pipeline::Decision::Block;
+                            action = sv_rules::Action::Reject;
+                        }
+                    }
                     if action == sv_rules::Action::Direct
                         && matches!(trace.decision, sv_rules::pipeline::Decision::Tunnel(_))
                     {
@@ -4366,6 +4383,17 @@ fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
     }
 }
 
+/// Whether a smart row selected the destination's address family. A v4-only
+/// row must not silently send an IPv6 direct flow past that choice.
+fn smart_family_selected(entry: &sv_smart::Domain, target: std::net::SocketAddr) -> bool {
+    let exits = entry.exit_set();
+    if target.is_ipv4() {
+        exits.family_enabled(sv_smart::Family::V4)
+    } else {
+        exits.family_enabled(sv_smart::Family::V6)
+    }
+}
+
 /// Turns a decision into what the relay does with the flow. A proxy stays a
 /// proxy only while the group has a non-empty dial order in the list it is
 /// given: the list has to be non-empty, the group has to exist, and at least
@@ -5475,7 +5503,7 @@ mod passive_tests {
 
 #[cfg(test)]
 mod smart_flow_tests {
-    use super::{degrade_to_direct, dial_nodes, resolve_action, route_flow};
+    use super::{degrade_to_direct, dial_nodes, resolve_action, route_flow, smart_family_selected};
     use crate::groups::Cfg;
     use sv_smart::{Domain, Smart, State};
 
@@ -5491,6 +5519,17 @@ mod smart_flow_tests {
         ));
         model.domains.push(entry);
         model
+    }
+
+    #[test]
+    fn a_v4_only_smart_row_rejects_an_ipv6_target() {
+        let mut entry = Domain::new("v4-only.example.com");
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
+        assert!(!smart_family_selected(
+            &entry,
+            "[2001:db8::9]:443".parse().unwrap()
+        ));
+        assert!(smart_family_selected(&entry, "203.0.113.9:443".parse().unwrap()));
     }
 
     fn groups() -> Vec<Cfg> {

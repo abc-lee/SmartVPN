@@ -1061,3 +1061,4 @@ target\release\smartvpn.exe repair
 - 真实业务流失败时隔离当前 pin；下一轮探测排除该地址，替代地址成功后才清除。
 - 新增 watchdog `retrans-stall`：累计重传 ≥ 1024 字节且 60 秒没有新的上游应用数据，即判定半死长连接（累计值可持平）；
   关闭该流、隔离当前 pin、请求下一轮探测。裸重传仍不单独触发。
+- 智能直连强制执行勾选族：v4-only 行拒绝 IPv6 目标；隔离记录 pin 和实际 flow peer。

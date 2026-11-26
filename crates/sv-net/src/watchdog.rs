@@ -328,6 +328,10 @@ pub enum ResetIntent {
     /// scope is the same route-or-target scope a smart flow would name; B is
     /// never evidence about a node leg, so this is never a node scope.
     NoResponse(ResetScope),
+    /// A half-dead stream (retransmits + no upstream application progress).
+    /// Like B it closes immediately, but carries the actual peer so a v4 pin
+    /// cannot hide a bad IPv6 connection (or vice versa).
+    NoResponsePeer(ResetScope, Option<SocketAddr>),
     Target(ResetScope),
 }
 
@@ -505,7 +509,8 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
         // The flow itself carried the evidence. Do not wait for a probe or a
         // route confirmation: close it and let the coordinator quarantine the
         // pin and ask for an alternative.
-        Trigger::NoResponse | Trigger::RetransStall => ResetIntent::NoResponse(scope),
+        Trigger::NoResponse => ResetIntent::NoResponse(scope),
+        Trigger::RetransStall => ResetIntent::NoResponsePeer(scope, meta.peer),
         _ if matches!(scope, ResetScope::Smart { .. }) => ResetIntent::Smart(scope),
         _ => ResetIntent::Target(scope),
     }

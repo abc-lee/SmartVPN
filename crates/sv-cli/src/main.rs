@@ -3051,6 +3051,28 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                         }
                     }
                 }
+                sv_net::watchdog::ResetIntent::NoResponsePeer(scope, peer) => {
+                    // A half-dead stream is its own witness. Quarantine both the
+                    // persisted pin and the peer the flow actually used, then
+                    // close and prompt an alternative.
+                    if let sv_net::watchdog::ResetScope::Smart { ref domain, .. } = scope {
+                        sv_net::probe::mark_pin_bad(domain);
+                        if let Some(peer) = peer {
+                            sv_net::probe::mark_address_bad(domain, peer.ip());
+                        }
+                        sv_net::probe::request_prompt(domain);
+                    }
+                    match close_no_response_flows(&gate, &scope) {
+                        None => {
+                            tracing::info!(
+                                "watchdog: retrans-stall on {scope:?}, but its reset is still inside the cooldown"
+                            );
+                        }
+                        Some(n) => {
+                            tracing::info!("watchdog: retrans-stall on {scope:?}: closed {n} stalled flow(s)")
+                        }
+                    }
+                }
                 sv_net::watchdog::ResetIntent::Target(scope) => {
                     // Deferred until a target canary exists: nothing here can
                     // tell a dead destination from an app that simply stopped
