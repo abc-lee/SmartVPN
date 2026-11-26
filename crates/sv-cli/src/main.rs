@@ -2990,6 +2990,9 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     // route does, so a gate keyed on it would restart the
                     // backoff ladder on every pin refresh.
                     let key = reset_gate_key(&scope);
+                    // The live flow is the authority: quarantine the pin it
+                    // failed on before asking the scheduler to choose again.
+                    sv_net::probe::mark_pin_bad(domain);
                     // The prompt channel, not `request_now`: a route change is
                     // not a passive trigger and must not wait out the backoff.
                     sv_net::probe::request_prompt(domain);
@@ -3025,6 +3028,14 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     }
                 }
                 sv_net::watchdog::ResetIntent::NoResponse(scope) => {
+                    // B: no probe confirms the failure, but the flow is its own
+                    // witness. Quarantine the pin it failed on and ask for an
+                    // alternative before closing; otherwise the app reconnects
+                    // to the same address.
+                    if let sv_net::watchdog::ResetScope::Smart { ref domain, .. } = scope {
+                        sv_net::probe::mark_pin_bad(domain);
+                        sv_net::probe::request_prompt(domain);
+                    }
                     // B: no probe, no route movement, no waiting. The flow
                     // reported the whole case itself and it is already dead, so
                     // the pass closes the scope it named — which is never the

@@ -1057,3 +1057,5 @@ target\release\smartvpn.exe repair
 - 已知未修：真实长连接卡死时，watchdog 仍可能判定 `flow_state=open`
   （`in_flight=0`、历史回包、RTT 未持续超阈值），随后 `timed_probe_suppressed`
   又会抑制定时探测；该检测缺口见本节后续工作。
+
+- 真实业务流失败时隔离当前 pin；下一轮探测排除该地址，替代地址成功后才清除。

@@ -12,12 +12,58 @@
 //! `#[serde(skip)]`; persisting display-only samples would restart the
 //! two-evaluation hysteresis on every probe and the state could never move.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use sv_smart::{Domain, Method, Sample, Smart};
+
+/// Addresses the live flow already proved bad, by configured domain. A probe
+/// must not re-test the address the application just failed on; it may only
+/// clear this set after an alternative address passes.
+static BAD_PINS: OnceLock<Mutex<HashMap<String, Vec<IpAddr>>>> = OnceLock::new();
+
+fn bad_pins() -> &'static Mutex<HashMap<String, Vec<IpAddr>>> {
+    BAD_PINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pin_domain(domain: &str) -> String {
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Marks the current pin's addresses as unusable after a real flow failed.
+pub fn mark_pin_bad(domain: &str) -> bool {
+    let Some(snapshot) = crate::smart_snapshot() else {
+        return false;
+    };
+    let Some(index) = snapshot.matches(domain) else {
+        return false;
+    };
+    let Some(pin) = snapshot.domains[index].pin.as_ref() else {
+        return false;
+    };
+    let ips: Vec<IpAddr> = pin.ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+    if ips.is_empty() {
+        return false;
+    }
+    bad_pins().lock().unwrap_or_else(|e| e.into_inner()).insert(pin_domain(domain), ips);
+    true
+}
+
+pub fn clear_bad_pin(domain: &str) {
+    bad_pins().lock().unwrap_or_else(|e| e.into_inner()).remove(&pin_domain(domain));
+}
+
+fn bad_pin_ips(domain: &str) -> Vec<IpAddr> {
+    bad_pins()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pin_domain(domain))
+        .cloned()
+        .unwrap_or_default()
+}
 
 /// One family's measurement as the planner and the panel see it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1808,6 +1854,7 @@ mod imp {
                 // A round with no measurement must not erase a previous
                 // record; only a tunnel state actively clears its pin.
                 let pin_before = entry.pin.clone();
+                let bad = bad_pin_ips(&spec.domain);
                 if let Some(mut pin) =
                     chosen_pin(entry.state, &entry.exit_set().families, &probes.0, &probes.1, now_ms)
                 {
@@ -1816,9 +1863,12 @@ mod imp {
                     // tell whose address it actually is.
                     pin.target = resolve_name(&spec.domain, &spec.target);
                     entry.pin = Some(pin);
+                    if !bad.is_empty() {
+                        clear_bad_pin(&spec.domain);
+                    }
                 } else if entry.state == sv_smart::State::Tunnel {
                     entry.pin = None;
-                } else if entry.pin.is_none() {
+                } else if entry.pin.is_none() && bad.is_empty() {
                     let restored = published_pin
                         .filter(|pin| entry.exit_set().family_enabled(pin.family));
                     entry.pin = restored;
@@ -2211,8 +2261,8 @@ mod imp {
         };
         let port = spec.target.port;
         let accept_ms = accept_ms_for(&spec.domain);
-        let candidates = resolved.addrs;
-        if candidates.is_empty() {
+        let resolved_candidates = resolved.addrs;
+        if resolved_candidates.is_empty() {
             let (sample, reason) = empty_outcome;
             return FamilyAttempt {
                 outcome: FamilyOutcome {
@@ -2223,6 +2273,26 @@ mod imp {
                     candidates: Vec::new(),
                     attempts: Vec::new(),
                     reason: Some(reason.to_string()),
+                },
+                dial_failed: false,
+                dial_ok: false,
+            };
+        }
+        let bad = bad_pin_ips(&spec.domain);
+        let candidates: Vec<_> = resolved_candidates
+            .into_iter()
+            .filter(|candidate| !bad.contains(&candidate.addr))
+            .collect();
+        if candidates.is_empty() {
+            return FamilyAttempt {
+                outcome: FamilyOutcome {
+                    sample: Sample::Slow,
+                    dialed: None,
+                    ok: false,
+                    connect_ms: None,
+                    candidates: Vec::new(),
+                    attempts: Vec::new(),
+                    reason: Some("当前地址已由真实流判定失败，且没有其他候选".to_string()),
                 },
                 dial_failed: false,
                 dial_ok: false,
@@ -2748,6 +2818,29 @@ mod tests {
         row.exits = Some(sv_smart::Exits::new(vec![], true));
         assert_eq!(probe_scope(&row.exit_set().families), Scope { v4: false, v6: false });
         assert!(!probing_enabled(&row), "tunnel-only must not be probed");
+    }
+
+    #[test]
+    fn a_failed_pin_is_quarantined_until_a_replacement_passes() {
+        let mut row = Domain::new("bad-pin.example.com");
+        row.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+        });
+        let mut model = Smart::default();
+        model.domains.push(row);
+        install(model, "A");
+
+        assert!(super::mark_pin_bad("bad-pin.example.com"));
+        assert_eq!(
+            super::bad_pin_ips("bad-pin.example.com"),
+            vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()]
+        );
+        super::clear_bad_pin("bad-pin.example.com");
+        assert!(super::bad_pin_ips("bad-pin.example.com").is_empty());
     }
 
     #[test]

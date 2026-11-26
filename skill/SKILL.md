@@ -764,7 +764,9 @@ candidates per selected address family, and **runs the configured TLS/HTTP
 method on every candidate concurrently**. Every candidate completes before a
 choice: among method successes whose **TCP connect time** (`tcp_ms`) is within
 `max(150ms, direct baseline × 1.5)`, the fastest is chosen. There is no fixed
-candidate cap and no “first success cancels the rest”. The full TLS/HTTP time
+candidate cap and no “first success cancels the rest”. An address the live
+flow proved bad is quarantined and excluded from the next round; only a
+successful alternative clears it. The full TLS/HTTP time
 (`method_ms`) only proves the method succeeded; it never feeds the direct
 baseline. A fast TCP connect that drops TLS is not "available"; the report's
 `method_ok`, `ok`, `chosen` and `attempts` show every tested address, the
