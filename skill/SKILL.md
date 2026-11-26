@@ -766,9 +766,10 @@ choice: among method successes whose **TCP connect time** (`tcp_ms`) is within
 `max(150ms, direct baseline × 1.5)`, the fastest is chosen. There is no fixed
 candidate cap and no “first success cancels the rest”. An address the live
 flow proved bad is quarantined and excluded from the next round; only a
-successful alternative clears it. A long-lived flow whose TCP retransmits keep growing while no upstream
+successful alternative clears it. A long-lived flow with cumulative retransmits >= 1024 bytes while no upstream
 application payload arrives for 60 s is treated as half-dead: the flow is
-closed, its pin quarantined, and a new probe prompted. The full TLS/HTTP time
+closed, its pin quarantined, and a new probe prompted. The cumulative count may
+be flat; the missing upstream payload is what makes it a stall. The full TLS/HTTP time
 (`method_ms`) only proves the method succeeded; it never feeds the direct
 baseline. A fast TCP connect that drops TLS is not "available"; the report's
 `method_ok`, `ok`, `chosen` and `attempts` show every tested address, the

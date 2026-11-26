@@ -59,9 +59,6 @@ pub struct Watchdog {
     last_in_flight: u32,
     last_bytes_in: u64,
     last_bytes_out: u64,
-    last_retrans: u64,
-    retrans_base: u64,
-    retrans_since: Option<Instant>,
     progress_at: Instant,
     rtt_since: Option<Instant>,
     /// The last TCP_INFO the watchdog was shown. The copy owns the watchdog for
@@ -76,7 +73,6 @@ impl Watchdog {
             mode, threshold_ms,
             last_client_at: None, last_upstream_at: None,
             last_in_flight: 0, last_bytes_in: 0, last_bytes_out: 0,
-            last_retrans: 0, retrans_base: 0, retrans_since: None,
             progress_at: now, rtt_since: None, last_sample: None,
         }
     }
@@ -163,27 +159,18 @@ impl Watchdog {
             self.last_bytes_in = sample.bytes_in;
             self.last_bytes_out = sample.bytes_out;
         }
-        // Retransmission is only evidence when it keeps growing while the
-        // upstream has stopped producing application data. This is the
-        // long-lived stream case B and C miss: B sees an earlier response, C
-        // sees in_flight == 0, but TCP keeps retransmitting.
-        if sample.bytes_retrans > self.last_retrans {
-            if self.retrans_since.is_none() {
-                self.retrans_since = Some(now);
-                self.retrans_base = self.last_retrans;
-            }
-            let stalled = self
+        // Retransmission is evidence only when the upstream has stopped
+        // producing application data for a full window. Cumulative retransmits
+        // may be flat at the moment we sample (the live amr-link case), so do
+        // not require them to grow again; the absence of upstream payload is
+        // what turns the retransmit count into a stall verdict.
+        let retrans_stalled = sample.bytes_retrans >= RETRANS_STALL_BYTES
+            && self
                 .last_upstream_at
-                .is_some_and(|u| now.duration_since(u) >= NO_PROGRESS)
-                && sample.bytes_retrans.saturating_sub(self.retrans_base)
-                    >= RETRANS_STALL_BYTES;
-            if stalled {
-                return Trigger::RetransStall;
-            }
-        } else {
-            self.retrans_since = None;
+                .is_some_and(|u| now.duration_since(u) >= NO_PROGRESS);
+        if retrans_stalled {
+            return Trigger::RetransStall;
         }
-        self.last_retrans = sample.bytes_retrans;
         // RTT: sustained, not one spike.
         if sample.rtt_us > self.threshold_ms.saturating_mul(1000) {
             let since = *self.rtt_since.get_or_insert(now);
@@ -733,11 +720,18 @@ mod tests {
             bytes_in: 100,
             bytes_out: 100,
         };
-        assert_eq!(w.observe(&first, t0 + Duration::from_secs(1)), Trigger::None);
-        let later = TcpSample { bytes_retrans: 3_000, ..first };
+        assert_eq!(w.observe(&first, t0), Trigger::None);
+        // The live case can be flat: cumulative retransmits do not grow any
+        // more, but upstream application data is still absent.
         assert_eq!(
-            w.observe(&later, t0 + Duration::from_secs(61)),
+            w.observe(&first, t0 + Duration::from_secs(61)),
             Trigger::RetransStall
+        );
+        // New upstream application payload clears the stall verdict.
+        w.note_app_bytes(10, 11, Some(t0), Some(t0 + Duration::from_secs(61)));
+        assert_eq!(
+            w.observe(&first, t0 + Duration::from_secs(62)),
+            Trigger::None
         );
     }
 
