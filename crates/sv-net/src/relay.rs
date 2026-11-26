@@ -2515,7 +2515,7 @@ mod imp {
                                             passive_domain.as_deref(),
                                             smart_entry.map(|entry| entry.state),
                                             &routing.profile,
-                                            routing.epoch,
+                                            passive_domain.as_deref().and_then(crate::smart::route_id),
                                         );
                                         let (_flow_guard, control) =
                                             crate::watchdog::register_flow(meta);
@@ -2716,19 +2716,22 @@ mod imp {
                                     } else {
                                         crate::watchdog::Mode::IpDirect
                                     };
-                                    // The route identity comes from the same
-                                    // snapshot the decision was made on: a name
-                                    // alone does not identify a route (two
-                                    // profiles can hold one, and a profile is
-                                    // re-routed over time), and a reset may only
-                                    // disturb the route this flow is using.
+                                    // The route identity comes from the model's
+                                    // row for this name: a name alone does not
+                                    // identify a route (two profiles can hold
+                                    // one, and a pin refresh moves where the name
+                                    // goes without moving its state), and a reset
+                                    // may only disturb the route this flow is
+                                    // actually using.
                                     let meta = crate::watchdog::FlowMeta {
                                         id: 0,
                                         key: target.to_string(),
                                         domain: passive_domain.clone(),
                                         state: smart_entry.map(|entry| entry.state),
                                         profile: routing.profile.clone(),
-                                        epoch: routing.epoch,
+                                        route: passive_domain
+                                            .as_deref()
+                                            .and_then(crate::smart::route_id),
                                         node: None,
                                         endpoint_fp: 0,
                                         peer: upstream.peer_addr().ok(),
@@ -4535,13 +4538,14 @@ fn direct_threshold(domain: Option<&str>) -> u32 {
 }
 
 /// The flow identity of a node tunnel. It names the endpoint the flow actually
-/// dialled — the node's name, its config fingerprint and the peer address of
-/// the TCP leg — because that is the smallest thing a reset may disturb: a
-/// second connection to another node, or to another IP of the same node, is
-/// untouched. The group the policy picked is not an identity; it is a list that
-/// changes on every refresh. `profile`/`epoch` come from the routing snapshot
-/// the decision was made on, so a smart-scope reset still cannot reach across a
-/// profile switch. `id` stays 0: `register_flow` assigns it.
+/// dialled — the node's name, its config fingerprint and the peer address of the
+/// TCP leg — because that is the smallest thing a reset may disturb: a second
+/// connection to another node, or to another IP of the same node, is untouched.
+/// The group the policy picked is not an identity; it is a list that changes on
+/// every refresh. `profile` comes from the routing snapshot the decision was made
+/// on and `route` from the model's row for the flow's own name, so a smart-scope
+/// reset still cannot reach across a profile switch or a pin refresh. `id` stays
+/// 0: `register_flow` assigns it.
 fn node_meta(
     name: &str,
     endpoint_fp: u64,
@@ -4550,7 +4554,7 @@ fn node_meta(
     domain: Option<&str>,
     state: Option<sv_smart::State>,
     profile: &str,
-    epoch: u64,
+    route: Option<crate::smart::RouteId>,
 ) -> crate::watchdog::FlowMeta {
     crate::watchdog::FlowMeta {
         id: 0,
@@ -4558,7 +4562,7 @@ fn node_meta(
         domain: domain.map(str::to_string),
         state,
         profile: profile.to_string(),
-        epoch,
+        route,
         node: Some(name.to_string()),
         endpoint_fp,
         peer: Some(peer),
@@ -4717,6 +4721,7 @@ mod node_meta_tests {
     /// disturb every node in it, and the panel would show a name nobody dialed.
     #[test]
     fn a_node_flow_records_the_actual_endpoint_not_the_group() {
+        let route = crate::smart::RouteId { state: sv_smart::State::Tunnel, pin_fp: 7 };
         let meta = super::node_meta(
             "hk-1",
             42,
@@ -4725,13 +4730,13 @@ mod node_meta_tests {
             Some("example.com"),
             Some(sv_smart::State::Tunnel),
             "A",
-            7,
+            Some(route),
         );
         assert_eq!(meta.node.as_deref(), Some("hk-1"));
         assert_eq!(meta.endpoint_fp, 42);
         assert_eq!(meta.peer, Some("2.2.2.2:443".parse().unwrap()));
         assert_eq!(meta.profile, "A");
-        assert_eq!(meta.epoch, 7);
+        assert_eq!(meta.route, Some(route), "the route the flow was dialling");
         // The rest of the identity the reset scope matches on: the flow's own
         // target (not the node), the name it was routed by, the smart state it
         // sat in, and the `node` route it took.

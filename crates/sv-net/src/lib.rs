@@ -20,7 +20,7 @@ pub mod tcpinfo;
 #[cfg(windows)]
 pub mod watchdog;
 pub use routing::{install_routing, routing_snapshot, RoutingSnapshot, RoutingUpdate};
-pub use smart::{smart_active, smart_snapshot};
+pub use smart::{route_id, smart_active, smart_snapshot, RouteId};
 use serde::Serialize;
 use std::sync::{Arc, OnceLock};
 

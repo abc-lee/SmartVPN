@@ -171,6 +171,56 @@ pub fn smart_snapshot() -> Option<Arc<Smart>> {
         .then(|| Arc::clone(&snapshot.smart))
 }
 
+/// The route one managed name is on right now: the model's state plus the
+/// address the hosts block publishes for it.
+///
+/// A domain name alone does not identify a route, and neither does the routing
+/// epoch. A pin refresh moves where a name goes while its state and its label
+/// sit still; an unrelated reload bumps the epoch while nothing about the route
+/// moves. A reset may only disturb the route a stalled flow was actually
+/// dialling, so the recovery path names this pair and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteId {
+    pub state: sv_smart::State,
+    pub pin_fp: u64,
+}
+
+/// The route identity of one **exact configured** name: `None` when smart
+/// routing is off or the name is not managed by the installed model. A row that
+/// has not published an address yet has `pin_fp` 0 — its state is the whole of
+/// its route.
+pub fn route_id(domain: &str) -> Option<RouteId> {
+    let smart = smart_snapshot()?;
+    let entry = smart
+        .domains
+        .iter()
+        .find(|entry| entry.domain.as_str() == domain)?;
+    Some(RouteId {
+        state: entry.state,
+        pin_fp: entry.pin.as_ref().map(pin_fp).unwrap_or(0),
+    })
+}
+
+/// The address half of a route: the family, the published addresses, where they
+/// came from and the name they were resolved for. `at_ms` is deliberately left
+/// out — a refresh that only re-stamps a pin is the same route — and the address
+/// list is sorted, so republishing the same set in the other order is the same
+/// route too.
+fn pin_fp(pin: &sv_smart::Pin) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // The discriminant is the whole of a family's identity.
+    (pin.family as u8).hash(&mut h);
+    let mut ips: Vec<&str> = pin.ips.iter().map(String::as_str).collect();
+    ips.sort_unstable();
+    for ip in ips {
+        ip.hash(&mut h);
+    }
+    pin.source.hash(&mut h);
+    pin.target.hash(&mut h);
+    h.finish()
+}
+
 /// The window no longer decides latency: the baseline is the one latency
 /// threshold. `u32::MAX` (not the dial budget) because the relay measures a
 /// direct dial around a bounded helper whose outer timeout is budget + 500 ms,
@@ -673,6 +723,124 @@ mod tests {
         assert!(smart_active());
         // Leave the process-wide state off: other tests must not see a hit.
         install(Arc::new(Smart::default()), "A");
+    }
+
+    // ---- R3: the route identity a reset scope names ----
+
+    /// One managed row with a pin, the way a probe refresh writes one.
+    fn pinned(name: &str, state: State, at_ms: u64, ips: &[&str]) -> Smart {
+        let mut model = Smart::default();
+        let mut entry = Domain::new(name);
+        entry.state = state;
+        entry.pin = Some(sv_smart::Pin {
+            family: sv_smart::Family::V4,
+            ips: ips.iter().map(|s| s.to_string()).collect(),
+            source: "tls".into(),
+            at_ms,
+            target: name.into(),
+        });
+        model.domains.push(entry);
+        model
+    }
+
+    /// Leaves the process-wide state as these tests found it. A row left
+    /// installed makes the next test's first install look like a reload of a
+    /// non-empty model, and a newly added row queues a prompt for itself.
+    fn clear_route(name: &str) {
+        install(Arc::new(Smart::default()), "A");
+        crate::probe::clear_prompt(name);
+    }
+
+    #[test]
+    fn a_pin_change_moves_the_route_identity() {
+        // The bug this closes: a pin refresh leaves the state alone, so a scope
+        // keyed on the state saw the stalled route as still there and never
+        // reset it.
+        let _guard = lock();
+        let name = "route-pin.example";
+        install(Arc::new(pinned(name, State::Free, 1, &["1.1.1.1"])), "A");
+        let before = route_id(name).expect("the row is managed");
+        install(Arc::new(pinned(name, State::Free, 2, &["2.2.2.2"])), "A");
+        let after = route_id(name).expect("still managed");
+        assert_eq!(before.state, after.state, "the state did not move");
+        assert_ne!(before, after, "a pin-only change is a different route");
+        clear_route(name);
+    }
+
+    #[test]
+    fn an_unrelated_install_does_not_move_the_route_identity() {
+        // A reload of the same profile bumps the epoch on every pass. Keying the
+        // scope on the epoch confirmed a reset for a route that had not moved.
+        let _guard = lock();
+        let name = "route-epoch.example";
+        let first = install(Arc::new(pinned(name, State::Free, 1, &["1.1.1.1"])), "A");
+        let before = route_id(name).unwrap();
+        let second = install(Arc::new(pinned(name, State::Free, 1, &["1.1.1.1"])), "A");
+        assert!(second > first, "the install really bumped the epoch");
+        assert_eq!(
+            before,
+            route_id(name).unwrap(),
+            "same state, same pin: the same route"
+        );
+        clear_route(name);
+    }
+
+    #[test]
+    fn a_restamped_pin_is_the_same_route() {
+        // A refresh that only re-stamps `at_ms` rewrote the row without changing
+        // where traffic goes.
+        let _guard = lock();
+        let name = "route-stamp.example";
+        install(Arc::new(pinned(name, State::Free, 1, &["1.1.1.1"])), "A");
+        let before = route_id(name).unwrap();
+        install(Arc::new(pinned(name, State::Free, 9_000, &["1.1.1.1"])), "A");
+        assert_eq!(before, route_id(name).unwrap());
+        clear_route(name);
+    }
+
+    #[test]
+    fn the_pin_address_order_is_not_part_of_the_route() {
+        // The same address set published in the other order is the same route.
+        let _guard = lock();
+        let name = "route-order.example";
+        install(Arc::new(pinned(name, State::Free, 1, &["1.1.1.1", "2.2.2.2"])), "A");
+        let before = route_id(name).unwrap();
+        install(Arc::new(pinned(name, State::Free, 1, &["2.2.2.2", "1.1.1.1"])), "A");
+        assert_eq!(before, route_id(name).unwrap());
+        clear_route(name);
+    }
+
+    #[test]
+    fn the_state_is_part_of_the_route_identity() {
+        let _guard = lock();
+        let name = "route-state.example";
+        install(Arc::new(pinned(name, State::Free, 1, &["1.1.1.1"])), "A");
+        let before = route_id(name).unwrap();
+        install(Arc::new(pinned(name, State::Tunnel, 1, &["1.1.1.1"])), "A");
+        assert_ne!(before, route_id(name).unwrap(), "a state change is a new route");
+        clear_route(name);
+    }
+
+    #[test]
+    fn a_row_with_no_pin_still_has_a_route_identity() {
+        // No pin means the row has not published an address yet; the state is
+        // still the whole of its route.
+        let _guard = lock();
+        install(Arc::new(smart(State::Free)), "A");
+        let id = route_id("example.com").expect("the row is managed");
+        assert_eq!(id.state, State::Free);
+        assert_eq!(id.pin_fp, 0, "no pin hashes to zero");
+        clear_route("example.com");
+    }
+
+    #[test]
+    fn an_unmanaged_name_has_no_route_identity() {
+        let _guard = lock();
+        install(Arc::new(Smart::default()), "A");
+        assert!(route_id("route-gone.example").is_none(), "smart off means no route");
+        install(Arc::new(smart(State::Free)), "A");
+        assert!(route_id("route-gone.example").is_none(), "an unmanaged name has no route");
+        clear_route("example.com");
     }
 
     #[test]

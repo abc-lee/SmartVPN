@@ -3120,7 +3120,8 @@ mod tests {
     fn gate_meta(domain: &str) -> crate::watchdog::FlowMeta {
         crate::watchdog::FlowMeta {
             id: 0, key: domain.into(), domain: Some(domain.into()),
-            state: Some(State::Free), profile: "A".into(), epoch: 1,
+            state: Some(State::Free), profile: "A".into(),
+            route: Some(crate::smart::RouteId { state: State::Free, pin_fp: 1 }),
             node: None, endpoint_fp: 0, peer: None,
             target: "203.0.113.9:443".parse().unwrap(), via: "direct",
         }

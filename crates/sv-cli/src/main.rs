@@ -2617,20 +2617,20 @@ fn node_confirms_other(round: &Value, failed: &str) -> bool {
     })
 }
 
-/// Has the route a stalled smart flow was opened under actually gone away?
-/// Either the name's state moved (the probe the coordinator asked for did its
-/// job) or the profile/epoch pair that owns the row moved. `now_state` is
-/// `None` when the name is no longer managed at all, which is also a move: the
-/// route the flow was opened under does not exist any more.
-fn smart_route_moved(
-    state: sv_smart::State,
+/// Did the route a stalled smart flow was opened under actually go away? The
+/// prompted probe counts only when the **same profile** now publishes a
+/// different route identity for the name: another state, or another address.
+/// The routing epoch is not part of the answer — it moves on every install,
+/// including the ones that change nothing — and a profile change is a different
+/// group taking the name over, not this route moving, so it confirms nothing.
+/// No route at all means the probe produced no route to move to.
+fn smart_route_confirmed(
     profile: &str,
-    epoch: u64,
-    now_state: Option<sv_smart::State>,
+    route: sv_net::smart::RouteId,
     now_profile: &str,
-    now_epoch: u64,
+    now_route: Option<sv_net::smart::RouteId>,
 ) -> bool {
-    now_state != Some(state) || now_profile != profile || now_epoch != epoch
+    now_profile == profile && now_route.is_some_and(|now| now != route)
 }
 
 /// How long a smart confirmation may wait for the prompted probe to land. A
@@ -2705,35 +2705,24 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                 sv_net::watchdog::ResetIntent::Smart(scope) => {
                     let sv_net::watchdog::ResetScope::Smart {
                         ref domain,
-                        state,
                         ref profile,
-                        epoch,
+                        route,
                     } = scope
                     else {
                         continue;
                     };
-                    // Profile + domain: the epoch moves on every install, so a
-                    // gate keyed on it would never hold.
+                    // Profile + domain: the route identity moves every time the
+                    // route does, so a gate keyed on it would restart the
+                    // backoff ladder on every pin refresh.
                     let key = format!("smart:{profile}:{domain}");
-                    // The prompt channel, not `request_now`: a state change is
+                    // The prompt channel, not `request_now`: a route change is
                     // not a passive trigger and must not wait out the backoff.
                     sv_net::probe::request_prompt(domain);
                     let deadline = Instant::now() + SMART_CONFIRM_BUDGET;
                     let moved = loop {
-                        let smart = sv_net::smart_snapshot();
-                        let now_state = smart
-                            .as_deref()
-                            .and_then(|s| s.domains.iter().find(|d| d.domain == *domain))
-                            .map(|d| d.state);
+                        let now_route = sv_net::route_id(domain);
                         let routing = sv_net::routing_snapshot();
-                        if smart_route_moved(
-                            state,
-                            profile,
-                            epoch,
-                            now_state,
-                            &routing.profile,
-                            routing.epoch,
-                        ) {
+                        if smart_route_confirmed(profile, route, &routing.profile, now_route) {
                             break true;
                         }
                         if Instant::now() >= deadline {
@@ -2743,7 +2732,7 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     };
                     if !moved {
                         tracing::info!(
-                            "watchdog: smart {domain}: no state or route change in {}s; no reset",
+                            "watchdog: smart {domain}: its route is unchanged in {}s; no reset",
                             SMART_CONFIRM_BUDGET.as_secs()
                         );
                         continue;
@@ -5568,40 +5557,63 @@ mod tests {
     }
 
     #[test]
-    fn a_smart_reset_needs_the_route_to_have_moved() {
+    fn a_smart_reset_needs_the_route_identity_to_have_moved() {
         // The prompt probe only counts once the route the stalled flow was
-        // opened under is gone: a new state, or a new profile/epoch pair.
+        // opened under is gone: the same profile now publishes another state or
+        // another address for the name. An epoch bump or a re-stamped pin is not
+        // a move, and another group's model says nothing about this route.
+        use sv_net::smart::RouteId;
         use sv_smart::State;
-        assert!(!smart_route_moved(State::Free, "A", 7, Some(State::Free), "A", 7), "nothing moved");
-        assert!(smart_route_moved(State::Free, "A", 7, Some(State::Tunnel), "A", 7), "state moved");
-        assert!(smart_route_moved(State::Free, "A", 7, Some(State::Free), "B", 7), "profile moved");
-        assert!(smart_route_moved(State::Free, "A", 7, Some(State::Free), "A", 8), "epoch moved");
-        assert!(smart_route_moved(State::Free, "A", 7, None, "A", 7), "the name stopped being managed");
+        let route = RouteId { state: State::Free, pin_fp: 7 };
+        assert!(!smart_route_confirmed("A", route, "A", Some(route)), "nothing moved");
+        assert!(
+            smart_route_confirmed("A", route, "A", Some(RouteId { state: State::Free, pin_fp: 8 })),
+            "the published address moved"
+        );
+        assert!(
+            smart_route_confirmed("A", route, "A", Some(RouteId { state: State::Tunnel, pin_fp: 7 })),
+            "the state moved"
+        );
+        assert!(
+            !smart_route_confirmed("A", route, "B", Some(route)),
+            "another group owns the name now"
+        );
+        assert!(
+            !smart_route_confirmed("A", route, "B", Some(RouteId { state: State::Tunnel, pin_fp: 9 })),
+            "a different group's route is not this route moving"
+        );
+        assert!(
+            !smart_route_confirmed("A", route, "A", None),
+            "no route at all means the probe produced nothing to move to"
+        );
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn a_smart_reset_never_touches_another_profile_or_epoch() {
+    async fn a_smart_reset_never_touches_another_profile_or_route() {
         // The scope names the route the flow was opened under. Three stalled
-        // flows on one domain must not all pay for one profile's state change.
+        // flows on one domain must not all pay for one route's change.
+        use sv_net::smart::RouteId;
         use sv_net::watchdog::{register_flow, ResetScope, FlowMeta};
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 7 };
         let scope = ResetScope::Smart {
             domain: "reset-gate.example".into(),
-            state: sv_smart::State::Free,
             profile: "A".into(),
-            epoch: 7,
+            route,
         };
-        let meta = |profile: &str, epoch: u64| FlowMeta {
+        let meta = |profile: &str, route: RouteId| FlowMeta {
             id: 0, key: "reset-gate.example:443".into(),
             domain: Some("reset-gate.example".into()),
             state: Some(sv_smart::State::Free),
-            profile: profile.into(), epoch,
+            profile: profile.into(), route: Some(route),
             node: None, endpoint_fp: 0, peer: None,
             target: "203.0.113.9:443".parse().unwrap(), via: "direct",
         };
-        let (_guard_a, a) = register_flow(meta("A", 7));
-        let (_guard_b, b) = register_flow(meta("B", 7));
-        let (_guard_c, c) = register_flow(meta("A", 6));
+        let (_guard_a, a) = register_flow(meta("A", route));
+        let (_guard_b, b) = register_flow(meta("B", route));
+        // Same profile, same name, but this flow opened after the pin refresh:
+        // it is on a different route and the stalled one's reset must miss it.
+        let (_guard_c, c) = register_flow(meta("A", RouteId { state: sv_smart::State::Free, pin_fp: 8 }));
         for ctl in [&a, &b, &c] {
             ctl.mark_unhealthy();
         }
@@ -5609,13 +5621,13 @@ mod tests {
         assert_eq!(
             sv_net::watchdog::cancel_unhealthy_scope(&scope, sv_net::watchdog::RESET_CAP),
             1,
-            "only the flow on the scope's own profile and epoch is closed"
+            "only the flow on the scope's own profile and route is closed"
         );
         assert!(tokio::time::timeout(Duration::from_millis(50), a.cancelled()).await.is_ok());
         for ctl in [&b, &c] {
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
-                "another profile's or another epoch's flow survives"
+                "another profile's or another route's flow survives"
             );
         }
     }

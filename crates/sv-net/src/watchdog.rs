@@ -157,11 +157,15 @@ pub struct FlowMeta {
     pub key: String,
     pub domain: Option<String>,
     pub state: Option<sv_smart::State>,
-    /// The policy group and routing epoch the flow was opened under. A domain
-    /// name alone does not identify a route: the same name can exist in two
-    /// profiles, and the same profile is re-routed over time.
+    /// The policy group the flow was opened under. A domain name alone does not
+    /// identify a route: the same name can exist in two profiles.
     pub profile: String,
-    pub epoch: u64,
+    /// The route the flow was actually dialling — the model's state plus the
+    /// address the hosts block published for the name. `None` when the flow is
+    /// not smart-managed, or when the model had no route for it at that moment.
+    /// The routing epoch is deliberately absent: it moves on every install,
+    /// including the ones that change nothing about the route.
+    pub route: Option<crate::smart::RouteId>,
     pub node: Option<String>,
     pub endpoint_fp: u64,
     pub peer: Option<SocketAddr>,
@@ -173,13 +177,14 @@ pub struct FlowMeta {
 /// (node + fingerprint + peer), so a second connection to a different node or a
 /// different IP on the same node is untouched; when the flow is smart-managed it
 /// also carries that flow's domain/state, so a neighbour multiplexed onto the
-/// same endpoint is not taken down by it. A smart reset names the route:
-/// domain, old state, profile and routing epoch.
+/// same endpoint is not taken down by it. A smart reset names the route: the
+/// domain, the profile that owns the row, and the route identity the flow was
+/// opened under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResetScope {
     Node { node: String, endpoint_fp: u64, peer: SocketAddr,
            domain: Option<String>, state: Option<sv_smart::State> },
-    Smart { domain: String, state: sv_smart::State, profile: String, epoch: u64 },
+    Smart { domain: String, profile: String, route: crate::smart::RouteId },
     Target(SocketAddr),
 }
 
@@ -192,11 +197,10 @@ impl FlowMeta {
                     && self.peer == Some(*peer)
                     && domain.as_ref().map_or(true, |d| self.domain.as_deref() == Some(d.as_str()))
                     && state.map_or(true, |s| self.state == Some(s)),
-            ResetScope::Smart { domain, state, profile, epoch } =>
+            ResetScope::Smart { domain, profile, route } =>
                 self.domain.as_deref() == Some(domain.as_str())
-                    && self.state == Some(*state)
                     && self.profile == *profile
-                    && self.epoch == *epoch,
+                    && self.route == Some(*route),
             ResetScope::Target(addr) => self.target == *addr,
         }
     }
@@ -417,9 +421,11 @@ pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
 
 /// Which reset a trigger asks for. The route alone is not enough: B
 /// (`NoResponse`) means the node leg looked healthy and nothing came back, so
-/// it must never blame the node — a smart-managed flow recovers through a state
-/// change, everything else through its own target. Only C and sustained RTT,
-/// which are evidence about the connection itself, may name the node.
+/// it must never blame the node — a smart-managed flow recovers through a change
+/// of the route it was dialling, everything else through its own target. Only C
+/// and sustained RTT, which are evidence about the connection itself, may name
+/// the node. A flow that carries no route identity has no route to reset,
+/// however managed its name is.
 fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
     match trigger {
         Trigger::InFlightStall | Trigger::RttSustained if meta.via == "node" =>
@@ -432,12 +438,11 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
                 domain: meta.domain.clone(),
                 state: meta.state,
             }),
-        _ if meta.domain.is_some() && meta.state.is_some() =>
+        _ if meta.domain.is_some() && meta.route.is_some() =>
             ResetIntent::Smart(ResetScope::Smart {
                 domain: meta.domain.clone().unwrap(),
-                state: meta.state.unwrap(),
                 profile: meta.profile.clone(),
-                epoch: meta.epoch,
+                route: meta.route.unwrap(),
             }),
         _ => ResetIntent::Target(ResetScope::Target(meta.target)),
     }
@@ -570,6 +575,7 @@ where
 mod tests {
     use super::*;
     use crate::live::LiveBytes;
+    use crate::smart::RouteId;
     use crate::tcpinfo::TcpInfoSource;
     use std::net::SocketAddr;
     use std::os::windows::io::RawSocket;
@@ -653,7 +659,7 @@ mod tests {
         let target: SocketAddr = "203.0.113.7:443".parse().unwrap();
         FlowMeta {
             id: 0, key: "flow".into(), domain: None, state: None,
-            profile: "A".into(), epoch: 1,
+            profile: "A".into(), route: None,
             node: Some(node.into()), endpoint_fp: fp, peer: Some(target),
             target, via: "node",
         }
@@ -712,7 +718,7 @@ mod tests {
     fn reset_scope_matches_only_the_actual_node() {
         let t = "1.1.1.1:443".parse().unwrap();
         let a = FlowMeta { id: 1, key: "a".into(), domain: None, state: None,
-            profile: "A".into(), epoch: 1,
+            profile: "A".into(), route: None,
             node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node" };
         let b = FlowMeta { id: 2, ..a.clone() };
         let scope = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
@@ -730,7 +736,8 @@ mod tests {
         // close another domain's flow that happens to share that endpoint.
         let t: SocketAddr = "203.0.113.7:443".parse().unwrap();
         let smart = FlowMeta { id: 1, key: "a".into(), domain: Some("example.com".into()),
-            state: Some(sv_smart::State::Free), profile: "A".into(), epoch: 4,
+            state: Some(sv_smart::State::Free), profile: "A".into(),
+            route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 4 }),
             node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node" };
         let neighbour = FlowMeta { domain: Some("other.com".into()), ..smart.clone() };
         let scoped = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
@@ -747,47 +754,91 @@ mod tests {
     }
 
     #[test]
-    fn smart_scope_includes_profile_and_epoch() {
+    fn smart_scope_includes_profile_and_route() {
+        // The scope names the route the flow was opened under: the state plus the
+        // address the hosts block published for it. The routing epoch moves on
+        // every install, so it says nothing about whether this route is still
+        // the route.
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 7 };
         let m = FlowMeta { id: 1, key: "d".into(), domain: Some("example.com".into()),
-            state: Some(sv_smart::State::Free), profile: "A".into(), epoch: 7,
+            state: Some(sv_smart::State::Free), profile: "A".into(), route: Some(route),
             node: None, endpoint_fp: 0, peer: None,
             target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
-        let same = ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free,
-            profile: "A".into(), epoch: 7 };
-        let other = ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free,
-            profile: "B".into(), epoch: 7 };
+        let same = ResetScope::Smart { domain: "example.com".into(), profile: "A".into(), route };
+        let other_profile = ResetScope::Smart { domain: "example.com".into(), profile: "B".into(), route };
         assert!(m.matches(&same));
-        assert!(!m.matches(&other));
-        let older_epoch = ResetScope::Smart { domain: "example.com".into(),
-            state: sv_smart::State::Free, profile: "A".into(), epoch: 6 };
-        assert!(!m.matches(&older_epoch), "an already-superseded route must not be reset");
+        assert!(!m.matches(&other_profile), "another group's flow survives");
+        let moved = ResetScope::Smart { domain: "example.com".into(), profile: "A".into(),
+            route: RouteId { state: sv_smart::State::Free, pin_fp: 8 } };
+        assert!(!m.matches(&moved), "an already-superseded route must not be reset");
+        let untracked = FlowMeta { route: None, ..m.clone() };
+        assert!(!untracked.matches(&same), "a flow with no route identity is not smart-managed");
     }
 
     #[test]
     fn smart_scope_requires_the_same_old_state() {
+        // The state is one half of the route identity, so a scope naming the
+        // other state reaches nothing.
         let m = FlowMeta { id: 1, key: "d".into(), domain: Some("example.com".into()),
-            state: Some(sv_smart::State::Free), profile: "A".into(), epoch: 1, node: None, endpoint_fp: 0,
-            peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
-        assert!(m.matches(&ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Free,
-            profile: "A".into(), epoch: 1 }));
-        assert!(!m.matches(&ResetScope::Smart { domain: "example.com".into(), state: sv_smart::State::Tunnel,
-            profile: "A".into(), epoch: 1 }));
+            state: Some(sv_smart::State::Free), profile: "A".into(),
+            route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 0 }),
+            node: None, endpoint_fp: 0, peer: None,
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+        assert!(m.matches(&ResetScope::Smart { domain: "example.com".into(), profile: "A".into(),
+            route: RouteId { state: sv_smart::State::Free, pin_fp: 0 } }));
+        assert!(!m.matches(&ResetScope::Smart { domain: "example.com".into(), profile: "A".into(),
+            route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 } }));
+    }
+
+    /// The blast radius is the old route, not the name: a flow that opened after
+    /// the pin refresh sits on a different route and survives.
+    #[tokio::test]
+    async fn a_smart_reset_reaches_only_the_flows_on_the_old_route() {
+        let domain = "route-scope.example";
+        let target: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        let meta = |route: RouteId| FlowMeta {
+            id: 0, key: domain.into(), domain: Some(domain.into()),
+            state: Some(sv_smart::State::Free), profile: "A".into(), route: Some(route),
+            node: None, endpoint_fp: 0, peer: None, target, via: "direct",
+        };
+        let old = RouteId { state: sv_smart::State::Free, pin_fp: 1 };
+        let (_old_a, a) = register_flow(meta(old));
+        let (_old_b, b) = register_flow(meta(old));
+        let fresh_route = RouteId { state: sv_smart::State::Free, pin_fp: 2 };
+        let (_fresh, fresh_flow) = register_flow(meta(fresh_route));
+        for control in [&a, &b, &fresh_flow] {
+            control.mark_unhealthy();
+        }
+        let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route: old };
+        assert_eq!(cancel_unhealthy_scope(&scope, RESET_CAP), 2);
+        for control in [&a, &b] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), control.cancelled()).await.is_ok(),
+                "the flow on the stalled route is closed"
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), fresh_flow.cancelled()).await.is_err(),
+            "a flow on the new route is outside the confirmed scope"
+        );
     }
 
     #[test]
     fn target_scope_matches_the_flow_target_only() {
         let m = FlowMeta { id: 1, key: "d".into(), domain: None, state: None,
-            profile: "A".into(), epoch: 1, node: None,
+            profile: "A".into(), route: None, node: None,
             endpoint_fp: 0, peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
         assert!(m.matches(&ResetScope::Target("1.1.1.1:443".parse().unwrap())));
         assert!(!m.matches(&ResetScope::Target("1.1.1.2:443".parse().unwrap())));
     }
 
-    /// The same node flow, but smart-managed, so it has a domain and an old state.
+    /// The same node flow, but smart-managed, so it has a domain, an old state
+    /// and a route identity.
     fn smart_node_meta(fp: u64, node: &str) -> FlowMeta {
         FlowMeta {
             domain: Some("example.com".into()),
             state: Some(sv_smart::State::Free),
+            route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 6 }),
             ..node_meta(fp, node)
         }
     }
@@ -797,7 +848,8 @@ mod tests {
             id: 0, key: "d".into(),
             domain: domain.map(str::to_string),
             state: domain.map(|_| sv_smart::State::Tunnel),
-            profile: "A".into(), epoch: 3,
+            profile: "A".into(),
+            route: domain.map(|_| RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 }),
             node: None, endpoint_fp: 0, peer: None,
             target: "1.1.1.1:443".parse().unwrap(), via: "direct",
         }
@@ -806,18 +858,40 @@ mod tests {
     #[test]
     fn no_response_never_names_the_node() {
         // B means the node leg looked healthy and nothing came back: the only
-        // recovery is a smart state change, or the flow's own target.
+        // recovery is a route change, or the flow's own target.
         assert_eq!(
             reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse),
             ResetIntent::Smart(ResetScope::Smart {
-                domain: "example.com".into(), state: sv_smart::State::Free,
-                profile: "A".into(), epoch: 1,
+                domain: "example.com".into(),
+                profile: "A".into(),
+                route: RouteId { state: sv_smart::State::Free, pin_fp: 6 },
             }),
         );
         assert_eq!(
             reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse),
             ResetIntent::Target(ResetScope::Target("203.0.113.7:443".parse().unwrap())),
         );
+    }
+
+    #[test]
+    fn a_flow_without_a_route_identity_falls_back_to_its_target() {
+        // The name is managed, but the model published no route for it when the
+        // flow registered. Nothing names a route, so nothing may be reset as
+        // one: the stall is reported against the flow's own target.
+        let meta = FlowMeta { route: None, ..direct_meta(Some("example.com")) };
+        for trigger in [Trigger::NoResponse, Trigger::InFlightStall, Trigger::RttSustained] {
+            assert!(matches!(
+                reset_intent(&meta, trigger),
+                ResetIntent::Target(ResetScope::Target(_)),
+            ), "no route identity + {trigger:?}");
+        }
+        // A node flow with C or sustained RTT still names its own endpoint,
+        // route identity or no route identity.
+        let node = FlowMeta { route: None, ..smart_node_meta(9014, "hk") };
+        assert!(matches!(
+            reset_intent(&node, Trigger::InFlightStall),
+            ResetIntent::Node(ResetScope::Node { .. }),
+        ));
     }
 
     #[test]
@@ -979,7 +1053,7 @@ mod tests {
         // A stalled flow is evidence for a probe, not evidence against one: the
         // probe gate must not be held shut by a flow that just breached.
         let (_guard, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
-            domain: Some("example.com".into()), state: None, profile: "A".into(), epoch: 1,
+            domain: Some("example.com".into()), state: None, profile: "A".into(), route: None,
             node: None, endpoint_fp: 0, peer: None,
             target: "1.1.1.1:443".parse().unwrap(), via: "direct" });
         assert_eq!(active_domain_count("example.com"), 1);
@@ -1437,10 +1511,14 @@ mod tests {
             }
             assert!(source.calls() >= 1, "the tick must still try TCP_INFO, got {}", source.calls());
             match rx.try_recv().expect("B must fire without TCP_INFO") {
-                ResetIntent::Smart(ResetScope::Smart { domain, state, profile, epoch }) => {
+                ResetIntent::Smart(ResetScope::Smart { domain, profile, route }) => {
                     assert_eq!(
-                        (domain.as_str(), state, profile.as_str(), epoch),
-                        ("b.example", sv_smart::State::Tunnel, "A", 3),
+                        (domain.as_str(), profile.as_str(), route),
+                        (
+                            "b.example",
+                            "A",
+                            RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 },
+                        ),
                     );
                 }
                 other => panic!("a smart-managed flow must emit a smart intent, got {other:?}"),
