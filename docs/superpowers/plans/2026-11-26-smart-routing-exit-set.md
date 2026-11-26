@@ -588,7 +588,8 @@ await d.commit("feat(smart): derive direct/tunnel from selected exits", [
 - Modify: `crates/sv-net/src/probe.rs`
 - Modify: `crates/sv-net/src/smart.rs` (prompt on exit changes, hit labels)
 - Modify: `crates/sv-net/src/routing.rs` (test `ProbeSpec` literals)
-- Test: inline `probe.rs`, `smart.rs`, and `routing.rs` tests
+- Modify: `crates/sv-net/src/relay.rs` (stage-3 smart-hit test fixture)
+- Test: inline `probe.rs`, `smart.rs`, `routing.rs`, and `relay.rs` tests
 
 **Interfaces:**
 - Produces:
@@ -605,6 +606,20 @@ await d.commit("feat(smart): derive direct/tunnel from selected exits", [
   ```
 - `ProbeSpec` adds `families: Vec<sv_smart::Family>` and drops `state`/`manual`.
 - `Scope` drops `votes`; every scheduled round applies its result.
+
+**Carry-over from Task 2's review (must be green before Task 3 completes):**
+
+- `crates/sv-net/src/smart.rs` tunnel fixture: `Domain::new` defaults to no tunnel;
+  set `exits` to both families + tunnel before asserting `Stage3`.
+- `crates/sv-net/src/relay.rs::a_stage3_smart_hit_runs_only_the_decide_list`: same
+  fixture fix.
+- `crates/sv-net/src/probe.rs` `FIXTURE_V2` reload test: a legacy manual tunnel
+  migrates tunnel-only and no longer recovers; either give that row a family+tunnel
+  exit set when testing recovery, or update the expectation for permanent tunnel.
+- `crates/sv-net/src/probe.rs` due-math tunnel row: set `exits` with tunnel true
+  before expecting `retry_interval_s() == 60`.
+- `crates/sv-net/src/routing.rs` automatic-vote fixture: allow tunnel before
+  expecting `Slow,Slow` to transition to `Tunnel`.
 
 - [ ] **Step 1: Write the failing scope/pin tests**
 
