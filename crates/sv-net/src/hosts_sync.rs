@@ -57,13 +57,16 @@ fn family_address<'a>(probe: &'a LastProbe, family: sv_smart::Family) -> Option<
     }
 }
 
-/// The best address this round actually confirmed, preferring `fast` over a
-/// quicker `slow` measurement (a failed handshake can be fast and still
-/// useless).
-fn best_address(probe: &LastProbe) -> Option<&str> {
+/// The best address this round actually confirmed among the families the row
+/// may use, preferring `fast` over a quicker `slow` measurement (a failed
+/// handshake can be fast and still useless).
+fn best_address_for<'a>(
+    probe: &'a LastProbe,
+    families: &[sv_smart::Family],
+) -> Option<&'a str> {
     let candidates = [
-        (probe.v4.sample, probe.v4.ms, probe.v4.addr.as_deref(), probe.v4.ok),
-        (probe.v6.sample, probe.v6.ms, probe.v6.addr.as_deref(), probe.v6.ok),
+        (sv_smart::Family::V4, &probe.v4),
+        (sv_smart::Family::V6, &probe.v6),
     ];
     let rank = |sample: Sample| match sample {
         Sample::Fast => 0u8,
@@ -72,9 +75,14 @@ fn best_address(probe: &LastProbe) -> Option<&str> {
     };
     let mut usable: Vec<(u8, u64, &str)> = candidates
         .into_iter()
-        .filter_map(|(sample, ms, addr, ok)| {
-            addr.filter(|_| ok && matches!(sample, Sample::Fast | Sample::Slow))
-                .map(|addr| (rank(sample), ms.unwrap_or(u64::MAX), addr))
+        .filter_map(|(family, side)| {
+            if !families.contains(&family) {
+                return None;
+            }
+            side.addr
+                .as_deref()
+                .filter(|_| side.ok && matches!(side.sample, Sample::Fast | Sample::Slow))
+                .map(|addr| (rank(side.sample), side.ms.unwrap_or(u64::MAX), addr))
         })
         .collect();
     usable.sort_by_key(|(rank, ms, _)| (*rank, *ms));
@@ -98,7 +106,9 @@ where
     };
     let mut published: std::collections::HashSet<String> = std::collections::HashSet::new();
     for domain in &smart.domains {
-        if domain.state == State::Tunnel {
+        // Only a selected direct exit may be published: a tunnel-only row and
+        // a row with no family selected have no hosts record at all.
+        if domain.state == State::Tunnel || domain.exit_set().families.is_empty() {
             continue;
         }
         // A round is only evidence about the name it actually measured. The
@@ -155,11 +165,13 @@ where
     plan
 }
 
-/// The persisted pin, but only when it belongs to the family the state forces
-/// and to the name the row resolves today. A pin records the exact name
+/// The persisted pin, but only when it belongs to a family the row may use and
+/// to the name the row resolves today. A pin records the exact name
 /// resolution that measured it (`target`); a row renamed under a surviving
-/// pin must not republish the old address, and a `force_v4` entry must never
-/// publish a v6 address left behind by an earlier state.
+/// pin must not republish the old address. The exit set is the user's
+/// authority, and a forced-family state narrows it further: the dialer only
+/// uses that family, so a leftover address from the other stack must never be
+/// published under it.
 fn persisted_pin(domain: &Domain) -> Option<String> {
     let pin = domain.pin.as_ref()?;
     let normalize = |value: &str| {
@@ -183,11 +195,12 @@ fn persisted_pin(domain: &Domain) -> Option<String> {
     if stored != current {
         return None;
     }
-    let family_matches = match domain.state {
-        State::ForceV4 => pin.family == sv_smart::Family::V4,
-        State::ForceV6 => pin.family == sv_smart::Family::V6,
-        _ => true,
-    };
+    let family_matches = domain.exit_set().family_enabled(pin.family)
+        && match domain.state {
+            State::ForceV4 => pin.family == sv_smart::Family::V4,
+            State::ForceV6 => pin.family == sv_smart::Family::V6,
+            _ => true,
+        };
     if !family_matches {
         return None;
     }
@@ -207,20 +220,29 @@ fn keep_previous(plan: &mut Plan, domain: &Domain, reason: &str) -> Option<Strin
 fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<String> {
     let Some(probe) = probe else {
         // Startup: rebuild from what the probe persisted last time. The pin
-        // must still match a forced family; a mismatch is no address at all.
+        // must still match a selected family; a mismatch is no address at all.
         return persisted_pin(domain);
     };
+    let families = domain.exit_set().families;
 
     match domain.state {
         State::Tunnel => None,
         State::Free => {
-            if let Some(addr) = best_address(&probe) {
+            if let Some(addr) = best_address_for(&probe, &families) {
                 return Some(addr.to_string());
             }
-            let sides = [&probe.v4, &probe.v6];
-            // A real absence on both families removes the record. Any other
-            // combination keeps the previous pin, so a transient failure can
-            // never hand the name back to the poisoned system resolver.
+            // Only a selected family is evidence about this row.
+            let sides: Vec<_> = [
+                (sv_smart::Family::V4, &probe.v4),
+                (sv_smart::Family::V6, &probe.v6),
+            ]
+            .into_iter()
+            .filter(|(family, _)| families.contains(family))
+            .map(|(_, side)| side)
+            .collect();
+            // A real absence on every selected family removes the record. Any
+            // other combination keeps the previous pin, so a transient failure
+            // can never hand the name back to the poisoned system resolver.
             if sides.iter().all(|side| side.sample == Sample::Absent) {
                 return None;
             }
@@ -240,6 +262,10 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
             } else {
                 sv_smart::Family::V6
             };
+            if !families.contains(&family) {
+                // The row does not allow the family its state forces.
+                return None;
+            }
             if let Some(addr) = family_address(&probe, family) {
                 return Some(addr.to_string());
             }
@@ -658,6 +684,39 @@ mod tests {
             ))
         });
         assert_eq!(plan.requests[0].ips, vec!["2001:db8::9".to_string()]);
+    }
+
+    #[test]
+    fn a_v4_only_row_never_publishes_a_v6_pin() {
+        let mut entry = domain(State::Free, false, Some("2001:db8::9"));
+        entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        let smart = snapshot(vec![entry]);
+        let plan = plan(Some(&smart), |_| None);
+        assert!(plan.requests.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn a_tunnel_only_row_publishes_nothing() {
+        let mut entry = domain(State::Tunnel, true, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(vec![], true));
+        let smart = snapshot(vec![entry]);
+        let plan = plan(Some(&smart), |_| None);
+        assert!(plan.requests.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn a_direct_round_can_only_use_a_selected_family() {
+        let mut entry = domain(State::Free, false, None);
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        let smart = snapshot(vec![entry]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe(
+                (Sample::Absent, None, None),
+                (Sample::Fast, Some("2001:db8::9"), Some(10)),
+            ))
+        });
+        assert!(plan.requests.is_empty(), "{plan:?}");
     }
 
     #[test]
