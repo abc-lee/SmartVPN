@@ -1015,10 +1015,12 @@ target\release\smartvpn.exe repair
   stderr 纯 append 到 `run.log`；所有子进程 `CREATE_NO_WINDOW`。
 - 单 EXE 包检查：zip 内只有 exe/README/Skill/许可证/VERSION，无 `wintun.dll`；
   删掉 ProgramData DLL 后运行 exe 会自释放同哈希 DLL。
-- Skill `0.6.3`：新增「VPN vs 智能路由」决策表。国内出口拒绝的站点
+- Skill `0.6.4`：新增「VPN vs 智能路由」决策表。国内出口拒绝的站点
   （Google、Hugging Face）必须加阶段三 `tunnel N` 规则，不加智能路由；
   直连可达但慢的站点（GitHub、OpenDesign）才加确切主机名的智能路由。
-  README 同步该规则。
+  加 VPN 规则前必须删除同域名的既有 smart 行/别名（智能命中先于阶段三），
+  直连判定必须用只读 `/api/smart/test`（卡在响应体用 `packet-test`），
+  不能用 TUN 下的浏览器/curl 结果。README 同步该规则。
 
 ### 测试
 

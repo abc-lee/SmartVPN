@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
 metadata:
-  version: "0.6.3"
+  version: "0.6.4"
   draft: true
 ---
 
@@ -35,14 +35,19 @@ These are different mechanisms. Do not replace one with the other.
 
 Decision test for a site the user says is "slow/blocked":
 
-1. Try a real direct connection to the actual host (TLS/HTTP, not mere TCP).  
+1. Use the engine's read-only direct probe, not a curl/browser test:
+   `POST /api/smart/test {domain,method,request}`. With TUN active, a browser or
+   curl follows the policy (or an existing smart hit), so its success proves
+   nothing about the direct path. For a request that stalls after the response
+   head, use `POST /api/smart/packet-test {url,timeout_ms?}`.
 2. Denied/reset/timeout/451/region-blocked → **VPN rule**, even if the site is
    sometimes reachable.
 3. Reachable but slow, jittery, or intermittently queued → **smart routing**.
 4. Unsure → test direct first; do not add a smart row and hope its automatic
    state will tunnel.
 
-For a blocked site, add a **stage-3 decide rule** (not a smart row):
+For a blocked site, **remove any existing smart row first**, then add a
+**stage-3 decide rule** (not a smart row):
 
 ```text
 [decide] split
@@ -51,6 +56,14 @@ DOMAIN-SUFFIX: huggingface.co -> tunnel 0
 ANY: -> direct
 ```
 
+- A smart hit is evaluated before the gates and stage 3. A leftover `free` row
+  for a blocked host keeps those flows on the blocked direct path, so the new
+  `tunnel N` rule never runs.
+- Remove the host (and any alias) from `domains[]`; check the active profile
+  (`GET /api/smart`) and every profile that could be activated
+  (`GET /api/smart?group=X`), then `PUT` the inner `smart` object back. Re-read
+  `GET /api/smart`: the host must be gone from both `domains` and
+  `hosts.written_pins`, or a stale pin can still keep the app on the blocked path.
 - `tunnel N` uses the **index** in `/api/nodegroups.groups`, not the group id.
 - Put the rule before any catch-all (`GEOIP: CN -> direct`, `ANY: -> direct`).
 - `DOMAIN-SUFFIX` covers the apex and subdomains; add related hosts separately
