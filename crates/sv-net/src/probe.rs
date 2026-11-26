@@ -1804,6 +1804,11 @@ mod imp {
                     return;
                 }
                 touched = true;
+                // `apply` clears the pin when it commits a transition, and a
+                // failed round may have no new address to publish. Keep the
+                // last published pin so a transient failure of a no-tunnel
+                // row does not unpublish its managed hosts record.
+                let published_pin = entry.pin.clone();
                 // `apply` refreshes each measured side and skips
                 // `NotMeasured`, so an unselected family never erases its
                 // last real sample.
@@ -1823,6 +1828,10 @@ mod imp {
                     entry.pin = Some(pin);
                 } else if entry.state == sv_smart::State::Tunnel {
                     entry.pin = None;
+                } else if entry.pin.is_none() {
+                    let restored = published_pin
+                        .filter(|pin| entry.exit_set().family_enabled(pin.family));
+                    entry.pin = restored;
                 }
                 let changed = pin_changed(pin_before.as_ref(), entry.pin.as_ref());
                 if transitioned {
@@ -3825,6 +3834,92 @@ mod tests {
             )
             .is_none(),
             "the same address with a new at_ms must not be persisted again"
+        );
+    }
+
+    /// A round that fails without finding a new address must keep the last
+    /// published pin when the row stays out of the tunnel: dropping it would
+    /// erase the managed hosts record on one transient failure.
+    #[cfg(windows)]
+    #[test]
+    fn a_direct_transition_without_a_new_pin_keeps_the_previous_one() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "keep-pin.example";
+        let old_pin = Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+        };
+        let make_spec = |epoch| super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch,
+            families: vec![sv_smart::Family::V4],
+        };
+        let failed = ProbeFamily { sample: Sample::Slow, addr: None, ms: None, ok: false };
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+
+        // v4 dial failed and the tunnel is off: ForceV4 -> Free commits, but
+        // there is no new address, so the old pin must survive.
+        let mut row = Domain::new(name);
+        row.state = State::ForceV4;
+        row.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
+        row.pin = Some(old_pin.clone());
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![row];
+        let epoch = install(model, "A");
+        let updated = super::imp::update_live(
+            &make_spec(epoch),
+            Sample::Slow,
+            Sample::NotMeasured,
+            (failed.clone(), untouched.clone()),
+            2_000,
+            0,
+        )
+        .expect("ForceV4 -> Free is a committed transition");
+        assert_eq!(updated.state, State::Free);
+        assert_eq!(
+            updated.pin,
+            Some(old_pin.clone()),
+            "a no-tunnel failure keeps the last published pin"
+        );
+        assert_eq!(
+            crate::routing_snapshot().smart.domains[0].pin,
+            Some(old_pin.clone()),
+            "the live row keeps it too"
+        );
+
+        // The tunnel exit has no direct address: committing it clears the pin.
+        let mut row = Domain::new(name);
+        row.state = State::ForceV4;
+        row.exits = Some(Exits::new(vec![sv_smart::Family::V4], true));
+        row.pin = Some(old_pin);
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![row];
+        let epoch = install(model, "A");
+        let updated = super::imp::update_live(
+            &make_spec(epoch),
+            Sample::Slow,
+            Sample::NotMeasured,
+            (failed, untouched),
+            3_000,
+            0,
+        )
+        .expect("ForceV4 -> Tunnel is a committed transition");
+        assert_eq!(updated.state, State::Tunnel);
+        assert!(updated.pin.is_none(), "the tunnel exit clears the direct pin");
+        assert!(
+            crate::routing_snapshot().smart.domains[0].pin.is_none(),
+            "the live row clears it too"
         );
     }
 
