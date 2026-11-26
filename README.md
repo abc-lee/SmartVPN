@@ -34,17 +34,7 @@ SmartVPN 直接创建 Wintun 虚拟网卡，从 IP 层接走整机流量，再�
 
 ### 下载
 
-从 [Releases](https://github.com/abc-lee/SmartVPN/releases) 下载 `SmartVPN-v<version>-win-x64.zip`，解压到固定目录。包内只有 `smartvpn.exe`；`wintun.dll` 已内嵌，启动时释放到 `%ProgramData%\SmartVPN`，不需要另外安装。
-
-### 从旧版升级到单 EXE
-
-单 EXE 包不包含外部 `wintun.dll`。从 0.2.6 或更早版本升级时，覆盖 `smartvpn.exe` 后必须执行一次：
-
-```powershell
-smartvpn.exe install
-```
-
-它会删除旧的 SYSTEM 引擎任务和 Startup 快捷方式，注册唯一的当前用户登录任务，并启动单进程引擎+托盘。旧版自动更新器不认识无 DLL 的包，不要依赖自动升级完成这一步。
+内测阶段直接使用构建出的 `smartvpn.exe`，解压/放到固定目录。包内只有 `smartvpn.exe`；`wintun.dll` 已内嵌，启动时释放到 `%ProgramData%\SmartVPN`，不需要另外安装。公开后从 Releases 下载正式包。
 
 右键 `smartvpn.exe`，以管理员身份运行。首次启动会：
 
@@ -139,7 +129,7 @@ flowchart TD
 
 ## 自动更新
 
-从 `v0.2.0` 起，引擎每 24 小时检查一次签名更新：
+引擎每 24 小时检查一次签名更新：
 
 1. 拉取 `latest.json` 和 `latest.json.sig`，先验 Ed25519 签名，再解析；
 2. 比较版本，拒绝降级；
@@ -154,13 +144,13 @@ flowchart TD
 
 `github.com` → `release-assets.githubusercontent.com`（有时 `objects.githubusercontent.com`）
 
-建议把这三个域名加入智能路由，出口勾选 IPv4 + IPv6，不勾隧道。私有仓库期间 Release 资产需要登录，自动检查会静默休眠；仓库转公开后生效。`v0.1.0` 没有更新器，升级到 `v0.2.0` 需手动覆盖。
+建议把这三个域名加入智能路由，出口勾选 IPv4 + IPv6，不勾隧道。私有仓库期间 Release 资产需要登录，自动检查会静默休眠；仓库转公开后生效。
 
 ## Agent Skill
 
 `skill/SKILL.md` 是给编码/自动化 Agent 的操作手册，包含控制面端点、诊断配方、安全约束和写操作流程。
 
-运行 `v0.2.0+` 时，引擎启动会把内嵌 Skill 同步到：
+引擎启动时会把内嵌 Skill 同步到：
 
 ```text
 ~/.agents/skills/smartvpn/SKILL.md
