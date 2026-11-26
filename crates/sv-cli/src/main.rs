@@ -164,10 +164,12 @@ fn redirect_stderr_to_log(path: &std::path::Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_END, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_ALWAYS, SetFilePointerEx,
+        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_ALWAYS,
     };
-    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+    use windows_sys::Win32::System::Console::{
+        SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -179,7 +181,7 @@ fn redirect_stderr_to_log(path: &std::path::Path) -> Result<()> {
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_APPEND_DATA | FILE_WRITE_DATA,
+            FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_ALWAYS,
@@ -194,19 +196,30 @@ fn redirect_stderr_to_log(path: &std::path::Path) -> Result<()> {
             std::io::Error::last_os_error()
         );
     }
-    // The access mask grants FILE_WRITE_DATA as well as FILE_APPEND_DATA, and a
-    // handle that may write at a chosen position writes where its file pointer
-    // says — offset 0 on a fresh handle. Move the pointer to the end once, or
-    // the first panic would overwrite the head of an existing `run.log`.
-    if unsafe { SetFilePointerEx(handle, 0, std::ptr::null_mut(), FILE_END) } == 0 {
-        anyhow::bail!(
-            "cannot seek to the end of {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        );
-    }
+    // FILE_APPEND_DATA only: every write lands at EOF, so a panic after the
+    // tracing file layer has appended cannot overwrite its lines.
     if unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) } == 0 {
         anyhow::bail!("SetStdHandle(STD_ERROR_HANDLE): {}", std::io::Error::last_os_error());
+    }
+    // `println!` panics when stdout is a null handle. Point stdout at NUL;
+    // tracing's console layer goes there too, while the file layer keeps run.log.
+    let nul: Vec<u16> = "NUL\0".encode_utf16().collect();
+    let nul_handle = unsafe {
+        CreateFileW(
+            nul.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if nul_handle == INVALID_HANDLE_VALUE {
+        anyhow::bail!("cannot open NUL: {}", std::io::Error::last_os_error());
+    }
+    if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, nul_handle) } == 0 {
+        anyhow::bail!("SetStdHandle(STD_OUTPUT_HANDLE): {}", std::io::Error::last_os_error());
     }
     Ok(())
 }

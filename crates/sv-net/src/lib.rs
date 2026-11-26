@@ -864,6 +864,11 @@ mod imp {
 
     pub(crate) fn dll_candidates() -> Vec<PathBuf> {
         let mut out = Vec::new();
+        // The embedded copy is extracted here and verified by the exe. Put it
+        // first so a stale `wintun.dll` left beside an old exe cannot shadow it.
+        if let Ok(pd) = std::env::var("PROGRAMDATA") {
+            out.push(PathBuf::from(pd).join("SmartVPN").join("wintun.dll"));
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 out.push(dir.join("wintun.dll"));
@@ -871,11 +876,6 @@ mod imp {
         }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             out.push(PathBuf::from(local).join("SmartVPN").join("wintun.dll"));
-        }
-        // The elevated engine runs as SYSTEM, whose LOCALAPPDATA is a profile
-        // nobody prepared. ProgramData is the machine-wide copy.
-        if let Ok(pd) = std::env::var("PROGRAMDATA") {
-            out.push(PathBuf::from(pd).join("SmartVPN").join("wintun.dll"));
         }
         out
     }
