@@ -211,6 +211,13 @@ async fn main() -> Result<()> {
             }
             skill::sync_current_user();
             hide_own_console();
+            // The boot task and the logon shortcut race: at login the engine
+            // may still be installing routes before it publishes engine.json.
+            // Without this wait the tray sees no endpoint, tries to elevate,
+            // and exits; the desktop then has no tray for the whole session.
+            if published_engine().is_none() {
+                let _ = wait_for_published_engine(Duration::from_secs(20));
+            }
             // The tray is a thin client when an elevated engine published
             // itself: reuse that panel instead of starting a second, powerless
             // one that would show IPs only.
