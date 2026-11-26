@@ -139,19 +139,88 @@ enum Cmd {
 /// terminal would write into nothing. Attach to the parent's console when there
 /// is one and the output lands in that terminal. `AllocConsole` is never called:
 /// the double-clicked exe and the logon task must not pop a window, and every
-/// log already goes to `run.log`.
+/// log already goes to `run.log`. False means there was no parent console.
 #[cfg(windows)]
-fn attach_parent_console() {
+fn attach_parent_console() -> bool {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-    unsafe {
-        // Failure just means there is no parent console (double-click, the
-        // scheduled task); the log file is the output in that case.
-        AttachConsole(ATTACH_PARENT_PROCESS);
-    }
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
 }
 
 #[cfg(not(windows))]
-fn attach_parent_console() {}
+fn attach_parent_console() -> bool {
+    true
+}
+
+/// With no parent console, stderr (and the panic hook's write) would go to a
+/// handle this process was never given. Point that handle at the same `run.log`
+/// the tracing file layer writes. This runs before anything prints, because std
+/// caches the handle it finds on the first use. The log is opened through
+/// `OPEN_ALWAYS` and positioned at its end, so an existing log survives and
+/// every line lands whole next to the file layer's own writes; the handle stays
+/// open for the life of the process, since closing it would leave stderr
+/// pointing at a closed handle.
+#[cfg(windows)]
+fn redirect_stderr_to_log(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_END, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_ALWAYS, SetFilePointerEx,
+    };
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_APPEND_DATA | FILE_WRITE_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        anyhow::bail!(
+            "cannot open {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    // The access mask grants FILE_WRITE_DATA as well as FILE_APPEND_DATA, and a
+    // handle that may write at a chosen position writes where its file pointer
+    // says — offset 0 on a fresh handle. Move the pointer to the end once, or
+    // the first panic would overwrite the head of an existing `run.log`.
+    if unsafe { SetFilePointerEx(handle, 0, std::ptr::null_mut(), FILE_END) } == 0 {
+        anyhow::bail!(
+            "cannot seek to the end of {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) } == 0 {
+        anyhow::bail!("SetStdHandle(STD_ERROR_HANDLE): {}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn redirect_stderr_to_log(_path: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
+/// The rule `main` follows: a process that found no parent console and has a log
+/// path at all gives stderr to that log; a CLI run in a terminal keeps stderr.
+fn stderr_should_redirect(attach_ok: bool, log_path: &Option<std::path::PathBuf>) -> bool {
+    !attach_ok && log_path.is_some()
+}
 
 /// What a no-argument start does, decided from what the machine already has.
 /// The logon-task process owns the engine, the panel and the tray, so a
@@ -210,8 +279,6 @@ async fn boot() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Every CLI path prints: do it before the first line of output exists.
-    attach_parent_console();
     // wintun logs an ERROR when `Adapter::open` misses before we create the
     // adapter, and its ANSI colour codes turn into garbage in cmd.exe.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -226,6 +293,17 @@ async fn main() -> Result<()> {
                 std::path::PathBuf::from(base).join("SmartVPN").join("run.log")
             })
         });
+    // Every CLI path prints, so attach to the terminal that started us. When
+    // there is no parent terminal — the logon task, a double-click — stderr and
+    // the panic hook get `run.log` instead. This is before the first write,
+    // because std caches the handle it finds on first use.
+    if stderr_should_redirect(attach_parent_console(), &log_path) {
+        if let Some(path) = log_path.as_ref() {
+            // A `run.log` that cannot be opened is reported by the file layer
+            // below, which is opening the same path.
+            let _ = redirect_stderr_to_log(path);
+        }
+    }
     let log_file = log_path.as_ref().and_then(|path| {
         if let Ok(meta) = std::fs::metadata(path) {
             if meta.len() > 8 * 1024 * 1024 {
@@ -5722,6 +5800,80 @@ mod tests {
         );
         assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
         assert!(matches!(decide_no_arg_start(None, false), StartAction::Elevate));
+    }
+
+    /// No parent console: stderr must be pointed at the log file instead of at
+    /// a handle this process was never given. `main` installs this before
+    /// anything prints, because std caches the handle it finds on first use, so
+    /// the test asserts the mechanism: the directory appears, the standard
+    /// error handle becomes a disk handle on that file, and a write through it
+    /// lands in the log.
+    #[test]
+    #[cfg(windows)]
+    fn stderr_without_a_console_is_pointed_at_the_log_file() {
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, WriteFile, FILE_TYPE_DISK};
+        use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("SmartVPN").join("run.log");
+        let saved = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        redirect_stderr_to_log(&path).expect("stderr must point at run.log");
+        let installed = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        unsafe {
+            SetStdHandle(STD_ERROR_HANDLE, saved);
+        }
+        assert_ne!(installed, saved, "the standard error handle was replaced");
+        assert_eq!(unsafe { GetFileType(installed) }, FILE_TYPE_DISK, "stderr is a file");
+        let line = b"a panic before the first log line\n";
+        let mut written = 0u32;
+        let ok = unsafe {
+            WriteFile(installed, line.as_ptr(), line.len() as u32, &mut written, std::ptr::null_mut())
+        };
+        assert_ne!(ok, 0, "the log handle must accept a write");
+        let text = std::fs::read_to_string(&path).expect("run.log must exist");
+        assert!(text.contains("a panic before the first log line"), "{text:?}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_stderr_log_handle_appends_to_an_existing_run_log() {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("run.log");
+        std::fs::write(&path, "an earlier line\n").expect("seed the log");
+        let saved = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        redirect_stderr_to_log(&path).expect("stderr must point at run.log");
+        let installed = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        unsafe {
+            SetStdHandle(STD_ERROR_HANDLE, saved);
+        }
+        let line = b"a panic after it\n";
+        let mut written = 0u32;
+        assert_ne!(
+            unsafe {
+                WriteFile(installed, line.as_ptr(), line.len() as u32, &mut written, std::ptr::null_mut())
+            },
+            0,
+            "the log handle must accept a write"
+        );
+        let text = std::fs::read_to_string(&path).expect("run.log must exist");
+        assert!(text.starts_with("an earlier line\n"), "the log was not truncated: {text:?}");
+        assert!(text.ends_with("a panic after it\n"), "the write appended: {text:?}");
+    }
+
+    /// The call site in `main`: only a process that found no parent console and
+    /// has a log path at all needs its stderr redirected. A CLI run in a
+    /// terminal keeps its terminal.
+    #[test]
+    fn stderr_is_redirected_only_without_a_console_and_with_a_log_path() {
+        let log = Some(std::path::PathBuf::from("run.log"));
+        assert!(stderr_should_redirect(false, &log));
+        assert!(!stderr_should_redirect(true, &log), "a terminal already gets stderr");
+        assert!(
+            !stderr_should_redirect(false, &None),
+            "nowhere to redirect to; the tracing layers still print to stderr"
+        );
+        assert!(!stderr_should_redirect(true, &None));
     }
 
     // ---- Task 6: the reset coordinator's two confirmations ----
