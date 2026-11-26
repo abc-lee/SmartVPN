@@ -994,7 +994,8 @@ target\release\smartvpn.exe repair
 
 ### 分支 / 仓库
 
-- 当前分支 `feat/single-exe`，HEAD `d5c43ed`，工作区干净。
+- 当前分支 `feat/single-exe`，HEAD `a5bf89e`，工作区干净；**该分支没有任何远端跟踪分支**。
+- `feat/flow-watchdog` 同样只存在本地，没有远端分支。
 - 本地 `master` 仍为 `e0db675`（`origin/master` 跟踪 `98db902`，但远端 API master 是 `4cae892`）；三套 HEAD 不一致，**不要据此判断发布源**。
 - 远端 `abc-lee/SmartVPN` 的 Release 列表为空；tag `v0.1.0`–`v0.2.6` 保留。自动更新 feed 当前不存在，私有内测阶段可接受。
 - 公开后的第一个正式 Release 建议直接用单 EXE 架构，例如 `v0.3.0`；不要再补发 0.1/0.2 历史包。
