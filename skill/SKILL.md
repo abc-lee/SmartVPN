@@ -16,9 +16,11 @@ the IP layer and decided by an ordered rules pipeline; the pipeline's third stag
 **smart routing** layer probes individual domains and, when needed, pins the best
 address in the **hosts file**. Each row carries an **exit set** — which address
 families (`v4`/`v6`) and whether the tunnel it may use. Smart routing owns no
-node group: a row reaches stage 3 only when its exit set allows the tunnel
-(tunnel-only rows always; rows with selected families only after every selected
-family failed), and stage 3 answers direct / node group / block. Each **policy group** owns its own smart profile; exactly one group (the
+node group: a row reaches stage 3 only when its exit set allows the tunnel —
+tunnel-only rows always; rows with selected families when the row's current
+state is `tunnel` (normally a failed probe round's verdict, but a stored state
+survives an exit-set edit or a legacy migration until the next probe
+re-derives it). Stage 3 answers direct / node group / block. Each **policy group** owns its own smart profile; exactly one group (the
 active one) is live, and only its profile is probed, published to hosts and
 consulted for decisions.
 
@@ -58,9 +60,12 @@ DOMAIN-SUFFIX: huggingface.co -> tunnel 0
 ANY: -> direct
 ```
 
-- A smart hit is evaluated before the gates and stage 3. A leftover smart row
-  with selected families keeps those flows on the blocked direct path, so the new
-  `tunnel N` rule never runs.
+- A smart hit is evaluated before the gates and stage 3, so a leftover row
+  shadows the new rule: with no tunnel selected its flows always take the
+  blocked direct path; with the tunnel selected they ride the direct path
+  until a probe round fails, and only then reach stage 3 — probe-driven, not
+  deterministic. (Every migrated `manual:false` row has the tunnel enabled.)
+  Remove the row so the `tunnel N` rule decides every matching flow.
 - Remove the host (and any alias) from `domains[]`; check the active profile
   (`GET /api/smart`) and every profile that could be activated
   (`GET /api/smart?group=X`), then `PUT` the inner `smart` object back. Re-read
@@ -99,16 +104,23 @@ Decision order for a new flow:
 
 1. **Smart hit?** If the destination IP is in the learned domain→IP table, or the
    TLS SNI matches a configured smart domain, the smart entry decides — and the
-   two gates never run for a hit. The row's **exit set** decides, not its state
+   two gates never run for a hit. The implemented rule
    (`crates/sv-smart/src/model.rs:629-643`):
-   - tunnel-only (`exits:{families:[],tunnel:true}`) → **stage 3 only**;
-   - every selected family failed **and** `tunnel:true` → **stage 3 only**: the
-     decide stage's own entries and `default:` answer direct / `tunnel N` /
+   - `families:[] && tunnel:true` → **stage 3**;
+   - `state == "tunnel" && tunnel:true` → **stage 3**: the decide stage's own
+     entries and `default:` answer direct / `tunnel N` /
      block. The gates and `miss:` are never consulted
      (`crates/sv-rules/src/pipeline.rs:199-215`, `crates/sv-net/src/relay.rs:4048-4076`);
    - otherwise → **direct**; no stage is evaluated at all (the family choice
      rides on the hosts pin). A row without `tunnel:true` stays direct even
      when every probe failed.
+   The `state` leg normally carries the last probe verdict (all selected
+   families failed), but `reconcile_state` keeps a stored `tunnel` state
+   whenever `tunnel:true` remains — a panel save or legacy migration can retain
+   `state:"tunnel"` across an exit-set edit, and it routes to stage 3 until a
+   probe round re-derives it. An exit-set edit queues that probe immediately,
+   and a tunnel-parked row re-probes every 60 seconds, so the window is short
+   but real.
 2. **Gate 1**, then **Gate 2** (whitelist or blacklist, first matching entry) —
    only for a smart miss.
 3. **Decide stage**: first matching entry wins; no match uses `default:`.
@@ -173,9 +185,12 @@ Facts that explain most user questions:
   5-minute buckets above `max(150ms, baseline×1.5)`, or a failure, trigger one
   real probe. This only decides *when to probe*; the probe result's `fast/slow`
   label still uses `thresholds.slow_ms`.
-- Exits are configuration, state is a measurement. `exits:{families,tunnel}` is
-  the user's choice; `state` (`free`/`force_v4`/`force_v6`/`tunnel`) only
-  displays what the probes last saw and is re-derived after every edit.
+- Exits are configuration, state is normally a measurement — but state still
+  routes. `exits:{families,tunnel}` is the user's choice; `state`
+  (`free`/`force_v4`/`force_v6`/`tunnel`) is re-derived by probe rounds, yet a
+  stored `tunnel` state keeps the row on stage 3 while `tunnel:true` — only a
+  new probe verdict or an edit that drops the tunnel (`reconcile_state`)
+  replaces it.
   `manual` is a legacy migration input — always written `false` — and never
   locks anything or changes what is probed.
 - Diagnose with what exists: there is no `/api/dns` or `/api/hosts`. Pollution
@@ -250,9 +265,9 @@ Each smart entry:
 | --- | --- |
 | `aliases` | additional exact hostnames sharing this row's probe, state and pin; the first `domain` is the only name probed |
 | `exits` | `{families:["v4","v6"],tunnel:bool}` — the exits the user selected: only selected families are probed and pinned; `tunnel:true` allows stage 3 when no selected family is usable. At least one family or the tunnel must be selected (`families:[] + tunnel:false` is a 400) |
-| `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): **derived runtime display of what the probes last saw**, never user authority; the write path reconciles it against `exits` |
+| `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): normally the last classifier verdict, but **consulted at decision time** — a `tunnel` state with `tunnel:true` routes to stage 3, and a stored one can survive an exit-set edit or migration until the next probe; the write path only reconciles it against `exits` |
 | `manual` | legacy field, read only to migrate rows that predate `exits`; every new write stores `false` and it never locks the state |
-| `probe` | `{at_ms, v4:{addr,ms,ok,sample}, v6:{...}}`; `sample` ∈ `fast/slow/absent/inconclusive/not_measured`; only selected families carry evidence |
+| `probe` | `{at_ms, v4:{addr,ms,ok,sample}, v6:{...}}`; `sample` ∈ `fast/slow/absent/inconclusive/not_measured`. The **last recorded round for that domain**, served from a cache that an exit-set change does **not** clear — it may predate the current exit set or profile. Check `at_ms`, `state` and `exits` before trusting it; a tunnel-only row is never re-probed, so its stale cache can be permanent |
 | `pin` | `{family, ips[], source, at_ms, target}` — what the managed hosts block writes; `target` is the resolution name the pin was measured for (empty = legacy pin measured for the row's own name) |
 | `baseline` | always `{value_ms, minute, initial, burst, degraded}`; `sample_ms`/`ratio` appear only when the latest round produced a sample (absence is not an error) |
 | `thresholds` | `{slow_ms, stall_pct, min_samples}`. `slow_ms` still labels a **probe sample** fast/slow (default 800); the `baseline` only decides when an extra probe is triggered. Do not mix the two in an explanation. |
@@ -263,7 +278,7 @@ domain):
 ```text
 exits.families = selected direct families (v4/v6)
 exits.tunnel   = allow stage 3 when no selected family is usable
-state          = derived runtime display only; never user authority
+state          = probe-derived, but consulted at decision time (the tunnel leg)
 manual         = legacy field; new rows always false
 ```
 
@@ -281,6 +296,12 @@ manual         = legacy field; new rows always false
   selected families `Slow`/`Absent` with none `Inconclusive` → `tunnel` when
   `tunnel:true`, otherwise `free`. `Inconclusive`/`NotMeasured` never move the
   state.
+- `state` is also **consulted**, not just displayed: while `tunnel:true`, a
+  stored `tunnel` state — kept by `reconcile_state` across an exit-set edit, or
+  carried in by legacy migration — sends flows to stage 3 until the next probe
+  verdict replaces it. The edit itself queues that probe
+  (`crates/sv-net/src/smart.rs:143-148`), so re-read `GET /api/smart` after a
+  probe round before concluding where the row routes.
 - Legacy rows without `exits` migrate on load keyed on `manual`: `manual:false`
   → both families + tunnel regardless of their stored state; `manual:true` → by
   state (`free`→both families, `force_v4`→v4, `force_v6`→v6, `tunnel`→tunnel-only)
@@ -360,7 +381,7 @@ the raw counters.
 | --- | --- | --- |
 | "VPN not working" | `/api/state` | `tun=false` + `tun_note` says why; `ipv6.up`; `next_refresh_s` |
 | "Wrong/current node" | `/api/selection` | `selected`; compare with `rows[0]`; `state`, `usable`, `reason` |
-| "Slow site" | `/api/smart` + `/api/connections` | entry `exits`/`state`, probe **method**, `probe.v4/v6` (`ms`, `sample` — only selected families carry samples), `baseline.value_ms`; the user's real path from `connections.dial_ms`/traces; `hosts.error/pending` |
+| "Slow site" | `/api/smart` + `/api/connections` | entry `exits`/`state`, probe **method**, `probe.v4/v6` (`ms`, `sample` — the cache may predate the current exits or profile; check `probe.at_ms` first), `baseline.value_ms`; the user's real path from `connections.dial_ms`/traces; `hosts.error/pending` |
 | "I configured that domain, why is nothing pinned" | `GET /api/smart` | `group`/`live`: the domain may live in another group's profile — `GET /api/smart?group=X` for that inactive group answers `live:false` with no probes. A tunnel-only row, or a row currently in `tunnel` state, also never writes a pin: stage 3 owns its exit |
 | "Domain is `tunnel` but flows still go direct" | `/api/runtime` + `/api/selection` | the trace's stage-3 line and `选定的组没有可拨节点 → 直连`: no subscription nodes, a `tunnel N` index with no such group, every node in that group parked, or its `members`/`only` match no subscription node — the dial order drops only parked nodes, so slow/dead/unverified are still dialable; `selected`/`phase`/`basis` say why |
 | "Where is traffic going" | `/api/connections` | `process`, `name`, `via` (`direct`/`node`/`reject` **or absent = unknown**), `io` |
@@ -397,10 +418,12 @@ Read → show the exact diff to the user → write → read again.
 | Probe nodes now | `POST /api/probe` |
 | Quit | `POST /api/quit` — explicit user confirmation only |
 
-Every smart edit changes **`exits`** — `state` is derived display and `manual`
-is a legacy input; editing either of those is never the goal. A payload without
-`exits` still round-trips (the row migrates from `state`/`manual` once), but the
-write re-derives `state` and always stores `manual:false`.
+Every smart edit changes **`exits`** — `state` is normally probe-derived and
+`manual` is a legacy input; editing either of those is not how you route. A
+payload without `exits` still round-trips (the row migrates from
+`state`/`manual` once); the write only *reconciles* `state` — a `tunnel` state
+survives while `tunnel:true` and keeps routing to stage 3 until a probe
+verdict replaces it — and always stores `manual:false`.
 
 `PUT /api/smart` replaces **one profile slot** (the scoped group's); every other
 profile in `smart.json` is copied through byte-for-value. Within the slot,
@@ -842,8 +865,10 @@ Do not try to script these; they are view state.
 - Expecting a row without `tunnel:true` to fall back to stage 3 when its direct
   probes fail — it cannot; it stays direct, keeps the old published pin and
   writes no new one.
-- Editing `state` or `manual` to change routing: `exits` is the user choice;
-  `state` is derived display and `manual` only feeds migration.
+- Editing `state` or `manual` to change routing: `exits` is the user choice and
+  `manual` only feeds migration; `state` is normally probe-derived — a kept
+  `tunnel` state does route to stage 3 while `tunnel:true`, but the next probe
+  round overwrites it, so it is not a stable control.
 - Reporting five rows with the same `io` as five busy connections (it is one
   process counter).
 - Treating a missing `via` as "direct": it means the flow has no decision
