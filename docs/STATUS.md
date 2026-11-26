@@ -7,7 +7,7 @@
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live 仍是修复前映像（PID `28476`）；`target/release/smartvpn.exe` 已换成修复构建，重启后生效。**
+> **live 已是修复构建：PID `3628`，`tun:true`；重启窗口监听未出现控制台/终端窗口。**
 >
 > 最新状态见文末「三十三、控制台闪窗根因：wintun 内置 netsh」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
@@ -1095,6 +1095,7 @@ target\release\smartvpn.exe repair
 ### 本机 live
 
 - `smartvpn.exe` PID `28476`，Session 1，`0.2.7`，`tun:true`，IPv6 已接管。
+  （历史快照；已被 §33 的 PID `3628` 重启取代。）
 - 运行二进制构建对应 `3578913`；之后的提交只改测试/文档/合并，没有生产行为变化。
 - 单进程、托盘、无 Startup 快捷方式。
 - 最近一次 `cargo test --workspace` 全绿。
@@ -1125,6 +1126,7 @@ target\release\smartvpn.exe repair
   HKCU/HKLM Run 和开始菜单/桌面快捷方式没有指向 SmartVPN 的旧入口。`dist/v0.2.*`
   仍是 console 子系统，但没有任务/快捷方式使用它们。
 - 回归：`adapter_v4_address_command_matches_the_adapter_name` 固定 netsh 参数。
-- 生效条件：需要重启 live 引擎。修复构建已放到
-  `target/release/smartvpn.exe`（SHA256 `a89b6fdbb24c7f1e6b8380d0184a40025b6f4b88f8d99943837240dd3b43d2f9`），
-  旧二进制保留为 `smartvpn.exe.pre-console-fix`；PID `28476` 仍运行旧映像，重启后生效。
+- 验收：`target/release/smartvpn.exe`（SHA256
+  `a89b6fdbb24c7f1e6b8380d0184a40025b6f4b88f8d99943837240dd3b43d2f9`）已由任务启动，
+  PID `3628`，`tun:true`；重启窗口监听未记录控制台/终端窗口。旧二进制保留为
+  `smartvpn.exe.pre-console-fix` 作为回滚。
