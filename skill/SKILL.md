@@ -61,11 +61,13 @@ ANY: -> direct
 ```
 
 - A smart hit is evaluated before the gates and stage 3, so a leftover row
-  shadows the new rule: with no tunnel selected its flows always take the
-  blocked direct path; with the tunnel selected they ride the direct path
-  until a probe round fails, and only then reach stage 3 — probe-driven, not
-  deterministic. (Every migrated `manual:false` row has the tunnel enabled.)
-  Remove the row so the `tunnel N` rule decides every matching flow.
+  shadows the new rule. Without the tunnel exit its flows always take the
+  blocked direct path. With the tunnel selected the row reaches stage 3 as
+  soon as its stored `state` is `tunnel` — a migrated automatic (`manual:false`)
+  row can already carry that state, so it may hit the new rule from the first
+  flow — otherwise it rides the direct path until some probe round moves it
+  there. Either way the exit is state/probe-driven, not deterministic: remove
+  the row so the `tunnel N` rule decides every matching flow.
 - Remove the host (and any alias) from `domains[]`; check the active profile
   (`GET /api/smart`) and every profile that could be activated
   (`GET /api/smart?group=X`), then `PUT` the inner `smart` object back. Re-read
@@ -118,9 +120,12 @@ Decision order for a new flow:
    families failed), but `reconcile_state` keeps a stored `tunnel` state
    whenever `tunnel:true` remains — a panel save or legacy migration can retain
    `state:"tunnel"` across an exit-set edit, and it routes to stage 3 until a
-   probe round re-derives it. An exit-set edit queues that probe immediately,
-   and a tunnel-parked row re-probes every 60 seconds, so the window is short
-   but real.
+   probe round re-derives it. The exit-set edit itself prompts an immediate
+   probe, but a state that merely carried over (a migrated row, an older
+   verdict) waits for a timed round — and the timed round is skipped while the
+   domain carries healthy live flows (`timed_probe_suppressed`,
+   `crates/sv-net/src/probe.rs:129-137`). A stored tunnel state can therefore
+   keep routing to stage 3 well beyond the 60-second tunnel retry.
 2. **Gate 1**, then **Gate 2** (whitelist or blacklist, first matching entry) —
    only for a smart miss.
 3. **Decide stage**: first matching entry wins; no match uses `default:`.
@@ -284,7 +289,10 @@ manual         = legacy field; new rows always false
 
 - Only `exits.families` are probed (`probe_scope`/`probing_enabled`,
   `crates/sv-net/src/probe.rs:106-127`); the derived state never widens or
-  narrows the scope, and unselected families never vote.
+  narrows the scope, and unselected families never vote. The 60-second tunnel
+  retry and the configured interval are **timed** rounds: while the domain has
+  a healthy active flow they are skipped, so recovery can be later than the
+  interval suggests.
 - `families:[] + tunnel:true` is **tunnel-only**: not probed at all, every flow
   goes to stage 3.
 - No tunnel selection can never enter stage 3. When every selected family
@@ -733,7 +741,8 @@ machine**, not a fixed threshold:
   family measured fast → direct (`free`/`force_v4`/`force_v6`); every selected
   family failed → `tunnel` when the exit set allows it, otherwise the row stays
   direct. A row parked in `tunnel` that still has probeable families re-probes
-  the direct path every 60 seconds; a tunnel-only row is never probed.
+  the direct path every 60 seconds (the timed round defers while the domain
+  carries healthy live flows); a tunnel-only row is never probed.
 - So "700 ms right from the start" is not hardcoded — it is that domain's
   measured baseline on this line; a new domain starts from 800 ms.
 - **Baselines are shared globally per domain, not per group**:
