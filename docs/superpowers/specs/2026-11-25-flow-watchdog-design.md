@@ -185,9 +185,10 @@ Rules:
   after the gate, without a probe/route confirmation.
 - C/RTT: no confirmation -> no reset. Confirm first; only then check cooldown;
   only advance the cooldown when flows were actually cancelled.
-- Confirmation must commit/persist the new route before any flow is closed.
+- For C/RTT, confirmation must commit/persist the new route before any flow is
+  closed. `NoResponse` is exempt: it closes the dead flow after the gate.
 - The seam must be non-blocking for the relay; a failed/timed-out confirmation
-  is "no alternate".
+  is "no alternate" (C/RTT only).
 
 ## Active-flow-first control
 
@@ -299,11 +300,12 @@ Unit:
 - smart domain + old state scoping
 - cooldown and cap 32
 - one failure record per flow
-- no alternate -> no reset
+- C/RTT with no alternate -> no reset; NoResponse still closes after the gate
 
 Integration:
 
-- fake node stops responding -> node candidate, no reset without alternate
+- fake node stops responding -> node candidate; C/RTT no reset without an alternate
+- NoResponse -> closes the unhealthy flow without an alternate
 - alternate confirmed -> only matching endpoint flows reset
 - smart domain state change -> only old-state flows reset
 - panel view includes live RTT/retrans/stalled state
