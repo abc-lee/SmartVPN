@@ -15,6 +15,9 @@ use tokio::sync::{mpsc, watch};
 pub const NO_PROGRESS: Duration = Duration::from_secs(60);
 pub const RTT_SUSTAIN: Duration = Duration::from_secs(30);
 pub const IP_ONLY_RTT_MS: u32 = 300;
+/// Cumulative retransmitted bytes that must accumulate while no upstream
+/// application data arrives before the flow is considered half-dead.
+pub const RETRANS_STALL_BYTES: u64 = 1024;
 
 /// One reset pass never closes more than this many flows: a stall that is
 /// really the peer's fault must not take the whole tunnel down at once.
@@ -24,7 +27,7 @@ pub const RESET_CAP: usize = 32;
 pub enum Mode { Node, SmartDirect, IpDirect }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trigger { None, NoResponse, InFlightStall, RttSustained, ResetRequested }
+pub enum Trigger { None, NoResponse, InFlightStall, RttSustained, RetransStall, ResetRequested }
 
 impl Trigger {
     /// Stable name for the flow record: `FlowStat::reset_reason` is a
@@ -35,6 +38,7 @@ impl Trigger {
             Trigger::NoResponse => "no-response",
             Trigger::InFlightStall => "in-flight-stall",
             Trigger::RttSustained => "rtt-sustained",
+            Trigger::RetransStall => "retrans-stall",
             Trigger::ResetRequested => "reset-requested",
         }
     }
@@ -55,6 +59,9 @@ pub struct Watchdog {
     last_in_flight: u32,
     last_bytes_in: u64,
     last_bytes_out: u64,
+    last_retrans: u64,
+    retrans_base: u64,
+    retrans_since: Option<Instant>,
     progress_at: Instant,
     rtt_since: Option<Instant>,
     /// The last TCP_INFO the watchdog was shown. The copy owns the watchdog for
@@ -69,6 +76,7 @@ impl Watchdog {
             mode, threshold_ms,
             last_client_at: None, last_upstream_at: None,
             last_in_flight: 0, last_bytes_in: 0, last_bytes_out: 0,
+            last_retrans: 0, retrans_base: 0, retrans_since: None,
             progress_at: now, rtt_since: None, last_sample: None,
         }
     }
@@ -155,6 +163,27 @@ impl Watchdog {
             self.last_bytes_in = sample.bytes_in;
             self.last_bytes_out = sample.bytes_out;
         }
+        // Retransmission is only evidence when it keeps growing while the
+        // upstream has stopped producing application data. This is the
+        // long-lived stream case B and C miss: B sees an earlier response, C
+        // sees in_flight == 0, but TCP keeps retransmitting.
+        if sample.bytes_retrans > self.last_retrans {
+            if self.retrans_since.is_none() {
+                self.retrans_since = Some(now);
+                self.retrans_base = self.last_retrans;
+            }
+            let stalled = self
+                .last_upstream_at
+                .is_some_and(|u| now.duration_since(u) >= NO_PROGRESS)
+                && sample.bytes_retrans.saturating_sub(self.retrans_base)
+                    >= RETRANS_STALL_BYTES;
+            if stalled {
+                return Trigger::RetransStall;
+            }
+        } else {
+            self.retrans_since = None;
+        }
+        self.last_retrans = sample.bytes_retrans;
         // RTT: sustained, not one spike.
         if sample.rtt_us > self.threshold_ms.saturating_mul(1000) {
             let since = *self.rtt_since.get_or_insert(now);
@@ -464,7 +493,9 @@ pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
 fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
     // Only C and sustained RTT describe the connection itself, so only they may
     // name the node leg.
-    if matches!(trigger, Trigger::InFlightStall | Trigger::RttSustained) && meta.via == "node" {
+    if matches!(trigger, Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall)
+        && meta.via == "node"
+    {
         return ResetIntent::Node(ResetScope::Node {
             node: meta.node.clone().unwrap_or_default(),
             endpoint_fp: meta.endpoint_fp,
@@ -484,7 +515,10 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
         _ => ResetScope::Target(meta.target),
     };
     match trigger {
-        Trigger::NoResponse => ResetIntent::NoResponse(scope),
+        // The flow itself carried the evidence. Do not wait for a probe or a
+        // route confirmation: close it and let the coordinator quarantine the
+        // pin and ask for an alternative.
+        Trigger::NoResponse | Trigger::RetransStall => ResetIntent::NoResponse(scope),
         _ if matches!(scope, ResetScope::Smart { .. }) => ResetIntent::Smart(scope),
         _ => ResetIntent::Target(scope),
     }
@@ -571,7 +605,7 @@ where
                         trigger = t;
                     }
                 }
-                if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained) {
+                if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall) {
                     // A breached flow stops counting towards the probe gate
                     // straight away, even inside the intent window, and the
                     // trigger becomes the breach the flow is living under.
@@ -683,6 +717,28 @@ mod tests {
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
         w.note_app_bytes(0, 10, None, Some(t0));
         assert_eq!(w.observe(&sample(1000, 0, 10, 0), t0 + Duration::from_secs(3600)), Trigger::None);
+    }
+
+    #[test]
+    fn retransmission_without_upstream_progress_is_a_stall() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        w.note_app_bytes(10, 10, Some(t0), Some(t0));
+        let first = TcpSample {
+            state: 4,
+            rtt_us: 1_000,
+            bytes_in_flight: 0,
+            bytes_retrans: 2_000,
+            timeout_episodes: 0,
+            bytes_in: 100,
+            bytes_out: 100,
+        };
+        assert_eq!(w.observe(&first, t0 + Duration::from_secs(1)), Trigger::None);
+        let later = TcpSample { bytes_retrans: 3_000, ..first };
+        assert_eq!(
+            w.observe(&later, t0 + Duration::from_secs(61)),
+            Trigger::RetransStall
+        );
     }
 
     #[test]
