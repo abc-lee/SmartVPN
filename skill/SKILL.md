@@ -1,8 +1,8 @@
 ---
 name: smartvpn
-description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
+description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.4"
+  version: "0.6.5"
   draft: true
 ---
 
@@ -14,9 +14,11 @@ SmartVPN is a whole-machine **TUN router**, not a proxy. Every flow is captured 
 the IP layer and decided by an ordered rules pipeline; the pipeline's third stage
 (the decide stage, 阶段三) picks which node group a tunneled flow dials. A separate
 **smart routing** layer probes individual domains and, when needed, pins the best
-address in the **hosts file**. Smart routing owns no node group: a domain in
-`tunnel` state hands the flow to stage 3, which answers direct / node group /
-block. Each **policy group** owns its own smart profile; exactly one group (the
+address in the **hosts file**. Each row carries an **exit set** — which address
+families (`v4`/`v6`) and whether the tunnel it may use. Smart routing owns no
+node group: a row reaches stage 3 only when its exit set allows the tunnel
+(tunnel-only rows always; rows with selected families only after every selected
+family failed), and stage 3 answers direct / node group / block. Each **policy group** owns its own smart profile; exactly one group (the
 active one) is live, and only its profile is probed, published to hosts and
 consulted for decisions.
 
@@ -43,8 +45,8 @@ Decision test for a site the user says is "slow/blocked":
 2. Denied/reset/timeout/451/region-blocked → **VPN rule**, even if the site is
    sometimes reachable.
 3. Reachable but slow, jittery, or intermittently queued → **smart routing**.
-4. Unsure → test direct first; do not add a smart row and hope its automatic
-   state will tunnel.
+4. Unsure → test direct first; do not add a smart row and hope its probes will
+   fall back to a tunnel: a row without the tunnel exit can never enter stage 3.
 
 For a blocked site, **remove any existing smart row first**, then add a
 **stage-3 decide rule** (not a smart row):
@@ -56,8 +58,8 @@ DOMAIN-SUFFIX: huggingface.co -> tunnel 0
 ANY: -> direct
 ```
 
-- A smart hit is evaluated before the gates and stage 3. A leftover `free` row
-  for a blocked host keeps those flows on the blocked direct path, so the new
+- A smart hit is evaluated before the gates and stage 3. A leftover smart row
+  with selected families keeps those flows on the blocked direct path, so the new
   `tunnel N` rule never runs.
 - Remove the host (and any alias) from `domains[]`; check the active profile
   (`GET /api/smart`) and every profile that could be activated
@@ -75,14 +77,15 @@ For a slow-but-reachable site, add an **exact-host smart row**:
 
 ```json
 {"domain":"github.com","method":"tls","interval_s":600,
- "state":"free","manual":false}
+ "exits":{"families":["v4","v6"],"tunnel":false}}
 ```
 
 - Smart matching is exact; add each host the app actually uses as its own row or
   a deliberate alias only when the names resolve to the same address set.
-- Do not set `state:"tunnel"` as a substitute for a VPN rule. A smart tunnel hit
-  only delegates to stage 3, so it still needs a `tunnel N` rule and a dialable
-  node group; it adds probe noise and (with `manual:true`) stops probing.
+- Do not select the row's `tunnel` exit as a substitute for a VPN rule. A tunnel
+  exit only delegates to stage 3, so it still needs a `tunnel N` rule and a
+  dialable node group; with families still selected it adds probe noise, and a
+  tunnel-only row is not probed at all.
 - A blocked domain's probes run over the blocked direct path. They cannot produce
   a usable direct candidate, and may add noise/leak attempts.
 
@@ -96,12 +99,16 @@ Decision order for a new flow:
 
 1. **Smart hit?** If the destination IP is in the learned domain→IP table, or the
    TLS SNI matches a configured smart domain, the smart entry decides — and the
-   two gates never run for a hit:
-   - `free` / `force_v4` / `force_v6` → **direct**; no stage is evaluated at all
-     (the family choice rides on the hosts pin).
-   - `tunnel` → **stage 3 only**: the decide stage's own entries and `default:`
-     answer direct / `tunnel N` / block. The gates and `miss:` are never consulted
-     (`crates/sv-rules/src/pipeline.rs:199-215`, `crates/sv-net/src/relay.rs:4048-4076`).
+   two gates never run for a hit. The row's **exit set** decides, not its state
+   (`crates/sv-smart/src/model.rs:629-643`):
+   - tunnel-only (`exits:{families:[],tunnel:true}`) → **stage 3 only**;
+   - every selected family failed **and** `tunnel:true` → **stage 3 only**: the
+     decide stage's own entries and `default:` answer direct / `tunnel N` /
+     block. The gates and `miss:` are never consulted
+     (`crates/sv-rules/src/pipeline.rs:199-215`, `crates/sv-net/src/relay.rs:4048-4076`);
+   - otherwise → **direct**; no stage is evaluated at all (the family choice
+     rides on the hosts pin). A row without `tunnel:true` stays direct even
+     when every probe failed.
 2. **Gate 1**, then **Gate 2** (whitelist or blacklist, first matching entry) —
    only for a smart miss.
 3. **Decide stage**: first matching entry wins; no match uses `default:`.
@@ -118,11 +125,11 @@ Facts that explain most user questions:
   Inactive profiles keep their config but get no scheduled probes, no hits, no pins
   and no hosts records.
 - **A hosts pin is not a routing decision.** The pin only changes what the
-  *application* resolves; the decision still comes from the smart state
-  (`free`/`force_*` → direct, `tunnel` → stage 3) or the rules pipeline. A
-  `tunnel`-state row never gets a pin at all — stage 3 owns its exit — so "this
-  tunnel domain is missing from hosts" is normal, not a sync failure
-  (`crates/sv-net/src/hosts_sync.rs:99,213`).
+  *application* resolves; the decision still comes from the row's exit set plus
+  its derived state (direct exits → direct, stage-3 exit → stage 3) or the rules
+  pipeline. A tunnel-only row, or a row currently in `tunnel` state, never gets a
+  pin at all — stage 3 owns its exit — so "this tunnel domain is missing from
+  hosts" is normal, not a sync failure (`crates/sv-net/src/hosts_sync.rs:111-114`).
 - **A proxy decision with nothing to dial is direct.** When stage 3 answers
   `tunnel N` — from a smart tunnel hit or from the ordinary pipeline — the relay
   checks the live node list before dialling: no subscription nodes, a group index
@@ -148,10 +155,12 @@ Facts that explain most user questions:
   `aliases` name; wildcards and implicit subdomains do not match. hosts has no
   wildcards, and DNS cannot enumerate a zone (verified: random subdomain →
   NXDOMAIN, AXFR refused).
-- When a smart row is in a direct state (`free`/`force_v4`/`force_v6`), it may
-  write `IP <exact-host>` into the managed hosts block. That only fixes the
-  **application's** lookup; the engine probes with the configured resolvers, so a
-  polluted resolver can still pin a bad IP.
+- When a smart row has at least one selected family and its derived state is
+  direct (`free`/`force_v4`/`force_v6`), it may write `IP <exact-host>` into the
+  managed hosts block. Only a **selected** family's address is ever published;
+  dropping a family from the exit set clears a pin that pointed at it. That only
+  fixes the **application's** lookup; the engine probes with the configured
+  resolvers, so a polluted resolver can still pin a bad IP.
 - A pinned address has no port: the URL port only affects probing, not routing.
 - Node selection is derived, never remembered: `selected` = first usable row
   (state `alive`, latency ≤ the group's `max_ms`). A node slower than `max_ms`
@@ -164,9 +173,11 @@ Facts that explain most user questions:
   5-minute buckets above `max(150ms, baseline×1.5)`, or a failure, trigger one
   real probe. This only decides *when to probe*; the probe result's `fast/slow`
   label still uses `thresholds.slow_ms`.
-- `manual: true` pins the **state** (direct/tunnel/family). Probing still runs
-  and refreshes `pin`/latency for that state (a manual tunnel is the exception:
-  it does not probe).
+- Exits are configuration, state is a measurement. `exits:{families,tunnel}` is
+  the user's choice; `state` (`free`/`force_v4`/`force_v6`/`tunnel`) only
+  displays what the probes last saw and is re-derived after every edit.
+  `manual` is a legacy migration input — always written `false` — and never
+  locks anything or changes what is probed.
 - Diagnose with what exists: there is no `/api/dns` or `/api/hosts`. Pollution
   is inferred from the probe (`ok`, `addr` inside the provider's announced
   range) plus the managed `hosts` block reported by `/api/smart`, not from raw
@@ -199,8 +210,10 @@ from the embedded copy when its `metadata.version` is newer.
 Before relying on auto-update in a network where GitHub is unstable, check the
 exact host chain: the feed is `github.com`, and the asset download follows an
 HTTPS redirect to `release-assets.githubusercontent.com` (sometimes
-`objects.githubusercontent.com`). Add those exact hosts to smart routing in `free` (automatic)
-mode; GitHub does not need a tunnel. Otherwise the check or download errors and
+`objects.githubusercontent.com`). Add those exact hosts to smart routing with
+both families selected and no tunnel
+(`exits:{"families":["v4","v6"],"tunnel":false}`); GitHub does not need the
+tunnel exit. Otherwise the check or download errors and
 no `pending.json` is written. Each smart-routing row matches exact host names,
 so add separate rows (or deliberate aliases) rather than assuming a
 `github.com` row covers the asset host.
@@ -236,38 +249,55 @@ Each smart entry:
 | Field | Meaning |
 | --- | --- |
 | `aliases` | additional exact hostnames sharing this row's probe, state and pin; the first `domain` is the only name probed |
-| `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): the three direct states short-circuit the flow, `tunnel` hands it to stage 3 |
-| `manual` | `true` = user pinned this state; what probes still run depends on it (matrix below) |
-| `probe` | `{at_ms, v4:{addr,ms,ok,sample}, v6:{...}}`; `sample` ∈ `fast/slow/absent/inconclusive/not_measured` |
+| `exits` | `{families:["v4","v6"],tunnel:bool}` — the exits the user selected: only selected families are probed and pinned; `tunnel:true` allows stage 3 when no selected family is usable. At least one family or the tunnel must be selected (`families:[] + tunnel:false` is a 400) |
+| `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): **derived runtime display of what the probes last saw**, never user authority; the write path reconciles it against `exits` |
+| `manual` | legacy field, read only to migrate rows that predate `exits`; every new write stores `false` and it never locks the state |
+| `probe` | `{at_ms, v4:{addr,ms,ok,sample}, v6:{...}}`; `sample` ∈ `fast/slow/absent/inconclusive/not_measured`; only selected families carry evidence |
 | `pin` | `{family, ips[], source, at_ms, target}` — what the managed hosts block writes; `target` is the resolution name the pin was measured for (empty = legacy pin measured for the row's own name) |
 | `baseline` | always `{value_ms, minute, initial, burst, degraded}`; `sample_ms`/`ratio` appear only when the latest round produced a sample (absence is not an error) |
 | `thresholds` | `{slow_ms, stall_pct, min_samples}`. `slow_ms` still labels a **probe sample** fast/slow (default 800); the `baseline` only decides when an extra probe is triggered. Do not mix the two in an explanation. |
 
-State × manual (this is the part an agent must get right before switching a domain):
+Exit-set contract (this is the part an agent must get right before switching a
+domain):
 
-| `state` | `manual` | Who decided | Probing |
-| --- | --- | --- | --- |
-| `free` | `false` | classifier | on, both families, may move state |
-| `force_v4` / `force_v6` | `false` | **classifier** | on, both families, may move state (that is how it recovers) |
-| `tunnel` | `false` | classifier | on, both families, may move state |
-| `free` | `true` | user | on, both families, **never moves the state** |
-| `force_v4` / `force_v6` | `true` | user | on, **only that family**, no vote |
-| `tunnel` | `true` | user | **off entirely** |
+```text
+exits.families = selected direct families (v4/v6)
+exits.tunnel   = allow stage 3 when no selected family is usable
+state          = derived runtime display only; never user authority
+manual         = legacy field; new rows always false
+```
 
-`probe_scope`/`probing_enabled` are keyed on `manual`, not on the derived state
-(`crates/sv-net/src/probe.rs:101-114`), and `manual:true` blocks every
-classifier move (`crates/sv-smart/src/model.rs:287-291`). A forced family with
-`manual:false` is therefore **normal engine output, not an invalid combination**
-— the write path accepts it (`crates/sv-smart/src/validate.rs:180-181`, test
-`smart_put_accepts_an_automatic_forced_family` in `crates/sv-control/src/lib.rs:3408-3431`).
+- Only `exits.families` are probed (`probe_scope`/`probing_enabled`,
+  `crates/sv-net/src/probe.rs:106-127`); the derived state never widens or
+  narrows the scope, and unselected families never vote.
+- `families:[] + tunnel:true` is **tunnel-only**: not probed at all, every flow
+  goes to stage 3.
+- No tunnel selection can never enter stage 3. When every selected family
+  fails, the row stays direct: no stage 3, no block, and **no new hosts pin**
+  — the keep-previous rule leaves an existing published pin alone
+  (`crates/sv-smart/src/model.rs:629-643`, `classify` at `model.rs:652-695`).
+- Classifier verdict from the selected families' samples only: any selected
+  family `Fast` → direct (`free` if both, else `force_v4`/`force_v6`); all
+  selected families `Slow`/`Absent` with none `Inconclusive` → `tunnel` when
+  `tunnel:true`, otherwise `free`. `Inconclusive`/`NotMeasured` never move the
+  state.
+- Legacy rows without `exits` migrate on load keyed on `manual`: `manual:false`
+  → both families + tunnel regardless of their stored state; `manual:true` → by
+  state (`free`→both families, `force_v4`→v4, `force_v6`→v6, `tunnel`→tunnel-only)
+  (`crates/sv-smart/src/model.rs:187-197`).
+- Editing the exit set prompts an immediate probe on the prompt channel
+  (`crates/sv-net/src/smart.rs:143-148`), and a write never stores a state the
+  exit set disallows — `reconcile_state` fixes it and clears the matching pin
+  (`crates/sv-smart/src/validate.rs:214-223`).
 
-So "make it use the tunnel" has two different meanings: `manual:true` + `tunnel`
-stops probing for that domain; `manual:false` + `tunnel` keeps probing and can
-leave the tunnel again. Say which one you are applying. Either way `tunnel` only
-hands the flow to **stage 3**: which node group it dials comes from that policy
-group's `[decide]` rules (`-> tunnel N`), not from smart routing — smart owns no
+So "make it use the tunnel" has two different meanings now:
+`exits:{families:[],tunnel:true}` never probes and always hands flows to stage 3;
+`exits:{families:[...],tunnel:true}` keeps probing and falls back to stage 3 only
+when every selected family fails. Say which one you are applying. Either way the
+tunnel exit only hands the flow to **stage 3**: which node group it dials comes
+from that policy group's `[decide]` rules (`-> tunnel N`), not from smart routing — smart owns no
 node group — and if that group has nothing to dial the flow goes direct. A
-`tunnel` row also stops appearing in the managed hosts block.
+tunnel exit also stops appearing in the managed hosts block.
 
 `/api/connections` rows always carry `age/conns/io/local/remote/proto/state/pid`
 and always carry `process` — as a full path **or `null`** (kernel rows,
@@ -308,9 +338,10 @@ a name are not counted. There is **no uptime field**: counters reset on restart,
 needs corroboration from `run.log` or `probe.at_ms`. The API is UTF-8; set the
 console encoding (`[Console]::OutputEncoding=[Text.Encoding]::UTF8`) before
 printing Chinese `steps`, or they look like mojibake.
-For a smart hit the first `steps` line is `智能路由: 命中 <domain> → 直连(自由|强制 v4|强制 v6)`
-or `智能路由: 命中 <domain> → 交给阶段三` (`crates/sv-net/src/smart.rs:499-521`). A
-tunnel-state hit then shows only stage 3 — `阶段三`, then
+For a smart hit the first `steps` line is `智能路由: 命中 <domain> → 直连` (with
+`直连 v4` / `直连 v6` when the derived state forces one family) or
+`智能路由: 命中 <domain> → 交给阶段三` (`crates/sv-net/src/smart.rs:576-591`). A
+tunnel-exit hit then shows only stage 3 — `阶段三`, then
 `<decide name>: 命中 <entry> → Tunnel(N)` or `<decide name>: 未命中 → 默认 <decision>`
 (`crates/sv-rules/src/pipeline.rs:199-215`) — never a gate line, and a degraded
 tunnel ends with `选定的组没有可拨节点 → 直连` with `decision` and `smart` both
@@ -329,8 +360,8 @@ the raw counters.
 | --- | --- | --- |
 | "VPN not working" | `/api/state` | `tun=false` + `tun_note` says why; `ipv6.up`; `next_refresh_s` |
 | "Wrong/current node" | `/api/selection` | `selected`; compare with `rows[0]`; `state`, `usable`, `reason` |
-| "Slow site" | `/api/smart` + `/api/connections` | entry `state`/`manual`, probe **method**, `probe.v4/v6` (`ms`, `sample`), `baseline.value_ms`; the user's real path from `connections.dial_ms`/traces; `hosts.error/pending` |
-| "I configured that domain, why is nothing pinned" | `GET /api/smart` | `group`/`live`: the domain may live in another group's profile — `GET /api/smart?group=X` for that inactive group answers `live:false` with no probes. A `tunnel`-state row also never writes a pin: stage 3 owns its exit |
+| "Slow site" | `/api/smart` + `/api/connections` | entry `exits`/`state`, probe **method**, `probe.v4/v6` (`ms`, `sample` — only selected families carry samples), `baseline.value_ms`; the user's real path from `connections.dial_ms`/traces; `hosts.error/pending` |
+| "I configured that domain, why is nothing pinned" | `GET /api/smart` | `group`/`live`: the domain may live in another group's profile — `GET /api/smart?group=X` for that inactive group answers `live:false` with no probes. A tunnel-only row, or a row currently in `tunnel` state, also never writes a pin: stage 3 owns its exit |
 | "Domain is `tunnel` but flows still go direct" | `/api/runtime` + `/api/selection` | the trace's stage-3 line and `选定的组没有可拨节点 → 直连`: no subscription nodes, a `tunnel N` index with no such group, every node in that group parked, or its `members`/`only` match no subscription node — the dial order drops only parked nodes, so slow/dead/unverified are still dialable; `selected`/`phase`/`basis` say why |
 | "Where is traffic going" | `/api/connections` | `process`, `name`, `via` (`direct`/`node`/`reject` **or absent = unknown**), `io` |
 | "Which rule caught it" | `/api/runtime` | `traces[].steps`, `decision`, `refs` |
@@ -347,12 +378,12 @@ Read → show the exact diff to the user → write → read again.
 
 | Goal | Call |
 | --- | --- |
-| Send a domain through stage 3 (keep probing) | `GET /api/smart`, set `state:"tunnel"`, `manual:false`, `PUT /api/smart` — stage 3 then answers direct / node group / block |
-| Pin a domain to stage 3 (stop probing) | same, `state:"tunnel"`, `manual:true` — say out loud that probing stops |
+| Allow stage 3 as a fallback (keep probing) | `GET /api/smart`, set the row's `exits` to `{"families":["v4","v6"],"tunnel":true}`, `PUT /api/smart` — both families are probed; only when both are unusable does stage 3 answer direct / node group / block |
+| Send a domain to stage 3 only (stop probing) | same row, `exits:{"families":[],"tunnel":true}` — say out loud that this row is never probed |
+| Restrict a direct row to one family | `exits:{"families":["v4"],"tunnel":false}` (or `["v6"]`) — only that family is probed; a failure stays direct with no stage-3 fallback |
+| Full direct probing, never VPN | `exits:{"families":["v4","v6"],"tunnel":false}` |
 | Choose which node group a tunneled domain dials | the policy's `[decide]` rules (`-> tunnel N`), not smart: `GET /api/policy` → edit → `POST /api/reload` |
-| Force one family (direct) | `state:"force_v4"`/`"force_v6"`, `manual:true` to pin it; `manual:false` is also legal (an automatic forced family keeps probing both families and can recover) |
-| Return to automatic | `state:"free"`, `manual:false` |
-| Add a smart domain | append to `domains[]` (≤64), `interval_s ≥ 60` seconds — the panel edits **minutes** (default 10 = 600) |
+| Add a smart domain | append to `domains[]` (≤64) with an `exits` set, `interval_s ≥ 60` seconds — the panel edits **minutes** (default 10 = 600) |
 | Remove a domain / stop smart routing | drop it from `domains[]`; an **empty list** is what turns the feature off (`crates/sv-net/src/smart.rs:65-72`) |
 | Edit another group's smart profile (without activating) | `GET`/`PUT /api/smart?group=X` — X must be named by `policy.cfg` or `smart.json`; writing a stored profile never makes it live |
 | Change rules (write + apply) | `POST /api/reload` with the full policy text |
@@ -365,6 +396,11 @@ Read → show the exact diff to the user → write → read again.
 | Probe one domain now | `POST /api/smart/test` |
 | Probe nodes now | `POST /api/probe` |
 | Quit | `POST /api/quit` — explicit user confirmation only |
+
+Every smart edit changes **`exits`** — `state` is derived display and `manual`
+is a legacy input; editing either of those is never the goal. A payload without
+`exits` still round-trips (the row migrates from `state`/`manual` once), but the
+write re-derives `state` and always stores `manual:false`.
 
 `PUT /api/smart` replaces **one profile slot** (the scoped group's); every other
 profile in `smart.json` is copied through byte-for-value. Within the slot,
@@ -479,10 +515,13 @@ creates both; `copy_from` omitted (or blank) builds an empty group.
   `smart.json` bytes were restored first. Every refusal writes nothing.
 - **Copy semantics.** Policy: both gates (mode + entries), the decide stage
   **including its `default:`**, and the file's `miss`. Smart: `resolvers`,
-  and per domain `aliases`, `method`, `request`, `interval_s`,
-  `thresholds` (`auto_http` is re-derived from the request string). Runtime state
-  is **reset**, not copied: `state:"free"`, `manual:false`, `pin:null`, `last`
-  back to `absent/absent`, `generation:0`, `state_since_ms:0`, `next_check_ms:0`.
+  and per domain `aliases`, `method`, `request`, `interval_s`, `thresholds`,
+  `exits` (`auto_http` is re-derived from the request string; the exit set is
+  configuration, so it is copied, not reset — `crates/sv-control/src/lib.rs:877-892`).
+  Runtime state is **reset and re-derived**, not copied: `pin:null`, `last`
+  back to `absent/absent`, `generation:0`, `state_since_ms:0`, `next_check_ms:0`,
+  `manual:false`, and `state` reconciled to the copied exit set (a tunnel-only
+  source lands in `tunnel` at once).
   Baselines are not copied — they are global per domain and shared anyway.
   Subscription and node groups are never copied.
 - **Empty group:** gates with no entries, a decide stage with no entries and
@@ -538,9 +577,17 @@ creates both; `copy_from` omitted (or blank) builds an empty group.
   {"group":"Work","resolvers":["114.114.114.114"],
    "domains":[{"domain":"github.com","method":"http",
                "request":"https://github.com/",
-               "interval_s":600,"state":"free","manual":false}]}
+               "interval_s":600,"exits":{"families":["v4","v6"],"tunnel":false}},
+              {"domain":"google.com","interval_s":600,
+               "exits":{"families":[],"tunnel":true}}]}
 ]}
 ```
+
+`exits` is the row's user-chosen exit set; the second row above is tunnel-only
+(never probed, always stage 3). A row without `exits` migrates on load keyed on
+`manual`: `manual:false` → both families + tunnel regardless of its stored
+state; `manual:true` → by state (`free`→both families, `force_v4`→v4,
+`force_v6`→v6, `tunnel`→tunnel-only). After migration `manual` is stored false.
 
 A `group_id` key left over from a pre-stage-3 file is read, ignored, and dropped
 on the next write; the profile has no node-group field any more.
@@ -570,10 +617,10 @@ on the next write; the profile has no node-group field any more.
   a stray `version` is ignored — the store's version is not the caller's business.
   Writing a stored profile never makes it live.
 
-**Write prerequisites** (`prepare_for_write`, `crates/sv-smart/src/validate.rs:185-238`):
+**Write prerequisites** (`prepare_for_write`, `crates/sv-smart/src/validate.rs:188-242`):
 - There is no node-group field to get wrong: a stray `group_id` in the payload is
   accepted and dropped, and the written slot omits it
-  (`crates/sv-control/src/lib.rs:1393-1397`). Which group a `tunnel`-state domain
+  (`crates/sv-control/src/lib.rs:1393-1397`). Which group a tunneled domain
   dials is decided by that policy group's stage 3 at flow time.
 - `resolvers` entries must be literal `IP` or `IP:port` (a hostname is a 400);
   empty means "use the system resolver".
@@ -583,10 +630,17 @@ on the next write; the profile has no node-group field any more.
   and a missing value defaults to `600` (10 minutes) — the panel's column is minutes.
 - An empty `domains[]` is valid and **turns smart routing off for that group**
   (`smart.rs:65-72`).
-- `method`: `tls` | `http`; `state`/`manual` per the matrix above. `tls` is the default; `http` is for a custom request/template.
+- `method`: `tls` | `http`; `tls` is the default; `http` is for a custom request/template.
+  `exits` follows the exit-set contract above: at least one family or the tunnel
+  must be selected — `families:[] + tunnel:false` is a 400 whose message says
+  `at least one of IPv4, IPv6 or tunnel must be selected`. Any `state` the
+  payload carries is reconciled against the exit set before writing, and
+  `manual` is ignored and stored `false`.
 - PUT replaces that one slot; every other profile keeps its bytes. Within the
   slot, read first and preserve `thresholds`, `pin`, `last`, `generation`,
-  `state_since_ms`, `next_check_ms`.
+  `state_since_ms`, `next_check_ms`. On a row whose **exit set you changed**,
+  drop the carried `pin` and stale forced `state`: the engine re-derives the
+  state and queues an immediate probe.
 - `GET /api/smart` returns a wrapper `{smart, domains, hosts, group, live, …}`;
   **PUT the inner `smart` object**. The wrapper also deserializes (no
   `deny_unknown_fields`), but it drops the engine-owned
@@ -612,10 +666,11 @@ which the write path recomputes and ignores (`validate.rs:207-228`):
 
 - One row is probed once: `domain` (the first name). `aliases` are not probed,
   not scheduled on their own, and do not switch family on their own.
-- The row's state (automatic / force v4 / force v6 / tunnel) and its hosts
-  address apply to `domain` and to every `aliases` name at the same time.
+- The row's exit set, derived state and hosts address apply to `domain` and to
+  every `aliases` name at the same time.
 - The managed hosts block writes every name on this row to the same IP — except
-  a `tunnel`-state row, which writes none at all (stage 3 decides its exit). DNS
+  a tunnel-only row, or a row currently in `tunnel` state, which writes none at
+  all (stage 3 decides its exit). DNS
   allows this override, but **it is only valid when those names really point at
   the same set of addresses**.
 - A custom HTTP probe URL is used verbatim: its host is not required to equal the
@@ -651,9 +706,11 @@ machine**, not a fixed threshold:
 - One bucket every 5 minutes; inside a bucket a short EWMA (α=0.4) is compared
   against the current curve; the slow verdict = `max(150ms, curve × 1.5)`.
 - Two consecutive buckets over the threshold, or a failure → one real probe is
-  triggered. In an automatic row the probe result switches immediately: one
-  failed probe → `tunnel`, one successful probe → `free`. An automatic tunnel
-  re-probes the direct path every 60 seconds; manual states never auto-migrate.
+  triggered. One probe round moves the derived state immediately: a selected
+  family measured fast → direct (`free`/`force_v4`/`force_v6`); every selected
+  family failed → `tunnel` when the exit set allows it, otherwise the row stays
+  direct. A row parked in `tunnel` that still has probeable families re-probes
+  the direct path every 60 seconds; a tunnel-only row is never probed.
 - So "700 ms right from the start" is not hardcoded — it is that domain's
   measured baseline on this line; a new domain starts from 800 ms.
 - **Baselines are shared globally per domain, not per group**:
@@ -698,9 +755,10 @@ The engine does **not** measure sustained throughput and does not fix gateway fi
   program fixes it or routes around it automatically.
 - Once a faster path is found, land it one of two ways, and tell the user out loud
   that a manual hosts entry is never updated automatically:
-  1. Preferred: set that row to **force IPv4 / force IPv6** in smart routing (for
-     OpenDesign pick IPv4, because the IPv6 Unicom gateway is too slow); probing and
-     hosts are maintained by the engine.
+  1. Preferred: keep only the usable family checked in the row's **exit set**
+     (for OpenDesign keep IPv4, uncheck IPv6, because the IPv6 Unicom gateway is
+     too slow); leave 隧道 unchecked unless the user accepts stage 3 as the
+     fallback. Probing and hosts are maintained by the engine.
   2. Or add `IP <domain>` by hand **outside the managed hosts block**. The engine
      detects a user record with the same name and skips it (never overwrites), but
      that entry is fixed, never refreshed by probes, and the user must maintain it;
@@ -776,11 +834,16 @@ Do not try to script these; they are view state.
   expecting a rename to carry its profile (renaming is not supported).
 - Assuming a smart entry covers subdomains.
 - Reporting "node X is current" from `/api/state` (it only has `selection_rev`).
-- Thinking a smart `tunnel` row names a node group: smart owns none. The row only
+- Thinking a smart row's tunnel exit names a node group: smart owns none. The row only
   hands the flow to stage 3; the group comes from that policy group's
   `-> tunnel N` rules, and with nothing to dial the flow goes direct.
-- Expecting a `tunnel`-state row to show up in `hosts.written_pins`: it never
-  writes a pin.
+- Expecting a tunnel-only row, or a row currently in `tunnel` state, to show up
+  in `hosts.written_pins`: it never writes a pin.
+- Expecting a row without `tunnel:true` to fall back to stage 3 when its direct
+  probes fail — it cannot; it stays direct, keeps the old published pin and
+  writes no new one.
+- Editing `state` or `manual` to change routing: `exits` is the user choice;
+  `state` is derived display and `manual` only feeds migration.
 - Reporting five rows with the same `io` as five busy connections (it is one
   process counter).
 - Treating a missing `via` as "direct": it means the flow has no decision
