@@ -1595,7 +1595,7 @@ fn smart_problems(status: StatusCode, problems: Vec<String>) -> Response {
         .into_response()
 }
 
-/// `POST /api/smart/test` measures one domain now, in both families, through
+/// `POST /api/smart/test` measures one domain now, in the matching row's selected families, through
 /// the same pinned path and budgets as the scheduler (`resolve` → `rank` →
 /// method probe). It is read-only by construction: the probe stops before
 /// `Domain::apply` and this handler never calls `atomic_file::write`, so a
