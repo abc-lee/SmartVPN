@@ -63,6 +63,19 @@ pub fn mark_pin_bad(profile: &str, domain: &str) -> bool {
 
 /// Quarantines the exact peer a live flow was using, even when it does not
 /// match the persisted pin (for example a v4-only row whose app chose IPv6).
+/// Quarantines the persisted pin only when it is still the route the failed
+/// flow used. A pin refresh may have moved the domain while the flow lived on
+/// the old address; quarantining the new address would remove a healthy exit.
+pub fn mark_pin_bad_for_route(profile: &str, domain: &str, pin_fp: u64) -> bool {
+    let Some(route) = crate::smart::route_id(domain) else {
+        return false;
+    };
+    if route.pin_fp != pin_fp {
+        return false;
+    }
+    mark_pin_bad(profile, domain)
+}
+
 pub fn mark_address_bad(profile: &str, domain: &str, addr: IpAddr) {
     let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
     let entry = pins.entry(pin_key(profile, domain)).or_default();

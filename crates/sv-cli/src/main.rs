@@ -2992,7 +2992,7 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     let key = reset_gate_key(&scope);
                     // The live flow is the authority: quarantine the pin it
                     // failed on before asking the scheduler to choose again.
-                    sv_net::probe::mark_pin_bad(profile, domain);
+                    sv_net::probe::mark_pin_bad_for_route(profile, domain, route.pin_fp);
                     // The prompt channel, not `request_now`: a route change is
                     // not a passive trigger and must not wait out the backoff.
                     sv_net::probe::request_prompt(domain);
@@ -3032,8 +3032,13 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                     // witness. Quarantine the pin it failed on and ask for an
                     // alternative before closing; otherwise the app reconnects
                     // to the same address.
-                    if let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, .. } = scope {
-                        sv_net::probe::mark_pin_bad(profile, domain);
+                    if let sv_net::watchdog::ResetScope::Smart {
+                        ref domain,
+                        ref profile,
+                        route,
+                    } = scope
+                    {
+                        sv_net::probe::mark_pin_bad_for_route(profile, domain, route.pin_fp);
                         sv_net::probe::request_prompt(domain);
                     }
                     // B: no probe, no route movement, no waiting. The flow
@@ -3059,7 +3064,10 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                         if let Some(peer) = peer {
                             sv_net::probe::mark_address_bad(profile, domain, peer.ip());
                         } else {
-                            sv_net::probe::mark_pin_bad(profile, domain);
+                            let sv_net::watchdog::ResetScope::Smart { route, .. } = scope else {
+                                unreachable!();
+                            };
+                            sv_net::probe::mark_pin_bad_for_route(profile, domain, route.pin_fp);
                         }
                         sv_net::probe::request_prompt(domain);
                     }
