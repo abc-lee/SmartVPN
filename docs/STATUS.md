@@ -1,12 +1,15 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前 `master` 已推送到 `origin`（`96b4278`），未发布 Release。**
+> **当前 `master` 已推送到 `origin`（`cc4493a`），未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
+> 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> 最新状态见文末「三十二、压缩前快照：master 内测版」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> **live 仍是修复前映像（PID `28476`）；`target/release/smartvpn.exe` 已换成修复构建，重启后生效。**
+>
+> 最新状态见文末「三十三、控制台闪窗根因：wintun 内置 netsh」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-26
 
