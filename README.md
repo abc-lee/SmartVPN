@@ -133,10 +133,10 @@ flowchart TD
 
 1. 拉取 `latest.json` 和 `latest.json.sig`，先验 Ed25519 签名，再解析；
 2. 比较版本，拒绝降级；
-3. 下载 zip，校验 manifest 里的 SHA256 和大小；
-4. 只解包固定白名单文件到程序目录 `updates/<version>/`，写 `pending.json`；
-5. **下次启动**在 TUN/单实例之前替换 `smartvpn.exe` / `wintun.dll`，启动新进程并健康检查；
-6. 新进程满足「pid 正确 + 版本正确 + TUN 已接管」才交接；失败回滚旧 exe/dll，三次失败停止重试。
+3. 下载单个 `smartvpn.exe` 资产，校验 manifest 里的 SHA256 和大小；
+4. 把新 exe 放进程序目录 `updates/<version>/`，写 `pending.json`；
+5. **下次启动**在 TUN/单实例之前只替换 `smartvpn.exe`（`wintun.dll` 已内嵌），启动新进程并健康检查；
+6. 新进程满足「pid 正确 + 版本正确 + TUN 已接管」才交接；失败回滚旧 exe，三次失败停止重试。
 
 更新文件只放在程序目录，不写 `%ProgramData%`。`SMARTVPN_UPDATE=0` 可关闭。
 
