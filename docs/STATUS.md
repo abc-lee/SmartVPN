@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前开发分支：`feat/single-exe`，HEAD `d5c43ed`，未发布。**
+> **当前开发分支：`feat/single-exe`，HEAD `5bfb49f`，未发布。**
 >
 > 远端 Release 已全部删除（内测无用户）；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -1015,6 +1015,10 @@ target\release\smartvpn.exe repair
   stderr 纯 append 到 `run.log`；所有子进程 `CREATE_NO_WINDOW`。
 - 单 EXE 包检查：zip 内只有 exe/README/Skill/许可证/VERSION，无 `wintun.dll`；
   删掉 ProgramData DLL 后运行 exe 会自释放同哈希 DLL。
+- Skill `0.6.3`：新增「VPN vs 智能路由」决策表。国内出口拒绝的站点
+  （Google、Hugging Face）必须加阶段三 `tunnel N` 规则，不加智能路由；
+  直连可达但慢的站点（GitHub、OpenDesign）才加确切主机名的智能路由。
+  README 同步该规则。
 
 ### 测试
 

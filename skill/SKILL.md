@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, tunnel, family pin, hosts pin).
 metadata:
-  version: "0.6.2"
+  version: "0.6.3"
   draft: true
 ---
 
@@ -23,6 +23,59 @@ consulted for decisions.
 Core principle: the engine is the single source of truth. The panel only renders
 engine state; an agent must do the same. Read state, explain it, then change
 config through the API and re-read to confirm.
+
+## VPN vs smart routing (choose before editing)
+
+These are different mechanisms. Do not replace one with the other.
+
+| Mechanism | What it does | Use it when |
+| --- | --- | --- |
+| **VPN / tunnel** | A stage-3 `tunnel N` decision sends matching flows through a node group. Deterministic. | The direct (domestic) egress **cannot reach the destination at all**: TCP/TLS reset, timeout, SNI reset, DNS poisoning, HTTP 451/geo/region denial. Examples: Google, Hugging Face. |
+| **Smart routing** | Per-exact-hostname probes of the **direct path**, then a hosts pin to the usable address; owns no node group. | The direct path **is reachable but slow/unstable**, typically because the egress gateway queues or filters content. Examples: GitHub, OpenDesign. |
+
+Decision test for a site the user says is "slow/blocked":
+
+1. Try a real direct connection to the actual host (TLS/HTTP, not mere TCP).  
+2. Denied/reset/timeout/451/region-blocked → **VPN rule**, even if the site is
+   sometimes reachable.
+3. Reachable but slow, jittery, or intermittently queued → **smart routing**.
+4. Unsure → test direct first; do not add a smart row and hope its automatic
+   state will tunnel.
+
+For a blocked site, add a **stage-3 decide rule** (not a smart row):
+
+```text
+[decide] split
+DOMAIN-SUFFIX: google.com -> tunnel 0
+DOMAIN-SUFFIX: huggingface.co -> tunnel 0
+ANY: -> direct
+```
+
+- `tunnel N` uses the **index** in `/api/nodegroups.groups`, not the group id.
+- Put the rule before any catch-all (`GEOIP: CN -> direct`, `ANY: -> direct`).
+- `DOMAIN-SUFFIX` covers the apex and subdomains; add related hosts separately
+  (`googleapis.com`, `gstatic.com`, `youtube.com`; `hf.co`, `cdn-lfs.huggingface.co`).
+- If the node group has no dialable node, `tunnel N` degrades to **direct**. Fix
+  the node group; do not "solve" it by adding a smart row.
+
+For a slow-but-reachable site, add an **exact-host smart row**:
+
+```json
+{"domain":"github.com","method":"tls","interval_s":600,
+ "state":"free","manual":false}
+```
+
+- Smart matching is exact; add each host the app actually uses as its own row or
+  a deliberate alias only when the names resolve to the same address set.
+- Do not set `state:"tunnel"` as a substitute for a VPN rule. A smart tunnel hit
+  only delegates to stage 3, so it still needs a `tunnel N` rule and a dialable
+  node group; it adds probe noise and (with `manual:true`) stops probing.
+- A blocked domain's probes run over the blocked direct path. They cannot produce
+  a usable direct candidate, and may add noise/leak attempts.
+
+Do not confuse "VPN" with **policy-group activation**: a policy group is a
+scenario profile (rules + smart profile). Activating one switches the whole
+scenario; it is not a per-site tunnel switch.
 
 ## Mental model (needed to advise, not just operate)
 
