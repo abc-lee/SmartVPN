@@ -1056,10 +1056,16 @@ mod tests {
             reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse),
             ResetIntent::NoResponse(ResetScope::Smart { .. }),
         ));
-        assert!(matches!(
-            reset_intent(&direct_meta(None), Trigger::NoResponse),
-            ResetIntent::NoResponse(ResetScope::Target(_)),
-        ));
+        // RetransStall closes immediately and carries the actual peer so the
+        // quarantine cannot name a pin the failed flow never used.
+        let mut stalled = direct_meta(Some("example.com"));
+        stalled.peer = Some("104.21.45.58:443".parse().unwrap());
+        match reset_intent(&stalled, Trigger::RetransStall) {
+            ResetIntent::NoResponsePeer(ResetScope::Smart { .. }, peer) => {
+                assert!(peer.is_some(), "the live flow peer must travel with the intent");
+            }
+            other => panic!("retrans-stall must be a peer-carrying no-response, got {other:?}"),
+        }
     }
 
     #[test]

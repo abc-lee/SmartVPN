@@ -2885,6 +2885,31 @@ mod tests {
     }
 
     #[test]
+    fn route_specific_quarantine_refuses_a_newer_pin() {
+        let mut row = Domain::new("stale-pin.example.com");
+        row.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+        });
+        let mut model = Smart::default();
+        model.domains.push(row);
+        install(model, "A");
+        let route = crate::smart::route_id("stale-pin.example.com").unwrap();
+
+        assert!(!super::mark_pin_bad_for_route("A", "stale-pin.example.com", route.pin_fp + 1));
+        assert!(super::bad_pin_ips("A", "stale-pin.example.com").is_empty());
+        assert!(super::mark_pin_bad_for_route("A", "stale-pin.example.com", route.pin_fp));
+        assert_eq!(
+            super::bad_pin_ips("A", "stale-pin.example.com"),
+            vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()]
+        );
+        super::clear_bad_pin("A", "stale-pin.example.com");
+    }
+
+    #[test]
     fn only_selected_families_can_produce_a_pin() {
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(20), ok: true };
         let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(10), ok: true };
