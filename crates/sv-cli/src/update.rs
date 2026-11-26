@@ -433,6 +433,7 @@ fn rollback_note(problems: Vec<String>) -> String {
 /// task-launched engine comes back as a task-launched engine.
 fn spawn_new(exe: &Path, args: &[OsString]) -> Result<u32, String> {
     let mut cmd = std::process::Command::new(exe);
+    super::no_window(&mut cmd);
     cmd.args(args).env(APPLYING_ENV, "1").stdin(Stdio::null());
     let child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
     Ok(child.id())
