@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前 `master` 已推送到 `origin`（`cc4493a`），未发布 Release。**
+> **当前 `master` 已推送到 `origin`；最新功能提交 `cc4493a`（其后仅文档更新），未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
