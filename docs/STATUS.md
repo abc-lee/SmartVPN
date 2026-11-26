@@ -1117,4 +1117,6 @@ target\release\smartvpn.exe repair
   设置 IPv4 地址；`relay.rs` 和 `TunSmoke` 两处调用都改走它。不再调用 wintun
   的 netsh 方法。`set_dns_servers`/`set_mtu`/`set_name` 本仓库未使用。
 - 回归：`adapter_v4_address_command_matches_the_adapter_name` 固定 netsh 参数。
-- 生效条件：需要重新构建并重启 live 引擎；当前 live 仍是修复前二进制。
+- 生效条件：需要重启 live 引擎。修复构建已放到
+  `target/release/smartvpn.exe`（SHA256 `5b7a2bab91afd12ca4cc2c45d0617ce9ba9f43e84f82c0a322ad35814170a2f0`），
+  旧二进制保留为 `smartvpn.exe.pre-console-fix`；PID `28476` 仍运行旧映像，重启后生效。
