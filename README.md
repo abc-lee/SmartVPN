@@ -34,7 +34,7 @@ SmartVPN 直接创建 Wintun 虚拟网卡，从 IP 层接走整机流量，再�
 
 ### 下载
 
-内测阶段直接使用构建出的 `smartvpn.exe`，解压/放到固定目录。包内只有 `smartvpn.exe`；`wintun.dll` 已内嵌，启动时释放到 `%ProgramData%\SmartVPN`，不需要另外安装。公开后从 Releases 下载正式包。
+内测阶段使用构建出的发布 zip（`SmartVPN-v<version>-win-x64.zip`），解压到固定目录。zip 内有 `smartvpn.exe`、README、`skill/SKILL.md`、许可证和 `VERSION.json`；没有外部 `wintun.dll`，驱动已内嵌在 exe 里。公开后从 Releases 下载正式包。
 
 右键 `smartvpn.exe`，以管理员身份运行。首次启动会：
 
@@ -133,9 +133,9 @@ flowchart TD
 
 1. 拉取 `latest.json` 和 `latest.json.sig`，先验 Ed25519 签名，再解析；
 2. 比较版本，拒绝降级；
-3. 下载单个 `smartvpn.exe` 资产，校验 manifest 里的 SHA256 和大小；
-4. 把新 exe 放进程序目录 `updates/<version>/`，写 `pending.json`；
-5. **下次启动**在 TUN/单实例之前只替换 `smartvpn.exe`（`wintun.dll` 已内嵌），启动新进程并健康检查；
+3. 下载发布 zip，校验 manifest 里的 SHA256 和大小；
+4. 只解包固定白名单文件（`smartvpn.exe`、README、`skill/SKILL.md`、许可证、`VERSION.json`）到程序目录 `updates/<version>/package/`，写 `pending.json`；
+5. **下次启动**在 TUN/单实例之前只替换 `smartvpn.exe`；`wintun.dll` 已内嵌，Skill 也随 exe 内嵌并在启动时同步到 Agent 目录；
 6. 新进程满足「pid 正确 + 版本正确 + TUN 已接管」才交接；失败回滚旧 exe，三次失败停止重试。
 
 更新文件只放在程序目录，不写 `%ProgramData%`。`SMARTVPN_UPDATE=0` 可关闭。
