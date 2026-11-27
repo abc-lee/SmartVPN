@@ -1241,13 +1241,18 @@ target\release\smartvpn.exe repair
   2. resident socket 硬上限 1024，在分配前检查；超限 SYN 直接丢弃。
   3. `LISTEN`/`SYN-RECEIVED` 120s 半开回收；`ESTABLISHED` 恢复 7200s
      idle timeout；关闭/回收时从 4-tuple 表删除。
-  4. 新增 `resident_sockets()` 计量，内存日志每 60s 输出
+  4. netstack 的 interface ingress 从无界 channel 改为有界 1024 帧；
+     egress 卡住时 `handle_packet` 在 `send().await` 上背压，不再让
+     `VirtualDevice::in_buf` 无限增长。
+  5. 新增 `resident_sockets()` 计量，内存日志每 60s 输出
      `resident_sockets=N`。
 - 回归测试（在 vendored crate）：
   - `duplicate_syn_yields_one_tcp_stream`：修复前确认会红，第二个 SYN
     产生第二个 stream；修复后通过。
   - `half_open_socket_is_reaped`：50ms 半开超时后读到 EOF。
   - `resident_sockets_are_capped`：8 个槽位只产生 8 个 stream。
+  - `ingress_queue_is_bounded_when_egress_is_stalled`：out_buf 满时
+    ingress 第 3 帧返回 `Full`；把容量改回 1024 后该测试确认会红。
   - 原 `bug1_poll_ready...` 仍通过。
 - 验证：`cargo test --workspace` 全绿；vendored 4 个 regression 测试全绿。
   release 构建已替换 live 二进制并重启任务；PID `8860`，`0.2.7`，`tun:true`；

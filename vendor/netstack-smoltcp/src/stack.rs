@@ -30,6 +30,9 @@ pub struct StackBuilder {
     // high-BDP hosts can raise it without recompiling.
     tcp_recv_buffer_size: u32,
     tcp_send_buffer_size: u32,
+    /// Frames the netstack may queue for interface ingress. Bounded so a stalled
+    /// egress applies backpressure instead of growing an unbounded queue.
+    ingress_buffer_size: usize,
     /// Maximum time a socket may remain in LISTEN or SYN-RECEIVED before it is
     /// aborted. Established sockets keep the two-hour idle timeout.
     half_open_timeout: std::time::Duration,
@@ -57,6 +60,7 @@ impl Default for StackBuilder {
             // `tcp_{recv,send}_buffer_size` for a high-BDP path.
             tcp_recv_buffer_size: 0x3FFF * 20,
             tcp_send_buffer_size: 0x3FFF * 20,
+            ingress_buffer_size: 1024,
             half_open_timeout: std::time::Duration::from_secs(120),
             max_resident_sockets: 1024,
             mtu: 1504, // 1500 for Ethernet + 4 for VLAN
@@ -111,6 +115,14 @@ impl StackBuilder {
     /// `SocketBuffer` capacity). See [`Self::tcp_recv_buffer_size`].
     pub fn tcp_send_buffer_size(mut self, size: u32) -> Self {
         self.tcp_send_buffer_size = size;
+        self
+    }
+
+    /// Set the number of interface-ingress frames the netstack may buffer.
+    /// Defaults to 1024. A full channel makes `handle_packet` await, which
+    /// propagates backpressure to the relay's bounded RX queue.
+    pub fn ingress_buffer_size(mut self, size: usize) -> Self {
+        self.ingress_buffer_size = size;
         self
     }
 
@@ -198,6 +210,7 @@ impl StackBuilder {
                 self.mtu,
                 self.tcp_recv_buffer_size,
                 self.tcp_send_buffer_size,
+                self.ingress_buffer_size,
                 self.half_open_timeout,
                 self.max_resident_sockets,
             )?;

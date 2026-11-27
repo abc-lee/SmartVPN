@@ -7,13 +7,13 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
 };
-use tokio::sync::mpsc::{unbounded_channel, Permit, Sender, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{channel, Permit, Receiver, Sender};
 
 use crate::packet::AnyIpPktFrame;
 
 pub(super) struct VirtualDevice {
     in_buf_avail: Arc<AtomicBool>,
-    in_buf: UnboundedReceiver<Vec<u8>>,
+    in_buf: Receiver<Vec<u8>>,
     out_buf: Sender<AnyIpPktFrame>,
     mtu: usize,
 }
@@ -22,9 +22,13 @@ impl VirtualDevice {
     pub(super) fn new(
         iface_egress_tx: Sender<AnyIpPktFrame>,
         mtu: usize,
-    ) -> (Self, UnboundedSender<Vec<u8>>, Arc<AtomicBool>) {
+        ingress_capacity: usize,
+    ) -> (Self, Sender<Vec<u8>>, Arc<AtomicBool>) {
         let iface_ingress_tx_avail = Arc::new(AtomicBool::new(false));
-        let (iface_ingress_tx, iface_ingress_rx) = unbounded_channel();
+        // Bounded on purpose: iface_egress_tx backpressure must stop the
+        // ingress producer, not turn a stalled egress into an unbounded frame
+        // queue. The producer awaits send() in handle_packet.
+        let (iface_ingress_tx, iface_ingress_rx) = channel(ingress_capacity.max(1));
         (
             Self {
                 in_buf_avail: iface_ingress_tx_avail.clone(),
@@ -114,13 +118,13 @@ mod tests {
     #[test]
     fn receive_keeps_in_buf_packet_when_out_buf_is_full() {
         let (out_tx, mut out_rx) = channel::<AnyIpPktFrame>(1);
-        let (mut device, ingress_tx, in_buf_avail) = VirtualDevice::new(out_tx.clone(), 1500);
+        let (mut device, ingress_tx, in_buf_avail) = VirtualDevice::new(out_tx.clone(), 1500, 2);
 
         // Saturate the bounded out_buf (capacity 1) so try_reserve() fails.
         out_tx.try_send(vec![0u8; 4]).unwrap();
 
         // Queue an in_buf packet and mark it available, as handle_packet would.
-        ingress_tx.send(b"payload".to_vec()).unwrap();
+        ingress_tx.try_send(b"payload".to_vec()).unwrap();
         in_buf_avail.store(true, Ordering::Release);
 
         // out_buf is full: receive() must yield nothing this poll...
@@ -141,4 +145,19 @@ mod tests {
             .expect("in_buf packet must not have been dropped while out_buf was full");
         assert_eq!(rx_token.consume(|buf| buf.to_vec()), b"payload");
     }
+    /// The ingress queue must have a hard bound. When egress is stalled,
+    /// `receive()` deliberately leaves in_buf untouched, so an unbounded
+    /// in_buf would grow without limit.
+    #[test]
+    fn ingress_queue_is_bounded_when_egress_is_stalled() {
+        let (out_tx, _out_rx) = channel::<AnyIpPktFrame>(1);
+        let (_device, ingress_tx, _avail) = VirtualDevice::new(out_tx.clone(), 1500, 2);
+
+        out_tx.try_send(vec![0u8; 4]).unwrap();
+        ingress_tx.try_send(vec![1u8; 4]).unwrap();
+        ingress_tx.try_send(vec![2u8; 4]).unwrap();
+        let third = ingress_tx.try_send(vec![3u8; 4]);
+        assert!(matches!(third, Err(tokio::sync::mpsc::error::TrySendError::Full(_))));
+    }
+
 }
