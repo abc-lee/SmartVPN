@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **压缩前状态：`master` 与 `origin` 均为 `faf662b`，工作区干净；未发布 Release。**
+> **压缩前状态：本地 `master` 已提交快照，`origin` 仍为 `faf662b`（GitHub 连接失败，待推送）；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -1199,7 +1199,7 @@ target\release\smartvpn.exe repair
 
 ## 三十七、压缩前快照（2026-11-27）
 
-- 仓库：`master` = `origin/master` = `faf662b`，工作区干净；远端 Release 为空，
+- 仓库：本地 `master` `27aa90c`，`origin/master` `faf662b`（快照推送待网络恢复）；工作区干净；远端 Release 为空，
   tag 到 `v0.2.6`；无正式发布。
 - live：PID `3748`，`0.2.7`，`tun:true`；二进制 SHA256
   `a1e743eabcfdb5831338b35f5d5cc2bd4c30c317812c9d060f1f398a8729579f`；
