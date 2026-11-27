@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前 `master` 已推送到 `origin`；本次域名规则回退已通过完整测试并在 live 生效。未发布 Release。**
+> **压缩前状态：`master` 与 `origin` 均为 `faf662b`，工作区干净；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -9,7 +9,7 @@
 >
 > **live：PID `3748`，`tun:true`；learned-name 内存上限 + 每 60 秒内存日志已生效。**
 >
-> 最新状态见文末「三十六、内存异常与 learned-name 上限（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「三十七、压缩前快照（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-27
 
@@ -1195,3 +1195,27 @@ target\release\smartvpn.exe repair
   证明是 SmartVPN 或断电；8:34 关机与 13:42 启动的间隔仍待解释。
 - 仍需做：高负载长时间采样 private/commit、线程/句柄/流数；下次异常保留
   dump。不能把当前 36 秒稳定当作 39GB 泄漏已完全修复。
+
+
+## 三十七、压缩前快照（2026-11-27）
+
+- 仓库：`master` = `origin/master` = `faf662b`，工作区干净；远端 Release 为空，
+  tag 到 `v0.2.6`；无正式发布。
+- live：PID `3748`，`0.2.7`，`tun:true`；二进制 SHA256
+  `a1e743eabcfdb5831338b35f5d5cc2bd4c30c317812c9d060f1f398a8729579f`；
+  内嵌/安装 Skill 均为 `0.6.17`。
+- 内存：每 60 秒写 `run.log` 的
+  `memory: private=... working_set=... pagefile=...`；最近约 `private=30MB`。
+  历史 11/22 的 39.3GB commit 事件仍是真实 bug；已限制 RX 队列 2048、
+  并发流 512、learned-name 表 16k/TTL，仍需高负载 soak。
+- 当前任务：无进行中的代码任务；等待内存 soak、Mac 分支推送/合并、发布决策。
+- 测试：最近 `cargo test --workspace` 全绿；新增 `learned_name_tests` 覆盖 16k 上限。
+- 已知风险/未完成：
+  - 今天 8:34 异常关机/13:42 启动间隔未解释；无当天 minidump，Kernel-Power 41
+    BugcheckCode=0；WER 9f 是 11/19 旧 dump。
+  - policy 的 revision 保护已做；smart/nodegroups 的同等 CAS 尚未做。
+  - 禁止在本机启动第二个 `serve`：它的启动 repair 会删除 live 路由（已发生过并恢复）。
+- 下一步：
+  1. 观察内存日志，确认 private 不持续增长；异常时保留 dump。
+  2. Mac 分支改完提交并推送后，再合并最新 `master`；不要让 Mac 重写。
+  3. 稳定一天后再决定是否发布（建议 `v0.3.0`）。
