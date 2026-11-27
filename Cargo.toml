@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/sv-model", "crates/sv-sub", "crates/sv-out", "crates/sv-probe", "crates/sv-rules", "crates/sv-smart", "crates/sv-cli", "crates/sv-netinfo", "crates/sv-control", "crates/sv-net", "crates/sv-wfp", "crates/sv-update"]
+exclude = ["vendor/netstack-smoltcp"]
 
 [workspace.package]
 edition = "2021"
@@ -34,3 +35,9 @@ axum = { version = "0.8", features = ["ws"] }
 serde_json = "1"
 url = "2"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_NetManagement", "Win32_Networking_WinSock", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_System_Rpc", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_Console"] }
+
+# A local fork is required: upstream allocates a new TCP socket (four 64 KiB
+# buffers) for every pure SYN, including duplicate SYNs, and leaves shadow
+# LISTEN sockets with no timeout. See vendor/netstack-smoltcp/src/tcp.rs.
+[patch.crates-io]
+netstack-smoltcp = { path = "vendor/netstack-smoltcp" }
