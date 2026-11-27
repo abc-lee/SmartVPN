@@ -1,13 +1,13 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `5560`，`tun:true`；未发布 Release。**
+> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `21888`，`tun:true`；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `8860`，`tun:true`；内存日志新增 `resident_sockets` 计量。**
+> **live：PID `21888`，`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
 > 最新状态见文末「三十八、netstack socket 生命周期修复（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
@@ -1255,7 +1255,7 @@ target\release\smartvpn.exe repair
     ingress 第 3 帧返回 `Full`；把容量改回 1024 后该测试确认会红。
   - 原 `bug1_poll_ready...` 仍通过。
 - 验证：`cargo test --workspace` 全绿；vendored 4 个 regression 测试全绿。
-  release 构建已替换 live 二进制并重启任务；PID `5560`，`0.2.7`，`tun:true`；
+  release 构建已替换 live 二进制并重启任务；PID `21888`，`0.2.7`，`tun:true`；
   首条新日志：
   `private=26024 KiB resident_sockets=17`（启动后约 1 分钟）。
 - 仍需做：高负载/长时间观察 `resident_sockets` 是否在 1024 以下回落，
@@ -1278,5 +1278,5 @@ target\release\smartvpn.exe repair
 - 验证：
   - `logging_is_off_by_default_and_explicitly_enableable`
   - `oversized_log_is_truncated_at_runtime`（持有 append 写句柄时截断后继续写）
-  - live 重启后 PID `5560`，`run.log` 大小/时间戳保持不变，`tun:true`
+  - live 重启后 PID `21888`，`run.log` 大小/时间戳保持不变，`tun:true`
 - 旧的 `run.log` 不会被自动删除；需要清理时由用户删除。
