@@ -15,6 +15,8 @@ use sv_probe::{NodeHealth, ProbeOutcome};
 mod skill;
 mod tray;
 mod update;
+#[cfg(not(windows))]
+mod platform_mac;
 
 use sv_sub::http::{refresh, HttpFetcher, RefreshOutcome};
 use sv_sub::source::{RefreshPolicy, Source};
@@ -654,6 +656,7 @@ async fn main() -> Result<()> {
             // dropped inside a tokio runtime.
             tokio::task::spawn_blocking(move || tun_smoke(dest, seconds, report)).await?
         }
+        #[cfg(windows)]
         Cmd::TunRelay {
             sub,
             node,
@@ -707,6 +710,8 @@ async fn main() -> Result<()> {
             })
             .await?
         }
+        #[cfg(not(windows))]
+        Cmd::TunRelay { .. } => anyhow::bail!("this build has no macOS forwarding engine yet"),
     }
 }
 
@@ -1322,14 +1327,23 @@ struct EngineState {
 /// sv-net so the panel cannot drift from the forwarder. `rx_dropped` is the
 /// bounded Wintun→netstack queue's counter: non-zero means netstack could not
 /// keep up and captured frames were dropped instead of queued without bound.
+#[cfg(windows)]
+fn relay_counters() -> (u32, u32) {
+    (sv_net::relay::rx_dropped(), sv_net::relay::syn_dropped())
+}
+
+#[cfg(not(windows))]
+use platform_mac::relay_counters;
+
 fn tun_state_json(tun_note: &str) -> Value {
     let (v6_up, v6_note) = sv_net::v6_status();
+    let (rx_dropped, syn_dropped) = relay_counters();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "tun": sv_net::takeover_up(),
         "tun_note": tun_note,
-        "rx_dropped": sv_net::relay::rx_dropped(),
-        "syn_dropped": sv_net::relay::syn_dropped(),
+        "rx_dropped": rx_dropped,
+        "syn_dropped": syn_dropped,
         "ipv6": {"up": v6_up, "note": v6_note},
     })
 }
@@ -1776,6 +1790,12 @@ fn running_as_admin() -> bool {
 /// Asks Windows to start this executable again with the "runas" verb and the
 /// given arguments. Returns true when the request was accepted, so the caller
 /// can exit and leave the machine to the elevated instance.
+#[cfg(not(windows))]
+fn relaunch_elevated(args: &str) -> Result<bool> {
+    platform_mac::relaunch_elevated(args).map_err(anyhow::Error::msg)
+}
+
+#[cfg(windows)]
 fn relaunch_elevated(args: &str) -> Result<bool> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -2429,6 +2449,12 @@ fn stalled_engine_pid(url: &str) -> Result<u32, String> {
 /// Ends a stalled engine by its verified pid, then waits (bounded) for the pid
 /// to really go. A failure is reported as a failure: no sweep follows, because
 /// sweeping under a live engine would take down routes it still owns.
+#[cfg(not(windows))]
+fn kill_stalled_engine(pid: u32) -> Result<(), String> {
+    platform_mac::kill_stalled_engine(pid, KILL_WAIT)
+}
+
+#[cfg(windows)]
 fn kill_stalled_engine(pid: u32) -> Result<(), String> {
     let out = sv_net::relay::run_bounded(
         "taskkill",
@@ -2590,6 +2616,7 @@ fn engine_port_open(port: u16) -> bool {
     .is_ok()
 }
 
+#[cfg(windows)]
 fn pid_alive(pid: u32) -> bool {
     let mut command = std::process::Command::new("tasklist");
     no_window(&mut command);
@@ -2598,6 +2625,13 @@ fn pid_alive(pid: u32) -> bool {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
         .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn pid_alive(pid: u32) -> bool {
+    // `kill(pid, 0)` is the question without the signal: 0 means the process
+    // is there, anything else (ESRCH) means it is gone.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
 fn published_engine() -> Option<String> {
@@ -2911,6 +2945,12 @@ fn install(uninstall: bool) -> Result<()> {
 /// mutex refuses) while still serving a panel whose counters never move —
 /// exactly the "counts are frozen" confusion. Returns false when another
 /// instance already owns the name.
+#[cfg(not(windows))]
+fn claim_single_instance() -> bool {
+    platform_mac::claim_single_instance()
+}
+
+#[cfg(windows)]
 fn claim_single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -3269,6 +3309,23 @@ fn spawn_memory_log() {
     });
 }
 
+/// The macOS forwarding engine is the one component this port may implement
+/// separately; until it lands the panel still runs, but `serve` says so instead
+/// of pretending to forward.
+#[cfg(not(windows))]
+async fn serve(
+    _url: Option<String>,
+    _idle: u64,
+    _tun: bool,
+    _fake_node: bool,
+    _tray: bool,
+    _port: u16,
+    _publish: Option<std::path::PathBuf>,
+) -> Result<()> {
+    anyhow::bail!("this build has no macOS forwarding engine yet")
+}
+
+#[cfg(windows)]
 async fn serve(
     url: Option<String>,
     idle: u64,
@@ -4285,6 +4342,7 @@ fn run_watchdog(
 /// for a node profile or for the next relay attempt is not a hang, and the
 /// watchdog must not read a 30 s backoff as one — it would sweep and exit a
 /// process that was about to recover on its own.
+#[cfg(windows)]
 fn relay_beating_sleep(ms: u64) {
     let mut left = ms;
     while left > 0 {

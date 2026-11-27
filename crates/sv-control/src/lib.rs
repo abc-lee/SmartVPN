@@ -4061,6 +4061,7 @@ ANY:  -> tunnel 1
             .any(|p| p.as_str().unwrap_or("").contains("at least one")));
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn smart_test_uses_the_rows_selected_families_without_writing_or_applying() {
         let _serial = SMART_ENV.lock().await;

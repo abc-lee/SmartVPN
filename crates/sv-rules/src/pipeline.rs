@@ -887,6 +887,7 @@ mod domain_wildcard_tests {
 
     #[test]
     fn stage_three_geoip_still_runs_after_a_google_gate_hit() {
+        let _serial = crate::cn::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("sv-rules-google-geo-{}.txt", std::process::id()));
         std::fs::write(&path, "198.51.100.0/24\n").unwrap();
         crate::cn::load_file(&path).unwrap();

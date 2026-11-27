@@ -17,7 +17,7 @@ static TABLE: RwLock<Option<Arc<Vec<IpNet>>>> = RwLock::new(None);
 /// The loaded table (and `SMARTVPN_CN_TABLE`) are process-wide, so every test
 /// that loads one or reads the answer takes turns.
 #[cfg(test)]
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub const FILE_NAME: &str = "cn-cidr.txt";
 

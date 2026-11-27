@@ -2803,6 +2803,8 @@ mod imp {
                 false,
                 None,
                 Vec::new(),
+                Vec::new(),
+                None,
                 reason.clone(),
             ),
             v6: family_test(
@@ -2812,6 +2814,8 @@ mod imp {
                 false,
                 None,
                 Vec::new(),
+                Vec::new(),
+                None,
                 reason,
             ),
             elapsed_ms: 0,
@@ -2910,6 +2914,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn only_selected_families_can_produce_a_pin() {
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(20), ok: true };
         let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(10), ok: true };
@@ -3272,6 +3277,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn a_method_success_over_the_tcp_budget_is_not_accepted() {
         assert_eq!(super::imp::accept_decision(Some(80), 193), (true, None));
         let (take, reason) = super::imp::accept_decision(Some(200), 193);
@@ -3281,6 +3287,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn choice_uses_the_fastest_success_after_all_candidates() {
         let successes = [(0usize, 120u64, 300u64), (1, 40, 200), (2, 500, 600)];
         assert_eq!(super::imp::choose_success(&successes, 150), Some((1, 40, 200)));
@@ -3292,6 +3299,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn an_unfinished_candidate_is_only_marked_by_a_deadline() {
         let make = || MethodAttempt {
             addr: "203.0.113.9".into(),
@@ -4152,6 +4160,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn the_pin_records_the_exit_each_state_would_use() {
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(40), ok: true };
         let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(12), ok: true };
@@ -4215,6 +4224,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn a_refreshed_pin_with_the_same_address_is_not_a_change() {
         let pin = |at_ms| Pin {
             family: sv_smart::Family::V4,
@@ -4253,6 +4263,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn a_committed_transition_survives_a_reload_but_the_streak_does_not() {
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("reload");
@@ -4475,6 +4486,7 @@ mod packet_tests {
         .unwrap();
         assert_eq!(stored_after, stored_before, "stored fields must not move");
     }
+    #[cfg(windows)]
     #[tokio::test]
     async fn a_5xx_response_is_not_a_healthy_probe() {
         let (mut client, mut server) = tokio::io::duplex(4096);
@@ -4485,6 +4497,7 @@ mod packet_tests {
         let err = super::imp::exchange(&mut client, GET).await.unwrap_err();
         assert!(err.to_string().contains("503"), "{err}");
     }
+    #[cfg(windows)]
     #[tokio::test]
     async fn a_200_head_then_eof_is_a_success_not_a_hang() {
         let (mut client, mut server) = tokio::io::duplex(4096);
@@ -4502,6 +4515,7 @@ mod packet_tests {
         assert!(out.is_ok(), "{out:?}");
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn eof_before_the_response_head_is_an_error() {
         let (mut client, mut server) = tokio::io::duplex(4096);

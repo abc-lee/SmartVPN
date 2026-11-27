@@ -33,6 +33,7 @@ pub(crate) fn no_window(cmd: &mut std::process::Command) {
 }
 
 #[cfg(not(windows))]
+#[cfg(windows)]
 pub(crate) fn no_window(_cmd: &mut std::process::Command) {}
 
 /// The `netsh` arguments for assigning the TUN's IPv4 address.
@@ -58,6 +59,7 @@ fn adapter_v4_address_args(
     ]
 }
 
+#[cfg(windows)]
 pub(crate) fn set_adapter_v4_address(
     name: &str,
     addr: std::net::Ipv4Addr,
@@ -116,6 +118,7 @@ pub fn set_runtime(rt: Arc<sv_rules::runtime::Runtime>) {
 /// Resident TCP sockets in the netstack, including half-open and draining
 /// sockets. The admission gate counts 4-tuples, not sockets; this is the gauge
 /// that catches a socket-lifecycle leak.
+#[cfg(windows)]
 pub fn resident_sockets() -> usize {
     netstack_smoltcp::resident_sockets()
 }
@@ -326,6 +329,7 @@ pub fn take_extra_exempts() -> Vec<(String, String)> {
 
 /// Deletes the tracked host routes. Used by `repair` and by the relay's stop
 /// path; a stale /32 to a node server survives a NIC change otherwise.
+#[cfg(windows)]
 pub fn remove_extra_exempts() -> usize {
     remove_extra_exempts_bounded(None).0
 }
@@ -334,6 +338,7 @@ pub fn remove_extra_exempts() -> usize {
 /// whose delete failed or timed out, go back on the list so the next pass (or
 /// `repair`) still sees them — a bounded cleanup must never silently forget a
 /// route it was asked to remove. Returns `(removed, left)`.
+#[cfg(windows)]
 pub fn remove_extra_exempts_bounded(deadline: Option<std::time::Instant>) -> (usize, usize) {
     let all = take_extra_exempts();
     let mut removed = 0;
@@ -395,6 +400,7 @@ pub fn note_exempt(ip: &str) {
 
 /// Host routes for node servers that appeared after the takeover. Without
 /// this, our own dial to a new node would be captured by our own TUN.
+#[cfg(windows)]
 pub fn refresh_node_exempts(nodes: &[sv_model::Node]) -> usize {
     let Some(gw) = EXEMPT_GW.get().and_then(|l| l.read().ok()).and_then(|v| v.clone()) else {
         return 0;
@@ -453,6 +459,7 @@ pub fn refresh_node_exempts(nodes: &[sv_model::Node]) -> usize {
 /// True when a host route for `ip` is already in the table. `route.exe print
 /// <dest>` is the cheapest bounded way to ask; the answer decides whether an add
 /// is needed at all.
+#[cfg(windows)]
 fn host_route_present(ip: &str, budget: std::time::Duration) -> bool {
     crate::relay::run_bounded("route", &["print".into(), ip.to_string()], budget)
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(ip))
@@ -511,6 +518,7 @@ fn pick_exempt_addr(
 /// resolved A record is tried in order: the first one that is or becomes exempt
 /// is the one returned, which is what keeps a multi-A / TTL-rotating node from
 /// dialing an address nobody exempted.
+#[cfg(windows)]
 pub fn ensure_node_addr(
     node: &sv_model::Node,
     budget: std::time::Duration,
@@ -601,6 +609,7 @@ pub fn ensure_node_addr(
 }
 
 /// A connect that leaves through the physical NIC when a takeover is active.
+#[cfg(windows)]
 pub fn dial_out(addr: std::net::SocketAddr, timeout: std::time::Duration) -> std::io::Result<std::net::TcpStream> {
     let idx = egress_if();
     if idx > 0 {
@@ -706,7 +715,37 @@ pub fn learned_name(ip: &str) -> Option<String> {
     })
 }
 
+#[cfg(windows)]
 pub mod relay;
+
+
+/// No capture engine is installed by this build, so there is nothing to
+/// repair; the macOS engine lands with its own route journal and takes this
+/// over.
+#[cfg(not(windows))]
+pub fn repair() -> Vec<String> {
+    vec!["repair: no capture engine in this build".into()]
+}
+
+/// Host routes for node servers exist so the tunnel's own dials do not fall
+/// into the capture. Without capture nothing needs pinning.
+#[cfg(not(windows))]
+pub fn ensure_node_addr(
+    _node: &sv_model::Node,
+    _budget: std::time::Duration,
+) -> Result<Option<std::net::SocketAddr>, String> {
+    Ok(None)
+}
+
+#[cfg(not(windows))]
+pub fn refresh_node_exempts(_nodes: &[sv_model::Node]) -> usize {
+    0
+}
+
+#[cfg(not(windows))]
+pub fn resident_sockets() -> usize {
+    0
+}
 
 /// Result of the scoped TUN smoke test. Deliberately narrow: it proves that the
 /// Wintun adapter captures traffic addressed to a *test-only* range, that normal
@@ -745,12 +784,14 @@ pub fn run(_dest: &str, _seconds: u64) -> SmokeReport {
 /// dead adapter, the adapter itself, and a wedged IPv4 loopback binding.
 /// Works with no engine running — that is the whole point: it is the command a
 /// user runs after a force-kill left the machine captured.
+#[cfg(windows)]
 pub fn repair() -> Vec<String> {
     repair_bounded(REPAIR_BUDGET)
 }
 
 /// `repair` with an explicit wall-clock bound. The watchdog uses a tighter one
 /// than the CLI because it runs on the exit path of a wedged process.
+#[cfg(windows)]
 pub fn repair_bounded(budget: std::time::Duration) -> Vec<String> {
     set_v6_status(false, "未接管");
     // A stranded managed hosts section is part of the damage a repair fixes;
@@ -1203,6 +1244,7 @@ mod exempt_sweep_tests {
     /// has already passed, every tracked route has to come back on the list —
     /// otherwise the next `repair` finds nothing to remove and the machine keeps
     /// a /32 that points at a gateway that no longer exists.
+    #[cfg(windows)]
     #[test]
     fn a_bounded_exempt_sweep_keeps_every_route_it_never_reached() {
         let a = "203.0.113.201";

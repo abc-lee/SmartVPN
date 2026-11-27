@@ -129,7 +129,7 @@ fn a_valid_package_stages_and_writes_pending() {
     assert_eq!(staged.commit, COMMIT);
     for entry in valid_entries() {
         assert_eq!(
-            read(&package.join(entry.name.replace('/', "\\"))),
+            read(&package.join(&entry.name)),
             entry.body,
             "{}",
             entry.name

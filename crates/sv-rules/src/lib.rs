@@ -451,6 +451,7 @@ mod tests {
 
     #[test]
     fn geoip_cn_matches_both_families() {
+        let _serial = cn::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Any table that another test may load instead still contains these.
         let path = std::env::temp_dir().join(format!("sv-rules-geo-{}.txt", std::process::id()));
         std::fs::write(&path, "1.0.1.0/24\n223.0.0.0/8\n240e::/18\n").unwrap();
