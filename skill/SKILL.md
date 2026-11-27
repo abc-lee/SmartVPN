@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.13"
+  version: "0.6.15"
   draft: true
 ---
 
@@ -61,10 +61,11 @@ The pipeline's three stages are 1/2/3; smart routing is a layer **before** them,
 not a fourth stage. Stages 1 and 2 are **admission gates only**; stage 3 is the
 only stage that chooses direct/tunnel/block.
 
-`default:` is stage 3's final catch-all. An `ANY:` entry matches every flow, so
-it makes every later decide entry and `default:` unreachable. Do not add `ANY:`
-just to repeat the default: use ordered entries for exceptions and `default:`
-for the general case.
+`default:` is stage 3's final catch-all. Its **textual position is irrelevant**:
+the parser lifts it out of the entry list, and every decide entry is evaluated
+before it. An `ANY:` entry matches every flow, so it makes every decide entry
+after it and `default:` unreachable. Do not add `ANY:` just to repeat the
+default: use ordered entries for exceptions and `default:` for the general case.
 
 This is the most common misread:
 
@@ -410,6 +411,8 @@ This is the only place to read **exact node names** before writing
 
 `/api/runtime` (diagnostics): `kinds {direct,tunnel,block}`, `totals`,
 `unmatched`, `entries` (per rule hit counts), `stages`, `live` bytes,
+(`stages` is zero-based: 0 = gate 1, 1 = gate 2, 2 = decide; `entries` keys are
+`"<stage>:<entry>"` and `default:` has no key),
 `smart_hits {total,direct,tunnel,domain_unknown}`, and a 200-row `traces` ring
 (`at`, `app`, `dst`, `refs`, `steps`, `decision`, `smart`, and **`bytesIn`/`bytesOut`**
 — there is no `bytes` key, `crates/sv-cli/src/main.rs:933-945`). `domain_unknown` counts
@@ -673,7 +676,9 @@ creates both; `copy_from` omitted (or blank) builds an empty group.
 
 ### Smart routing (`GET`/`PUT /api/smart`, `?group=`)
 
-`smart.json` is **v2**: one profile per policy group, keyed by the exact group name.
+`smart.json` is **v2**: one profile per policy group, keyed by the exact group
+name. The `version:1` field in the `GET /api/smart` wrapper is the **API schema**
+version, not the file version; do not treat it as a v1 file or migrate it.
 
 ```json
 {"version":2,"profiles":[
@@ -828,8 +833,11 @@ machine**, not a fixed threshold:
 
 Configure 2–3 **IPv4** DNS servers from different providers (for example
 223.5.5.5, 1.1.1.1, 8.8.8.8); `resolvers` is **one set per group profile**, and
-whichever group is active uses its own set. IPv6 resolvers are skipped on a fixed
-egress.
+whichever group is active uses its own set. While the engine is pinned to the
+physical interface, IPv6 **DNS server addresses** are skipped: the code only
+has a proven IPv4 source-address pin. This does **not** disable AAAA queries:
+an IPv4 resolver can return IPv6 addresses, and selected IPv6 destinations are
+still probed. Use IPv4 DNS server addresses in `resolvers`.
 
 How it works: the engine **queries every resolver in parallel**, merges unique
 candidates per selected address family, and **runs the configured TLS/HTTP

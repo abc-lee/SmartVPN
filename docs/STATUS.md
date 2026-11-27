@@ -1166,8 +1166,8 @@ target\release\smartvpn.exe repair
   显示“配置已被其他进程修改”，点“重载配置”后 revision 恢复。
 - 范围：本次只覆盖 `policy.cfg`。smart 对话框保存前已重新读取并合并；nodegroups 的
   同等保护尚未实现，后续按同一模式补。
-- Skill 升到 `0.6.11`，要求 Agent 写 policy 前读取 revision 并携带 `base_revision`；
+- Skill 升到 `0.6.15`，要求 Agent 写 policy 前读取 revision 并携带 `base_revision`；
   应用使用单次 `POST /api/reload {text, base_revision}`。
-- live：PID `10056`，二进制 SHA256
-  `df058ccb520679089d2f7a0832af734fe3e9763f0b90371e464d2397cae3ef90`，内嵌 Skill `0.6.10`，
-  `tun:true`；source/installed Skill 为 `0.6.11`（当前 live 二进制内嵌 `0.6.10`，下次构建同步）；`cargo test --workspace` 全绿。
+- live：PID `5252`，二进制 SHA256
+  `9b624e6dc11c90dae962e2734982300b41e70f6523b2ad6fe054bf2337a15612`，内嵌 Skill `0.6.13`，
+  `tun:true`；source/installed Skill 为 `0.6.15`（下次构建同步）；`cargo test --workspace` 全绿。
