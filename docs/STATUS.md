@@ -7,7 +7,7 @@
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `9184`，`tun:true`；policy 已启用 revision 防覆盖，配置被外部修改后旧页面保存会 409。**
+> **live：PID `692`，`tun:true`；policy 已启用 revision 防覆盖，配置被外部修改后旧页面保存会 409。**
 >
 > 最新状态见文末「三十五、配置写入 revision 防覆盖（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
@@ -1166,5 +1166,6 @@ target\release\smartvpn.exe repair
 - 范围：本次只覆盖 `policy.cfg`。smart 对话框保存前已重新读取并合并；nodegroups 的
   同等保护尚未实现，后续按同一模式补。
 - Skill 升到 `0.6.9`，要求 Agent 写 policy 前读取 revision 并携带 `base_revision`。
-- live：PID `9184`，二进制 SHA256
-  `73c34889e5010bcf9d00d9fbd12705f33c2db0e761c0944151145a558ccdc0fc`，`tun:true`；`cargo test --workspace` 全绿。
+- live：PID `692`，二进制 SHA256
+  `e8b8a0359f205d333ac34a5766c1e1a735606759493ae6ac212e820aa5f532e8`，内嵌 Skill `0.6.9`，
+  `tun:true`；`cargo test --workspace` 全绿。
