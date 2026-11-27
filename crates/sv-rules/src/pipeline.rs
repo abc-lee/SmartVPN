@@ -863,6 +863,60 @@ mod domain_wildcard_tests {
         assert!(p.domain_rule_matches("api.openai.com"));
         assert!(!p.domain_rule_matches("evil-openai.com"));
     }
+
+    /// The real Google policy shape: a stage-1 whitelist with `miss: direct`,
+    /// and stage 3 answering `ANY -> tunnel 0`. This exercises the gate and the
+    /// decide stage together, not just `domain_rule_matches`.
+    fn google_pipeline(gate_line: &str) -> Pipeline {
+        let text = format!(
+            "[gate] 准入\nmode: whitelist\n{gate_line}\n\
+             [gate] 拦截\nmode: blacklist\n\
+             [decide] 分流\nmiss: direct\nGEOIP: CN -> direct\nANY:  -> tunnel 0\n"
+        );
+        parse(&text).expect("parses")
+    }
+
+    fn google_decision(p: &Pipeline, domain: &str) -> Decision {
+        p.eval(&FlowCtx { domain: Some(domain.into()), ..Default::default() }).decision
+    }
+
+    fn google_steps(p: &Pipeline, domain: &str) -> Vec<String> {
+        p.eval(&FlowCtx { domain: Some(domain.into()), ..Default::default() }).steps
+    }
+
+    #[test]
+    fn a_plain_suffix_in_the_whitelist_sends_apex_and_subdomains_to_stage_three() {
+        let p = google_pipeline("DOMAIN-SUFFIX: google.com");
+        for domain in ["google.com", "translate.google.com", "www.google.com"] {
+            assert_eq!(google_decision(&p, domain), Decision::Tunnel(0), "{domain}");
+            assert!(google_steps(&p, domain)[0].contains("命中"), "{domain}");
+        }
+        // Not under google.com: the suffix must not broaden into a lookalike.
+        for domain in [
+            "translate.googleapis.com",
+            "translate.google.cn",
+            "evil-google.com",
+        ] {
+            assert_eq!(google_decision(&p, domain), Decision::Direct, "{domain}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_suffix_in_the_whitelist_skips_the_apex() {
+        let p = google_pipeline("DOMAIN-SUFFIX: *.google.com");
+        assert_eq!(google_decision(&p, "google.com"), Decision::Direct);
+        assert!(google_steps(&p, "google.com")[0].contains("未命中"));
+        assert_eq!(google_decision(&p, "translate.google.com"), Decision::Tunnel(0));
+        assert!(google_steps(&p, "translate.google.com")[0].contains("命中"));
+    }
+
+    #[test]
+    fn an_exact_domain_in_the_whitelist_skips_subdomains() {
+        let p = google_pipeline("DOMAIN: google.com");
+        assert_eq!(google_decision(&p, "google.com"), Decision::Tunnel(0));
+        assert_eq!(google_decision(&p, "translate.google.com"), Decision::Direct);
+        assert!(google_steps(&p, "translate.google.com")[0].contains("未命中"));
+    }
 }
 
 #[cfg(test)]
