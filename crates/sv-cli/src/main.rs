@@ -3100,6 +3100,59 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
 #[cfg(not(windows))]
 fn spawn_reset_coordinator(_engine: Arc<EngineState>) {}
 
+/// A resident relay must report its own footprint: a memory spiral left
+/// unobserved is how a 39GB commit reaches the machine's limit. This is a log
+/// signal, not a kill switch; the hard bounds live in the RX queue, flow gate
+/// and learned-name maps.
+#[cfg(windows)]
+fn memory_snapshot() -> Option<(u64, u64, u64)> {
+    use std::mem::size_of;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            c.cb,
+        )
+    };
+    (ok != 0).then_some((c.PrivateUsage as u64, c.WorkingSetSize as u64, c.PagefileUsage as u64))
+}
+
+#[cfg(not(windows))]
+fn memory_snapshot() -> Option<(u64, u64, u64)> {
+    None
+}
+
+fn spawn_memory_log() {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some((private, working, pagefile)) = memory_snapshot() else {
+                continue;
+            };
+            tracing::info!(
+                "memory: private={} KiB working_set={} KiB pagefile={} KiB",
+                private / 1024,
+                working / 1024,
+                pagefile / 1024,
+            );
+            if private > 512 * 1024 * 1024 {
+                tracing::warn!(
+                    "memory: private commit {} MiB exceeds the 512 MiB warning line; capture the process before it grows further",
+                    private / (1024 * 1024),
+                );
+            }
+        }
+    });
+}
+
 async fn serve(
     url: Option<String>,
     idle: u64,
@@ -3109,6 +3162,7 @@ async fn serve(
     port: u16,
     publish: Option<std::path::PathBuf>,
 ) -> Result<()> {
+    spawn_memory_log();
     // An elevated run is machine-scoped by nature: publish the endpoint and use
     // the shared profile, whether it was started from a task or a double-click.
     let publish = publish.or_else(|| running_as_admin().then(publish_path));
