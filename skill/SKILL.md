@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.7"
+  version: "0.6.8"
   draft: true
 ---
 
@@ -539,12 +539,13 @@ default: direct           # no decide entry matched: direct | block | tunnel N
   non-empty kind. Kinds: `ANY`, `GEOIP` (CN only, IPv4 and IPv6), `DST-PORT: 443`,
   `DOMAIN: example.com`, `DOMAIN-SUFFIX: example.com`, `PROCESS: chrome.exe`,
   `IP-CIDR: 10.0.0.0/8`.
-- `DOMAIN:` is exact unless it contains `*` or `?`, then it is a glob.
-  `DOMAIN-SUFFIX:` still matches the apex and subdomains unless it contains a
-  wildcard, then it is a glob. `DOMAIN: *.example.com` matches
-  `a.example.com` but not `example.com` or `evil-example.com`; a plain
-  `DOMAIN-SUFFIX: example.com` matches both the apex and subdomains. Both gate
-  stages and the decide stage use the same parser.
+- `DOMAIN:` is exact. `DOMAIN-SUFFIX:` matches the apex and subdomains on a
+  label boundary; it is not a glob. Do not write `*` or `?` in either rule:
+  `DOMAIN-SUFFIX: example.com` already covers `example.com`, `a.example.com`
+  and `a.b.example.com`, while `*.example.com` is not valid. The rule form
+  rejects wildcard characters; a raw file treats them literally and they will
+  not match a real hostname. Both gate stages and the decide stage use the same
+  parser.
 - Decisions (`miss:`, `default:`, `-> ...`): `direct`, `block`, `tunnel N`
   (N is the **index** in `/api/nodegroups.groups`, not the group id — `tunnel A`
   is a 400 `bad tunnel group`, `pipeline.rs:209-222`, `policy.rs:141-151`).

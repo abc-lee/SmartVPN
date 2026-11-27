@@ -2540,8 +2540,7 @@ function destOk(){
   if(!v) return true;
   if(/^[\d.]+(\/\d{1,2})?$/.test(v) || (v.includes(":")&&!/^(\[[^\]]*\])?[a-zA-Z]/.test(v)))
     return isIpOrCidr(v.replace(/^\[|\]$/g,""));
-  // Domain names may carry glob wildcards; spaces and schemes still fail.
-  return /^[a-zA-Z0-9*?][a-zA-Z0-9._*?-]*$/.test(v);
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(v);
 }
 document.addEventListener("input",ev=>{
   // Manual mode moves the value into `-x`; validation must follow it there or

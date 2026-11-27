@@ -1,17 +1,17 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前 `master` 已推送到 `origin`；最新功能提交 `cc4493a`（其后仅文档更新），未发布 Release。**
+> **当前 `master` 已推送到 `origin`；本次域名规则回退已通过完整测试并在 live 生效。未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live 已是修复构建：PID `3628`，`tun:true`；重启窗口监听未出现控制台/终端窗口。**
+> **live：PID `20060`，`tun:true`；域名规则已恢复为无星号语义，`google.com` 与 `translate.google.com` 实测走通。**
 >
-> 最新状态见文末「三十三、控制台闪窗根因：wintun 内置 netsh」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「三十四、撤回域名通配符（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
-最后更新：2026-11-26
+最后更新：2026-11-27
 
 ## 一、现在能做什么（已实测）
 
@@ -1130,3 +1130,24 @@ target\release\smartvpn.exe repair
   `a89b6fdbb24c7f1e6b8380d0184a40025b6f4b88f8d99943837240dd3b43d2f9`）已由任务启动，
   PID `3628`，`tun:true`；重启窗口监听未记录控制台/终端窗口。旧二进制保留为
   `smartvpn.exe.pre-console-fix` 作为回滚。
+
+
+## 三十四、撤回域名通配符（2026-11-27）
+
+- 历史：`c4954d7` 给 `DOMAIN`/`DOMAIN-SUFFIX` 增加了 `*`/`?` glob；
+  `80c03a7` 又放宽了面板规则表单，允许输入星号。用户要求恢复到变更前。
+- 现行后端：`DOMAIN` 只做精确匹配；`DOMAIN-SUFFIX` 只做点边界后缀匹配，
+  自动覆盖根域和所有子域。规则不再解析 glob；原始文件里写 `*` 会按字面量处理，
+  因此不会匹配真实主机名。
+- 现行面板：`destOk()` 恢复为普通主机名正则，手动输入 `*.google.com` 会被标红；
+  `ui/public/policy.html` 与生成的 `crates/sv-control/ui-dist/policy.html` 一致。
+- 当前 policy：`DOMAIN-SUFFIX: *.google.com` 已通过 API 改为
+  `DOMAIN-SUFFIX: google.com`；备份在
+  `C:\ProgramData\SmartVPN\policy.cfg.bak-20261127-092601`。
+- 测试：完整流水线覆盖 `google.com`/`translate.google.com`、精确 `DOMAIN`、
+  非 CN → `ANY -> tunnel`、CN → `GEOIP -> direct`，以及面板手动输入星号被拒绝；
+  `cargo test --workspace` 全绿。
+- live：PID `20060`，`0.2.7`，`tun:true`；二进制 SHA256
+  `9eee23fa6132143ebeb0bde40319444adc337fae8d7c62174e89b9801d78c632`。
+  `https://google.com/` 返回 301，`https://translate.google.com/` 返回 200。
+- Skill 升到 `0.6.8`，已同步到用户安装目录；README、发布说明已去掉通配符用法。

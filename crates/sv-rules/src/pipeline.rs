@@ -256,14 +256,13 @@ fn decision_of(s: &str, n: usize) -> Result<Decision, String> {
     }
 }
 
-/// `DOMAIN` is exact unless the value carries `*`/`?`; `DOMAIN-SUFFIX` is a
-/// boundary-aware suffix unless it carries a wildcard. The glob variant is what
-/// lets a gate say `DOMAIN: *.example.com` without inventing a new condition.
+/// Domain rules are not glob patterns: `DOMAIN` is exact, and
+/// `DOMAIN-SUFFIX` is a boundary-aware suffix covering the apex and every
+/// subdomain. Wildcard characters are ordinary literal characters; the UI
+/// rejects them. Use `DOMAIN-SUFFIX: example.com` for the whole tree.
 fn domain_match(value: &str, suffix: bool) -> crate::DomainMatch {
     let value = value.trim().to_ascii_lowercase();
-    if value.contains('*') || value.contains('?') {
-        crate::DomainMatch::Glob(value)
-    } else if suffix {
+    if suffix {
         crate::DomainMatch::Suffix(value)
     } else {
         crate::DomainMatch::Exact(value)
@@ -818,23 +817,6 @@ mod domain_wildcard_tests {
     }
 
     #[test]
-    fn a_domain_glob_in_gate_one_matches_subdomains_only() {
-        let p = policy_in_gate(1, "DOMAIN: *.example.com");
-        assert!(p.domain_rule_matches("a.example.com"));
-        assert!(p.domain_rule_matches("a.b.example.com"));
-        assert!(!p.domain_rule_matches("example.com"));
-        assert!(!p.domain_rule_matches("evil-example.com"));
-    }
-
-    #[test]
-    fn a_domain_glob_in_gate_two_matches_the_same_way() {
-        let p = policy_in_gate(2, "DOMAIN: *.example.com");
-        assert!(p.domain_rule_matches("a.example.com"));
-        assert!(!p.domain_rule_matches("example.com"));
-        assert!(!p.domain_rule_matches("evil-example.com"));
-    }
-
-    #[test]
     fn a_suffix_without_a_wildcard_still_matches_apex_and_subdomains() {
         let p = policy_in_gate(1, "DOMAIN-SUFFIX: example.com");
         assert!(p.domain_rule_matches("example.com"));
@@ -843,10 +825,10 @@ mod domain_wildcard_tests {
     }
 
     #[test]
-    fn a_suffix_can_carry_a_wildcard() {
+    fn a_star_in_a_suffix_is_literal_not_a_glob() {
         let p = policy_in_gate(1, "DOMAIN-SUFFIX: *.example.com");
-        assert!(p.domain_rule_matches("a.example.com"));
         assert!(!p.domain_rule_matches("example.com"));
+        assert!(!p.domain_rule_matches("a.example.com"));
         assert!(!p.domain_rule_matches("evil-example.com"));
     }
 
@@ -855,13 +837,6 @@ mod domain_wildcard_tests {
         let p = policy_in_gate(1, "DOMAIN: example.com");
         assert!(p.domain_rule_matches("example.com"));
         assert!(!p.domain_rule_matches("a.example.com"));
-    }
-
-    #[test]
-    fn the_openai_wildcard_does_not_hit_the_lookalike() {
-        let p = policy_in_gate(2, "DOMAIN: *.openai.com");
-        assert!(p.domain_rule_matches("api.openai.com"));
-        assert!(!p.domain_rule_matches("evil-openai.com"));
     }
 
     /// The real Google policy shape: a stage-1 whitelist with `miss: direct`,
@@ -902,12 +877,26 @@ mod domain_wildcard_tests {
     }
 
     #[test]
-    fn a_wildcard_suffix_in_the_whitelist_skips_the_apex() {
-        let p = google_pipeline("DOMAIN-SUFFIX: *.google.com");
-        assert_eq!(google_decision(&p, "google.com"), Decision::Direct);
-        assert!(google_steps(&p, "google.com")[0].contains("未命中"));
-        assert_eq!(google_decision(&p, "translate.google.com"), Decision::Tunnel(0));
-        assert!(google_steps(&p, "translate.google.com")[0].contains("命中"));
+    fn stage_three_geoip_still_runs_after_a_google_gate_hit() {
+        let path = std::env::temp_dir().join(format!("sv-rules-google-geo-{}.txt", std::process::id()));
+        std::fs::write(&path, "198.51.100.0/24\n").unwrap();
+        crate::cn::load_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let p = google_pipeline("DOMAIN-SUFFIX: google.com");
+        let eval = |dst: &str| {
+            p.eval(&FlowCtx {
+                domain: Some("translate.google.com".into()),
+                dst: Some(dst.parse::<std::net::SocketAddr>().unwrap()),
+                ..Default::default()
+            })
+        };
+        let outside = eval("8.8.8.8:443");
+        assert_eq!(outside.decision, Decision::Tunnel(0), "{:?}", outside.steps);
+        assert!(outside.steps.iter().any(|s| s.contains("ANY")), "{:?}", outside.steps);
+        let inside = eval("198.51.100.9:443");
+        assert_eq!(inside.decision, Decision::Direct, "{:?}", inside.steps);
+        assert!(inside.steps.iter().any(|s| s.contains("GEOIP")), "{:?}", inside.steps);
     }
 
     #[test]
