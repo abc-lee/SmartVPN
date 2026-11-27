@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.15"
+  version: "0.6.16"
   draft: true
 ---
 
@@ -600,8 +600,15 @@ the only stage that picks direct/tunnel/block. Therefore:
   tunnel hit follows, because a smart hit is decided by this stage alone.
 - A group needs exactly two `[gate]` and one `[decide]`; `exit:` is rejected
   (`pipeline.rs:326-352`).
-- **An empty gate is not in effect**: the flow continues, `miss:` is *not*
-  applied. Clearing a whitelist does not block everything (`pipeline.rs:88-95`).
+- **An empty gate is OFF**: the flow continues and `miss:` is *not* applied.
+  Adding the first entry turns that gate ON immediately; removing the last
+  entry turns it OFF again. Once ON:
+  - non-empty **whitelist**: hit → continue; miss → the global `miss:`;
+  - non-empty **blacklist**: hit → the global `miss:`; miss → continue.
+  Both gates share the same `miss:`. Adding one whitelist entry can therefore
+  send every non-matching flow to `miss:` (often direct); it does not merely
+  “filter later.” Clearing a whitelist does not block everything
+  (`pipeline.rs:88-95`).
 - Multiple `group:` sections are allowed; `active:` picks one by name, and a name
   that matches nothing **silently falls back to the first group** (`policy.rs:169-171`)
   — switch groups with `POST /api/activate` instead of editing the line, and never
