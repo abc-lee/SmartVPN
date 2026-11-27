@@ -256,16 +256,21 @@ fn decision_of(s: &str, n: usize) -> Result<Decision, String> {
     }
 }
 
-/// Domain rules are not glob patterns: `DOMAIN` is exact, and
-/// `DOMAIN-SUFFIX` is a boundary-aware suffix covering the apex and every
-/// subdomain. Wildcard characters are ordinary literal characters; the UI
-/// rejects them. Use `DOMAIN-SUFFIX: example.com` for the whole tree.
-fn domain_match(value: &str, suffix: bool) -> crate::DomainMatch {
+/// Domain rules are not glob patterns: `DOMAIN` is exact and
+/// `DOMAIN-SUFFIX` is a label-boundary suffix covering the apex and every
+/// subdomain. Wildcards are rejected at parse time, with a line number, rather
+/// than silently becoming a string that can never match a real hostname.
+fn domain_rule(value: &str, suffix: bool, n: usize) -> Result<crate::DomainMatch, String> {
     let value = value.trim().to_ascii_lowercase();
+    if value.contains('*') || value.contains('?') {
+        return Err(format!(
+            "line {n}: domain rules do not accept wildcards; use DOMAIN-SUFFIX: example.com for the apex and every subdomain"
+        ));
+    }
     if suffix {
-        crate::DomainMatch::Suffix(value)
+        Ok(crate::DomainMatch::Suffix(value))
     } else {
-        crate::DomainMatch::Exact(value)
+        Ok(crate::DomainMatch::Exact(value))
     }
 }
 
@@ -282,8 +287,8 @@ fn merge_conditions(out: &mut Conditions, kind: &str, value: &str, n: usize) -> 
                 .map_err(|_| format!("line {n}: bad port"))?;
             out.dst_port.push(crate::PortRange { start: p, end: p });
         }
-        "DOMAIN" => out.domain.push(domain_match(value, false)),
-        "DOMAIN-SUFFIX" => out.domain.push(domain_match(value, true)),
+        "DOMAIN" => out.domain.push(domain_rule(value, false, n)?),
+        "DOMAIN-SUFFIX" => out.domain.push(domain_rule(value, true, n)?),
         "PROCESS" => out
             .app
             .push(crate::AppMatch::Name(value.trim().to_ascii_lowercase())),
@@ -825,11 +830,15 @@ mod domain_wildcard_tests {
     }
 
     #[test]
-    fn a_star_in_a_suffix_is_literal_not_a_glob() {
-        let p = policy_in_gate(1, "DOMAIN-SUFFIX: *.example.com");
-        assert!(!p.domain_rule_matches("example.com"));
-        assert!(!p.domain_rule_matches("a.example.com"));
-        assert!(!p.domain_rule_matches("evil-example.com"));
+    fn wildcards_in_domain_rules_are_rejected_with_a_line() {
+        for line in ["DOMAIN: *.example.com", "DOMAIN-SUFFIX: *.example.com"] {
+            let text = format!(
+                "[gate] 准入\nmode: whitelist\n{line}\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nmiss: direct\n"
+            );
+            let err = parse(&text).expect_err(line);
+            assert!(err.contains("line 3"), "{line}: {err}");
+            assert!(err.contains("wildcards"), "{line}: {err}");
+        }
     }
 
     #[test]

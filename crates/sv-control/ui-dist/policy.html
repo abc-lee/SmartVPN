@@ -802,11 +802,9 @@ async function applyPolicy(){
   const text=renderPolicy();
   btn.disabled=true;btn.textContent="装载中…";
   try{
-    const saved=await api("/api/policy",{method:"PUT",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({text,base_revision:POLICY_REV})});
     const r=await api("/api/reload",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:"{}"});
-    SAVED=text;POLICY_REV=saved.revision||r.revision||POLICY_REV;hideErr(true);parsePolicy(text);renderAll();
+      body:JSON.stringify({text,base_revision:POLICY_REV})});
+    SAVED=text;POLICY_REV=r.revision||POLICY_REV;hideErr(true);parsePolicy(text);renderAll();
     toast(`已应用：组「${r.group}」${r.entries} 条规则 · 第 ${r.generation} 次装载 · ${r.tun?"接管中":"未接管"}`);
   }catch(e){
     showErr("应用被拒绝（"+e.message+"）：策略未生效","write");

@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.9"
+  version: "0.6.10"
   draft: true
 ---
 
@@ -443,7 +443,7 @@ Read → show the exact diff to the user → write → read again.
 | Add a smart domain | append to `domains[]` (≤64) with an `exits` set, `interval_s ≥ 60` seconds — the panel edits **minutes** (default 10 = 600) |
 | Remove a domain / stop smart routing | drop it from `domains[]`; an **empty list** is what turns the feature off (`crates/sv-net/src/smart.rs:65-72`) |
 | Edit another group's smart profile (without activating) | `GET`/`PUT /api/smart?group=X` — X must be named by `policy.cfg` or `smart.json`; writing a stored profile never makes it live |
-| Change rules (write + apply) | `GET /api/policy` for `revision`; `PUT /api/policy {text, base_revision}`; `POST /api/reload {}`. A 409 means someone wrote first: re-read and reapply |
+| Change rules (write + apply) | `GET /api/policy` for `revision`; `POST /api/reload {text, base_revision}`. A 409 means someone wrote first: re-read and reapply |
 | Save rules without applying yet | `PUT /api/policy {text, base_revision}` (`crates/sv-control/src/lib.rs:414-429`) |
 | Switch the active policy group | `POST /api/activate {group}` — the **only** activation path; 400 on an unknown group or an unusable target profile, 404 with no policy file |
 | Create a group (empty or copied) | `POST /api/groups {name, copy_from?}` — writes `policy.cfg` + `smart.json`, never moves `active:` |
@@ -502,7 +502,8 @@ The panel is a thin client over these payloads; an agent can do all of it.
 `GET /api/policy` → `{path,text,revision,seeded}`. Keep `revision`; every write
 must send it as `base_revision`. `PUT /api/policy {text,base_revision}` parses
 then writes (no reload step); `POST /api/reload {text,base_revision}` writes
-**and** installs; `POST /api/reload {}` re-applies the file. A stale revision is
+**and** installs atomically under the config lock; `POST /api/reload {}`
+re-applies the file. A stale revision is
 `409 Conflict` with the current `revision` and writes nothing: re-read the
 policy, reapply the intended change, then retry. Omitting `base_revision` is
 legacy behavior for non-panel clients; do not omit it in an agent write.

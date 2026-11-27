@@ -551,17 +551,6 @@ async fn reload(State(ctx): State<Arc<Ctx>>, body: Option<Json<Value>>) -> Respo
     // The guard reads what would actually be applied: the submitted text, or the
     // file when the caller sent none.
     let path = sv_rules::policy::resolve_path();
-    if let (Some(_text), Some(base)) = (
-        text,
-        body.as_ref()
-            .and_then(|Json(v)| v.get("base_revision"))
-            .and_then(|v| v.as_str()),
-    ) {
-        let current = policy_revision(&path);
-        if base != current {
-            return revision_conflict(current);
-        }
-    }
     let effective = match text {
         Some(text) => text.to_string(),
         None => std::fs::read_to_string(&path).unwrap_or_default(),
@@ -584,7 +573,28 @@ async fn reload(State(ctx): State<Arc<Ctx>>, body: Option<Json<Value>>) -> Respo
         )
             .into_response();
     }
-    let mut out = ctx.dash.reload_json(text);
+    // A reload with text writes the file. Keep the revision check and that
+    // write in one config-lock region; a reload without text only reads.
+    let out = match text {
+        Some(text) => sv_model::config_lock::with_config_lock(|| -> Result<Value, Response> {
+            if let Some(base) = body
+                .as_ref()
+                .and_then(|Json(v)| v.get("base_revision"))
+                .and_then(|v| v.as_str())
+            {
+                let current = policy_revision(&path);
+                if base != current {
+                    return Err(revision_conflict(current));
+                }
+            }
+            Ok(ctx.dash.reload_json(Some(text)))
+        }),
+        None => Ok(ctx.dash.reload_json(None)),
+    };
+    let mut out = match out {
+        Ok(out) => out,
+        Err(response) => return response,
+    };
     if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         out["revision"] = Value::String(revision_of(
             &std::fs::read(&path).unwrap_or_default(),
@@ -2424,6 +2434,30 @@ mod tests {
             .unwrap();
         assert_eq!(got["text"], edited);
         assert_eq!(got["revision"], fresh_body["revision"]);
+
+        // Reload has the same CAS and writes atomically under the config lock.
+        let stale_reload = c
+            .post(format!("{base}/api/reload"))
+            .bearer_auth("t0k")
+            .json(&serde_json::json!({ "text": edited, "base_revision": "stale" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_reload.status(), 409);
+        let reload = c
+            .post(format!("{base}/api/reload"))
+            .bearer_auth("t0k")
+            .json(&serde_json::json!({
+                "text": edited,
+                "base_revision": fresh_body["revision"].clone(),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload.status(), 200);
+        let reloaded: Value = reload.json().await.unwrap();
+        assert_eq!(reloaded["ok"], true, "{reloaded}");
+        assert_eq!(reloaded["revision"].as_str().map(str::len), Some(32));
 
         // A broken policy is rejected and the file keeps its previous content.
         let bad = c
