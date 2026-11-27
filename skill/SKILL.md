@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.8"
+  version: "0.6.9"
   draft: true
 ---
 
@@ -443,8 +443,8 @@ Read → show the exact diff to the user → write → read again.
 | Add a smart domain | append to `domains[]` (≤64) with an `exits` set, `interval_s ≥ 60` seconds — the panel edits **minutes** (default 10 = 600) |
 | Remove a domain / stop smart routing | drop it from `domains[]`; an **empty list** is what turns the feature off (`crates/sv-net/src/smart.rs:65-72`) |
 | Edit another group's smart profile (without activating) | `GET`/`PUT /api/smart?group=X` — X must be named by `policy.cfg` or `smart.json`; writing a stored profile never makes it live |
-| Change rules (write + apply) | `POST /api/reload` with the full policy text |
-| Save rules without applying yet | `PUT /api/policy {text}` (`crates/sv-control/src/lib.rs:414-429`) |
+| Change rules (write + apply) | `GET /api/policy` for `revision`; `PUT /api/policy {text, base_revision}`; `POST /api/reload {}`. A 409 means someone wrote first: re-read and reapply |
+| Save rules without applying yet | `PUT /api/policy {text, base_revision}` (`crates/sv-control/src/lib.rs:414-429`) |
 | Switch the active policy group | `POST /api/activate {group}` — the **only** activation path; 400 on an unknown group or an unusable target profile, 404 with no policy file |
 | Create a group (empty or copied) | `POST /api/groups {name, copy_from?}` — writes `policy.cfg` + `smart.json`, never moves `active:` |
 | Delete a group | `DELETE /api/groups?name=X` — removes the group and its profile (an orphan profile with no group is removed the same way); the **active** group is refused; 404 only when neither half exists |
@@ -499,13 +499,17 @@ The panel is a thin client over these payloads; an agent can do all of it.
 
 ### Policy (`GET`/`PUT /api/policy`, `POST /api/reload`, `POST /api/activate`)
 
-`GET /api/policy` → `{path,text,seeded}`. `PUT /api/policy {text}` parses then
-writes (no reload step); `POST /api/reload {text}` writes **and** installs —
-`text` is optional there, so `POST /api/reload {}` re-applies the file as it is
-(`crates/sv-control/src/lib.rs:406-445`). Neither may move `active:`: submitted
-text whose `active:` names a different group than the live one is a 400 that names
-`POST /api/activate`. The old name-only activation endpoint is retired — it answers
-**410** and points at `/api/activate`.
+`GET /api/policy` → `{path,text,revision,seeded}`. Keep `revision`; every write
+must send it as `base_revision`. `PUT /api/policy {text,base_revision}` parses
+then writes (no reload step); `POST /api/reload {text,base_revision}` writes
+**and** installs; `POST /api/reload {}` re-applies the file. A stale revision is
+`409 Conflict` with the current `revision` and writes nothing: re-read the
+policy, reapply the intended change, then retry. Omitting `base_revision` is
+legacy behavior for non-panel clients; do not omit it in an agent write.
+Neither endpoint may move `active:`: submitted text whose `active:` names a
+different group than the live one is a 400 that names `POST /api/activate`. The
+old name-only activation endpoint is retired — it answers **410** and points at
+`/api/activate`.
 
 `POST /api/activate {group}` is the only path that changes which group the engine
 runs. One config-lock region writes the new `active:` and swaps the routing pair

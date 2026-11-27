@@ -395,6 +395,40 @@ async fn connections(State(ctx): State<Arc<Ctx>>) -> Json<Value> {
 }
 
 /// The policy file is the single source of truth; the panel edits its text.
+/// Stable content hash for optimistic concurrency. The panel keeps the hash it
+/// read and sends it back on write; a different hash means another writer got
+/// there first.
+fn revision_of(bytes: &[u8]) -> String {
+    // FNV-1a twice with different offsets: stable across processes and releases,
+    // cheap, and long enough that an accidental collision is not a practical
+    // concern for a local config revision.
+    let mut a = 0xcbf2_9ce4_8422_2325u64;
+    let mut b = 0x8422_2325_cbf2_9ce4u64;
+    for byte in bytes {
+        a ^= u64::from(*byte);
+        a = a.wrapping_mul(0x0000_0100_0000_01b3);
+        b ^= u64::from(*byte).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        b = b.wrapping_mul(0x0000_0100_0000_01b3).rotate_left(5);
+    }
+    format!("{a:016x}{b:016x}")
+}
+
+fn policy_revision(path: &std::path::Path) -> String {
+    revision_of(&std::fs::read(path).unwrap_or_default())
+}
+
+fn revision_conflict(current: String) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "配置已被其他进程修改，请刷新后重试",
+            "revision": current,
+        })),
+    )
+        .into_response()
+}
+
 async fn policy_get(State(_ctx): State<Arc<Ctx>>) -> Response {
     let path = sv_rules::policy::resolve_path();
     match std::fs::read_to_string(&path) {
@@ -402,6 +436,7 @@ async fn policy_get(State(_ctx): State<Arc<Ctx>>) -> Response {
             return Json(serde_json::json!({
                 "path": path.display().to_string(),
                 "text": text,
+                "revision": revision_of(text.as_bytes()),
             }))
             .into_response();
         }
@@ -433,6 +468,7 @@ async fn policy_get(State(_ctx): State<Arc<Ctx>>) -> Response {
     Json(serde_json::json!({
         "path": path.display().to_string(),
         "text": text,
+        "revision": revision_of(text.as_bytes()),
         "seeded": true,
     }))
     .into_response()
@@ -460,11 +496,46 @@ async fn policy_put(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Re
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": problem }))).into_response();
     }
     let path = sv_rules::policy::resolve_path();
-    if let Err(e) = sv_model::atomic_file::write(&path, text.as_bytes()) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    let base = body
+        .get("base_revision")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    // Comparing the revision and replacing the file must be one region: a
+    // second writer must either see this revision or win before this one.
+    let outcome = sv_model::config_lock::with_config_lock(|| -> Result<String, (StatusCode, Value)> {
+        if let Some(base) = base.as_deref() {
+            let current = policy_revision(&path);
+            if base != current {
+                return Err((
+                    StatusCode::CONFLICT,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "配置已被其他进程修改，请刷新后重试",
+                        "revision": current,
+                    }),
+                ));
+            }
+        }
+        if let Err(e) = sv_model::atomic_file::write(&path, text.as_bytes()) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e.to_string() }),
+            ));
+        }
+        Ok(revision_of(text.as_bytes()))
+    });
+    match outcome {
+        Ok(revision) => {
+            tracing::info!("policy PUT accepted ({} bytes)", text.len());
+            Json(serde_json::json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "revision": revision,
+            }))
+            .into_response()
+        }
+        Err((code, body)) => (code, Json(body)).into_response(),
     }
-    tracing::info!("policy PUT accepted ({} bytes)", text.len());
-    Json(serde_json::json!({ "ok": true, "path": path.display().to_string() })).into_response()
 }
 
 /// POST /api/reload  {"text": "optional new policy"}  →  applies and reports.
@@ -479,9 +550,21 @@ async fn reload(State(ctx): State<Arc<Ctx>>, body: Option<Json<Value>>) -> Respo
         .and_then(|v| v.as_str());
     // The guard reads what would actually be applied: the submitted text, or the
     // file when the caller sent none.
+    let path = sv_rules::policy::resolve_path();
+    if let (Some(_text), Some(base)) = (
+        text,
+        body.as_ref()
+            .and_then(|Json(v)| v.get("base_revision"))
+            .and_then(|v| v.as_str()),
+    ) {
+        let current = policy_revision(&path);
+        if base != current {
+            return revision_conflict(current);
+        }
+    }
     let effective = match text {
         Some(text) => text.to_string(),
-        None => std::fs::read_to_string(sv_rules::policy::resolve_path()).unwrap_or_default(),
+        None => std::fs::read_to_string(&path).unwrap_or_default(),
     };
     if let Some(problem) = active_conflict(&effective) {
         return (
@@ -501,7 +584,12 @@ async fn reload(State(ctx): State<Arc<Ctx>>, body: Option<Json<Value>>) -> Respo
         )
             .into_response();
     }
-    let out = ctx.dash.reload_json(text);
+    let mut out = ctx.dash.reload_json(text);
+    if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        out["revision"] = Value::String(revision_of(
+            &std::fs::read(&path).unwrap_or_default(),
+        ));
+    }
     let code = if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         StatusCode::OK
     } else {
@@ -2290,6 +2378,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got["text"], good);
+        let revision = got["revision"].as_str().expect("GET policy returns a revision");
+
+        // A stale editor must not overwrite a newer file.
+        let stale = c
+            .put(format!("{base}/api/policy"))
+            .bearer_auth("t0k")
+            .json(&serde_json::json!({ "text": good, "base_revision": "stale" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), 409);
+        let after_stale: Value = c
+            .get(format!("{base}/api/policy"))
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_stale["text"], good, "409 must not write");
+        assert_eq!(after_stale["revision"], revision);
+
+        // The current revision is accepted and the response carries the new one.
+        let edited = good.replace("chrome.exe", "firefox.exe");
+        let fresh = c
+            .put(format!("{base}/api/policy"))
+            .bearer_auth("t0k")
+            .json(&serde_json::json!({ "text": edited, "base_revision": revision }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fresh.status(), 200);
+        let fresh_body: Value = fresh.json().await.unwrap();
+        assert_eq!(fresh_body["revision"].as_str().map(str::len), Some(32));
+        let got: Value = c
+            .get(format!("{base}/api/policy"))
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(got["text"], edited);
+        assert_eq!(got["revision"], fresh_body["revision"]);
 
         // A broken policy is rejected and the file keeps its previous content.
         let bad = c
@@ -2309,7 +2443,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(still["text"], good);
+        assert_eq!(still["text"], edited);
 
         std::fs::remove_dir_all(&dir).ok();
         h.shutdown();

@@ -7,9 +7,9 @@
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `20060`，`tun:true`；域名规则已恢复为无星号语义，`google.com` 与 `translate.google.com` 实测走通。**
+> **live：PID `9184`，`tun:true`；policy 已启用 revision 防覆盖，配置被外部修改后旧页面保存会 409。**
 >
-> 最新状态见文末「三十四、撤回域名通配符（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「三十五、配置写入 revision 防覆盖（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-27
 
@@ -1151,3 +1151,20 @@ target\release\smartvpn.exe repair
   `9eee23fa6132143ebeb0bde40319444adc337fae8d7c62174e89b9801d78c632`。
   `https://google.com/` 返回 301，`https://translate.google.com/` 返回 200。
 - Skill 升到 `0.6.8`，已同步到用户安装目录；README、发布说明已去掉通配符用法。
+
+
+## 三十五、配置写入 revision 防覆盖（2026-11-27）
+
+- 问题：面板只在 `boot()` 读一次 policy；外部 Agent 改文件后，旧页面点“应用”或自动保存会整份覆盖。
+- 后端：`GET /api/policy` 返回 `revision`；`PUT /api/policy` 接受 `base_revision`，
+  在 config lock 内比较并写入，不一致返回 `409`，不写文件。成功返回新 revision。
+  `base_revision` 缺失时保留旧客户端兼容行为；面板始终发送。
+- 面板：启动/重载/保存都保存最新 revision；“应用”改为先 `PUT`（带 baseline），
+  再 `POST /api/reload {}`，避免绕过 CAS。新增“重载配置”按钮。
+- 验证：错误 revision 的 PUT 返回 409 且文件不变；真实面板中把 revision 改旧后点应用
+  显示“配置已被其他进程修改”，点“重载配置”后 revision 恢复。
+- 范围：本次只覆盖 `policy.cfg`。smart 对话框保存前已重新读取并合并；nodegroups 的
+  同等保护尚未实现，后续按同一模式补。
+- Skill 升到 `0.6.9`，要求 Agent 写 policy 前读取 revision 并携带 `base_revision`。
+- live：PID `9184`，二进制 SHA256
+  `73c34889e5010bcf9d00d9fbd12705f33c2db0e761c0944151145a558ccdc0fc`，`tun:true`；`cargo test --workspace` 全绿。

@@ -468,6 +468,7 @@ html{color-scheme:dark}
   </div>
   <div class="hact main">
     <span class="subtraffic" id="subTraffic" title="订阅流量（来自服务商）"></span>
+    <button class="btn sm" data-act="refresh" id="refreshBtn" title="重新读取 policy.cfg；配置被其他进程改过时点这里">重载配置</button>
     <button class="btn pri" data-act="apply" id="applyBtn" title="写入 policy.cfg 并让核心立即重新加载">应用</button>
   </div>
 </header>
@@ -643,7 +644,7 @@ let EID=0;
 const EN=(lines,act)=>({id:"e"+(++EID),lines,act:act||null});
 // ACTIVE 是策略文件里 `active:` 的那一行（服务端事实）；VIEW 是左轨上正在看的组。
 // 点左轨只换 VIEW，绝不写回 `active:`：看一个组不等于激活它。
-let GROUPS=[],ACTIVE="",VIEW="",MISS="direct",SAVED="";
+let GROUPS=[],ACTIVE="",VIEW="",MISS="direct",SAVED="",POLICY_REV="";
 let NODEGROUPS=[],NODES=[];
 // 只给探测窗口画 sparkline；出口的延时与状态一律来自 /api/selection。
 const PROBE_HIST={};
@@ -776,9 +777,9 @@ function commit(msg){const text=renderPolicy();chain=chain.catch(()=>{}).then(()
 async function push(text,msg){
   if(renderPolicy()!==text){toast("已放弃一次过期写入","warn");return false}
   try{
-    await api("/api/policy",{method:"PUT",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({text})});
-    SAVED=text;hideErr(true);if(msg)toast(msg);
+    const r=await api("/api/policy",{method:"PUT",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({text,base_revision:POLICY_REV})});
+    SAVED=text;POLICY_REV=r.revision||POLICY_REV;hideErr(true);if(msg)toast(msg);
     return true;
   }catch(e){
     parsePolicy(SAVED);renderAll();
@@ -791,6 +792,7 @@ async function push(text,msg){
 async function reloadPolicy(){
   const pol=await api("/api/policy");
   SAVED=pol.text||"";
+  POLICY_REV=pol.revision||"";
   parsePolicy(SAVED);
   renderAll();
 }
@@ -800,9 +802,11 @@ async function applyPolicy(){
   const text=renderPolicy();
   btn.disabled=true;btn.textContent="装载中…";
   try{
+    const saved=await api("/api/policy",{method:"PUT",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({text,base_revision:POLICY_REV})});
     const r=await api("/api/reload",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({text})});
-    SAVED=text;hideErr(true);parsePolicy(text);renderAll();
+      body:"{}"});
+    SAVED=text;POLICY_REV=saved.revision||r.revision||POLICY_REV;hideErr(true);parsePolicy(text);renderAll();
     toast(`已应用：组「${r.group}」${r.entries} 条规则 · 第 ${r.generation} 次装载 · ${r.tun?"接管中":"未接管"}`);
   }catch(e){
     showErr("应用被拒绝（"+e.message+"）：策略未生效","write");
@@ -2750,6 +2754,7 @@ document.addEventListener("click",ev=>{
   if(a==="sm-test"){startSmartRowTest(t);return}
   if(a==="sm-save"){saveSmartDialog();return}
   if(a==="sm-cancel"){closeSmartDialog();return}
+  if(a==="refresh"){reloadPolicy().then(()=>toast("已重载配置")).catch(e=>showErr("刷新失败："+(e&&e.message||e),"write"));return}
   if(a==="apply"){applyPolicy();return}
   if(a==="msave"){saveModal();return}
   if(a==="mcancel"){closeModal();return}
@@ -2906,6 +2911,7 @@ async function boot(){
   try{
     const pol=await api("/api/policy");
     SAVED=pol.text||"";
+    POLICY_REV=pol.revision||"";
     parsePolicy(SAVED);
     fillGroups(await api("/api/nodegroups"));
     NODES=(await api("/api/nodes"))||[];
