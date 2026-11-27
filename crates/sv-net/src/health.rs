@@ -441,6 +441,7 @@ mod tests {
 
     #[test]
     fn probe_failure_parks_and_state_is_parked() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         crate::set_live_nodes(vec![node("h-probe-fail", "2.2.2.2")]);
         note_probe_failed("h-probe-fail");
@@ -452,6 +453,7 @@ mod tests {
 
     #[test]
     fn note_ok_clears_fails_but_keeps_park() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let n = node("h-ok-keeps-park", "3.3.3.3");
         crate::set_live_nodes(vec![n.clone()]);
@@ -466,6 +468,7 @@ mod tests {
 
     #[test]
     fn note_fail_once_is_dead_three_parks() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let n = node("h-fail-once", "4.4.4.4");
         crate::set_live_nodes(vec![n.clone()]);
@@ -482,6 +485,7 @@ mod tests {
 
     #[test]
     fn reconcile_keeps_same_endpoint_evidence() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let n = node("h-keep", "5.5.5.5");
         crate::set_live_nodes(vec![n.clone()]);
@@ -492,6 +496,7 @@ mod tests {
 
     #[test]
     fn reconcile_resets_changed_endpoint() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let n = node("h-rotate", "6.6.6.6");
         crate::set_live_nodes(vec![n.clone()]);
@@ -507,6 +512,7 @@ mod tests {
 
     #[test]
     fn reconcile_drops_removed_names() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         crate::set_live_nodes(vec![node("h-drop", "8.8.8.8")]);
         note_probe_failed("h-drop");
@@ -518,6 +524,7 @@ mod tests {
 
     #[test]
     fn health_revision_bumps_on_every_evidence_change() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let n = node("h-rev", "10.10.10.10");
         crate::set_live_nodes(vec![n.clone()]);
@@ -534,6 +541,7 @@ mod tests {
 
     #[test]
     fn stale_token_is_dropped() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let n = node("h-token", "11.11.11.11");
         crate::set_live_nodes(vec![n.clone()]);
@@ -546,6 +554,7 @@ mod tests {
 
     #[test]
     fn slow_flows_never_park() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let n = node("h-slow", "12.12.12.12");
         crate::set_live_nodes(vec![n.clone()]);

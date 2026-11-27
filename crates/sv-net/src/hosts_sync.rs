@@ -960,6 +960,7 @@ mod tests {
     #[cfg(all(debug_assertions, windows))]
     #[test]
     fn shutdown_latches_and_prevents_later_syncs() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let seed = format!(
             "127.0.0.1 localhost\n{}\n203.0.113.9\texample.com\n{}\n",
             sv_smart::START_MARKER,
@@ -994,6 +995,7 @@ mod tests {
     #[cfg(all(debug_assertions, windows))]
     #[test]
     fn a_retry_after_shutdown_cannot_readd_the_block() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let serial = Serial::new("retry-after-shutdown", "127.0.0.1 localhost\n");
         let calls = Arc::new(AtomicU64::new(0));
         let seen = calls.clone();
@@ -1047,6 +1049,7 @@ mod tests {
 
     #[test]
     fn pending_retry_units_are_milliseconds_until_next() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("pending-units", "127.0.0.1 localhost\n");
         set_writer(|_| Outcome {
             applied: false,
@@ -1079,6 +1082,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn one_probe_round_calls_sync_exactly_once() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("one-round", "127.0.0.1 localhost\n");
         // The seam keeps this test safe in release builds, where SMARTVPN_HOSTS
         // is ignored and a real sync would target the system hosts file.
@@ -1117,6 +1121,7 @@ mod tests {
 
     #[test]
     fn the_first_failure_after_a_success_uses_the_short_backoff() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("retry-attempt-reset", "127.0.0.1 localhost\n");
         set_writer(|_| Outcome {
             applied: true,
@@ -1153,6 +1158,7 @@ mod tests {
 
     #[test]
     fn a_flush_only_error_keeps_the_retry_armed_until_a_clean_sync() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("flush-only-retry", "127.0.0.1 localhost\n");
         set_writer(|_| Outcome {
             applied: true,
@@ -1181,6 +1187,7 @@ mod tests {
 
     #[test]
     fn a_retry_waiting_on_the_gate_does_not_run_after_a_newer_success() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("retry-vs-success", "127.0.0.1 localhost\n");
         set_writer(|_| Outcome {
             applied: false,
@@ -1239,6 +1246,7 @@ mod tests {
 
     #[test]
     fn a_second_sync_cannot_read_the_snapshot_until_the_gate_is_released() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("reverse-order", "127.0.0.1 localhost\n");
         let (entered_tx, entered_rx) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::channel();

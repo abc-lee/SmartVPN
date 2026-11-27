@@ -2867,6 +2867,7 @@ mod tests {
 
     #[test]
     fn a_failed_pin_is_quarantined_until_a_replacement_passes() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut row = Domain::new("bad-pin.example.com");
         row.pin = Some(Pin {
             family: sv_smart::Family::V4,
@@ -2890,6 +2891,7 @@ mod tests {
 
     #[test]
     fn route_specific_quarantine_refuses_a_newer_pin() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut row = Domain::new("stale-pin.example.com");
         row.pin = Some(Pin {
             family: sv_smart::Family::V4,
@@ -3628,6 +3630,7 @@ mod tests {
 
     #[test]
     fn persist_merges_only_engine_owned_fields() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("merge");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -3676,6 +3679,7 @@ mod tests {
 
     #[test]
     fn legacy_row_exit_set_survives_an_engine_transition() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("legacy-exits");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -3721,6 +3725,7 @@ mod tests {
 
     #[test]
     fn probe_persistence_updates_only_the_active_profile() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("two-profiles");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -3762,6 +3767,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_committed_round_cannot_persist_into_the_group_that_replaced_it() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _probe = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _smart = crate::smart::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("activate-race");
@@ -3855,6 +3861,7 @@ mod tests {
 
     #[test]
     fn a_padded_group_name_in_the_file_is_still_the_active_profile() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The policy parser trims group names; a hand-edited store may not have
         // been. The probe still owns that slot, and it leaves the stored name
         // exactly as the user wrote it.
@@ -3892,6 +3899,7 @@ mod tests {
 
     #[test]
     fn a_probe_never_rewrites_a_v1_file() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Migrating the store is the load path's job; a probe result must not
         // half-convert a file the engine has not migrated yet.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3905,6 +3913,7 @@ mod tests {
 
     #[test]
     fn only_the_active_profiles_curves_are_in_memory() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _smart = crate::smart::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         install_active("A", &["a.example.com"]);
@@ -3928,6 +3937,7 @@ mod tests {
 
     #[test]
     fn persist_skips_an_unknown_domain_without_touching_the_bytes() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("unknown");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -3941,6 +3951,7 @@ mod tests {
 
     #[test]
     fn persist_leaves_a_malformed_or_missing_file_alone() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = install_active("A", &["example.com"]);
 
@@ -3960,6 +3971,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_pin_change_is_persisted_even_without_a_transition() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // `install` publishes the routing snapshot and queues a prompt for exit
         // changes; serialize with the smart tests.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4015,6 +4027,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_direct_transition_without_a_new_pin_keeps_the_previous_one() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "keep-pin.example";
         let old_pin = Pin {
@@ -4098,6 +4111,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_round_pin_records_the_name_it_measured() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // `install` publishes the routing snapshot; serialize with the smart
         // tests like the other `update_live` test does.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4134,6 +4148,7 @@ mod tests {
 
     #[test]
     fn a_failed_round_overwrites_the_previous_last_probe() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "last-probe.example";
         record_last_probe(
             name,
@@ -4265,6 +4280,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn a_committed_transition_survives_a_reload_but_the_streak_does_not() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("reload");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -4433,6 +4449,7 @@ mod packet_tests {
 
     #[tokio::test]
     async fn packet_test_records_nothing_and_syncs_nothing() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Serialize against the hosts-sync tests: they reset SYNC_CALLS.
         let _hosts_serial = crate::hosts_sync::TEST_LOCK
             .lock()

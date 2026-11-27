@@ -5760,6 +5760,7 @@ mod smart_flow_tests {
     /// list could not serve has to become a real tunnel.
     #[test]
     fn a_refreshed_subscription_serves_a_group_the_captured_list_cannot() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _selector = crate::select::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -5947,6 +5948,7 @@ mod policy_watch_tests {
     /// stopped working.
     #[test]
     fn a_hand_moved_active_line_does_not_move_the_live_pipeline() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The routing snapshot, the curve store and the prompt set are
         // process-wide: serialize with the tests that publish one.
         let _probe = crate::probe::PROMPT_TEST_LOCK
@@ -6028,6 +6030,7 @@ mod policy_watch_tests {
     /// fails the test instead of hanging the suite.
     #[test]
     fn the_policy_tick_is_one_config_lock_region() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _probe = crate::probe::PROMPT_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

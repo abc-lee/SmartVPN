@@ -39,6 +39,15 @@ pub use smart::{route_id, smart_active, smart_snapshot, RouteId};
 use serde::Serialize;
 use std::sync::{Arc, OnceLock};
 
+/// The live node list (`nodes_rev`), the learned-name table, the v6 capture and
+/// the egress interface are process-wide, and so are the routing/smart snapshot
+/// behind `install_routing`/`routing_snapshot`/`smart_snapshot`. A test that
+/// installs or reads any of them has to run alone, whichever module it lives
+/// in, so they all take this lock first — before any narrower per-module test
+/// lock, which keeps one global lock order.
+#[cfg(test)]
+pub(crate) static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Spawn a console helper without a console window. A GUI-subsystem parent
 /// otherwise gives every `route`/`netsh`/`fltmc`/`ping` a fresh console.
 #[cfg(windows)]
@@ -1515,6 +1524,7 @@ mod nodes_rev_tests {
     /// same node count. The selector tests cover what happens to evidence.
     #[test]
     fn installing_a_subscription_bumps_the_revision_even_with_the_same_count() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = select::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1550,6 +1560,7 @@ mod learned_name_tests {
 
     #[test]
     fn learned_names_are_bounded_and_keep_the_latest_entry() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..LEARNED_CAP + 16 {
             note_name(
                 &format!("198.18.{}.{}", i / 256, i % 256),
@@ -1566,6 +1577,7 @@ mod learned_name_tests {
 
     #[test]
     fn learned_names_without_a_read_do_not_grow_past_the_cap() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..LEARNED_CAP + 16 {
             note_name(&format!("203.0.113.{}", i % 256), &format!("m{i}.example"));
         }

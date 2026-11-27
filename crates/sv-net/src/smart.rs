@@ -726,6 +726,7 @@ mod tests {
 
     #[test]
     fn a_blank_profile_name_records_no_identity() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // An unreadable policy leaves the engine without a group. Installing
         // under "" would hand every writer a profile named "", which the store
         // refuses to read back, so the identity has to stay absent.
@@ -747,6 +748,7 @@ mod tests {
 
     #[test]
     fn installing_zero_domains_is_the_feature_being_off() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let before = install(Arc::new(Smart::default()), "A");
         assert!(!smart_active());
@@ -803,6 +805,7 @@ mod tests {
 
     #[test]
     fn a_pin_change_moves_the_route_identity() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The bug this closes: a pin refresh leaves the state alone, so a scope
         // keyed on the state saw the stalled route as still there and never
         // reset it.
@@ -819,6 +822,7 @@ mod tests {
 
     #[test]
     fn an_unrelated_install_does_not_move_the_route_identity() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // A reload of the same profile bumps the epoch on every pass. Keying the
         // scope on the epoch confirmed a reset for a route that had not moved.
         let _guard = lock();
@@ -837,6 +841,7 @@ mod tests {
 
     #[test]
     fn a_restamped_pin_is_the_same_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // A refresh that only re-stamps `at_ms` rewrote the row without changing
         // where traffic goes.
         let _guard = lock();
@@ -850,6 +855,7 @@ mod tests {
 
     #[test]
     fn the_pin_address_order_is_not_part_of_the_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The same address set published in the other order is the same route.
         let _guard = lock();
         let name = "route-order.example";
@@ -862,6 +868,7 @@ mod tests {
 
     #[test]
     fn a_legacy_pin_and_a_resolved_pin_are_the_same_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // A pin grew a `target` (the exact name its addresses were measured
         // for); the rows written before that field exists carry an empty one.
         // The route is the addresses, so re-measuring a stored legacy row for
@@ -883,6 +890,7 @@ mod tests {
 
     #[test]
     fn the_pin_target_is_not_part_of_the_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The same addresses published for a resolution measured under another
         // name (a shared/CNAME target) still describe one place to dial.
         let _guard = lock();
@@ -896,6 +904,7 @@ mod tests {
 
     #[test]
     fn the_pin_source_is_not_part_of_the_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The same address set learned another way (tls sniff instead of system
         // resolution) is the same set of places to dial.
         let _guard = lock();
@@ -909,6 +918,7 @@ mod tests {
 
     #[test]
     fn the_pin_family_is_part_of_the_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // What is left in the fingerprint is the route: family plus the address
         // set. The same digits under the other family mean a different stack is
         // dialed, so that is a different route.
@@ -923,6 +933,7 @@ mod tests {
 
     #[test]
     fn the_state_is_part_of_the_route_identity() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let name = "route-state.example";
         install(Arc::new(pinned(name, State::Free, 1, &["1.1.1.1"])), "A");
@@ -934,6 +945,7 @@ mod tests {
 
     #[test]
     fn a_row_with_no_pin_still_has_a_route_identity() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // No pin means the row has not published an address yet; the state is
         // still the whole of its route.
         let _guard = lock();
@@ -946,6 +958,7 @@ mod tests {
 
     #[test]
     fn a_flow_takes_the_identity_of_the_row_it_was_decided_on() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The relay holds the row its decision came from. A reload that lands
         // before the flow registers must not retroactively move that flow onto
         // the new route: its stall would be scoped to a route it never used, and
@@ -968,6 +981,7 @@ mod tests {
 
     #[test]
     fn an_unmanaged_name_has_no_route_identity() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         install(Arc::new(Smart::default()), "A");
         assert!(route_id("route-gone.example").is_none(), "smart off means no route");
@@ -1019,6 +1033,7 @@ mod tests {
 
     #[test]
     fn a_reload_drops_windows_for_removed_domains_and_keeps_the_rest() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let kept = "kept-passive.example";
         let dropped = "dropped-passive.example";
@@ -1122,6 +1137,7 @@ mod tests {
 
     #[test]
     fn a_slow_window_queues_exactly_one_probe_per_domain() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let name = "queue-passive.example";
         crate::probe::clear_pending(name);
@@ -1140,6 +1156,7 @@ mod tests {
 
     #[test]
     fn only_direct_flows_grow_the_baseline_and_a_fresh_view_is_the_800ms_line() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let name = "baseline-direct.example";
         install(Arc::new(configured(&[name])), "A");
@@ -1166,6 +1183,7 @@ mod tests {
 
     #[test]
     fn an_exit_change_lands_on_the_prompt_channel() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let name = "state-prompt.example";
         crate::probe::clear_prompt(name);
@@ -1197,6 +1215,7 @@ mod tests {
 
     #[test]
     fn a_target_change_drops_the_cached_round_and_prompts_once() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let name = "target-change.example";
         crate::probe::clear_prompt(name);

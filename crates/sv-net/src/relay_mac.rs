@@ -3609,6 +3609,7 @@ mod tests {
     /// index into the list, or a group expanded to "all nodes", cannot pass.
     #[test]
     fn a_tunnel_decision_names_its_groups_first_dialable_node() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = GroupsGuard::install(vec![
             crate::groups::Cfg {
                 id: "A".into(),
@@ -4184,6 +4185,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     #[test]
     #[ignore]
     fn macos_scoped_relay_captures_a_probe_and_removes_its_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             crate::os::is_admin(),
             "this test creates a utun and a route; run it with sudo"
@@ -4247,6 +4249,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     #[test]
     #[ignore]
     fn macos_takeover_installs_and_removes_every_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             crate::os::is_admin(),
             "this test takes the machine over for a moment; run it with sudo"
@@ -4499,6 +4502,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// take the pin back mid-assertion.
     #[test]
     fn a_pinned_destination_carries_a_name_domain_rows_match() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = crate::hosts_sync::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -4954,6 +4958,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// a v6 router nor a v6 capture.
     #[test]
     fn an_ipv6_node_is_exempted_through_the_ipv6_router_of_its_own_generation() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _turn = v6_turn();
         let _v6 = V6CaptureGuard::install(false);
         let node: Ipv6Addr = "2400:3200::1".parse().expect("a v6 node");
@@ -5007,6 +5012,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// it instead of dialling itself into our own stack.
     #[test]
     fn a_network_that_loses_ipv6_under_a_live_v6_capture_refuses_its_v6_nodes() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _turn = v6_turn();
         let _v6 = V6CaptureGuard::install(true);
         let node: Ipv6Addr = "2400:3200::1".parse().expect("a v6 node");
@@ -5576,6 +5582,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     #[test]
     #[ignore]
     fn macos_takeover_rebind_moves_every_route() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             crate::os::is_admin(),
             "this test moves the machine's routes; run it with sudo"
