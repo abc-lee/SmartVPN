@@ -1,8 +1,8 @@
 ---
 name: smartvpn
-description: Use when a Windows machine runs the SmartVPN engine and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
+description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.6"
+  version: "0.6.7"
   draft: true
 ---
 
@@ -27,6 +27,33 @@ consulted for decisions.
 Core principle: the engine is the single source of truth. The panel only renders
 engine state; an agent must do the same. Read state, explain it, then change
 config through the API and re-read to confirm.
+
+## Decision order: smart hit runs before the three stages
+
+Read this before concluding that a `tunnel N` rule applies.
+
+0. **Smart hit (pre-stage).** If the destination IP is learned for a configured
+   smart domain, or the TLS SNI matches one, the smart row decides first:
+   - `families:[] && tunnel:true` -> stage 3;
+   - `state == "tunnel" && tunnel:true` -> stage 3;
+   - otherwise -> **direct; stages 1, 2, 3 and `ANY:`/`default:` never run.**
+1. **Stage 1 / gate 1** (whitelist or blacklist, first matching entry).
+2. **Stage 2 / gate 2** (same).
+3. **Stage 3 / decide** (first matching entry, then `default:`).
+
+The pipeline's three stages are 1/2/3; smart routing is a layer **before** them,
+not a fourth stage. This is the most common misread:
+
+> A policy has `ANY: -> tunnel 0`, yet the site still uses direct.
+> `ANY` is a stage-3 entry. If a smart row for that exact host exists, the smart
+> hit bypasses gates and stage 3, so `ANY` is never evaluated. A smart row without
+> `tunnel:true` stays direct even when every probe failed. Do **not** say "it
+> should already be on the tunnel" from `ANY` alone.
+
+For a blocked site, inspect `GET /api/smart` before trusting a stage-3 rule. If
+the host (or an alias) is present, remove the row, then let the `tunnel N` rule
+decide every flow. Confirm with the connection's `steps`: a smart hit starts with
+`智能路由: 命中 ...`, while a stage-3 flow starts with `阶段一`.
 
 ## VPN vs smart routing (choose before editing)
 
