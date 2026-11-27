@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.10"
+  version: "0.6.11"
   draft: true
 ---
 
@@ -24,9 +24,25 @@ re-derives it). Stage 3 answers direct / node group / block. Each **policy group
 active one) is live, and only its profile is probed, published to hosts and
 consulted for decisions.
 
-Core principle: the engine is the single source of truth. The panel only renders
-engine state; an agent must do the same. Read state, explain it, then change
-config through the API and re-read to confirm.
+Core principle: the engine is the single source of truth for **its own routing
+state and measurements**; that is not the same as the user's full application
+experience. Read state, explain it, then change config through the API and
+re-read to confirm.
+
+### Scope limits (say these out loud)
+
+- The relay forwards **TCP only**. UDP is not forwarded, so QUIC/HTTP3 can stall
+  or fail independently of smart routing. If a browser site is slow, check
+  whether it is using HTTP/3 and whether it falls back to TCP; do not diagnose a
+  UDP path as a smart-route problem.
+- Smart rows match **exact hostnames**. A page usually loads several hosts
+  (HTML, API, CDN, images); one host's probe is not a page-level verdict. List
+  the actual hosts before judging.
+- Probes are **snapshots**. `packet-test` stops at the first body byte and the
+  engine does not measure sustained throughput; it cannot see browser cache,
+  extensions, CPU, Wi-Fi, CDN internals, or server-side queueing.
+- A probe can show that the engine's path works at that moment; it cannot prove
+  the user's full experience is good.
 
 ## Decision order: smart hit runs before the three stages
 
