@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes, or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.17"
+  version: "0.6.18"
   draft: true
 ---
 
@@ -284,7 +284,11 @@ Scripts do not need `Origin`; the `Host` header must be `127.0.0.1:<port>`.
 401 → re-read `engine.json` (restart rotates nothing now, but a stale file is
 common). 403 → wrong `Host`/`Origin`.
 
-`GET /api/state.version` is the running build. Auto-update is staged only: the
+`GET /api/state.version` is the running build. `GET /api/state.resident_sockets`
+is the live netstack TCP socket count, including half-open and draining sockets;
+it is not the accepted-flow count. The fork caps it at 1024 and reaps
+`LISTEN`/`SYN-RECEIVED` at 120 s. A count climbing toward that cap means repeated
+or half-open connection load, not that a restart is the first answer. Auto-update is staged only: the
 engine checks every 24 hours, verifies the signed manifest and zip, writes
 `updates/<version>/` plus `pending.json` next to the executable, and the **next
 start** swaps the files. There is no API to trigger or cancel an install; do not
@@ -462,7 +466,8 @@ the raw counters.
 | "Where is traffic going" | `/api/connections` | `process`, `name`, `via` (`direct`/`node`/`reject` **or absent = unknown**), `io` |
 | "Which rule caught it" | `/api/runtime` | `traces[].steps`, `decision`, `refs` |
 | "Quota/expiry" | `/api/state` + `/api/subscription` | `rx_dropped` (frames the capture path dropped), then `traffic.left/total/reset_day/expires_in_days` |
-| "New connections hang, existing ones work" | `/api/state` | `syn_dropped` (new-flow SYNs refused at the 512-flow gate **before** netstack, one log line/second); `rx_dropped` non-zero instead means the stack could not keep up |
+| "New connections hang, existing ones work" | `/api/state` | `syn_dropped` (new-flow SYNs refused at the 512-flow gate **before** netstack, one log line/second); `rx_dropped` non-zero instead means the stack could not keep up; `resident_sockets` near 1024 means the netstack socket cap, not the 512 flow gate |
+| "Memory keeps growing" | `/api/state` | `resident_sockets` first; it includes half-open/draining sockets and is capped at 1024. The API does not expose private bytes; enable `%ProgramData%\SmartVPN\log.cfg` = `info` only for a bounded diagnostic run |
 | "Network died after the app was closed" | `Get-NetRoute` + `smartvpn repair` | half-default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) still on a SmartVPN adapter; `repair` works with no engine running and creates no TUN |
 
 Reading `/api/connections`: `process` may be `null` for short-lived or kernel
