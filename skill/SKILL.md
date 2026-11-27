@@ -1,8 +1,8 @@
 ---
 name: smartvpn
-description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
+description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes, or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.16"
+  version: "0.6.17"
   draft: true
 ---
 
@@ -28,6 +28,17 @@ Core principle: the engine is the single source of truth for **its own routing
 state and measurements**; that is not the same as the user's full application
 experience. Read state, explain it, then change config through the API and
 re-read to confirm.
+
+## Trigger on your own network failures
+
+If SmartVPN is running on this machine and **your own tool call fails** — `git
+push`/`fetch`, `curl`, package install, browser navigation, API request, DNS/TLS
+timeout or reset — do not conclude “the network is down” and do not just retry.
+Read this Skill and check the engine first: `/api/policy`, `/api/smart`,
+`/api/state`, `/api/selection`, `/api/runtime` traces for the failing process and
+destination, and its actual `decision`/`smart`/pin. Then say whether the failure
+is direct, tunnel, smart-route transition, node path, DNS, or genuinely upstream.
+This applies to the agent's own shell/tools, not only to a user asking a question.
 
 ### Scope limits (say these out loud)
 
