@@ -7,7 +7,7 @@
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `2444`，`tun:true`；已加入 learned-name 内存上限，private 稳定在约 25MB。**
+> **live：PID `26700`，`tun:true`；learned-name 内存上限已生效，private 稳定在约 23MB。**
 >
 > 最新状态见文末「三十六、内存异常与 learned-name 上限（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
@@ -1168,9 +1168,9 @@ target\release\smartvpn.exe repair
   同等保护尚未实现，后续按同一模式补。
 - Skill 升到 `0.6.17`，要求 Agent 写 policy 前读取 revision 并携带 `base_revision`；
   应用使用单次 `POST /api/reload {text, base_revision}`。
-- live：PID `5252`，二进制 SHA256
-  `9b624e6dc11c90dae962e2734982300b41e70f6523b2ad6fe054bf2337a15612`，内嵌 Skill `0.6.13`，
-  `tun:true`；source/installed Skill 为 `0.6.15`（下次构建同步）；`cargo test --workspace` 全绿。
+- live：PID `26700`，二进制 SHA256
+  `cc1b3dc6b6dc65e5413523aa2d5c97ffca9e4b7db6886207ebf629b9d49409e1`，内嵌 Skill `0.6.17`，
+  `tun:true`；source/installed Skill 为 `0.6.17`；`cargo test --workspace` 全绿。
 
 
 ## 三十六、内存异常与 learned-name 上限（2026-11-27）
@@ -1185,8 +1185,8 @@ target\release\smartvpn.exe repair
   这些上限晚于 11/22 的事件，旧构建可能没有。
 - 当前另发现：SNI 学习表 `NAMES`/`NAME_IPS` 原先无界或只在读取时清理。
   已加 16,384 条目上限和 30 分钟 TTL；超限时清空提示缓存，随后按需重新学习。
-  回归测试：`learned_name_tests` 覆盖上限。
-- 当前 live：PID `2444`，`0.2.7`，`tun:true`；私有内存约 24–25MB，Working Set
+  回归测试：`learned_name_tests` 覆盖上限；清理只在达到上限时执行，读路径只做 TTL 判断，避免每个流 O(n)。
+- 当前 live：PID `26700`，`0.2.7`，`tun:true`；私有内存约 23MB，Working Set
   约 40MB，Virtual 约 4.35GB（地址空间预留），36 秒采样无增长。
 - 2026-11-27 重启：`Kernel-Power 41`，`BugcheckCode=0`，无当天 minidump；
   WER 的 `9f` 报告附件是 `111926-7921-01.dmp`（11/19 旧记录）。无法由此

@@ -652,12 +652,16 @@ pub fn note_name(ip: &str, name: &str) {
     let now = std::time::Instant::now();
     let map = NAMES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Ok(mut m) = map.write() {
-        prune_names(&mut m, now);
+        if m.len() >= LEARNED_CAP {
+            prune_names(&mut m, now);
+        }
         m.insert(ip.to_string(), (name.to_string(), now));
     }
     let rev = NAME_IPS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Ok(mut r) = rev.write() {
-        prune_name_ips(&mut r, now);
+        if r.len() >= LEARNED_CAP {
+            prune_name_ips(&mut r, now);
+        }
         let e = r
             .entry(name.to_ascii_lowercase())
             .or_insert_with(|| (Vec::new(), now));
@@ -676,9 +680,10 @@ pub fn names_for_ip(ip: &str) -> Vec<String> {
     let Some(rev) = NAME_IPS.get() else { return Vec::new() };
     let Ok(mut r) = rev.write() else { return Vec::new() };
     let now = std::time::Instant::now();
-    prune_name_ips(&mut r, now);
     r.iter()
-        .filter(|(_, (ips, _))| ips.iter().any(|x| x == ip))
+        .filter(|(_, (ips, at))| {
+            now.duration_since(*at) < NAME_TTL && ips.iter().any(|x| x == ip)
+        })
         .map(|(n, _)| n.clone())
         .collect()
 }
