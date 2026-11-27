@@ -27,5 +27,13 @@ serde_json = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 wintun = "0.5"
 windows-sys = { workspace = true }
-netstack-smoltcp = "0.2"
 sv-wfp = { path = "../sv-wfp" }
+
+# The userspace TCP stack both data paths terminate into: the Windows relay and
+# the macOS engine. It is not a platform crate, so one block names both.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+netstack-smoltcp = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sv-os-mac = { path = "../sv-os-mac" }
+libc = "0.2"

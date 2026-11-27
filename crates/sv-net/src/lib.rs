@@ -10,6 +10,21 @@ pub mod select;
 pub mod hosts_file;
 pub mod hosts_sync;
 pub mod smart;
+/// The packet interface the forwarding path reads and writes. macOS only: the
+/// Windows data path reads `wintun` directly.
+#[cfg(target_os = "macos")]
+pub mod tun;
+/// The macOS data path: utun → netstack → tunnel/direct/reject, one scoped /24
+/// or the full IPv4 takeover.
+#[cfg(target_os = "macos")]
+pub mod relay_mac;
+/// The macOS OS seam: routes, resolvers, elevation and the pinned dial.
+#[cfg(target_os = "macos")]
+pub mod os;
+/// The routes the engine installed, recorded for the start that has to clear
+/// them. macOS only: `repair` on that platform is this sweep.
+#[cfg(target_os = "macos")]
+pub mod route_journal;
 /// Windows-only: the sampler is `TCP_INFO_v0` through `WSAIoctl`, so its socket
 /// argument is a Windows `SOCKET`. Nothing on another platform can call it.
 #[cfg(windows)]
@@ -622,6 +637,19 @@ pub fn dial_out(addr: std::net::SocketAddr, timeout: std::time::Duration) -> std
     std::net::TcpStream::connect_timeout(&addr, timeout)
 }
 
+/// A connect that leaves through the physical NIC when a takeover is active.
+#[cfg(target_os = "macos")]
+pub fn dial_out(addr: std::net::SocketAddr, timeout: std::time::Duration) -> std::io::Result<std::net::TcpStream> {
+    let idx = egress_if();
+    if idx > 0 {
+        // No plain-connect fallback, for the same reason as the Windows arm:
+        // with the capture routes installed, an unpinned connect enters our own
+        // utun and the netstack answers it — a dead destination looks alive.
+        return os::connect_via_if(idx, addr, timeout);
+    }
+    std::net::TcpStream::connect_timeout(&addr, timeout)
+}
+
 pub fn stop_requested() -> bool {
     STOP.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -715,14 +743,101 @@ pub fn learned_name(ip: &str) -> Option<String> {
     })
 }
 
+/// Names the managed hosts block has fed into the name tables, so the next feed
+/// can take back the ones the block dropped.
+#[cfg(target_os = "macos")]
+static PINNED_NAMES: std::sync::LazyLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+
+/// Publishes the managed block's names in **both** name tables and removes the
+/// names the block no longer holds.
+///
+/// A pin is not a learned observation with a TTL: it is the exact record the
+/// resolver answers from right now. So every name this feed owns — what it
+/// installed last round plus what it installs now — is written from scratch:
+/// its previous addresses are dropped first, which is what stops the old
+/// address answering after a re-pin, and a name that left the block disappears
+/// from both maps on the next feed instead of lingering for the TTL. Names that
+/// were only ever learned from SNI belong to [`note_name`] and are never
+/// touched.
+///
+/// The forward table (`NAMES`, read by `learned_name`) is fed because it is the
+/// only name source the panel has on this platform: `enrich`/`name_of` consult
+/// `learned_name` and a resolver cache that cannot run here. The prune is what
+/// makes that safe — without it a cleared pin would label a row forever.
+#[cfg(target_os = "macos")]
+pub fn set_pinned_names(pins: &[hosts_file::WrittenPin]) {
+    let current: std::collections::HashSet<String> = pins
+        .iter()
+        .map(|pin| pin.domain.to_ascii_lowercase())
+        .collect();
+    let forward = NAMES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    let reverse = NAME_IPS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    let Ok(mut fed) = PINNED_NAMES.write() else {
+        return;
+    };
+    let owned: std::collections::HashSet<String> = fed.union(&current).cloned().collect();
+    let now = std::time::Instant::now();
+    if let Ok(mut m) = forward.write() {
+        // Pins are authoritative records, not learned hints: a re-pin replaces
+        // the forward entry, and a name the block dropped leaves the table with
+        // the reverse entry below. `LEARNED_CAP` pruning still governs names
+        // that arrive from SNI; a cap reset can drop pins until the next hosts
+        // publish, which re-installs them.
+        m.retain(|_, (name, _)| !owned.contains(&name.to_ascii_lowercase()));
+    }
+    if let Ok(mut r) = reverse.write() {
+        r.retain(|name, _| !owned.contains(name));
+        for pin in pins {
+            let name = pin.domain.to_ascii_lowercase();
+            let e = r
+                .entry(name)
+                .or_insert_with(|| (Vec::new(), std::time::Instant::now()));
+            e.1 = std::time::Instant::now();
+            if !e.0.iter().any(|x| *x == pin.ip) {
+                if e.0.len() >= 16 {
+                    e.0.remove(0);
+                }
+                e.0.push(pin.ip.clone());
+            }
+        }
+    }
+    if let Ok(mut m) = forward.write() {
+        for pin in pins {
+            m.insert(pin.ip.clone(), (pin.domain.clone(), now));
+        }
+    }
+    *fed = current;
+}
+
 #[cfg(windows)]
 pub mod relay;
 
 
-/// No capture engine is installed by this build, so there is nothing to
-/// repair; the macOS engine lands with its own route journal and takes this
-/// over.
-#[cfg(not(windows))]
+/// The macOS repair: the journal is the only record of the exemption `/32`s a
+/// dead run left on the physical NIC, so the sweep is the repair. Windows keeps
+/// its own adapter/route sweep in `relay`.
+#[cfg(target_os = "macos")]
+pub fn repair() -> Vec<String> {
+    repair_bounded(REPAIR_BUDGET)
+}
+
+/// [`repair`] with an explicit wall-clock bound. The watchdog uses a tighter one
+/// than the CLI because it runs on the exit path of a wedged process.
+#[cfg(target_os = "macos")]
+pub fn repair_bounded(budget: std::time::Duration) -> Vec<String> {
+    set_v6_status(false, "未接管");
+    // A stranded managed hosts section is part of the damage a repair fixes;
+    // the engine rebuilds it from the pinned snapshot on the next install.
+    let hosts = hosts_sync::clear_now();
+    if let Some(error) = &hosts.error {
+        tracing::warn!("repair: hosts cleanup: {error}");
+    }
+    route_journal::sweep(Some(std::time::Instant::now() + budget))
+}
+
+/// No capture engine is installed by this build, so there is nothing to repair.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn repair() -> Vec<String> {
     vec!["repair: no capture engine in this build".into()]
 }
@@ -737,7 +852,17 @@ pub fn ensure_node_addr(
     Ok(None)
 }
 
-#[cfg(not(windows))]
+/// The macOS takeover owns its own exempt set (a live `RwLock` plus the `/32`s
+/// it installed), so the answer comes from the engine: a node a subscription
+/// refresh added has no exemption until this runs, and every flow to it then
+/// fails with "no exemption from the takeover's IPv4 capture".
+#[cfg(target_os = "macos")]
+pub fn refresh_node_exempts(nodes: &[sv_model::Node]) -> usize {
+    relay_mac::refresh_exempts(nodes)
+}
+
+/// Without capture nothing needs pinning.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn refresh_node_exempts(_nodes: &[sv_model::Node]) -> usize {
     0
 }
