@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes (direct, stage-3 fallback, exit sets, hosts pin).
 metadata:
-  version: "0.6.11"
+  version: "0.6.13"
   draft: true
 ---
 
@@ -58,7 +58,15 @@ Read this before concluding that a `tunnel N` rule applies.
 3. **Stage 3 / decide** (first matching entry, then `default:`).
 
 The pipeline's three stages are 1/2/3; smart routing is a layer **before** them,
-not a fourth stage. This is the most common misread:
+not a fourth stage. Stages 1 and 2 are **admission gates only**; stage 3 is the
+only stage that chooses direct/tunnel/block.
+
+`default:` is stage 3's final catch-all. An `ANY:` entry matches every flow, so
+it makes every later decide entry and `default:` unreachable. Do not add `ANY:`
+just to repeat the default: use ordered entries for exceptions and `default:`
+for the general case.
+
+This is the most common misread:
 
 > A policy has `ANY: -> tunnel 0`, yet the site still uses direct.
 > `ANY` is a stage-3 entry. If a smart row for that exact host exists, the smart
@@ -100,7 +108,7 @@ For a blocked site, **remove any existing smart row first**, then add a
 [decide] split
 DOMAIN-SUFFIX: google.com -> tunnel 0
 DOMAIN-SUFFIX: huggingface.co -> tunnel 0
-ANY: -> direct
+default: direct
 ```
 
 - A smart hit is evaluated before the gates and stage 3, so a leftover row
@@ -117,7 +125,8 @@ ANY: -> direct
   `GET /api/smart`: the host must be gone from both `domains` and
   `hosts.written_pins`, or a stale pin can still keep the app on the blocked path.
 - `tunnel N` uses the **index** in `/api/nodegroups.groups`, not the group id.
-- Put the rule before any catch-all (`GEOIP: CN -> direct`, `ANY: -> direct`).
+- Put the rule before the fallback (`GEOIP: CN -> direct`, `default:`). An
+  unconditional `ANY:` is itself a catch-all and makes `default:` unreachable.
 - `DOMAIN-SUFFIX` covers the apex and subdomains; add related hosts separately
   (`googleapis.com`, `gstatic.com`, `youtube.com`; `hf.co`, `cdn-lfs.huggingface.co`).
 - If the node group has no dialable node, `tunnel N` degrades to **direct**. Fix
@@ -550,9 +559,23 @@ mode: blacklist           # blacklist: hit→miss:, miss→continue
 DOMAIN-SUFFIX: ads.example
 [decide] split
 GEOIP: CN -> direct
-ANY: -> tunnel 0          # 0 = index in /api/nodegroups.groups
-default: direct           # no decide entry matched: direct | block | tunnel N
+default: tunnel 0         # no decide entry matched: direct | block | tunnel N
 ```
+
+### Gates vs decide: do not duplicate a condition
+
+Stages 1 and 2 only **admit or reject**; they never choose a tunnel. Stage 3 is
+the only stage that picks direct/tunnel/block. Therefore:
+
+- A gate condition and a decide condition serve different jobs. Putting the same
+  domain in both is usually redundant.
+- If a whitelist gate already selects exactly the domains you want and
+  `miss: direct` sends everything else direct, stage 3 only needs the fallback,
+  e.g. `default: tunnel 0`. Do not add the same domains again.
+- If you are not using a gate as an allow-list, skip the gate and use stage 3
+  entries (`DOMAIN-SUFFIX: ... -> tunnel N`) plus `default: direct`.
+- `default:` is the final catch-all. An unconditional `ANY:` entry shadows every
+  later decide entry and `default:`; do not add it just to repeat the default.
 
 - Conditions are ANDed with ` + `; **repeating the same kind is an OR**
   (`DST-PORT: 443 + DST-PORT: 8443` matches either) — `pipeline.rs:261-270`
@@ -563,10 +586,9 @@ default: direct           # no decide entry matched: direct | block | tunnel N
 - `DOMAIN:` is exact. `DOMAIN-SUFFIX:` matches the apex and subdomains on a
   label boundary; it is not a glob. Do not write `*` or `?` in either rule:
   `DOMAIN-SUFFIX: example.com` already covers `example.com`, `a.example.com`
-  and `a.b.example.com`, while `*.example.com` is not valid. The rule form
-  rejects wildcard characters; a raw file treats them literally and they will
-  not match a real hostname. Both gate stages and the decide stage use the same
-  parser.
+  and `a.b.example.com`, while `*.example.com` is not valid. Both the rule form
+  and the policy parser reject `*`/`?` with a line-numbered error; there is no
+  literal fallback. Both gate stages and the decide stage use the same parser.
 - Decisions (`miss:`, `default:`, `-> ...`): `direct`, `block`, `tunnel N`
   (N is the **index** in `/api/nodegroups.groups`, not the group id — `tunnel A`
   is a 400 `bad tunnel group`, `pipeline.rs:209-222`, `policy.rs:141-151`).

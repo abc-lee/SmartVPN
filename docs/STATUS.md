@@ -7,7 +7,7 @@
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `10056`，`tun:true`；policy 已启用 revision 防覆盖，配置被外部修改后旧页面保存会 409。**
+> **live：PID `5252`，`tun:true`；policy 已启用 revision 防覆盖，配置被外部修改后旧页面保存会 409。**
 >
 > 最新状态见文末「三十五、配置写入 revision 防覆盖（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
