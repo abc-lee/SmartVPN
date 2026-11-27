@@ -20,6 +20,11 @@ mod update;
 #[cfg(target_os = "macos")]
 mod engine_lock;
 
+/// The macOS menu-bar item. `serve --tray` shows it in this process; see
+/// [`tray_mac`].
+#[cfg(target_os = "macos")]
+mod tray_mac;
+
 #[cfg(not(windows))]
 mod platform_mac;
 
@@ -402,14 +407,14 @@ fn stage_wintun_at_startup() {
     }
 }
 
-/// macOS has no `boot` in this build: no launchd plist, no tray, nothing to
-/// hand the machine to. The dispatcher refuses `Cmd::Boot` by name, but `boot()`
+/// macOS has no `boot` in this build: no launchd plist, nothing to hand the
+/// machine to. The dispatcher refuses `Cmd::Boot` by name, but `boot()`
 /// is also reached without the dispatcher — the no-argument start (where
 /// `running_as_admin()` is `is_root`, so `sudo smartvpn` takes that branch) and
 /// the updater's `apply` path. Both must get this refusal before the first side
 /// effect, or a root no-arg start would take the engine lock, seed the policy,
 /// install the managed hosts block, open the control listener, publish the
-/// endpoint and spawn the tun thread before the tray arm said no.
+/// endpoint and spawn the tun thread before this refusal could be read.
 #[cfg(target_os = "macos")]
 const MACOS_BOOT_REFUSAL: &str = "boot is the launchd-installed engine; this build has no install yet";
 
@@ -668,14 +673,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Install { uninstall } => install(uninstall),
-        // The tray is the Windows menu-bar item; macOS has no tray in this
-        // build, and `boot` is the launchd-installed engine. Both are refused
-        // by name, before anything opens a port or a lock.
-        #[cfg(target_os = "macos")]
-        Cmd::Serve { tray: true, .. } => {
-            eprintln!("serve --tray is the Windows tray; this build has no menu-bar item yet");
-            std::process::exit(2)
-        }
+        // `boot` is the launchd-installed engine, and this build has no install
+        // yet: refuse it by name, before anything opens a port or a lock.
+        // `serve --tray` is not refused here any more — on macOS it is the
+        // menu-bar role, which `serve` itself starts.
         #[cfg(target_os = "macos")]
         Cmd::Boot => {
             eprintln!("{MACOS_BOOT_REFUSAL}");
@@ -1264,6 +1265,14 @@ async fn probe_pass(
 /// Set by POST /api/quit: the engine must unwind, delete its routes and exit.
 static QUIT_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Ask the engine to stop, from anywhere in this process: `/api/quit`, the
+/// macOS menu-bar item's `退出`, and the test seams all set this one flag.
+/// `Relaxed` is enough because every reader polls it; the work the stop
+/// triggers is ordered by the poll that saw it, not by the store.
+fn request_quit() {
+    QUIT_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A saved URL arrived while the source was locked by a fetch.
 static ALLOW_NOW_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1767,7 +1776,7 @@ impl Dashboard for EngineState {
     }
 
     fn request_quit(&self) -> Value {
-        QUIT_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+        request_quit();
         json!({ "ok": true })
     }
 
@@ -4599,10 +4608,20 @@ async fn serve(
             _ = wait_for_quit() => {}
         }
         }
-        // macOS has no tray in this build: a `serve --tray` is refused by the
-        // dispatcher before this point, and this arm exists only to keep the
-        // lifetime choice one shape.
-        #[cfg(not(windows))]
+        // macOS: the menu-bar item takes the main thread for as long as the
+        // engine is up. AppKit answers nowhere else, and `serve` is on the main
+        // thread here, so handing it over is the whole wiring. It returns once
+        // 退出 (or the item's poll of the engine's quit flag) stops the run
+        // loop, and the teardown below then runs exactly as it does for a CLI or
+        // panel stop: relay unwound, managed hosts section cleared, and the
+        // engine lock dropped when the process leaves.
+        #[cfg(target_os = "macos")]
+        {
+            eprintln!("tray: starting with {panel_url}");
+            tray_mac::run(panel_url);
+        }
+        // Other non-Windows platforms have no menu-bar item at all.
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         anyhow::bail!("serve --tray is not part of this build");
     } else {
         // A hand run without `--tray` has no tray loop, and nobody owns the
