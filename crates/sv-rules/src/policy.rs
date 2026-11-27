@@ -42,7 +42,11 @@ pub fn default_path() -> std::path::PathBuf {
     // A machine-wide policy (written by the installed engine) wins over the
     // per-user copy: one file, one truth, whoever is looking.
     if let Some(shared) = shared_path() {
-        if shared.exists() {
+        // macOS seals the machine files to the engine's own account (0600), so a
+        // user-level run can stat them but never read them: choosing the
+        // machine copy there would fail the whole control plane. Prefer it only
+        // when it can actually be opened. Windows keeps the old existence test.
+        if prefers_shared(&shared) {
             return shared;
         }
     }
@@ -52,6 +56,17 @@ pub fn default_path() -> std::path::PathBuf {
     local_path()
         .or_else(shared_path)
         .unwrap_or_else(|| sv_model::paths::no_base("policy.cfg"))
+}
+
+/// True when the machine-wide policy should win over the per-user copy.
+#[cfg(target_os = "macos")]
+fn prefers_shared(path: &std::path::Path) -> bool {
+    std::fs::File::open(path).is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prefers_shared(path: &std::path::Path) -> bool {
+    path.exists()
 }
 
 /// The machine-wide policy file: `%PROGRAMDATA%\SmartVPN\policy.cfg` on
@@ -435,6 +450,24 @@ impl Policy {
 
 #[cfg(test)]
 mod tests {
+    /// A machine policy the engine's own account sealed must never be chosen by
+    /// a user-level run: it exists, it cannot be read, and picking it fails the
+    /// whole control plane instead of falling back to the user's copy.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unreadable_machine_policy_is_not_preferred() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sv-policy-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("policy.cfg");
+        std::fs::write(&file, "GROUP: a\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!super::prefers_shared(&file), "0600 root-owned policy was chosen");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(super::prefers_shared(&file), "readable policy must still win");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     const TEXT: &str = "\
