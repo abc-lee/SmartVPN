@@ -705,7 +705,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Whether the (complete) response head declares an empty body.
-#[cfg(any(windows, test))]
 fn content_length_zero(head: &[u8]) -> bool {
     String::from_utf8_lossy(head).lines().any(|line| {
         line.trim_end_matches('\r')
@@ -718,14 +717,12 @@ fn content_length_zero(head: &[u8]) -> bool {
 
 /// The packet test reads at most this many bytes per read: the first body read
 /// is the whole measurement, and one buffer is enough to prove bytes arrive.
-#[cfg(any(windows, test))]
 const BODY_PROBE_BYTES: usize = 1500;
 
 /// What the first body read decided. `ok` means one read returned >=1 body
 /// byte; the response is then deliberately left unread. A complete head with
 /// no body to deliver (HEAD answer, 204, 304, `Content-Length: 0`, or EOF
 /// before any body byte) is a failure with reason `no body`.
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BodyRead {
     ok: bool,
@@ -737,7 +734,6 @@ struct BodyRead {
 /// Writes `request`, then reads until the response head is complete. Returns
 /// the buffer and the index just past the head. EOF before a complete head is
 /// an error: the diagnostic never guesses at a status it never saw.
-#[cfg(any(windows, test))]
 async fn read_response_head<S>(stream: &mut S, request: &[u8]) -> io::Result<(Vec<u8>, usize)>
 where
     S: tokio::io::AsyncReadExt + tokio::io::AsyncWriteExt + Unpin,
@@ -768,7 +764,6 @@ where
 /// past the head count, otherwise exactly one more read of at most
 /// [`BODY_PROBE_BYTES`] bytes decides. >=1 byte is success; EOF or a
 /// body-less answer is the `no body` failure.
-#[cfg(any(windows, test))]
 async fn first_body_read<S>(
     stream: &mut S,
     buf: &[u8],
@@ -1261,7 +1256,6 @@ pub async fn packet_test(url: &str, timeout_ms: u64) -> PacketReport {
     imp::packet_test(url, timeout_ms).await
 }
 
-#[cfg(windows)]
 mod imp {
     use super::*;
     use crate::resolve::Family;
@@ -2551,16 +2545,35 @@ mod imp {
         Duration::from_millis(ms.max(500))
     }
 
+    /// One dial pinned to the physical interface, through the same platform
+    /// seam the relay dials with: `relay` on Windows, `os` on macOS.
+    fn connect_via_if(if_index: u32, addr: SocketAddr, budget: Duration) -> io::Result<std::net::TcpStream> {
+        #[cfg(windows)]
+        {
+            crate::relay::connect_via_if(if_index, addr, budget)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::os::connect_via_if(if_index, addr, budget)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (if_index, addr, budget);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a pinned dial is not available on this platform",
+            ))
+        }
+    }
+
     async fn connect_pinned(
         if_index: u32,
         addr: SocketAddr,
         budget: Duration,
     ) -> io::Result<tokio::net::TcpStream> {
-        let stream = tokio::task::spawn_blocking(move || {
-            crate::relay::connect_via_if(if_index, addr, budget)
-        })
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))??;
+        let stream = tokio::task::spawn_blocking(move || connect_via_if(if_index, addr, budget))
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))??;
         stream.set_nonblocking(true)?;
         tokio::net::TcpStream::from_std(stream)
     }
@@ -2761,89 +2774,9 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
-mod imp {
-    use super::{
-        family_test, kind_label, resolve_name, target_of, Method, PacketReport, Sample,
-        TestReport,
-    };
-    use std::path::PathBuf;
-
-    pub fn spawn(_path: PathBuf) {
-        tracing::info!("smart probe: not available on this platform");
-    }
-
-    /// There is no scheduler on this platform, so a passive request only
-    /// stays queued; nothing wakes up to honor it.
-    pub(super) fn wake() {}
-
-    /// No pinned dial path exists here, so the honest answer is the same one
-    /// the precondition gives: nothing was measured.
-    pub(super) async fn probe_test(
-        domain: &str,
-        _method: Method,
-        _request: &str,
-        _auto_http: bool,
-        _resolvers: &[String],
-        _families: &[sv_smart::Family],
-    ) -> TestReport {
-        let reason = Some("主动探测只在 Windows 上可用".to_string());
-        let target = target_of(domain, _request, _method);
-        TestReport {
-            ok: true,
-            domain: domain.to_string(),
-            host: resolve_name(domain, &target),
-            port: target.port,
-            tls: target.tls,
-            kind: kind_label(&target.kind),
-            v4: family_test(
-                crate::resolve::Family::V4,
-                Sample::Inconclusive,
-                None,
-                false,
-                None,
-                Vec::new(),
-                Vec::new(),
-                None,
-                reason.clone(),
-            ),
-            v6: family_test(
-                crate::resolve::Family::V6,
-                Sample::Inconclusive,
-                None,
-                false,
-                None,
-                Vec::new(),
-                Vec::new(),
-                None,
-                reason,
-            ),
-            elapsed_ms: 0,
-        }
-    }
-
-    /// No pinned dial path exists here either: the honest answer is a failure
-    /// that says so, with the parsed target echoed back.
-    pub(super) async fn packet_test(url: &str, _timeout_ms: u64) -> PacketReport {
-        let target = target_of("", url, Method::Http);
-        PacketReport {
-            ok: false,
-            host: resolve_name("", &target),
-            port: target.port,
-            tls: target.tls,
-            elapsed_ms: 0,
-            bytes_read: 0,
-            status: None,
-            stalled: false,
-            phase: None,
-            reason: Some("单包诊断只在 Windows 上可用".to_string()),
-        }
-    }
-}
-
 pub use imp::spawn;
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(crate) use imp::evaluate_sync_round;
 
 /// The apply step and its captured identity, visible to the routing tests that
@@ -2916,7 +2849,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn only_selected_families_can_produce_a_pin() {
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(20), ok: true };
         let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(10), ok: true };
@@ -3279,7 +3211,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn a_method_success_over_the_tcp_budget_is_not_accepted() {
         assert_eq!(super::imp::accept_decision(Some(80), 193), (true, None));
         let (take, reason) = super::imp::accept_decision(Some(200), 193);
@@ -3289,7 +3220,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn choice_uses_the_fastest_success_after_all_candidates() {
         let successes = [(0usize, 120u64, 300u64), (1, 40, 200), (2, 500, 600)];
         assert_eq!(super::imp::choose_success(&successes, 150), Some((1, 40, 200)));
@@ -3301,7 +3231,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn an_unfinished_candidate_is_only_marked_by_a_deadline() {
         let make = || MethodAttempt {
             addr: "203.0.113.9".into(),
@@ -3764,7 +3693,6 @@ mod tests {
     /// groups list the same domain**. The row itself cannot tell the two profiles
     /// apart, so the writer has to check the identity it was handed rather than
     /// ask the live routing which profile it owns at write time.
-    #[cfg(windows)]
     #[test]
     fn a_committed_round_cannot_persist_into_the_group_that_replaced_it() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3968,7 +3896,6 @@ mod tests {
         cleanup(&missing);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_pin_change_is_persisted_even_without_a_transition() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4024,7 +3951,6 @@ mod tests {
     /// A round that fails without finding a new address must keep the last
     /// published pin when the row stays out of the tunnel: dropping it would
     /// erase the managed hosts record on one transient failure.
-    #[cfg(windows)]
     #[test]
     fn a_direct_transition_without_a_new_pin_keeps_the_previous_one() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4108,7 +4034,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_round_pin_records_the_name_it_measured() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4175,7 +4100,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn the_pin_records_the_exit_each_state_would_use() {
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(40), ok: true };
         let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(12), ok: true };
@@ -4239,7 +4163,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn a_refreshed_pin_with_the_same_address_is_not_a_change() {
         let pin = |at_ms| Pin {
             family: sv_smart::Family::V4,
@@ -4278,7 +4201,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn a_committed_transition_survives_a_reload_but_the_streak_does_not() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4503,7 +4425,6 @@ mod packet_tests {
         .unwrap();
         assert_eq!(stored_after, stored_before, "stored fields must not move");
     }
-    #[cfg(windows)]
     #[tokio::test]
     async fn a_5xx_response_is_not_a_healthy_probe() {
         let (mut client, mut server) = tokio::io::duplex(4096);
@@ -4514,7 +4435,6 @@ mod packet_tests {
         let err = super::imp::exchange(&mut client, GET).await.unwrap_err();
         assert!(err.to_string().contains("503"), "{err}");
     }
-    #[cfg(windows)]
     #[tokio::test]
     async fn a_200_head_then_eof_is_a_success_not_a_hang() {
         let (mut client, mut server) = tokio::io::duplex(4096);
@@ -4532,7 +4452,6 @@ mod packet_tests {
         assert!(out.is_ok(), "{out:?}");
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn eof_before_the_response_head_is_an_error() {
         let (mut client, mut server) = tokio::io::duplex(4096);
@@ -4545,5 +4464,155 @@ mod packet_tests {
         .await
         .expect("EOF before a head must return");
         assert_eq!(out.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+}
+
+/// Real-socket proof that the shared prober runs here, with no elevation and no
+/// second implementation. Both tests are ignored: they need outbound sockets
+/// and process-wide takeover state, so they never run in the normal suite.
+///
+///     cargo test -p sv-net --lib live_tests -- --ignored --nocapture --test-threads=1
+///
+/// The engine only probes while a takeover is up, so these tests put the same
+/// two process-wide values in place (`mark_takeover`, `set_egress_if`) and prove
+/// the scheduler's own path from there: `resolve` → pinned dial → method. No
+/// route, no utun and no root is involved.
+#[cfg(all(test, target_os = "macos"))]
+mod live_tests {
+    use super::*;
+    use crate::resolve::dns_mock::MockResolver;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One live proof at a time: the takeover flags are process-wide.
+    static LIVE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The engine's post-takeover state, restored on the way out.
+    struct Takeover;
+
+    impl Takeover {
+        fn enter() -> Self {
+            let route = crate::os::default_route().expect("a default route to pin to");
+            crate::set_egress_if(route.index);
+            crate::mark_takeover(true);
+            Self
+        }
+    }
+
+    impl Drop for Takeover {
+        fn drop(&mut self) {
+            crate::mark_takeover(false);
+            crate::set_egress_if(0);
+        }
+    }
+
+    /// A loopback HTTP server that answers 200 with a body, so the method step
+    /// has a real success to report instead of a refused socket.
+    async fn http_ok_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind the proof HTTP server");
+        let addr = listener.local_addr().expect("proof HTTP address");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    // A client may connect and drop without sending; that read
+                    // returns 0 and this connection is done.
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                head.extend_from_slice(&chunk[..n]);
+                                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = stream.write_all(answer).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    #[ignore = "loopback mock resolver and HTTP server; proves the configured resolver list is queried"]
+    async fn the_configured_loopback_resolver_answers_the_probe() {
+        let _serial = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _takeover = Takeover::enter();
+        let resolver = MockResolver::start([127, 0, 0, 1]);
+        let (http, server) = http_ok_server().await;
+        let domain = format!("configured-resolver-{}.invalid", std::process::id());
+        let url = format!("http://{domain}:{}/", http.port());
+        let resolvers = vec![resolver.addr().to_string()];
+        let report = test(
+            &domain,
+            Method::Http,
+            &url,
+            false,
+            &resolvers,
+            &[sv_smart::Family::V4],
+        )
+        .await;
+        println!(
+            "mock resolver {} | queries {:?}\n{}",
+            resolver.addr(),
+            resolver.queried(),
+            serde_json::to_string_pretty(&report).expect("report json")
+        );
+        assert!(
+            resolver.queried().iter().any(|name| name == &domain),
+            "the configured resolver was never asked for {domain}"
+        );
+        assert_eq!(report.v4.sample, Sample::Fast, "{report:?}");
+        assert_eq!(report.v4.chosen.as_deref(), Some("127.0.0.1"), "{report:?}");
+        assert!(report.v4.method_ok, "{report:?}");
+        assert!(report.v4.connect_ms.is_some(), "{report:?}");
+        assert!(report.v4.method_ms.is_some(), "{report:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs outbound DNS+TLS; proves a real domain is probed on macOS without root"]
+    async fn a_real_domain_is_probed_without_root() {
+        let _serial = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _takeover = Takeover::enter();
+        // A configured resolver, so this also walks the pinned UDP query the
+        // takeover depends on (`IP_BOUND_IF` on the egress interface).
+        let resolvers = vec!["223.5.5.5".to_string()];
+        let report = test(
+            "example.com",
+            Method::Tls,
+            "",
+            false,
+            &resolvers,
+            &[sv_smart::Family::V4],
+        )
+        .await;
+        println!("{}", serde_json::to_string_pretty(&report).expect("report json"));
+        assert!(
+            matches!(report.v4.sample, Sample::Fast | Sample::Slow),
+            "a completed measurement must produce a sample: {report:?}"
+        );
+        assert!(report.v4.method_ok, "{report:?}");
+        assert!(report.v4.connect_ms.is_some(), "{report:?}");
+        assert!(report.v4.method_ms.is_some(), "{report:?}");
+        assert!(
+            report
+                .v4
+                .attempts
+                .iter()
+                .all(|attempt| attempt.source == "223.5.5.5"),
+            "every answer must come from the configured resolver: {report:?}"
+        );
     }
 }

@@ -482,13 +482,12 @@ fn parse_reply(packet: &[u8], id: u16, family: Family) -> Result<DnsReply, Resol
 }
 
 // ---------------------------------------------------------------------------
-// Windows network path
+// Network path. One implementation; only the two socket options that pin a
+// socket to an interface are per platform.
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
-#[cfg(windows)]
 fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(Cache::default()))
 }
@@ -496,15 +495,10 @@ fn cache() -> &'static Mutex<Cache> {
 /// Removes a cache entry. The probe calls this after the second consecutive
 /// dial failure for a `(domain, family)`: the record may have rotated, so the
 /// immediate re-resolve must see fresh answers instead of the stale winner.
-#[cfg(windows)]
 pub fn invalidate(domain: &str, family: Family) {
     let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.invalidate(domain, family);
 }
-
-/// Non-Windows builds have no relay caller; keep the module API uniform.
-#[cfg(not(windows))]
-pub fn invalidate(_domain: &str, _family: Family) {}
 
 /// Resolves `domain` in one family, using the cache when it is fresh.
 ///
@@ -512,7 +506,6 @@ pub fn invalidate(_domain: &str, _family: Family) {}
 /// worker thread per cache entry, never per flow). A non-empty list with no
 /// usable literal is a configuration error and does **not** fall back to the
 /// polluted system resolver.
-#[cfg(windows)]
 pub async fn resolve(
     domain: &str,
     family: Family,
@@ -542,17 +535,6 @@ pub async fn resolve(
     Ok(Resolved { addrs, ttl })
 }
 
-#[cfg(not(windows))]
-pub async fn resolve(
-    _domain: &str,
-    _family: Family,
-    _resolvers: &[String],
-    _egress_if: u32,
-) -> Result<Resolved, ResolveError> {
-    Err(ResolveError::Io("resolution is Windows-only".into()))
-}
-
-#[cfg(windows)]
 async fn fetch(
     domain: &str,
     family: Family,
@@ -629,7 +611,6 @@ fn dedup_addresses(addrs: Vec<ResolvedAddr>) -> Vec<ResolvedAddr> {
 }
 
 /// `getaddrinfo` on the blocking pool: one call per cache entry.
-#[cfg(windows)]
 async fn system_lookup(domain: &str, family: Family) -> Result<Vec<IpAddr>, ResolveError> {
     use std::net::ToSocketAddrs;
     let name = domain.to_string();
@@ -651,7 +632,6 @@ async fn system_lookup(domain: &str, family: Family) -> Result<Vec<IpAddr>, Reso
 }
 
 /// One resolver, with the one allowed CNAME follow-up.
-#[cfg(windows)]
 async fn query_one(
     server: SocketAddr,
     domain: &str,
@@ -691,9 +671,12 @@ async fn query_one(
     })
 }
 
-/// Pins a v4 UDP socket to the physical interface. Windows documents the index
-/// in network byte order for `IP_UNICAST_IF` (the v6 option is host order); this
-/// matches the working TCP helper in `relay::connect_via_if`.
+/// Pins a v4 UDP socket to the physical interface.
+///
+/// Windows documents the index in network byte order for `IP_UNICAST_IF` (the
+/// v6 option is host order); this matches the working TCP helper in
+/// `relay::connect_via_if`. macOS uses `IP_BOUND_IF` with a host-order index,
+/// the same option `os::connect_via_if` sets on its TCP sockets.
 #[cfg(windows)]
 fn pin_udp_v4(sock: &std::net::UdpSocket, if_index: u32) -> std::io::Result<()> {
     use std::os::windows::io::AsRawSocket;
@@ -718,7 +701,52 @@ fn pin_udp_v4(sock: &std::net::UdpSocket, if_index: u32) -> std::io::Result<()> 
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+fn pin_udp_v4(sock: &std::net::UdpSocket, if_index: u32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let bound = if_index as libc::c_int;
+    // SAFETY: `bound` is the `int` `IP_BOUND_IF` expects and outlives the call;
+    // the kernel copies it out of this frame.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            &bound as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// No pin option here: a caller that must pin gets the error instead of an
+/// unpinned query.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn pin_udp_v4(_sock: &std::net::UdpSocket, _if_index: u32) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "a pinned UDP socket is not available on this platform",
+    ))
+}
+
+/// macOS cannot scope a socket to a physical interface and still send to
+/// `127.0.0.1` (`EADDRNOTAVAIL`), and a loopback resolver never enters the
+/// capture, so a loopback query stays unbound exactly as `os::connect_via_if`
+/// leaves a loopback dial. Windows keeps pinning every v4 resolver.
+#[cfg(target_os = "macos")]
+fn udp_pin_needed(server: SocketAddr) -> bool {
+    server.is_ipv4() && !server.ip().is_loopback()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn udp_pin_needed(server: SocketAddr) -> bool {
+    server.is_ipv4()
+}
+
 async fn udp_exchange(
     server: SocketAddr,
     name: &str,
@@ -736,7 +764,7 @@ async fn udp_exchange(
         std::net::UdpSocket::bind(bind).map_err(|e| ResolveError::Io(e.to_string()))?;
     sock.set_nonblocking(true)
         .map_err(|e| ResolveError::Io(e.to_string()))?;
-    if egress_if > 0 && server.is_ipv4() {
+    if egress_if > 0 && udp_pin_needed(server) {
         pin_udp_v4(&sock, egress_if).map_err(|e| ResolveError::Io(format!("pin udp: {e}")))?;
     }
     let sock = tokio::net::UdpSocket::from_std(sock)
@@ -769,18 +797,40 @@ async fn udp_exchange(
     }
 }
 
+/// A dial pinned to `egress_if`, through the platform seam the relay itself
+/// uses. This is the only socket difference in the ranking step.
+fn connect_via_if(
+    if_index: u32,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> std::io::Result<std::net::TcpStream> {
+    #[cfg(windows)]
+    {
+        crate::relay::connect_via_if(if_index, addr, timeout)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::os::connect_via_if(if_index, addr, timeout)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (if_index, addr, timeout);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "a pinned dial is not available on this platform",
+        ))
+    }
+}
+
 /// Probes one candidate. A pinned probe has to use the blocking socket helper;
 /// it runs on the blocking pool only on a cache miss.
-#[cfg(windows)]
 async fn probe(target: ResolvedAddr, port: u16, egress_if: u32) -> Candidate {
     let addr = SocketAddr::new(target.addr, port);
     let started = Instant::now();
     let ok = if egress_if > 0 {
         match tokio::time::timeout(
             CONNECT_TIMEOUT + Duration::from_millis(500),
-            tokio::task::spawn_blocking(move || {
-                crate::relay::connect_via_if(egress_if, addr, CONNECT_TIMEOUT)
-            }),
+            tokio::task::spawn_blocking(move || connect_via_if(egress_if, addr, CONNECT_TIMEOUT)),
         )
         .await
         {
@@ -809,7 +859,6 @@ async fn probe(target: ResolvedAddr, port: u16, egress_if: u32) -> Candidate {
 
 /// Ranks candidates for a caller that reached the resolver itself (the active
 /// smart probe). Kept crate-visible so the ranking rule has one home.
-#[cfg(windows)]
 pub(crate) async fn rank(port: u16, addrs: Vec<ResolvedAddr>, egress_if: u32) -> Vec<Candidate> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
     let deadline = tokio::time::Instant::now() + RANK_TIMEOUT;
@@ -834,6 +883,119 @@ pub(crate) async fn rank(port: u16, addrs: Vec<ResolvedAddr>, egress_if: u32) ->
             .then_with(|| a.addr.to_string().cmp(&b.addr.to_string()))
     });
     report
+}
+
+/// A loopback DNS server for tests: answers every A query with one address and
+/// records the names it was asked for. It answers on `127.0.0.1` only, so a
+/// test that reaches it proves the configured resolver list was used verbatim.
+#[cfg(test)]
+pub(crate) mod dns_mock {
+    use std::net::{SocketAddr, UdpSocket};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    pub(crate) struct MockResolver {
+        addr: SocketAddr,
+        queries: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockResolver {
+        pub(crate) fn start(answer: [u8; 4]) -> Self {
+            let sock = UdpSocket::bind(("127.0.0.1", 0)).expect("bind the mock resolver");
+            let addr = sock.local_addr().expect("mock resolver address");
+            sock.set_read_timeout(Some(Duration::from_millis(100)))
+                .expect("mock resolver timeout");
+            let queries = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&queries);
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                let mut buf = [0u8; 1500];
+                while !done.load(Ordering::Relaxed) {
+                    let (len, from) = match sock.recv_from(&mut buf) {
+                        Ok(pair) => pair,
+                        // The read timeout is how the stop flag is noticed.
+                        Err(_) => continue,
+                    };
+                    let Some((name, question_end, qtype)) = parse_question(&buf[..len]) else {
+                        continue;
+                    };
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+                    let reply = mock_reply(&buf[..len], question_end, qtype, answer);
+                    let _ = sock.send_to(&reply, from);
+                }
+            });
+            Self {
+                addr,
+                queries,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        pub(crate) fn addr(&self) -> SocketAddr {
+            self.addr
+        }
+
+        pub(crate) fn queried(&self) -> Vec<String> {
+            self.queries.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    impl Drop for MockResolver {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// The first wire name, the end of the question section and its qtype.
+    fn parse_question(packet: &[u8]) -> Option<(String, usize, u16)> {
+        let mut off = 12usize;
+        let mut labels = Vec::new();
+        loop {
+            let len = *packet.get(off)? as usize;
+            if len == 0 {
+                off += 1;
+                break;
+            }
+            if len & 0xc0 != 0 {
+                return None;
+            }
+            let label = packet.get(off + 1..off + 1 + len)?;
+            labels.push(String::from_utf8_lossy(label).into_owned());
+            off += 1 + len;
+        }
+        let qtype = u16::from_be_bytes([*packet.get(off)?, *packet.get(off + 1)?]);
+        Some((labels.join("."), off + 4, qtype))
+    }
+
+    /// The same id and question back, with one A record for an A query.
+    fn mock_reply(packet: &[u8], question_end: usize, qtype: u16, answer: [u8; 4]) -> Vec<u8> {
+        let answered = qtype == 1;
+        let mut out = Vec::with_capacity(question_end + 16);
+        out.extend_from_slice(&packet[0..2]);
+        out.extend_from_slice(&0x8180u16.to_be_bytes()); // response, RD, RA
+        out.extend_from_slice(&1u16.to_be_bytes()); // qdcount
+        out.extend_from_slice(&u16::from(answered).to_be_bytes()); // ancount
+        out.extend_from_slice(&0u16.to_be_bytes()); // nscount
+        out.extend_from_slice(&0u16.to_be_bytes()); // arcount
+        out.extend_from_slice(&packet[12..question_end]);
+        if answered {
+            out.extend_from_slice(&0xc00cu16.to_be_bytes()); // the question name
+            out.extend_from_slice(&1u16.to_be_bytes()); // A
+            out.extend_from_slice(&1u16.to_be_bytes()); // IN
+            out.extend_from_slice(&60u32.to_be_bytes());
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&answer);
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -1196,5 +1358,29 @@ mod tests {
                 .is_none(),
             "the fingerprint is order-insensitive but list-sensitive"
         );
+    }
+
+    /// The reported bug: the probe dropped the configured resolver list and
+    /// asked the (polluted) system resolver. A loopback server that only the
+    /// configured list can reach is the honest witness.
+    #[tokio::test]
+    async fn a_configured_resolver_is_queried_instead_of_the_system_one() {
+        let resolver = dns_mock::MockResolver::start([203, 0, 113, 9]);
+        let name = "configured-resolver.example";
+        let resolved = resolve(name, Family::V4, &[resolver.addr().to_string()], 0)
+            .await
+            .expect("the configured resolver answers");
+        assert_eq!(resolved.addrs.len(), 1);
+        assert_eq!(
+            resolved.addrs[0].addr,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))
+        );
+        assert_eq!(
+            resolved.addrs[0].source,
+            resolver.addr().to_string(),
+            "the answer must name the configured resolver"
+        );
+        assert_eq!(resolved.ttl, Some(60));
+        assert_eq!(resolver.queried(), vec![name.to_string()]);
     }
 }

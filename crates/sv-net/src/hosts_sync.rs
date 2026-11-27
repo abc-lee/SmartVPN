@@ -1079,7 +1079,6 @@ mod tests {
         assert_eq!(pending_retry(), None, "idle must report None");
     }
 
-    #[cfg(windows)]
     #[test]
     fn one_probe_round_calls_sync_exactly_once() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
