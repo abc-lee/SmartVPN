@@ -613,7 +613,7 @@ pub fn stop_requested() -> bool {
 /// IP -> hostname learned from TLS ClientHello SNI while forwarding. The
 /// connection table only carries addresses, so this is the only way the panel
 /// can show a name without asking anyone: we are in the path and we read it.
-static NAMES: OnceLock<std::sync::RwLock<std::collections::HashMap<String, String>>> =
+static NAMES: OnceLock<std::sync::RwLock<std::collections::HashMap<String, (String, std::time::Instant)>>> =
     OnceLock::new();
 
 static NAME_IPS: OnceLock<std::sync::RwLock<std::collections::HashMap<String, (Vec<String>, std::time::Instant)>>> =
@@ -621,18 +621,47 @@ static NAME_IPS: OnceLock<std::sync::RwLock<std::collections::HashMap<String, (V
 /// Learned name→addresses older than this are ignored, so a stale CDN mapping
 /// can never decide traffic on its own.
 const NAME_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// A resident engine can see millions of distinct destinations. Both learned
+/// maps are hints for the panel/smart hit, not authoritative state, so they
+/// must be bounded: an unbounded map here is a memory leak over uptime.
+const LEARNED_CAP: usize = 16_384;
+
+fn prune_names(
+    map: &mut std::collections::HashMap<String, (String, std::time::Instant)>,
+    now: std::time::Instant,
+) {
+    map.retain(|_, (_, at)| now.duration_since(*at) < NAME_TTL);
+    if map.len() >= LEARNED_CAP {
+        // A burst of unique destinations must not grow the resident set. The
+        // next flows will learn them again; dropping the hint is safe.
+        map.clear();
+    }
+}
+
+fn prune_name_ips(
+    map: &mut std::collections::HashMap<String, (Vec<String>, std::time::Instant)>,
+    now: std::time::Instant,
+) {
+    map.retain(|_, (_, at)| now.duration_since(*at) < NAME_TTL);
+    if map.len() >= LEARNED_CAP {
+        map.clear();
+    }
+}
 
 pub fn note_name(ip: &str, name: &str) {
+    let now = std::time::Instant::now();
     let map = NAMES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Ok(mut m) = map.write() {
-        m.insert(ip.to_string(), name.to_string());
+        prune_names(&mut m, now);
+        m.insert(ip.to_string(), (name.to_string(), now));
     }
     let rev = NAME_IPS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Ok(mut r) = rev.write() {
+        prune_name_ips(&mut r, now);
         let e = r
             .entry(name.to_ascii_lowercase())
-            .or_insert_with(|| (Vec::new(), std::time::Instant::now()));
-        e.1 = std::time::Instant::now();
+            .or_insert_with(|| (Vec::new(), now));
+        e.1 = now;
         if !e.0.iter().any(|x| x == ip) {
             if e.0.len() >= 16 {
                 e.0.remove(0);
@@ -646,7 +675,8 @@ pub fn note_name(ip: &str, name: &str) {
 pub fn names_for_ip(ip: &str) -> Vec<String> {
     let Some(rev) = NAME_IPS.get() else { return Vec::new() };
     let Ok(mut r) = rev.write() else { return Vec::new() };
-    r.retain(|_, (_, at)| at.elapsed() < NAME_TTL);
+    let now = std::time::Instant::now();
+    prune_name_ips(&mut r, now);
     r.iter()
         .filter(|(_, (ips, _))| ips.iter().any(|x| x == ip))
         .map(|(n, _)| n.clone())
@@ -654,9 +684,14 @@ pub fn names_for_ip(ip: &str) -> Vec<String> {
 }
 
 pub fn learned_name(ip: &str) -> Option<String> {
-    NAMES
-        .get()
-        .and_then(|m| m.read().ok().and_then(|r| r.get(ip).cloned()))
+    let now = std::time::Instant::now();
+    NAMES.get().and_then(|m| {
+        m.read().ok().and_then(|r| {
+            r.get(ip)
+                .filter(|(_, at)| now.duration_since(*at) < NAME_TTL)
+                .map(|(name, _)| name.clone())
+        })
+    })
 }
 
 pub mod relay;
@@ -1327,5 +1362,37 @@ mod nodes_rev_tests {
             super::fingerprint(7, "192.168.1.1"),
             "the same path must be stable across probes"
         );
+    }
+}
+
+#[cfg(test)]
+mod learned_name_tests {
+    use super::*;
+
+    #[test]
+    fn learned_names_are_bounded_and_keep_the_latest_entry() {
+        for i in 0..LEARNED_CAP + 16 {
+            note_name(
+                &format!("198.18.{}.{}", i / 256, i % 256),
+                &format!("n{i}.example"),
+            );
+        }
+        let last = format!("198.18.{}.{}", (LEARNED_CAP + 15) / 256, (LEARNED_CAP + 15) % 256);
+        assert_eq!(
+            learned_name(&last).as_deref(),
+            Some(format!("n{}.example", LEARNED_CAP + 15).as_str())
+        );
+        assert!(names_for_ip(&last).iter().any(|n| n == &format!("n{}.example", LEARNED_CAP + 15)));
+    }
+
+    #[test]
+    fn learned_names_without_a_read_do_not_grow_past_the_cap() {
+        for i in 0..LEARNED_CAP + 16 {
+            note_name(&format!("203.0.113.{}", i % 256), &format!("m{i}.example"));
+        }
+        let names = NAMES.get().expect("map exists").read().unwrap();
+        let ips = NAME_IPS.get().expect("map exists").read().unwrap();
+        assert!(names.len() <= LEARNED_CAP, "{}", names.len());
+        assert!(ips.len() <= LEARNED_CAP, "{}", ips.len());
     }
 }
