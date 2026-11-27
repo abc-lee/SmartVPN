@@ -73,8 +73,24 @@ fn default_path() -> PathBuf {
             return PathBuf::from(path);
         }
     }
+    system_hosts()
+}
+
+/// The hosts file this platform's resolver reads.
+///
+/// Windows builds the path from `SystemRoot`, because a profile-scoped copy
+/// would be invisible to the system resolver. Every other platform keeps one
+/// file at `/etc/hosts`; macOS writes the same managed block into it, and the
+/// platforms with no writer refuse instead of rewriting it.
+#[cfg(windows)]
+fn system_hosts() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     PathBuf::from(root).join("System32\\drivers\\etc\\hosts")
+}
+
+#[cfg(not(windows))]
+fn system_hosts() -> PathBuf {
+    PathBuf::from("/etc/hosts")
 }
 
 /// Paths whose bytes were written but whose resolver-cache flush failed. The

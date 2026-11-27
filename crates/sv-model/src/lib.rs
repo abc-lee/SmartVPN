@@ -1,5 +1,11 @@
+/// The one-file-per-machine lock: an exclusive `flock` the kernel releases when
+/// its holder ends, however it ends.
+#[cfg(unix)]
+pub mod file_lock;
+
 pub mod atomic_file;
 pub mod config_lock;
+pub mod paths;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 

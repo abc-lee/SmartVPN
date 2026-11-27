@@ -77,16 +77,12 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The machine-wide base: `/Library/Application Support/SmartVPN`. Engine state
-/// is machine-scoped, so there is no per-user fallback.
-const MACHINE_DIR: &str = "/Library/Application Support/SmartVPN";
-
-/// Where the journal lives. The override is how a test run points at its own
-/// file instead of the live machine's.
+/// Where the journal lives, or `None` when this platform has no machine-wide
+/// base and no override named one.
 pub fn path() -> Option<PathBuf> {
     match std::env::var_os(ENV_PATH) {
         Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
-        _ => Some(PathBuf::from(MACHINE_DIR).join(FILE)),
+        _ => sv_model::paths::machine_file(FILE),
     }
 }
 
@@ -194,66 +190,19 @@ fn lock_path(path: &Path) -> PathBuf {
 fn claim_owner(path: &Path) -> io::Result<bool> {
     let lock = lock_path(path);
     // The lock file lives where the journal does, which may not exist yet on a
-    // first run: 0700, the same mode as the journal's own directory.
-    ensure_private_dir(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    // first run: 0700 on unix, the same mode as the journal's own directory.
+    sv_model::paths::ensure_private_dir(path.parent().unwrap_or_else(|| Path::new(".")))?;
     let mut owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
     if owner.as_ref().is_some_and(|(held, _)| *held == lock) {
         return Ok(true);
     }
-    match exclusive(&lock)? {
+    match sv_model::file_lock::exclusive(&lock)? {
         Some(file) => {
             *owner = Some((lock, file));
             Ok(true)
         }
         None => Ok(false),
     }
-}
-
-/// Creates `dir` and everything above it, `0700`.
-///
-/// The journal is machine-wide engine state (it names the addresses a takeover
-/// exempted) and the lock beside it is not public either, so the directory is
-/// private from the moment it exists.
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-
-    if dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-/// Takes a non-blocking exclusive `flock` on `path`, creating it `0644`.
-///
-/// `Ok(None)` means another process holds it. The lock belongs to the returned
-/// descriptor and is released when that `File` drops, or when the process ends —
-/// including a process that was `kill -9`ed, which is exactly the state the
-/// journal exists to recover from. The file is never unlinked: an unlink while
-/// another process opens the same path is how two holders end up on two inodes.
-fn exclusive(path: &Path) -> io::Result<Option<std::fs::File>> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o644)
-        .open(path)?;
-    // SAFETY: `flock` takes a descriptor this process owns and touches no memory
-    // of ours.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = io::Error::last_os_error();
-        return match err.raw_os_error() {
-            // Someone else has it: that is the answer, not a failure.
-            Some(libc::EWOULDBLOCK) => Ok(None),
-            _ => Err(err),
-        };
-    }
-    Ok(Some(file))
 }
 
 /// Whether this process may write the journal at `path`. A second engine's file
@@ -396,7 +345,7 @@ fn write_at(path: &Path, entries: &[Entry]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(dir)?;
+    sv_model::paths::ensure_private_dir(dir)?;
     let body = serde_json::to_vec_pretty(entries).map_err(io::Error::other)?;
     let stem = path
         .file_name()
@@ -655,7 +604,7 @@ mod tests {
             "asking again for the journal we already own is not a second lock"
         );
         assert!(
-            exclusive(&lock_path(&journal.0))
+            sv_model::file_lock::exclusive(&lock_path(&journal.0))
                 .expect("lock file")
                 .is_none(),
             "another engine would be refused"

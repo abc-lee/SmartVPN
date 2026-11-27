@@ -27,7 +27,9 @@ pub const FILE_NAME: &str = "cn-cidr.txt";
 const SEED: &[u8] = include_bytes!("../data/cn-cidr.txt");
 
 /// Where the table is looked for, in order: `%SMARTVPN_CN_TABLE%`, next to the
-/// executable, then `%LOCALAPPDATA%\SmartVPN`.
+/// executable, the machine-wide base, then the per-user one. Both bases come
+/// from [`sv_model::paths`], so a macOS run looks under `/Library` and `$HOME`
+/// instead of building `%PROGRAMDATA%` paths that cannot exist there.
 pub fn candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(p) = std::env::var("SMARTVPN_CN_TABLE") {
@@ -38,13 +40,13 @@ pub fn candidates() -> Vec<PathBuf> {
             out.push(dir.join(FILE_NAME));
         }
     }
-    // The engine runs as SYSTEM: ProgramData is the copy `install` refreshes
-    // on every run, so it must be read before the per-user path.
-    if let Ok(base) = std::env::var("PROGRAMDATA") {
-        out.push(PathBuf::from(base).join("SmartVPN").join(FILE_NAME));
+    // The engine runs as root: the machine-wide copy is the one `install`
+    // refreshes on every run, so it must be read before the per-user path.
+    if let Some(path) = sv_model::paths::machine_file(FILE_NAME) {
+        out.push(path);
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        out.push(PathBuf::from(local).join("SmartVPN").join(FILE_NAME));
+    if let Some(path) = sv_model::paths::user_file(FILE_NAME) {
+        out.push(path);
     }
     out
 }
@@ -71,13 +73,46 @@ pub fn load_default() -> Option<usize> {
     }
     let n = nets.len();
     *TABLE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(nets));
-    // Publish it so the panel, the CLI and the next run all agree on one file.
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let dir = PathBuf::from(local).join("SmartVPN");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(FILE_NAME), SEED);
-    }
+    publish_seed();
     Some(n)
+}
+
+/// Publishes the embedded table where the next run will read it.
+///
+/// Windows keeps the shipped rule: only `%LOCALAPPDATA%`. macOS writes the
+/// machine-wide copy when this process may (the root engine) and the user's own
+/// copy otherwise, so a hand run as a normal user still leaves a file behind —
+/// but never one relative to the working directory.
+fn publish_seed() {
+    // The load-default tests force the "no candidate exists" path on purpose;
+    // without this the suite would write engine state into the host — a root
+    // run would create `/Library/Application Support/SmartVPN` for real.
+    if cfg!(test) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(dir) = sv_model::paths::user_dir() {
+            let _ = sv_model::paths::ensure_private_dir(&dir);
+            let _ = std::fs::write(dir.join(FILE_NAME), SEED);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(Some(dir)) = sv_model::paths::ensure_machine_dir() {
+            if std::fs::write(dir.join(FILE_NAME), SEED).is_ok() {
+                return;
+            }
+        }
+        if let Some(dir) = sv_model::paths::user_dir() {
+            let _ = sv_model::paths::ensure_private_dir(&dir);
+            let _ = std::fs::write(dir.join(FILE_NAME), SEED);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = SEED;
+    }
 }
 
 /// The shipped table, for `install` to refresh the managed copy.

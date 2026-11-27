@@ -1796,6 +1796,9 @@ dependencies = [
 [[package]]
 name = "sv-model"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "sv-net"
