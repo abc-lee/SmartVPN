@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `8860`，`tun:true`；未发布 Release。**
+> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `9848`，`tun:true`；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -1255,7 +1255,7 @@ target\release\smartvpn.exe repair
     ingress 第 3 帧返回 `Full`；把容量改回 1024 后该测试确认会红。
   - 原 `bug1_poll_ready...` 仍通过。
 - 验证：`cargo test --workspace` 全绿；vendored 4 个 regression 测试全绿。
-  release 构建已替换 live 二进制并重启任务；PID `8860`，`0.2.7`，`tun:true`；
+  release 构建已替换 live 二进制并重启任务；PID `9848`，`0.2.7`，`tun:true`；
   首条新日志：
   `private=26024 KiB resident_sockets=17`（启动后约 1 分钟）。
 - 仍需做：高负载/长时间观察 `resident_sockets` 是否在 1024 以下回落，
