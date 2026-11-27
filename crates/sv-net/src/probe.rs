@@ -318,19 +318,43 @@ pub fn resolve_error_sample(err: &crate::resolve::ResolveError) -> Sample {
 /// physical interface a probe would measure our own netstack (or the polluted
 /// default route), so the sample is inconclusive and nothing may migrate.
 pub fn precondition_sample(takeover_up: bool, egress_if: u32) -> Option<Sample> {
-    if !takeover_up || egress_if == 0 {
+    let unpinnable = if !takeover_up { capture_absent_blocks() } else { egress_if == 0 };
+    if unpinnable {
         Some(Sample::Inconclusive)
     } else {
         None
     }
 }
 
+/// Whether "no capture is running" must stop a measurement.
+///
+/// On Windows the relay's routes are the reason a dial has to be pinned, and the
+/// flag is also the only proof the engine is alive, so an unpinned measurement
+/// is refused. On macOS without capture there is nothing to escape: a plain
+/// dial leaves through the kernel exactly like any other process, so the panel's
+/// 节点探测 works in the user-level, panel-only mode too.
+#[cfg(target_os = "macos")]
+fn capture_absent_blocks() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_absent_blocks() -> bool {
+    true
+}
+
 /// The user-facing half of [`precondition_sample`]: why a measurement could
 /// not be pinned. The panel shows this instead of a bare "inconclusive".
 pub fn precondition_reason(takeover_up: bool, egress_if: u32) -> Option<&'static str> {
     if !takeover_up {
-        Some("接管未运行（takeover_up=false），无法固定出口")
-    } else if egress_if == 0 {
+        return if capture_absent_blocks() {
+            Some("接管未运行（takeover_up=false），无法固定出口")
+        } else {
+            // macOS without capture: nothing to pin, so no index is needed.
+            None
+        };
+    }
+    if egress_if == 0 {
         Some("出口网卡未固定（egress_if=0），无法固定出口")
     } else {
         None
@@ -2554,6 +2578,12 @@ mod imp {
         }
         #[cfg(target_os = "macos")]
         {
+            // Without a capture there is no interface to pin to; a plain dial
+            // leaves through the kernel like any other process. With a capture
+            // the index is always set (the precondition requires it).
+            if if_index == 0 {
+                return std::net::TcpStream::connect_timeout(&addr, budget);
+            }
             crate::os::connect_via_if(if_index, addr, budget)
         }
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -2786,6 +2816,18 @@ pub(crate) use imp::{update_live, ProbeSpec};
 
 #[cfg(test)]
 mod tests {
+    /// macOS without a capture has nothing to pin, so the panel's 节点探测 must
+    /// measure instead of answering "接管未运行". Windows keeps refusing: there
+    /// the flag also proves the engine is alive and its routes own the egress.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_absent_capture_does_not_block_a_measurement() {
+        assert!(super::precondition_sample(false, 0).is_none());
+        assert!(super::precondition_reason(false, 0).is_none());
+        // A capture that is up but has no egress index is still unpinnable.
+        assert!(super::precondition_sample(true, 0).is_some());
+    }
+
     #[test]
     fn scope_is_the_selected_family_set() {
         let mut row = Domain::new("v4-only.example.com");
@@ -3279,6 +3321,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn no_takeover_or_no_pin_is_inconclusive() {
         assert_eq!(precondition_sample(false, 7), Some(Sample::Inconclusive));
