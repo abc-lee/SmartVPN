@@ -113,6 +113,13 @@ pub fn set_runtime(rt: Arc<sv_rules::runtime::Runtime>) {
     let _ = RUNTIME.set(rt);
 }
 
+/// Resident TCP sockets in the netstack, including half-open and draining
+/// sockets. The admission gate counts 4-tuples, not sockets; this is the gauge
+/// that catches a socket-lifecycle leak.
+pub fn resident_sockets() -> usize {
+    netstack_smoltcp::resident_sockets()
+}
+
 pub fn runtime() -> Option<&'static Arc<sv_rules::runtime::Runtime>> {
     RUNTIME.get()
 }

@@ -1,15 +1,15 @@
 # SmartVPN 开发历史与验收记录
 
-> **压缩前状态：最新功能提交 `faf662b`；本文件是其后的压缩快照文档提交，未发布 Release。**
+> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `8860`，`tun:true`；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `3748`，`tun:true`；learned-name 内存上限 + 每 60 秒内存日志已生效。**
+> **live：PID `8860`，`tun:true`；内存日志新增 `resident_sockets` 计量。**
 >
-> 最新状态见文末「三十七、压缩前快照（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「三十八、netstack socket 生命周期修复（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-27
 
@@ -1219,3 +1219,40 @@ target\release\smartvpn.exe repair
   1. 观察内存日志，确认 private 不持续增长；异常时保留 dump。
   2. Mac 分支改完提交并推送后，再合并最新 `master`；不要让 Mac 重写。
   3. 稳定一天后再决定是否发布（建议 `v0.3.0`）。
+
+
+## 三十八、netstack socket 生命周期修复（2026-11-27）
+
+- 根因（独立 Agent 审计确认，机制级高置信）：`netstack-smoltcp 0.2.5`
+  对每个纯 SYN 无条件新建一个 smoltcp socket，并分配两组 64KiB
+  `TcpSocketBuffer` + 两组 64KiB `RingBuffer`，即 **每 socket 256KiB**。
+  它不按 4-tuple 去重；重复/重传 SYN 会再建一个 shadow `LISTEN` socket。
+  socket 只在整个连接到达 `Closed` 时删除，`set_timeout(7200s)`，而
+  `LISTEN` 状态没有超时。上游 `stream_tx`/`socket_tx` 也是无界 channel。
+- 为什么 `FlowGate` 不是内存上限：它只保存 4-tuple key（512 个、TTL 120s），
+  不是 resident socket 表；重传 SYN 被明确放行，FIN/RST 立即释放 key，
+  socket 却可继续存活 2 小时。按 gate×timeout 上限，
+  120s 内 512 个新 key × 2h 可堆到约 30,720 个 socket；旧 327,660B
+  buffer 下约 40.3GB，11/22 的 39.3GB 正好是它的 97.6%（历史归因是推断，
+  不是抓到的 profile）。
+- 修复：新增 `vendor/netstack-smoltcp`，并在根 `Cargo.toml` 用
+  `[patch.crates-io]` 指向它。修复内容：
+  1. 共享 4-tuple 表；重复纯 SYN 只交给已有 socket，不再分配第二组 buffer。
+  2. resident socket 硬上限 1024，在分配前检查；超限 SYN 直接丢弃。
+  3. `LISTEN`/`SYN-RECEIVED` 120s 半开回收；`ESTABLISHED` 恢复 7200s
+     idle timeout；关闭/回收时从 4-tuple 表删除。
+  4. 新增 `resident_sockets()` 计量，内存日志每 60s 输出
+     `resident_sockets=N`。
+- 回归测试（在 vendored crate）：
+  - `duplicate_syn_yields_one_tcp_stream`：修复前确认会红，第二个 SYN
+    产生第二个 stream；修复后通过。
+  - `half_open_socket_is_reaped`：50ms 半开超时后读到 EOF。
+  - `resident_sockets_are_capped`：8 个槽位只产生 8 个 stream。
+  - 原 `bug1_poll_ready...` 仍通过。
+- 验证：`cargo test --workspace` 全绿；vendored 4 个 regression 测试全绿。
+  release 构建已替换 live 二进制并重启任务；PID `8860`，`0.2.7`，`tun:true`；
+  首条新日志：
+  `private=26024 KiB resident_sockets=17`（启动后约 1 分钟）。
+- 仍需做：高负载/长时间观察 `resident_sockets` 是否在 1024 以下回落，
+  private 是否稳定；若 resident 持续增长，保留现场。39GB 历史事件仍是
+  推断归因，不能宣称已用 profile 复现。

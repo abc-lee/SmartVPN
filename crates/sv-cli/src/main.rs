@@ -3138,10 +3138,11 @@ fn spawn_memory_log() {
                 continue;
             };
             tracing::info!(
-                "memory: private={} KiB working_set={} KiB pagefile={} KiB",
+                "memory: private={} KiB working_set={} KiB pagefile={} KiB resident_sockets={}",
                 private / 1024,
                 working / 1024,
                 pagefile / 1024,
+                sv_net::resident_sockets(),
             );
             if private > 512 * 1024 * 1024 {
                 tracing::warn!(

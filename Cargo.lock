@@ -1053,8 +1053,6 @@ dependencies = [
 [[package]]
 name = "netstack-smoltcp"
 version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5abcddf2ae2d1642c492c1043041548200a176a3b5c3db6e5169ab1ed8d62b8"
 dependencies = [
  "etherparse",
  "futures",
