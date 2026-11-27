@@ -1330,6 +1330,7 @@ fn tun_state_json(tun_note: &str) -> Value {
         "tun_note": tun_note,
         "rx_dropped": sv_net::relay::rx_dropped(),
         "syn_dropped": sv_net::relay::syn_dropped(),
+        "resident_sockets": sv_net::resident_sockets(),
         "ipv6": {"up": v6_up, "note": v6_note},
     })
 }
@@ -5846,6 +5847,10 @@ mod tests {
         assert!(
             out["rx_dropped"].is_number(),
             "the drop counter is part of /api/state: {out}"
+        );
+        assert!(
+            out["resident_sockets"].is_number(),
+            "the resident socket gauge is part of /api/state: {out}"
         );
         assert!(out["ipv6"].is_object());
         assert_eq!(
