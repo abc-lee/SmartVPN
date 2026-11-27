@@ -129,9 +129,9 @@ scenario; it is not a per-site tunnel switch.
 
 ## Mental model (needed to advise, not just operate)
 
-Decision order for a new flow:
+Expanded decision order for a new flow (same 0/1/2/3 scheme as above):
 
-1. **Smart hit?** If the destination IP is in the learned domain→IP table, or the
+0. **Smart hit?** If the destination IP is in the learned domain→IP table, or the
    TLS SNI matches a configured smart domain, the smart entry decides — and the
    two gates never run for a hit. The implemented rule
    (`crates/sv-smart/src/model.rs:629-643`):
@@ -153,9 +153,10 @@ Decision order for a new flow:
    domain carries healthy live flows (`timed_probe_suppressed`,
    `crates/sv-net/src/probe.rs:129-137`). A stored tunnel state can therefore
    keep routing to stage 3 well beyond the 60-second tunnel retry.
-2. **Gate 1**, then **Gate 2** (whitelist or blacklist, first matching entry) —
-   only for a smart miss.
-3. **Decide stage**: first matching entry wins; no match uses `default:`.
+1. **Stage 1 / gate 1** (whitelist or blacklist, first matching entry) — only for
+   a smart miss.
+2. **Stage 2 / gate 2** (same).
+3. **Stage 3 / decide**: first matching entry wins; no match uses `default:`.
 
 Facts that explain most user questions:
 
