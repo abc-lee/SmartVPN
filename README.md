@@ -176,6 +176,9 @@ flowchart TD
 | `%ProgramData%\SmartVPN\sub-cache.yaml` | 最近一次成功订阅 |
 | `%LOCALAPPDATA%\SmartVPN\subscription.url` | 面板保存的订阅地址 |
 | `%PROGRAMDATA%\SmartVPN\engine.json` | 控制面 pid / 端口 / token / URL |
+| `%ProgramData%\SmartVPN\log.cfg` | 可选日志级别：`off`（默认）/ `warn` / `info` / `debug` |
+
+**默认不写持久日志。** 需要诊断时创建 `log.cfg` 写 `info`（`info`/`debug` 同时开启内存采样），或设置 `SMARTVPN_LOG=info`；环境变量优先。`run.log` 在运行中超过 8 MiB 会被截断，不会随着常驻时间无限增长。`off` 不创建 `run.log`，也不重定向 stderr。
 
 控制面只监听 `127.0.0.1`，所有请求需要 `Authorization: Bearer <token>`。完整端点与错误语义见 [docs/policy-api.md](docs/policy-api.md)。
 

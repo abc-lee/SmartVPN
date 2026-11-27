@@ -151,6 +151,45 @@ fn attach_parent_console() -> bool {
     true
 }
 
+#[cfg(windows)]
+fn redirect_output_to_nul() -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_ALWAYS,
+    };
+    use windows_sys::Win32::System::Console::{
+        SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let nul: Vec<u16> = "NUL".encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            nul.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        anyhow::bail!("cannot open NUL: {}", std::io::Error::last_os_error());
+    }
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) } == 0
+        || unsafe { SetStdHandle(STD_OUTPUT_HANDLE, handle) } == 0
+    {
+        anyhow::bail!("SetStdHandle(NUL): {}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn redirect_output_to_nul() -> Result<()> {
+    Ok(())
+}
+
 /// With no parent console, stderr (and the panic hook's write) would go to a
 /// handle this process was never given. Point that handle at the same `run.log`
 /// the tracing file layer writes. This runs before anything prints, because std
@@ -367,39 +406,109 @@ async fn boot() -> Result<()> {
     serve(None, 0, true, false, true, 0, None).await
 }
 
+/// `off` (the default) means no persistent log. A user who needs support can
+/// put `info` in `%ProgramData%\SmartVPN\log.cfg`; the env var wins.
+fn configured_log_mode() -> Option<String> {
+    if let Ok(v) = std::env::var("SMARTVPN_LOG") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(v.to_ascii_lowercase());
+        }
+    }
+    let base = std::env::var_os("ProgramData")?;
+    let path = std::path::PathBuf::from(base)
+        .join("SmartVPN")
+        .join("log.cfg");
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+fn valid_log_level(mode: Option<&str>) -> Option<&str> {
+    mode.filter(|m| matches!(*m, "error" | "warn" | "info" | "debug" | "trace"))
+}
+
+fn log_enabled(mode: Option<&str>) -> bool {
+    valid_log_level(mode).is_some()
+}
+
+fn log_filter(mode: Option<&str>) -> String {
+    match valid_log_level(mode) {
+        Some(level) => format!("{level},wintun=off,wintun::log=off"),
+        // No config file or an invalid value: release default is no persistent
+        // log and no sampler.
+        None => "off".into(),
+    }
+}
+
+fn memory_log_enabled(mode: Option<&str>) -> bool {
+    matches!(mode, Some("info") | Some("debug") | Some("trace"))
+}
+
+const LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Truncate an oversized run log without waiting for the next process start.
+/// The file layer keeps an append handle; truncating the same path bounds the
+/// resident long-running process too. Returns whether it truncated.
+fn trim_log_if_oversized(path: &std::path::Path, max_bytes: u64) -> std::io::Result<bool> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(false);
+    };
+    if meta.len() <= max_bytes {
+        return Ok(false);
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_len(0)?;
+    Ok(true)
+}
+
+fn spawn_log_guard(path: std::path::PathBuf) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let _ = trim_log_if_oversized(&path, LOG_MAX_BYTES);
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    // wintun logs an ERROR when `Adapter::open` misses before we create the
-    // adapter, and its ANSI colour codes turn into garbage in cmd.exe.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info,wintun=off,wintun::log=off".into());
+    // Persistent logging is opt-in. A resident VPN must not fill the system
+    // drive by default; `%ProgramData%\SmartVPN\log.cfg` (or SMARTVPN_LOG)
+    // turns it on for diagnosis. `info` also enables the memory sampler.
+    let log_mode = configured_log_mode();
+    let filter = tracing_subscriber::EnvFilter::new(log_filter(log_mode.as_deref()));
     // A double-clicked exe has no console at all, and the logon task has none
     // either, so stderr is unreachable there: keep a copy on disk.
     // `SMARTVPN_LOG_FILE` overrides the default location.
-    let log_path = std::env::var_os("SMARTVPN_LOG_FILE")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("ProgramData").map(|base| {
-                std::path::PathBuf::from(base).join("SmartVPN").join("run.log")
+    let log_path = log_enabled(log_mode.as_deref()).then(|| {
+        std::env::var_os("SMARTVPN_LOG_FILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    std::env::var_os("ProgramData").unwrap_or_else(|| ".".into()),
+                )
+                .join("SmartVPN")
+                .join("run.log")
             })
-        });
+    });
     // Every CLI path prints, so attach to the terminal that started us. When
     // there is no parent terminal — the logon task, a double-click — stderr and
     // the panic hook get `run.log` instead. This is before the first write,
     // because std caches the handle it finds on first use.
-    if stderr_should_redirect(attach_parent_console(), &log_path) {
+    let has_console = attach_parent_console();
+    if stderr_should_redirect(has_console, &log_path) {
         if let Some(path) = log_path.as_ref() {
             // A `run.log` that cannot be opened is reported by the file layer
             // below, which is opening the same path.
             let _ = redirect_stderr_to_log(path);
         }
+    } else if !has_console {
+        // Logging off and no terminal: `println!`/`eprintln!` must still have a
+        // valid handle, or the GUI process panics on its first status line.
+        let _ = redirect_output_to_nul();
     }
     let log_file = log_path.as_ref().and_then(|path| {
-        if let Ok(meta) = std::fs::metadata(path) {
-            if meta.len() > 8 * 1024 * 1024 {
-                let _ = std::fs::rename(path, path.with_extension("log.old"));
-            }
-        }
+        let _ = trim_log_if_oversized(path, LOG_MAX_BYTES);
         match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -427,6 +536,9 @@ async fn main() -> Result<()> {
             .with(tracing_subscriber::fmt::layer().with_ansi(false))
             .with(file_layer)
             .init();
+    }
+    if let Some(path) = log_path.clone() {
+        spawn_log_guard(path);
     }
     let cli = Cli::parse();
     // One exe carries its wintun driver, and Wintun needs a file: put it in
@@ -3129,6 +3241,9 @@ fn memory_snapshot() -> Option<(u64, u64, u64)> {
 }
 
 fn spawn_memory_log() {
+    if !memory_log_enabled(configured_log_mode().as_deref()) {
+        return;
+    }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4271,6 +4386,39 @@ fn render_table(sub: &Subscription) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logging_is_off_by_default_and_explicitly_enableable() {
+        assert_eq!(log_filter(None), "off");
+        assert!(!log_enabled(None));
+        assert!(!memory_log_enabled(None));
+        assert_eq!(log_filter(Some("off")), "off");
+        assert_eq!(log_filter(Some("garbage")), "off");
+        assert!(!log_enabled(Some("off")));
+        assert!(!log_enabled(Some("garbage")));
+        assert!(log_enabled(Some("info")));
+        assert!(memory_log_enabled(Some("info")));
+        assert!(log_filter(Some("info")).starts_with("info,"));
+    }
+
+    #[test]
+    fn oversized_log_is_truncated_at_runtime() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("run.log");
+        let mut writer = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(&vec![b'x'; 1025]).unwrap();
+        assert!(trim_log_if_oversized(&path, 1024).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        // The resident writer must keep working after the truncation.
+        writer.write_all(b"after").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 5);
+        assert!(!trim_log_if_oversized(&path, 1024).unwrap());
+    }
 
     #[test]
     fn table_contains_nodes_and_meta() {
