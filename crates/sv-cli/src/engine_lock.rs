@@ -162,9 +162,20 @@ mod tests {
             "a second claim must be refused while the first is alive"
         );
         drop(held);
-        assert!(
-            claim_at(&lock.0).expect("lock file").is_some(),
-            "the kernel releases the lock when the holder goes"
-        );
+        // Any test in this binary may fork between that claim and this one: the
+        // child inherits the descriptor, and with it the lock, until its `exec`
+        // closes it. The kernel does release the lock — this waits out that
+        // window instead of asserting on a race the test process itself created.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if claim_at(&lock.0).expect("lock file").is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the kernel releases the lock when the holder goes"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

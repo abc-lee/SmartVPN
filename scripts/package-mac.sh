@@ -1,29 +1,61 @@
 #!/bin/sh
-# Build the macOS app bundle: dist/SmartVPN.app, which is the release binary
-# plus the Info.plist that keeps it out of the Dock (`LSUIElement`). The tray
-# itself is a mode of that binary (`serve --tray`); there is no second program
-# in here. No DMG, no installer, no signing identity beyond ad-hoc.
+# Build the macOS app bundle and its DMG: dist/SmartVPN.app and
+# dist/SmartVPN-<version>.dmg.
+#
+# The bundle is signed with a self-signed code-signing identity, created on this
+# machine the first time and reused after that: the subject is fixed, so a
+# re-run finds the same certificate instead of accumulating one per build. The
+# identity lives in its own keychain with a throwaway password, never in the
+# login keychain — using a key from there makes macOS ask the user for
+# permission, and a build script may not stop to answer a dialog.
+#
+# The DMG is the product: the signed bundle plus the `Applications` symlink the
+# Finder window shows, compressed. No installer, no notarization.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
-app="$root/dist/SmartVPN.app"
-contents="$app/Contents"
-release_bin="$root/target/release/smartvpn"
-bundle_bin="$contents/MacOS/smartvpn"
+# The signing identity. `keychain_password` is a lock on a local, throwaway
+# keychain; the private key is only as valuable as this self-signed build.
+keychain="$HOME/Library/Keychains/sv-signing.keychain-db"
+keychain_password=svtmp
+identity="SmartVPN Self-Signed"
+
+work=
+stage=
+original_search_list=
+search_list_added=0
+
+cleanup() {
+    restore_search_list
+    [ -n "$work" ] && rm -rf "$work"
+    [ -n "$stage" ] && rm -rf "$stage"
+    [ -n "$original_search_list" ] && rm -f "$original_search_list"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---- the bundle ------------------------------------------------------------
 
 cargo build --release -p sv-cli
 
+release_bin="$root/target/release/smartvpn"
 if [ ! -x "$release_bin" ]; then
     echo "package-mac: missing $release_bin" >&2
     exit 1
 fi
 
-# The version comes from the binary itself, so the bundle and the code can never
-# disagree about what release this is.
+# The version comes from the binary itself, so the bundle, the DMG and the code
+# can never disagree about what release this is.
 version=$("$release_bin" --version | awk '{print $NF}')
 echo "version: $version"
+
+app="$root/dist/SmartVPN.app"
+contents="$app/Contents"
+bundle_bin="$contents/MacOS/smartvpn"
+dmg="$root/dist/SmartVPN-$version.dmg"
 
 rm -rf "$app"
 mkdir -p "$contents/MacOS"
@@ -50,11 +82,116 @@ EOF
 
 plutil -lint "$contents/Info.plist"
 
-# Ad-hoc only: a local bundle that Gatekeeper will still launch, with nothing
-# to verify against and no keychain identity to require.
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
+# ---- the signing identity --------------------------------------------------
+
+# The user's keychain search list, one unquoted path per line. `codesign` only
+# looks for identities in this list, so the signing keychain is added for the
+# one call and the list is put back before the script continues.
+search_list() {
+    security list-keychains -d user |
+        sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//'
+}
+
+add_keychain_to_search_list() {
+    search_list > "$original_search_list"
+    set --
+    while IFS= read -r path; do
+        [ -n "$path" ] && set -- "$@" "$path"
+    done < "$original_search_list"
+    security list-keychains -d user -s "$keychain" "$@"
+    search_list_added=1
+}
+
+restore_search_list() {
+    [ "$search_list_added" -eq 1 ] || return 0
+    set --
+    while IFS= read -r path; do
+        [ -n "$path" ] && set -- "$@" "$path"
+    done < "$original_search_list"
+    if [ "$#" -gt 0 ]; then
+        security list-keychains -d user -s "$@" || true
+    fi
+    search_list_added=0
+}
+
+if [ ! -f "$keychain" ]; then
+    security create-keychain -p "$keychain_password" "$keychain"
+fi
+# Unlocked for six hours: long enough for any packaging run, short enough that
+# the throwaway keychain does not stay open after the working day.
+security set-keychain-settings -lut 21600 "$keychain"
+security unlock-keychain -p "$keychain_password" "$keychain"
+
+if ! security find-identity -p codesigning "$keychain" 2>/dev/null | grep -q "\"$identity\""; then
+    work=$(mktemp -d)
+    cat > "$work/openssl.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = ext
+[dn]
+CN = SmartVPN Self-Signed
+O = SmartVPN
+C = US
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+EOF
+    openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
+        -config "$work/openssl.cnf" \
+        -keyout "$work/identity.key" -out "$work/identity.crt"
+    # `-legacy`: the modern PKCS#12 encryption is one Security.framework
+    # refuses with "MAC verification failed during PKCS12 import".
+    openssl pkcs12 -export -legacy \
+        -inkey "$work/identity.key" -in "$work/identity.crt" \
+        -out "$work/identity.p12" -name "$identity" -passout "pass:$keychain_password"
+    # `-A` grants every application access to the key (a throwaway local key has
+    # nothing to protect from this machine's own processes), and the partition
+    # list is what lets `codesign` use it without a prompt.
+    security import "$work/identity.p12" -k "$keychain" \
+        -P "$keychain_password" -T /usr/bin/codesign -A
+    security set-key-partition-list \
+        -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+    rm -rf "$work"
+    work=
+    echo "identity: created '$identity' in $keychain"
+else
+    echo "identity: reusing '$identity' from $keychain"
+fi
+
+# ---- sign ------------------------------------------------------------------
+
+original_search_list=$(mktemp)
+add_keychain_to_search_list
+codesign --force --keychain "$keychain" --sign "$identity" "$app"
+restore_search_list
+
+codesign --verify --strict --verbose=2 "$app"
+authority=$(codesign -dvv "$app" 2>&1 | sed -n 's/^Authority=//p' | head -1)
+if [ "$authority" != "$identity" ]; then
+    echo "package-mac: signed by '$authority', not '$identity'" >&2
+    exit 1
+fi
+echo "authority: $authority"
+
+# ---- the disk image --------------------------------------------------------
+
+stage=$(mktemp -d "$root/dist/.dmg-stage.XXXXXX")
+# `mktemp -d` makes 0700; the mounted volume root is this directory, and a
+# 0700 root owned by the build user is a disk image another user cannot browse.
+chmod 0755 "$stage"
+# `ditto`, not `cp -R`: it preserves the code signature's extended attributes,
+# and a signature copied without them fails `--verify` on the mounted image.
+ditto "$app" "$stage/SmartVPN.app"
+ln -s /Applications "$stage/Applications"
+
+rm -f "$dmg"
+hdiutil create -volname "SmartVPN $version" -srcfolder "$stage" -ov -format UDZO "$dmg"
+hdiutil verify "$dmg"
+rm -rf "$stage"
+stage=
 
 echo "bundle: $app"
-echo "binary: $bundle_bin"
+echo "dmg   : $dmg"
 "$bundle_bin" --version
