@@ -11,9 +11,9 @@ mod validate;
 
 pub use hosts::{block, clear, conflicts, merge, validate_names, Entry, END_MARKER, START_MARKER};
 pub use model::{
-    classify, Decision, Domain, Exits, Family, LastSamples, Method, Pin, Profile, ProfileSlot,
-    Sample, Smart, SmartFile, State, Thresholds, TunnelSample, CONSECUTIVE_EVALS,
-    DEFAULT_INTERVAL_S, FILE_VERSION, MAX_DOMAINS, MIN_INTERVAL_S, MIN_RESIDENCY_MS,
-    METHOD_BUDGET_MS, TUNNEL_RETRY_S, VERSION,
+    classify, direct_failure_vote, Decision, Domain, Exits, Family, LastSamples, Method, Pin,
+    Profile, ProfileSlot, Sample, Smart, SmartFile, State, Thresholds, TunnelSample,
+    CONSECUTIVE_EVALS, DEFAULT_INTERVAL_S, FILE_VERSION, MAX_DOMAINS, MIN_INTERVAL_S,
+    MIN_RESIDENCY_MS, METHOD_BUDGET_MS, TUNNEL_RETRY_S, VERSION,
 };
 pub use validate::{is_http_url, validate_http_request, DomainProblem, LoadError, RequestProblem};

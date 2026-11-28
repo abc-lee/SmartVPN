@@ -3019,6 +3019,7 @@ mod tests {
     fn round_slot(base_rev: u64, joined: &[u64], outcome: Option<crate::probe::Outcome>) -> crate::probe::RoundOutcome {
         crate::probe::RoundOutcome {
             base_rev,
+            round_gen: 1,
             validated_rev: 0,
             join_set: joined.iter().copied().collect(),
             outcome,

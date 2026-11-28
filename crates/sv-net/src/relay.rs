@@ -4570,7 +4570,7 @@ fn smart_family_selected(entry: &sv_smart::Domain, target: std::net::SocketAddr)
 /// dead flow, not a safer route. Both the smart path and the normal pipeline
 /// go through here, so a stage-3 proxy degrades the same way whichever asked
 /// for it.
-fn resolve_action(
+pub(crate) fn resolve_action(
     decision: &sv_rules::pipeline::Decision,
     nodes: &[sv_model::Node],
     groups: &[crate::groups::Cfg],

@@ -17,7 +17,7 @@ use std::io;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use sv_smart::{Domain, Method, Sample, Smart};
+use sv_smart::{Domain, Method, Sample, Smart, TunnelSample};
 
 /// Addresses the live flow already proved bad, by configured domain. A probe
 /// must not re-test the address the application just failed on; it may only
@@ -1277,6 +1277,67 @@ pub const ROUND_OUTCOME_TTL_MS: u64 = 90_000;
 /// `ProbePending`, never terminal (§14.4).
 pub const PROBE_PASS_BUDGET_MS: u64 = 19_250;
 
+/// §25: the tunnel legs of a round. `NODE_DIAL_BUDGET_MS` +
+/// `TUNNEL_SETUP_BUDGET_MS` + [`sv_smart::METHOD_BUDGET_MS`] is exactly
+/// `TUNNEL_PROBE_CAP_MS`, and every inner deadline is strictly inside the one
+/// above it, so a leg that expires says which part of the tunnel broke instead of
+/// the whole probe timing out at the top.
+pub const NODE_DIAL_BUDGET_MS: u64 = 4_000;
+pub const TUNNEL_SETUP_BUDGET_MS: u64 = 5_000;
+/// §16: the ceiling on one tunnel measurement, the caller's outer deadline.
+pub const TUNNEL_PROBE_CAP_MS: u64 = 13_000;
+/// §17: the node pass spends this on at most `MAX_NODE_CANDIDATES` candidates,
+/// each inside [`TUNNEL_PROBE_CAP_MS`].
+pub const NODE_PROBE_TOTAL_BUDGET_MS: u64 = 20_000;
+/// §17: candidates behind the blamed node. More than two and the pass outlives
+/// the request that asked for it.
+pub const MAX_NODE_CANDIDATES: usize = 2;
+
+/// What one tunnel measurement made of the exit (§16). The detail lives here,
+/// where the dial happened, so §15's pass and §17's node pass can name the node
+/// they are about to blame or promote; `sv_smart::TunnelSample` is the four-value
+/// shadow the pure model reads (§3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelVerdict {
+    /// A dial reached a node and the target's own method answered through it, and
+    /// that node is the head of the flow order. The only verdict that may move a
+    /// row to stage three.
+    Validated {
+        group: u32,
+        node: String,
+        endpoint_fp: u64,
+        method_ms: u64,
+    },
+    /// The tunnel was dialled and did not deliver: `phase` names the leg
+    /// (`tunnel`, `method`) so the panel can say what broke.
+    Failed { phase: &'static str, reason: String },
+    /// There was nothing to measure: no stage-three route for this row, no node in
+    /// its group, or an address that could not be made exempt — so no socket was
+    /// opened, and the round has no evidence about the tunnel either way.
+    Unavailable,
+    /// The measurement could not be trusted: a helper died or aged out, or the
+    /// node that answered is not the one a flow would dial next.
+    Inconclusive,
+}
+
+impl TunnelVerdict {
+    /// §3.3's narrowing at the `update_live` boundary: the model only needs to
+    /// know whether the tunnel was measured and whether it answered. Both
+    /// "nothing to measure" and "untrustworthy" are no vote.
+    pub fn sample(&self) -> TunnelSample {
+        match self {
+            TunnelVerdict::Validated { .. } => TunnelSample::Validated,
+            TunnelVerdict::Failed { .. } => TunnelSample::Failed,
+            TunnelVerdict::Unavailable | TunnelVerdict::Inconclusive => TunnelSample::Inconclusive,
+        }
+    }
+
+    /// Whether this verdict licenses moving a row (or a flow) onto the tunnel.
+    pub fn validated(&self) -> bool {
+        matches!(self, TunnelVerdict::Validated { .. })
+    }
+}
+
 /// What a round decided about one domain (§14.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -1292,13 +1353,18 @@ pub enum Outcome {
     Inconclusive,
 }
 
-/// One domain's current round: what it started against, who is waiting on it,
-/// and what it has published.
+/// One domain's current round: what it started against, **which round owns the
+/// slot**, who is waiting on it, and what it has published.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoundOutcome {
     /// The live row's `selection_rev` when the round started — never an
     /// intent's [`crate::watchdog::ProbeIdentity::selection_rev`] (§14.2).
     pub base_rev: u64,
+    /// §14.2 (Task 13): the owner token of the round this slot belongs to. Only
+    /// [`begin_round`] issues a new one, so a slot always names the round that
+    /// owns it, and a publication can say whether it comes from that round or
+    /// from one a newer round has already replaced.
+    pub round_gen: u64,
     /// The §7 receipt rev; `0` while nothing committed.
     pub validated_rev: u64,
     /// The flow ids that emitted an intent for this round: §14.3's coverage.
@@ -1311,6 +1377,20 @@ pub struct RoundOutcome {
     pub at_ms: u64,
 }
 
+/// What a round carries with it so a later publication can be recognised as
+/// that round's (§14.2). The pair is the round's identity: the owner token
+/// decides *who* may write the slot, the opening rev is the stamp the slot gets
+/// if the entry was reclaimed while the round was running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundToken {
+    /// The generation [`begin_round`] issued for `(profile, domain)`. Nothing
+    /// else advances it: a join joins the running round, a publication answers
+    /// it, and a reload only changes `base_rev`.
+    pub gen: u64,
+    /// The `selection_rev` that round opened against.
+    pub base_rev: u64,
+}
+
 impl RoundOutcome {
     pub fn published(&self) -> bool {
         self.outcome.is_some()
@@ -1319,11 +1399,58 @@ impl RoundOutcome {
     pub fn running(&self) -> bool {
         self.outcome.is_none()
     }
+
+    /// The token of the round this slot belongs to — what the scheduler carries
+    /// from [`begin_round`] to [`publish_round_outcome`].
+    pub fn token(&self) -> RoundToken {
+        RoundToken { gen: self.round_gen, base_rev: self.base_rev }
+    }
 }
 
 fn round_outcomes() -> &'static Mutex<HashMap<(String, String), RoundOutcome>> {
     static ROUNDS: OnceLock<Mutex<HashMap<(String, String), RoundOutcome>>> = OnceLock::new();
     ROUNDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The highest round token ever issued (or inherited) for each `(profile,
+/// domain)`, with the instant it was stamped. The slot is not enough to hold it:
+/// §14.2's reclaim pass can take the slot while its round is still measuring, and
+/// the round that reopens the key — legitimately, at the live rev — has to reopen
+/// it as the **same** owner, or a verdict that is already on its way would be
+/// refused as a superseded round's.
+///
+/// Like the outcome map it is capped and aged, and an entry whose key has no slot
+/// is only worth keeping for one TTL: past that nothing can still be owed to the
+/// round that held it. Losing one cannot let an old verdict through, because the
+/// fallback for a key with no floor is the global counter, which only ever moves
+/// forward.
+fn round_gen_floor() -> &'static Mutex<HashMap<(String, String), (u64, u64)>> {
+    static GENS: OnceLock<Mutex<HashMap<(String, String), (u64, u64)>>> = OnceLock::new();
+    GENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The per-domain token counter: strictly increasing, so a round that started
+/// later always holds a higher token than anything already in flight.
+static NEXT_ROUND_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The token a key owns now: the floor entry when there is one, otherwise the
+/// newest token anyone has issued. Written back so every later entry point of
+/// this key sees the same owner.
+fn claim_round_gen(
+    floor: &mut HashMap<(String, String), (u64, u64)>,
+    key: &(String, String),
+    now: u64,
+) -> u64 {
+    let gen = floor
+        .get(key)
+        .map(|(gen, _)| *gen)
+        .unwrap_or_else(|| {
+            NEXT_ROUND_GEN
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(1)
+        });
+    floor.insert(key.clone(), (gen, now));
+    gen
 }
 
 fn round_wake() -> &'static tokio::sync::Notify {
@@ -1386,6 +1513,33 @@ fn prune_rounds(map: &mut HashMap<(String, String), RoundOutcome>, now: u64) {
             None => break,
         }
     }
+    // The token floor ages with the slots it describes: a key that has no slot and
+    // has not been touched for one TTL owes nothing to anyone, and past that window
+    // a publication can no longer satisfy an intent anyway (§15.2). What it is **not**
+    // allowed to do is evict the entry of a key with a live slot, or evict down to the
+    // slot map's own cap: the fillers of a capacity test, or a busy round-robin across
+    // profiles, would then strip the floor from a round that is still measuring and
+    // its verdict would be refused by its own reopen. The cap is therefore four slot
+    // maps wide — enough for the profiles a switch cycles through inside one TTL — and
+    // only ever takes keys with no slot, oldest stamp first.
+    const FLOOR_CAP_FACTOR: usize = 4;
+    let mut floor = round_gen_floor().lock().unwrap_or_else(|e| e.into_inner());
+    floor.retain(|key, (_, at)| {
+        map.contains_key(key) || now.saturating_sub(*at) < ROUND_OUTCOME_TTL_MS
+    });
+    while floor.len() >= FLOOR_CAP_FACTOR * sv_smart::MAX_DOMAINS {
+        let oldest = floor
+            .iter()
+            .filter(|(key, _)| !map.contains_key(*key))
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(key, _)| key.clone());
+        match oldest {
+            Some(key) => {
+                floor.remove(&key);
+            }
+            None => break,
+        }
+    }
 }
 
 /// The current slot for `(profile, domain)`, as one clone.
@@ -1398,9 +1552,12 @@ pub fn round_outcome(profile: &str, domain: &str) -> Option<RoundOutcome> {
 }
 
 /// §14.2: a round is starting for this domain. The slot is opened, or rewritten
-/// **in place** — `base_rev`, `validated_rev`, `outcome` and `at_ms` all move,
-/// the join set stays, because an id whose recorded route no longer matches the
-/// new `base_rev` is uncovered by §14.3's rule rather than by being forgotten.
+/// **in place** — `base_rev`, `round_gen`, `validated_rev`, `outcome` and `at_ms`
+/// all move, the join set stays, because an id whose recorded route no longer
+/// matches the new `base_rev` is uncovered by §14.3's rule rather than by being
+/// forgotten. This is the **only** entry point that advances the owner token
+/// ([`RoundOutcome::round_gen`]), and the token it issues is what the scheduler
+/// carries to [`publish_round_outcome`] as this round's identity.
 ///
 /// That preservation is conditional on the slot still being there: the reclaim pass
 /// runs first and exempts nothing, this key included, so a slot it may take — a
@@ -1425,16 +1582,26 @@ pub fn begin_round(profile: &str, domain: &str) -> Option<RoundOutcome> {
     let key = (profile.to_string(), domain.to_string());
     let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
     prune_rounds(&mut map, now);
+    // §14.2 (Task 13): starting a round is the only thing that moves the
+    // owner token, and it moves it upwards — every other entry point reads the
+    // floor this writes.
+    let gen = NEXT_ROUND_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    round_gen_floor()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), (gen, now));
     let slot = map
         .entry(key)
         .or_insert_with(|| RoundOutcome {
             base_rev,
+            round_gen: gen,
             validated_rev: 0,
             join_set: std::collections::HashSet::new(),
             outcome: None,
             at_ms: now,
         });
     slot.base_rev = base_rev;
+    slot.round_gen = gen;
     slot.validated_rev = 0;
     slot.outcome = None;
     slot.at_ms = now;
@@ -1463,10 +1630,24 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
     let key = (profile.to_string(), domain.to_string());
     let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
     prune_rounds(&mut map, now);
+    // A slot this join reopens keeps the **owner** the key already had: the
+    // round that opened it may still be measuring, and §14.2's reopen at the
+    // live rev is about coverage, not about ownership.
+    let owned = map.contains_key(&key);
+    let gen = if owned {
+        map[&key].round_gen
+    } else {
+        claim_round_gen(
+            &mut round_gen_floor().lock().unwrap_or_else(|e| e.into_inner()),
+            &key,
+            now,
+        )
+    };
     let slot = map
         .entry(key)
         .or_insert_with(|| RoundOutcome {
             base_rev,
+            round_gen: gen,
             validated_rev: 0,
             join_set: std::collections::HashSet::new(),
             outcome: None,
@@ -1483,32 +1664,36 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
 /// §14.2: the round finished. The slot is mutated **in place** — `outcome`,
 /// `validated_rev` and `at_ms` are rewritten and the join set is preserved, so
 /// ids that joined before the round started stay covered. A slot that already
-/// exists keeps its own `base_rev`. Then the two wakes fire: the registry walk
-/// (§3.1) and the coordinator's await.
+/// exists keeps its own `base_rev` and its own owner. Then the two wakes fire:
+/// the registry walk (§3.1) and the coordinator's await.
 ///
-/// A publication whose `base_rev` is **below** the slot's is refused: nothing is
-/// written, neither wake fires, and the result is `None`. That slot has been
-/// reopened by a round that started against a newer row, so the round which made
-/// this measurement was superseded, and its verdict must not settle the flows the
-/// newer round owes an answer to — §14.3's coverage compares `selection_rev` with
-/// `base_rev`, and §14.4 forbids a round nobody is waiting on becoming a verdict.
-/// `selection_rev` only moves forward, so an equal stamp is this round itself and a
-/// newer one is a caller starting a round against the row it saw; both publish.
+/// A publication from a round that is **behind** the slot's owner token is
+/// refused: nothing is written, neither wake fires, and the result is `None`.
+/// Some [`begin_round`] took the key over, so the round that made this
+/// measurement was superseded, and its verdict must not settle the flows the
+/// newer round owes an answer to — §14.3's coverage compares `selection_rev`
+/// with `base_rev`, and §14.4 forbids a round nobody is waiting on becoming a
+/// verdict. The test is the token, never `base_rev`: a join may legitimately
+/// reopen a reclaimed slot at the live rev (§14.2) without taking ownership, and
+/// keying the refusal on the rev threw that round's verdict away and left its
+/// joined flows `ProbePending` until §19.3's swept them.
 ///
-/// `base_rev` is the rev **the round that made this measurement started at**: the
-/// stamp [`begin_round`] or [`join_round`] set when it opened, which the scheduler
-/// carries with the round. A slot that is gone — an unclaimed round that aged out,
-/// or one another domain's round capacity-evicted while this one was still
-/// running — is recreated with that rev, never with whatever rev is live now.
+/// `token` is what the round carries with it — the pair [`begin_round`] or
+/// [`join_round`] stamped when it opened ([`RoundOutcome::token`]). A slot that
+/// is gone — an unclaimed round that aged out, or one another domain's round
+/// capacity-evicted while this one was still running — is recreated with the
+/// token and the rev the round carried, never with whatever is live now.
 /// Recreating at the live rev stamps a verdict measured against an older row as
 /// the answer a joiner at the current rev is entitled to, and both §14.3's
 /// coverage and §15.2's `base_rev >= from_rev` are decided by `base_rev`, so the
 /// wrong stamp silently covers the wrong flow.
 ///
-/// This function reads **no** routing snapshot — the rev arrives with the round —
-/// so the read-before-the-map-lock step and the lock rule that comes with it
+/// This function reads **no** routing snapshot — the stamp arrives with the round
+/// — so the read-before-the-map-lock step and the lock rule that comes with it
 /// ([`begin_round`] and [`join_round`] must be called holding no routing lock)
-/// are not this one's.
+/// are not this one's. The owner-token floor is locked **inside** the outcome-map
+/// lock, here and in every entry point that touches it; nothing takes the two in
+/// the opposite order.
 ///
 /// `None` means nothing was published: `domain` was empty, or the verdict was
 /// refused as a superseded round's.
@@ -1517,7 +1702,7 @@ pub fn publish_round_outcome(
     domain: &str,
     outcome: Outcome,
     validated_rev: u64,
-    base_rev: u64,
+    token: RoundToken,
 ) -> Option<RoundOutcome> {
     if domain.is_empty() {
         return None;
@@ -1527,16 +1712,32 @@ pub fn publish_round_outcome(
     let published = {
         let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
         prune_rounds(&mut map, now);
-        if map.get(&key).is_some_and(|slot| slot.base_rev > base_rev) {
-            // The slot is a newer round's, so this verdict is a superseded round's:
-            // writing it would answer the newer round's joiners with a measurement
-            // none of them waited for. No write, and no wake to pretend otherwise.
+        if map.get(&key).is_some_and(|slot| slot.round_gen > token.gen) {
+            // The slot is a newer round's, so this verdict is a superseded
+            // round's: writing it would answer the newer round's joiners with
+            // a measurement none of them waited for. No write, and no wake to
+            // pretend otherwise. The test is the token, never `base_rev`: a
+            // round owns its key until some `begin_round` takes it over, and
+            // §14.2 lets a join reopen a reclaimed slot at a newer rev without
+            // taking ownership away.
             return None;
         }
+        // The key may be unowned now — the slot aged out or was
+        // capacity-evicted while this round measured. It comes back as *this*
+        // round: its token and the rev it opened against, and the floor moves
+        // up to it so a round that started before this one cannot write it
+        // afterwards.
+        let mut floor = round_gen_floor().lock().unwrap_or_else(|e| e.into_inner());
+        let floor_entry = floor.get(&key).map(|(gen, _)| *gen).unwrap_or(0);
+        if token.gen >= floor_entry {
+            floor.insert(key.clone(), (token.gen, now));
+        }
+        drop(floor);
         let slot = map
             .entry(key)
             .or_insert_with(|| RoundOutcome {
-                base_rev,
+                base_rev: token.base_rev,
+                round_gen: token.gen,
                 validated_rev: 0,
                 join_set: std::collections::HashSet::new(),
                 outcome: None,
@@ -1547,7 +1748,7 @@ pub fn publish_round_outcome(
         slot.at_ms = now;
         slot.clone()
     };
-    // Both wakes run with the map unlocked: the registry must never be walked
+
     // while the outcome map is held, or `unregister_flow`'s prune inverts the
     // order and deadlocks (§10.3).
     #[cfg(windows)]
@@ -1700,6 +1901,7 @@ mod imp {
     use super::*;
     use crate::resolve::Family;
     use crate::routing::RoutingSnapshot;
+    use crate::watchdog::ProbeIdentity;
     use std::collections::{HashMap, HashSet};
     use std::io;
     use std::net::SocketAddr;
@@ -2109,8 +2311,17 @@ mod imp {
             .wrapping_add(SEED.fetch_add(1, Ordering::Relaxed));
         let jitter = jitter_permille(seed);
         let spec = ProbeSpec::from_domain(entry, &snapshot.resolvers, routing);
+        // §14.2: the round owns this domain's slot from here, and carries its token
+        // to the publication at the end of `evaluate`. Opened here rather than
+        // inside `evaluate` so the slot exists — stamped at the live row's rev —
+        // before a flow can try to join it; and outside the routing write region,
+        // because `begin_round` reads the published snapshot to do its stamping.
+        let round = begin_round(&spec.profile, &spec.domain).map(|slot| slot.token());
+        // The row's own exit set: whether there is a tunnel for the round's tunnel
+        // leg to measure at all (§16).
+        let tunnel = entry.exit_set().tunnel;
         in_flight.insert(entry.domain.clone());
-        jobs.spawn(evaluate(path.to_path_buf(), spec, jitter));
+        jobs.spawn(evaluate(path.to_path_buf(), spec, jitter, round, tunnel));
     }
 
     fn finish(
@@ -2136,7 +2347,13 @@ mod imp {
         }
     }
 
-    async fn evaluate(path: PathBuf, spec: ProbeSpec, jitter: i32) -> (String, u64, bool) {
+    async fn evaluate(
+        path: PathBuf,
+        spec: ProbeSpec,
+        jitter: i32,
+        round: Option<RoundToken>,
+        tunnel: bool,
+    ) -> (String, u64, bool) {
         let scope = probe_scope(&spec.families);
         let (v4, v6) = tokio::join!(
             async {
@@ -2185,10 +2402,51 @@ mod imp {
         // whether the §11 streak asked for this round — all three of which
         // `update_live` and the streak rearm below erase.
         let ev = retired_evidence(&spec.profile, &spec.domain);
+        // §16: the tunnel is measured in the same request as the direct families,
+        // and only when they produced the all-failed vote and the row may use the
+        // tunnel at all. A direct success means the question is never asked; a
+        // round that has no direct verdict yet is no reason to spend the leg's
+        // budget on a socket. `tunnel_route` inside the probe then asks the
+        // pipeline the same question the relay would, so a row that no longer has
+        // a diallable stage-three route costs nothing here.
+        let exits = sv_smart::Exits::new(spec.families.clone(), tunnel);
+        let verdict = if sv_smart::direct_failure_vote(&exits, v4_sample, v6_sample) {
+            match crate::watchdog::ProbeIdentity::live(&spec.domain) {
+                Some(identity) => {
+                    match tokio::time::timeout(
+                        Duration::from_millis(TUNNEL_PROBE_CAP_MS),
+                        tunnel_probe(&identity, None),
+                    )
+                    .await
+                    {
+                        Ok(verdict) => Some(verdict),
+                        Err(_) => {
+                            tracing::warn!(
+                                "smart probe: {} tunnel leg passed its {} ms cap",
+                                spec.domain,
+                                TUNNEL_PROBE_CAP_MS
+                            );
+                            Some(TunnelVerdict::Inconclusive)
+                        }
+                    }
+                }
+                None => {
+                    // The row is gone (or the engine owns no profile): there is no
+                    // configured request left to carry through a tunnel.
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let updated = update_live(
             &spec,
             v4_sample,
             v6_sample,
+            verdict
+                .as_ref()
+                .map(TunnelVerdict::sample)
+                .unwrap_or(TunnelSample::NotMeasured),
             (v4_probe.clone(), v6_probe.clone()),
             now,
             jitter,
@@ -2242,6 +2500,10 @@ mod imp {
                 now,
                 persisted,
                 &hosts,
+                verdict
+                    .as_ref()
+                    .map(TunnelVerdict::sample)
+                    .unwrap_or(TunnelSample::NotMeasured),
             )
         } else {
             None
@@ -2263,6 +2525,35 @@ mod imp {
                 failed,
                 Instant::now(),
             );
+        }
+        // §14.2 with §15.2: the round's verdict, published into the slot this
+        // round owns. Last, because everything the verdict refers to has to be in
+        // place first — the row, the file, the hosts record, the superseded marks —
+        // and a wake that arrives before them answers a joining flow with a route
+        // it could not yet use. A slot a newer round took over refuses the
+        // publication, and that is the end of it: this round measured a row nobody
+        // is waiting on any more.
+        if let Some(token) = round {
+            let measured = v4_sample != Sample::NotMeasured || v6_sample != Sample::NotMeasured;
+            let (outcome, validated_rev) =
+                round_publication(updated.as_ref(), receipt.as_ref(), verdict.as_ref(), measured);
+            match publish_round_outcome(
+                &spec.profile,
+                &spec.domain,
+                outcome.clone(),
+                validated_rev,
+                token,
+            ) {
+                Some(slot) => tracing::debug!(
+                    "smart probe: {} round -> {outcome:?} (rev {validated_rev}, {} joined)",
+                    spec.domain,
+                    slot.join_set.len()
+                ),
+                None => tracing::debug!(
+                    "smart probe: {} round superseded by a newer one; verdict dropped",
+                    spec.domain
+                ),
+            }
         }
         (spec.domain, now, failed)
     }
@@ -2286,7 +2577,283 @@ mod imp {
             epoch: routing.epoch,
             families: Vec::new(),
         };
-        evaluate(PathBuf::from("unused-smart.json"), spec, 0).await
+        evaluate(PathBuf::from("unused-smart.json"), spec, 0, None, false).await
+    }
+
+    // ---- The tunnel leg of a round (design §16) ----
+
+    /// The stage-three route this round would put the flow on, resolved from the
+    /// pieces the caller supplies: the pipeline that decides, the node list the
+    /// relay would dial from, and the group configs those nodes belong to. The
+    /// decision is the relay's own — [`crate::relay::resolve_action`] decides
+    /// whether a proxy is diallable at all (the group exists, and at least one of
+    /// its nodes is unparked) — and the node is the head of the flow order that
+    /// dial would walk. `None` therefore means there is no tunnel to measure: the
+    /// row no longer routes to stage three, its group is gone, or nothing in it can
+    /// be dialled. §16's whole leg rests on this being the answer the flow would
+    /// have got: a probe that picked a group the relay would never give the flow
+    /// measures the wrong thing.
+    pub(crate) fn tunnel_decision(
+        pipeline: &sv_rules::pipeline::Pipeline,
+        name: &str,
+        nodes: &[sv_model::Node],
+        groups: &[crate::groups::Cfg],
+    ) -> Option<(u16, sv_model::Node)> {
+        if nodes.is_empty() {
+            return None;
+        }
+        let trace = pipeline.eval_decide(&sv_rules::FlowCtx {
+            app_name: None,
+            app_path: None,
+            src: None,
+            dst: None,
+            proto: sv_rules::Proto::Tcp,
+            // The name the row's probe resolves and sends SNI for, which is the
+            // name the flow's own ClientHello carried.
+            domain: Some(name.to_string()),
+        });
+        let group = match crate::relay::resolve_action(&trace.decision, nodes, groups) {
+            sv_rules::Action::Proxy(group) => group,
+            _ => return None,
+        };
+        let node = crate::select::flow_order_from(group as usize, nodes)
+            .into_iter()
+            .next()?;
+        Some((group, node))
+    }
+
+    /// [`tunnel_decision`] against the live routing snapshot, the installed groups
+    /// and the live node list — the three the relay reads when it routes a flow.
+    fn tunnel_route(identity: &ProbeIdentity) -> Option<(u16, sv_model::Node)> {
+        tunnel_decision(
+            &crate::routing::routing_snapshot().pipeline,
+            &identity.target,
+            &crate::live_nodes(),
+            &crate::select::installed_groups(),
+        )
+    }
+
+    /// §16: measure the tunnel this round could switch the row to, **on the
+    /// target's own request** — the same HTTP/TLS method the direct families were
+    /// measured with, not a bare connect. The verdict is what §15's pass acts on
+    /// and what [`sv_smart::classify`] votes from (§3.3), so the switch to stage
+    /// three is a measured alternative rather than the place a direct failure
+    /// falls to.
+    ///
+    /// The legs, each inside the one above it (§25, §3.1): the exempt-address
+    /// check off the runtime (2.5 s outer / 2 s inner, as the relay's node path
+    /// does), then the node dial and the tunnel handshake
+    /// ([`NODE_DIAL_BUDGET_MS`] + [`TUNNEL_SETUP_BUDGET_MS`]), then the method
+    /// ([`sv_smart::METHOD_BUDGET_MS`]). `forced` names the candidate instead of
+    /// taking the head of the flow order — §17's node pass uses it to try the
+    /// candidates behind the blamed node.
+    ///
+    /// Nothing here blames or closes anything: a verdict of `Failed` is evidence
+    /// about this node, and only §15/§17 decide what to do with it.
+    pub(crate) async fn tunnel_probe(
+        identity: &ProbeIdentity,
+        forced: Option<&sv_model::Node>,
+    ) -> TunnelVerdict {
+        let (group, node) = match (tunnel_route(identity), forced) {
+            (Some((group, _)), Some(node)) => (group, node.clone()),
+            (Some((group, node)), None) => (group, node),
+            (None, _) => {
+                tracing::debug!(
+                    "smart probe: {} has no diallable stage-three route; tunnel leg skipped",
+                    identity.domain
+                );
+                return TunnelVerdict::Unavailable;
+            }
+        };
+        // Leg 1: resolve the node's address and make sure a host route for it is
+        // exempt, off the runtime because the check shells out to `route.exe`.
+        // `Err` means no address could be made safe, and the node is then not
+        // dialled at all — dialling into our own TUN would "succeed" against our
+        // netstack and tell us the tunnel is healthy. That is not evidence about
+        // the tunnel, so it is `Unavailable`, and no socket is opened.
+        let node_for_addr = node.clone();
+        let checked = tokio::time::timeout(
+            Duration::from_millis(2_500),
+            tokio::task::spawn_blocking(move || {
+                crate::ensure_node_addr(&node_for_addr, Duration::from_millis(2_000))
+            }),
+        )
+        .await;
+        let addr = match checked {
+            Ok(Ok(Ok(addr))) => addr,
+            Ok(Ok(Err(why))) => {
+                tracing::warn!(
+                    "smart probe: node {} not dialled, its address is not exempt: {why}",
+                    node.name
+                );
+                return TunnelVerdict::Unavailable;
+            }
+            Ok(Err(_)) => {
+                return TunnelVerdict::Inconclusive;
+            }
+            Err(_) => {
+                tracing::warn!("smart probe: node {} exempt check timed out", node.name);
+                return TunnelVerdict::Inconclusive;
+            }
+        };
+        // Legs 2 and 3 together: `sv_out::open_tunnel` connects **and** does the
+        // tunnel handshake in one call, so the two budgets of §25 (node dial,
+        // tunnel TLS/auth) are spent as one deadline here; the phase name cannot
+        // separate them at this layer. What the split still buys is the cap
+        // arithmetic: 4 s + 5 s + the 4 s method leg is exactly
+        // [`TUNNEL_PROBE_CAP_MS`], and the caller caps the whole leg at that.
+        let endpoint = sv_out::Endpoint {
+            server: &node.server,
+            // The address the /32 host route was verified for, when there is one
+            // to pin; `None` means dial the name and let the node resolve it.
+            addr,
+            port: node.port,
+            sni: &node.sni,
+            password: &node.password,
+            skip_cert_verify: node.skip_cert_verify,
+        };
+        // Prefer the name: the node resolves it with its own (clean) DNS, so a
+        // poisoned local address cannot make a healthy tunnel answer 000.
+        let target = match identity.target.parse::<IpAddr>() {
+            Ok(ip) => sv_out::Target::Ip(std::net::SocketAddr::new(ip, identity.port)),
+            Err(_) => sv_out::Target::Domain(identity.target.clone(), identity.port),
+        };
+        let opened = tokio::time::timeout(
+            Duration::from_millis(NODE_DIAL_BUDGET_MS + TUNNEL_SETUP_BUDGET_MS),
+            sv_out::open_tunnel(&endpoint, &target),
+        )
+        .await;
+        let mut tunnel = match opened {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                return TunnelVerdict::Failed {
+                    phase: "tunnel",
+                    reason: e.to_string(),
+                };
+            }
+            Err(_) => {
+                return TunnelVerdict::Failed {
+                    phase: "tunnel",
+                    reason: format!(
+                        "the node dial and tunnel handshake passed {} ms",
+                        NODE_DIAL_BUDGET_MS + TUNNEL_SETUP_BUDGET_MS
+                    ),
+                };
+            }
+        };
+        // Leg 3: the configured method, over the tunnel, with the same head-only
+        // rule the direct probe uses (§3.2: a `HEAD` never waits for a body, and
+        // a 5xx answer is a failure).
+        let spec_target = target_of(&identity.domain, &identity.request, identity.method);
+        let started = Instant::now();
+        let method = async {
+            match identity.method {
+                Method::Tls => {
+                    let _tls = tls_handshake(tunnel, &spec_target.host).await?;
+                    Ok::<(), io::Error>(())
+                }
+                Method::Http => {
+                    let request = match spec_target.kind {
+                        Kind::Url => url_request(&spec_target),
+                        _ => http_request(&identity.domain, &identity.request),
+                    };
+                    exchange(&mut tunnel, &request).await
+                }
+            }
+        };
+        let method_ok = tokio::time::timeout(Duration::from_millis(method_budget_ms()), method)
+            .await
+            .is_ok_and(|result| result.is_ok());
+        let method_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if !method_ok {
+            return TunnelVerdict::Failed {
+                phase: "method",
+                reason: format!(
+                    "{} did not answer through {} inside {} ms",
+                    identity.domain,
+                    node.name,
+                    method_budget_ms()
+                ),
+            };
+        }
+        // The tunnel answered. Before this becomes a switch the node has to be the
+        // one a flow would actually dial next (§17): record the success, then
+        // re-read the order and require this node at the head. A node that is
+        // parked, deprioritised by cost, or missing from the refreshed list is not
+        // the route the flow would take, so a switch to it would be a switch to
+        // nothing.
+        let token = crate::health::endpoint_fp(&node);
+        crate::health::note_ok(&node.name, token, method_ms as f64);
+        let head = crate::select::flow_order_from(group as usize, &crate::live_nodes())
+            .into_iter()
+            .next();
+        if head.as_ref().map(|next| next.name.as_str()) != Some(node.name.as_str()) {
+            tracing::debug!(
+                "smart probe: tunnel answered on {} but the flow order starts at {:?}; no switch",
+                node.name,
+                head.map(|n| n.name)
+            );
+            return TunnelVerdict::Inconclusive;
+        }
+        TunnelVerdict::Validated {
+            group: group as u32,
+            node: node.name.clone(),
+            endpoint_fp: token,
+            method_ms,
+        }
+    }
+
+    /// §14.2 with §15.2: what this round answers the flows waiting on it, and the
+    /// selection identity that answer is valid for (`0` = none).
+    ///
+    /// A round may only promise what it committed and had confirmed:
+    ///
+    /// - a §7 [`CommitReceipt`] is the entry ticket for `Alternative`/`Tunnel`, and
+    ///   `validated_rev` is the receipt's rev — the number §15.4 re-checks against
+    ///   the live row and against the round stored for the planner;
+    /// - `Tunnel` additionally needs the §16 verdict that named the group and the
+    ///   node. A row that reached stage three without a validated tunnel (a
+    ///   tunnel-only row, whose only exit is stage three) cannot be promised to
+    ///   flows that are already failing on it;
+    /// - no receipt and no move is `NoAlternative`: the round measured and found
+    ///   nothing better, which is an answer, and a fact;
+    /// - no receipt **with** a move, or a round that measured nothing trustworthy,
+    ///   is `Inconclusive`. An unconfirmed commit is not an answer: the state may
+    ///   have moved while the hosts record or the file did not, and a flow told to
+    ///   drop on that basis dies either way.
+    pub(crate) fn round_publication(
+        committed: Option<&Domain>,
+        receipt: Option<&CommitReceipt>,
+        verdict: Option<&TunnelVerdict>,
+        measured: bool,
+    ) -> (Outcome, u64) {
+        match (committed, receipt) {
+            (Some(row), Some(receipt)) => {
+                if row.state == sv_smart::State::Tunnel {
+                    match verdict {
+                        Some(TunnelVerdict::Validated { group, node, .. }) => (
+                            Outcome::Tunnel {
+                                group: *group,
+                                node: node.clone(),
+                                route: crate::smart::route_id_for(row),
+                            },
+                            receipt.rev(),
+                        ),
+                        _ => (Outcome::Inconclusive, 0),
+                    }
+                } else {
+                    (
+                        Outcome::Alternative {
+                            route: crate::smart::route_id_for(row),
+                        },
+                        receipt.rev(),
+                    )
+                }
+            }
+            (Some(_), None) => (Outcome::Inconclusive, 0),
+            (None, _) if measured => (Outcome::NoAlternative, 0),
+            (None, _) => (Outcome::Inconclusive, 0),
+        }
     }
 
     /// Whether a refreshed pin is a real change. `at_ms` is stamped on every
@@ -2325,10 +2892,18 @@ mod imp {
     /// reload makes the swap fail, and the samples are re-applied to the new
     /// snapshot by name. A generation that moved on means the entry was
     /// reconfigured while the probes were in flight, so the sample is dropped.
+    ///
+    /// `tunnel` is §3.3's fourth vote: the round's `TunnelVerdict` (§16) narrowed
+    /// to a `TunnelSample` at this boundary, travelling with the two family
+    /// samples into `Domain::apply`. A row moves to stage three only on
+    /// `TunnelSample::Validated`; a round that did not measure the tunnel — no
+    /// tunnel exit, or the probe never ran because a direct family answered —
+    /// hands `NotMeasured`, which is not evidence and keeps the row where it was.
     pub(crate) fn update_live(
         spec: &ProbeSpec,
         v4: Sample,
         v6: Sample,
+        tunnel: TunnelSample,
         probes: (ProbeFamily, ProbeFamily),
         now_ms: u64,
         jitter: i32,
@@ -2369,7 +2944,7 @@ mod imp {
                 // `apply` refreshes each measured side and skips
                 // `NotMeasured`, so an unselected family never erases its
                 // last real sample.
-                let transitioned = entry.apply(v4, v6, now_ms).is_some();
+                let transitioned = entry.apply(v4, v6, tunnel, now_ms).is_some();
                 entry.next_check_ms =
                     now_ms.saturating_add(jittered_interval_ms(entry.retry_interval_s(), jitter));
                 // A round with no measurement must not erase a previous
@@ -2618,8 +3193,9 @@ mod imp {
     /// previously stored round, the one the live row still agrees with, stays
     /// available, and hosts cannot pick up an address that never committed.
     ///
-    /// `tunnel` is `NotMeasured` for now: §16's tunnel pass is the only source of
-    /// that evidence, and until it lands a direct round has none.
+    /// `tunnel` is this round's §16 verdict narrowed to a `TunnelSample`: what the
+    /// planner and §15.4 get to read about the tunnel, recorded with the round that
+    /// measured it rather than with a later one.
     pub(crate) fn record_committed_round(
         spec: &ProbeSpec,
         updated: &Domain,
@@ -2627,6 +3203,7 @@ mod imp {
         at_ms: u64,
         persisted: bool,
         hosts: &crate::hosts_file::Outcome,
+        tunnel: TunnelSample,
     ) -> Option<CommitReceipt> {
         let Some(receipt) = commit_receipt(&spec.domain, updated, persisted, hosts) else {
             tracing::warn!(
@@ -3457,10 +4034,13 @@ mod imp {
             .clone()
     }
 
-    async fn tls_handshake(
-        tcp: tokio::net::TcpStream,
+    async fn tls_handshake<S>(
+        tcp: S,
         domain: &str,
-    ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    ) -> io::Result<tokio_rustls::client::TlsStream<S>>
+    where
+        S: AsyncReadExt + AsyncWriteExt + Unpin,
+    {
         let name = rustls_pki_types::ServerName::try_from(domain.trim_end_matches('.').to_string())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         tls_connector().connect(name, tcp).await
@@ -3755,6 +4335,7 @@ mod imp {
                 &spec,
                 attempt.outcome.sample,
                 Sample::NotMeasured,
+                TunnelSample::NotMeasured,
                 (v4, v6),
                 1_000,
                 0,
@@ -3809,7 +4390,7 @@ mod imp {
 
             let v4 = ProbeFamily { sample: Sample::Failed, addr: None, method_ms: None, tcp_ms: None, ok: false };
             let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-            let updated = update_live(&spec, Sample::Failed, Sample::NotMeasured, (v4, v6), 1_000, 0);
+            let updated = update_live(&spec, Sample::Failed, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, v6), 1_000, 0);
             assert!(
                 updated.and_then(|entry| entry.pin).is_none(),
                 "a failed fallback publishes no pin"
@@ -5043,7 +5624,7 @@ mod tests {
             tcp_ms: None,
             ok: false,
         };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, v6), 1_000, 0)
             .expect("the round commits while A is live");
 
         // The same write with the identity still live does land, so the refusal
@@ -5202,7 +5783,7 @@ mod tests {
         };
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, v6), 1_000, 0)
             .expect("a pin change must be returned for persistence");
         assert_eq!(updated.pin.as_ref().and_then(|p| p.ips.first()).map(String::as_str), Some("203.0.113.9"));
         assert_eq!(updated.generation, 0, "pin refresh is not a state transition");
@@ -5216,6 +5797,7 @@ mod tests {
                 &spec,
                 Sample::Fast,
                 Sample::NotMeasured,
+                TunnelSample::NotMeasured,
                 (v4, v6),
                 2_000,
                 0
@@ -5422,7 +6004,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            super::imp::record_committed_round(&spec, &updated, &probes, 3_000, true, &missed)
+            super::imp::record_committed_round(&spec, &updated, &probes, 3_000, true, &missed, TunnelSample::NotMeasured)
                 .is_none(),
             "an unverified commit owes no round"
         );
@@ -5443,7 +6025,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 3_000, true, &landed)
+        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 3_000, true, &landed, TunnelSample::NotMeasured)
             .expect("the record confirms the commit");
         assert_eq!(receipt.rev(), 2);
         let stored = last_probe(name).expect("the round is published");
@@ -5505,7 +6087,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 5_000, true, &landed)
+        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 5_000, true, &landed, TunnelSample::NotMeasured)
             .expect("the record matches the kept pin");
         let stored = last_probe(name).expect("recorded");
         assert_eq!(receipt.rev(), 4);
@@ -5567,7 +6149,7 @@ mod tests {
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
 
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched.clone()), 1_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched.clone()), 1_000, 0)
             .expect("the first address is a move");
         assert_eq!(updated.selection_rev, 1, "installing an address is a move");
         assert_eq!(
@@ -5580,7 +6162,7 @@ mod tests {
         // does not, so the rev must not churn (§6).
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         assert!(
-            super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched.clone()), 2_000, 0)
+            super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched.clone()), 2_000, 0)
                 .is_none(),
             "a re-stamp writes nothing"
         );
@@ -5595,7 +6177,7 @@ mod tests {
 
         // A different address is a move again.
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.10".into()), method_ms: Some(4), tcp_ms: Some(4), ok: true };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 3_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched), 3_000, 0)
             .expect("the new address is a move");
         assert_eq!(updated.selection_rev, 2, "a family/address change bumps the rev");
         assert_eq!(updated.pin.as_ref().map(|pin| pin.rev_stamp), Some(2));
@@ -5629,7 +6211,7 @@ mod tests {
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
 
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 2_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched), 2_000, 0)
             .expect("the adopted stamp is a change worth persisting, the address is not");
         assert_eq!(updated.selection_rev, 5, "re-measuring the pin invents no move");
         assert_eq!(
@@ -5674,7 +6256,7 @@ mod tests {
 
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 1_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched), 1_000, 0)
             .expect("a new address over a row that already moved is still a move");
         assert_eq!(
             updated.selection_rev, 10,
@@ -5715,7 +6297,7 @@ mod tests {
         };
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 1_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched), 1_000, 0)
             .expect("the round commits");
         assert_eq!(updated.selection_rev, 1);
         assert!(persist_transition(&path, &updated, "A", epoch), "the row is written");
@@ -5812,7 +6394,7 @@ mod tests {
 
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 2_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched), 2_000, 0)
             .expect("an adopted stamp is a change worth persisting");
         assert_eq!(updated.selection_rev, 5, "keeping the address invents no move");
         assert_eq!(updated.pin.as_ref().map(|pin| pin.rev_stamp), Some(5));
@@ -5858,7 +6440,7 @@ mod tests {
 
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.10".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-        super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 1_000, 0);
+        super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched), 1_000, 0);
 
         let live = crate::routing_snapshot();
         let row = &live.smart.domains[0];
@@ -5902,7 +6484,7 @@ mod tests {
 
         let failed = ProbeFamily { sample: Sample::Failed, addr: None, method_ms: None, tcp_ms: None, ok: false };
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-        let updated = super::imp::update_live(&spec, Sample::Failed, Sample::NotMeasured, (failed, untouched), 1_000, 0);
+        let updated = super::imp::update_live(&spec, Sample::Failed, Sample::NotMeasured, TunnelSample::NotMeasured, (failed, untouched), 1_000, 0);
 
         let live = crate::routing_snapshot();
         let row = &live.smart.domains[0];
@@ -5966,6 +6548,7 @@ mod tests {
             &make_spec(epoch),
             Sample::Failed,
             Sample::NotMeasured,
+            TunnelSample::NotMeasured,
             (failed.clone(), untouched.clone()),
             2_000,
             0,
@@ -5995,6 +6578,7 @@ mod tests {
             &make_spec(epoch),
             Sample::Failed,
             Sample::NotMeasured,
+            TunnelSample::Validated,
             (failed, untouched),
             3_000,
             0,
@@ -6034,7 +6618,7 @@ mod tests {
         };
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, v6), 1_000, 0)
             .expect("a fresh pin is a change worth committing");
         assert_eq!(
             updated.pin.as_ref().map(|pin| pin.target.as_str()),
@@ -6115,7 +6699,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 20, true, &landed)
+        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 20, true, &landed, TunnelSample::NotMeasured)
             .expect("the record confirms the commit");
 
         let last = last_probe(name).expect("recorded");
@@ -6274,7 +6858,7 @@ mod tests {
         let mut live = profile_of(&path, "A");
         let entry = &mut live.domains[0];
         assert_eq!(
-            entry.apply(Sample::Failed, Sample::Failed, 61_000),
+            entry.apply(Sample::Failed, Sample::Failed, TunnelSample::Validated, 61_000),
             Some(State::Tunnel)
         );
         entry.generation = entry.generation.saturating_add(1);
@@ -6296,7 +6880,7 @@ mod tests {
         // reload: there is no streak to carry.
         let mut memory = reloaded.domains[0].clone();
         assert_eq!(
-            memory.apply(Sample::Fast, Sample::Fast, 181_000),
+            memory.apply(Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, 181_000),
             Some(State::Free)
         );
 
@@ -6306,7 +6890,7 @@ mod tests {
             .unwrap();
         let installed_entry = &mut installed.domains[0];
         assert_eq!(
-            installed_entry.apply(Sample::Fast, Sample::Fast, 181_001),
+            installed_entry.apply(Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, 181_001),
             Some(State::Free)
         );
         cleanup(&path);
@@ -6325,6 +6909,7 @@ mod tests {
         let now = 1_000_000u64;
         let slot = |at_ms: u64| RoundOutcome {
             base_rev: 1,
+            round_gen: 1,
             validated_rev: 1,
             join_set: HashSet::new(),
             outcome: Some(Outcome::NoAlternative),
@@ -6366,6 +6951,7 @@ mod tests {
         // exemption (see `an_open_slot_nobody_joined_is_reclaimed_like_an_answer`).
         let running = || RoundOutcome {
             base_rev: 1,
+            round_gen: 1,
             validated_rev: 0,
             join_set: HashSet::from([7u64]),
             outcome: None,
@@ -6373,6 +6959,7 @@ mod tests {
         };
         let published = |at_ms: u64| RoundOutcome {
             base_rev: 1,
+            round_gen: 1,
             validated_rev: 1,
             join_set: HashSet::new(),
             outcome: Some(Outcome::NoAlternative),
@@ -6427,6 +7014,7 @@ mod tests {
         let now = 1_000_000u64;
         let open = |at_ms: u64| RoundOutcome {
             base_rev: 1,
+            round_gen: 1,
             validated_rev: 0,
             join_set: HashSet::new(),
             outcome: None,
@@ -6434,6 +7022,7 @@ mod tests {
         };
         let waited = |at_ms: u64| RoundOutcome {
             base_rev: 1,
+            round_gen: 1,
             validated_rev: 0,
             join_set: HashSet::from([7u64]),
             outcome: None,
@@ -6449,6 +7038,7 @@ mod tests {
             ("p".to_string(), "answer.example".to_string()),
             RoundOutcome {
                 base_rev: 1,
+                round_gen: 1,
                 validated_rev: 1,
                 join_set: HashSet::new(),
                 outcome: Some(Outcome::NoAlternative),
@@ -6512,6 +7102,7 @@ mod tests {
                 key.clone(),
                 RoundOutcome {
                     base_rev: 3,
+                    round_gen: 3,
                     validated_rev: 0,
                     join_set: HashSet::new(),
                     outcome: None,
@@ -6521,17 +7112,41 @@ mod tests {
 
         // Another domain's publication is what reclaims it: the pass runs over the
         // whole map, and nothing exempts an in-flight round's stale slot from it.
-        publish_round_outcome(profile, "late-other.example", Outcome::NoAlternative, 8, 8)
-            .expect("published");
+        publish_round_outcome(
+            profile,
+            "late-other.example",
+            Outcome::NoAlternative,
+            8,
+            RoundToken { gen: 8, base_rev: 8 },
+        )
+        .expect("published");
         assert!(
             !round_outcomes().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key),
             "the stale unclaimed slot is reclaimed by the next round that runs"
         );
 
         // The late verdict lands, carrying the rev its own round opened at.
-        let published = publish_round_outcome(profile, name, Outcome::NoAlternative, 5, 3)
-            .expect("published");
+        let published = publish_round_outcome(
+            profile,
+            name,
+            Outcome::NoAlternative,
+            5,
+            RoundToken { gen: 3, base_rev: 3 },
+        )
+        .expect("published");
         assert_eq!(published.base_rev, 3, "a late verdict keeps the rev its round started at");
+        assert_eq!(published.round_gen, 3, "and the round that measured it stays the owner");
+        assert!(
+            publish_round_outcome(
+                profile,
+                name,
+                Outcome::NoAlternative,
+                5,
+                RoundToken { gen: 2, base_rev: 3 },
+            )
+            .is_none(),
+            "a round behind that owner cannot write the slot it just reclaimed"
+        );
         assert_eq!(published.validated_rev, 5, "the receipt is still recorded");
         assert_eq!(published.join_set, HashSet::new(), "a reclaimed join set is not resurrected");
 
@@ -6775,6 +7390,204 @@ mod tests {
         assert_eq!(crate::watchdog::superseded_pool_stats(now).entries, 1);
         crate::watchdog::drain_superseded_pool();
     }
+
+    // ---- Task 13 §16: the tunnel leg's route, and what a round may promise ----
+
+    /// A pipeline whose stage three sends everything to group 0, with no gate in
+    /// the way — the shape a user gets from the default three-stage plan.
+    #[cfg(windows)]
+    fn stage3_pipeline() -> sv_rules::pipeline::Pipeline {
+        use sv_rules::pipeline::{Decide, Decision, Gate, Mode};
+        sv_rules::pipeline::Pipeline {
+            first: Gate { name: "黑名单".into(), mode: Mode::Blacklist, entries: Vec::new() },
+            second: Gate { name: "白名单".into(), mode: Mode::Whitelist, entries: Vec::new() },
+            decide: Decide {
+                name: "统一处置".into(),
+                entries: vec![(sv_rules::Conditions::default(), Decision::Tunnel(0), "任何流量".into())],
+                default: Decision::Direct,
+            },
+            miss: Decision::Direct,
+        }
+    }
+
+    #[cfg(windows)]
+    fn direct_pipeline() -> sv_rules::pipeline::Pipeline {
+        let mut p = stage3_pipeline();
+        p.decide.entries.clear();
+        p.decide.default = sv_rules::pipeline::Decision::Direct;
+        p
+    }
+
+    #[cfg(windows)]
+    fn node_named(name: &str, server: &str, port: u16) -> sv_model::Node {
+        sv_model::Node::new(
+            1,
+            name.into(),
+            server.into(),
+            port,
+            "pw".into(),
+            "example.invalid".into(),
+            true,
+        )
+    }
+
+    /// §16: the leg measures the route the **relay** would have given this flow —
+    /// the same decision function, the same node order. A row the pipeline sends
+    /// direct, or a stage-three group with nothing diallable in it, has no tunnel
+    /// to measure, and the probe must not invent one.
+    #[cfg(windows)]
+    #[test]
+    fn the_tunnel_leg_only_measures_the_route_the_relay_would_take() {
+        let nodes = vec![node_named("hk", "198.51.100.7", 443)];
+        let groups = vec![crate::groups::Cfg {
+            id: "A".into(),
+            members: vec!["hk".into()],
+            ..Default::default()
+        }];
+        let hit = super::imp::tunnel_decision(&stage3_pipeline(), "tunnel-route.example", &nodes, &groups)
+            .expect("a stage-three route with a diallable group");
+        assert_eq!(hit.0, 0, "the group the decide stage named");
+        assert_eq!(hit.1.name, "hk", "and the head of that group's flow order");
+
+        // The same decision with an empty group: `resolve_action` degrades the
+        // proxy to direct, and an empty tunnel is not something to measure.
+        assert!(
+            super::imp::tunnel_decision(&stage3_pipeline(), "tunnel-route.example", &nodes, &[]).is_none(),
+            "a group that does not exist gives the flow no tunnel either"
+        );
+        assert!(
+            super::imp::tunnel_decision(&stage3_pipeline(), "tunnel-route.example", &[], &groups).is_none(),
+            "no nodes at all, no tunnel"
+        );
+        assert!(
+            super::imp::tunnel_decision(&direct_pipeline(), "tunnel-route.example", &nodes, &groups).is_none(),
+            "the row is not a stage-three row: nothing to measure"
+        );
+    }
+
+    /// §3.3's narrowing: only a validated verdict is a vote. "Nothing to measure"
+    /// and "could not be trusted" both reach the model as no vote, and a measured
+    /// failure as a failure — never as the silent `Tunnel` a direct failure used to
+    /// fall through to.
+    #[test]
+    fn only_a_validated_tunnel_verdict_votes() {
+        assert_eq!(
+            TunnelVerdict::Validated {
+                group: 3,
+                node: "hk".into(),
+                endpoint_fp: 9,
+                method_ms: 90,
+            }
+            .sample(),
+            TunnelSample::Validated
+        );
+        assert_eq!(
+            TunnelVerdict::Failed { phase: "tunnel", reason: "refused".into() }.sample(),
+            TunnelSample::Failed
+        );
+        assert_eq!(TunnelVerdict::Unavailable.sample(), TunnelSample::Inconclusive);
+        assert_eq!(TunnelVerdict::Inconclusive.sample(), TunnelSample::Inconclusive);
+        assert!(
+            TunnelVerdict::Unavailable != TunnelVerdict::Failed {
+                phase: "tunnel",
+                reason: String::new()
+            },
+            "'nothing to dial' and 'it broke' stay different facts for the panel"
+        );
+    }
+
+    /// §14.2 with §15.2: a round may only promise what it committed and had
+    /// confirmed. The rev it names is the receipt's, because that is the number
+    /// §15.4 re-checks against the live row and the stored round.
+    #[cfg(windows)]
+    #[test]
+    fn a_round_answers_with_what_it_actually_committed() {
+        use sv_smart::{Exits, Family, State};
+        let row = |state: State| {
+            let mut row = Domain::new("publish-cell.example");
+            row.state = state;
+            row.exits = Some(Exits::new(vec![Family::V4], state != State::Tunnel));
+            row.selection_rev = 7;
+            row
+        };
+        let direct = super::imp::CommitReceipt::Direct {
+            rev: 7,
+            family: Family::V4,
+            addr: "203.0.113.9".into(),
+            hosts: crate::hosts_file::Outcome {
+                applied: true,
+                ..Default::default()
+            },
+        };
+        let tunnel_receipt = super::imp::CommitReceipt::Tunnel {
+            rev: 8,
+            hosts: crate::hosts_file::Outcome { applied: true, ..Default::default() },
+        };
+
+        let (outcome, rev) = super::imp::round_publication(
+            Some(&row(State::ForceV4)),
+            Some(&direct),
+            None,
+            true,
+        );
+        assert_eq!(rev, 7, "the receipt's rev, not the round's base rev");
+        assert_eq!(
+            outcome,
+            Outcome::Alternative { route: crate::smart::route_id_for(&row(State::ForceV4)) },
+            "a confirmed direct commit is the alternative the flows are owed"
+        );
+
+        let validated = TunnelVerdict::Validated {
+            group: 3,
+            node: "hk".into(),
+            endpoint_fp: 9,
+            method_ms: 90,
+        };
+        let (outcome, rev) = super::imp::round_publication(
+            Some(&row(State::Tunnel)),
+            Some(&tunnel_receipt),
+            Some(&validated),
+            true,
+        );
+        assert_eq!(rev, 8);
+        assert_eq!(
+            outcome,
+            Outcome::Tunnel {
+                group: 3,
+                node: "hk".into(),
+                route: crate::smart::route_id_for(&row(State::Tunnel)),
+            },
+            "the tunnel arm names the node the §16 dial validated"
+        );
+
+        // A row that reached stage three without a measured tunnel (a tunnel-only
+        // row) is not a promise the failing flows can bank on.
+        assert_eq!(
+            super::imp::round_publication(Some(&row(State::Tunnel)), Some(&tunnel_receipt), None, true),
+            (Outcome::Inconclusive, 0),
+            "no §16 verdict, no tunnel answer"
+        );
+
+        // A move the receipt did not confirm is not an answer either.
+        assert_eq!(
+            super::imp::round_publication(Some(&row(State::ForceV4)), None, None, true),
+            (Outcome::Inconclusive, 0),
+            "the state moved but the hosts record or the file did not"
+        );
+
+        // Nothing moved and the round measured: an answer, and a fact.
+        assert_eq!(
+            super::imp::round_publication(None, None, None, true),
+            (Outcome::NoAlternative, 0),
+            "test 24: nothing better, so the flow latches and keeps its connection"
+        );
+        // Nothing moved and nothing trustworthy was measured.
+        assert_eq!(
+            super::imp::round_publication(None, None, None, false),
+            (Outcome::Inconclusive, 0),
+            "an empty round is not evidence that there is no alternative"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6970,4 +7783,5 @@ mod packet_tests {
         .expect("EOF before a head must return");
         assert_eq!(out.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
+
 }

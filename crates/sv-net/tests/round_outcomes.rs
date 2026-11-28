@@ -142,6 +142,168 @@ fn a_reclaimed_slot_is_reopened_at_the_live_rev_by_its_first_joiner() {
 }
 
 #[test]
+fn only_begin_round_advances_the_round_token() {
+    // §14.2 with Task 13's owner token: the slot always names the round that owns
+    // it, and only `begin_round` — a round *starting* — moves that ownership. A
+    // joiner, a reload, or a publication all leave it alone, which is what makes
+    // `publish_round_outcome`'s refusal mean "a newer round owns this slot"
+    // instead of "the row moved".
+    let _guard = guard();
+    let (profile, name) = ("round-token", "token.example");
+    install_round_row(profile, &[name], 5);
+    let opened = sv_net::probe::begin_round(profile, name).expect("a live row opens the round");
+    assert!(opened.round_gen > 0, "a started round carries a token");
+
+    let joined = sv_net::probe::join_round(profile, name, 41).expect("the round is there to join");
+    assert_eq!(
+        joined.round_gen, opened.round_gen,
+        "a join joins the round that is running; it never takes the slot over"
+    );
+    assert_eq!(joined.base_rev, opened.base_rev, "and it never restamps it");
+
+    // The row moves and a NEW round starts against it: that is the only thing that
+    // moves ownership, and the older round's token is now behind it.
+    install_round_row(profile, &[name], 7);
+    let next = sv_net::probe::begin_round(profile, name).expect("a live row opens the new round");
+    assert_eq!(next.base_rev, 7, "a started round stamps the live rev");
+    assert!(
+        next.round_gen > opened.round_gen,
+        "the token is a per-domain counter, not a copy of the rev"
+    );
+    let joined = sv_net::probe::join_round(profile, name, 42).unwrap();
+    assert_eq!(joined.round_gen, next.round_gen, "the new round owns the slot");
+
+    // A publication is not a claim on the slot either.
+    let published = sv_net::probe::publish_round_outcome(
+        profile,
+        name,
+        sv_net::probe::Outcome::NoAlternative,
+        7,
+        next.token(),
+    )
+    .expect("the owner publishes");
+    assert_eq!(published.round_gen, next.round_gen);
+    assert_eq!(published.token(), next.token(), "the token is the round's identity");
+}
+
+#[test]
+fn a_join_that_reopens_a_reclaimed_slot_leaves_its_round_the_owner() {
+    // The Task 11 residual, now pinned. `join_round` legitimately reopens a slot
+    // the reclaim pass took, at the rev the row carries **now** — that is what
+    // §14.3's coverage then decides on. The round that is still measuring and was
+    // opened against the older rev still owns the key, so its verdict publishes.
+    // Keying the refusal on `base_rev` alone dropped it: the flow sat
+    // `ProbePending` until §19.3's sweep for a verdict that existed.
+    let _guard = guard();
+    let profile = "round-reclaim-token";
+    let name = "reclaim-token.example";
+    let fillers: Vec<String> =
+        (1..sv_smart::MAX_DOMAINS).map(|i| format!("reclaim-filler-{i}.example")).collect();
+    let mut names: Vec<&str> = vec![name];
+    names.extend(fillers.iter().map(String::as_str));
+    install_round_row(profile, &names, 3);
+
+    let opened = sv_net::probe::begin_round(profile, name).expect("the round opens at rev 3");
+    assert!(opened.join_set.is_empty(), "an unclaimed round can be reclaimed");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for filler in &fillers {
+        sv_net::probe::begin_round(profile, filler).expect("a live row opens the filler");
+    }
+
+    // The row moved, and the slot is gone: the flow that finally asks reopens it
+    // against the live rev.
+    install_round_row(profile, &names, 9);
+    let reopened = sv_net::probe::join_round(profile, name, 95).expect("a live row reopens it");
+    assert_eq!(reopened.base_rev, 9, "reopened at the live rev (§14.2)");
+    assert_eq!(
+        reopened.round_gen, opened.round_gen,
+        "and still owned by the round that started"
+    );
+
+    let published = sv_net::probe::publish_round_outcome(
+        profile,
+        name,
+        sv_net::probe::Outcome::NoAlternative,
+        0,
+        opened.token(),
+    )
+    .expect("the round that owns the key publishes");
+    assert!(published.published(), "its verdict is the answer this slot owes");
+    assert_eq!(published.round_gen, opened.round_gen, "the owner is unchanged");
+    assert_eq!(
+        published.base_rev, 9,
+        "the reopen's stamp survives: coverage stays the joiner's rev"
+    );
+    assert!(
+        published.join_set.contains(&95),
+        "the flow that reopened the slot is the one the verdict answers"
+    );
+}
+
+#[test]
+fn a_lost_slot_is_recreated_at_the_token_and_rev_the_round_carried() {
+    // A running round can lose its slot to the reclaim pass (unclaimed, oldest
+    // under the cap). Its publication recreates the entry, and the entry has to
+    // come back as **that** round's: the rev it measured and the token it holds.
+    // Reopening at the live rev or re-issuing a token would let a verdict measured
+    // against an older row answer a joiner that never asked it.
+    let _guard = guard();
+    let profile = "round-lost-token";
+    let name = "lost-token.example";
+    let fillers: Vec<String> =
+        (1..sv_smart::MAX_DOMAINS).map(|i| format!("lost-filler-{i}.example")).collect();
+    let mut names: Vec<&str> = vec![name];
+    names.extend(fillers.iter().map(String::as_str));
+    install_round_row(profile, &names, 4);
+
+    let opened = sv_net::probe::begin_round(profile, name).expect("the round opens at rev 4");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for filler in &fillers {
+        sv_net::probe::begin_round(profile, filler).expect("a live row opens the filler");
+    }
+    assert!(
+        sv_net::probe::round_outcome(profile, name).is_none(),
+        "the slot the round opened is gone"
+    );
+
+    // The row moved on to rev 11 while it was measuring, and no newer round ever
+    // started for the key: the entry the publication recreates is the round's own.
+    install_round_row(profile, &names, 11);
+    let published = sv_net::probe::publish_round_outcome(
+        profile,
+        name,
+        sv_net::probe::Outcome::NoAlternative,
+        0,
+        opened.token(),
+    )
+    .expect("the older round still owns its own token");
+    assert_eq!(published.base_rev, 4, "measured against rev 4, stamped as rev 4");
+    assert_eq!(published.round_gen, opened.round_gen, "as the round that measured it");
+    assert!(
+        sv_net::probe::publish_round_outcome(
+            profile,
+            name,
+            sv_net::probe::Outcome::NoAlternative,
+            0,
+            opened.token(),
+        )
+        .is_some(),
+        "the owner may publish again into its own slot"
+    );
+    assert!(
+        sv_net::probe::publish_round_outcome(
+            profile,
+            name,
+            sv_net::probe::Outcome::NoAlternative,
+            0,
+            sv_net::probe::RoundToken { gen: opened.round_gen - 1, base_rev: 4 },
+        )
+        .is_none(),
+        "a round that fell behind the slot's owner cannot write it"
+    );
+}
+
+#[test]
 fn publication_mutates_the_slot_in_place_and_keeps_the_join_set() {
     let _guard = guard();
     let (profile, name) = ("round-publish", "round-publish.example");
@@ -157,7 +319,7 @@ fn publication_mutates_the_slot_in_place_and_keeps_the_join_set() {
             route: sv_net::RouteId { state: sv_smart::State::Free, pin_fp: 4 },
         },
         3,
-        opened.base_rev,
+        opened.token(),
     )
     .expect("published");
     assert!(published.published() && !published.running());
@@ -181,12 +343,13 @@ fn a_new_round_rewrites_the_slot_and_keeps_the_join_set() {
     let (profile, name) = ("round-restart", "round-restart.example");
     install_round_row(profile, &[name], 4);
     sv_net::probe::join_round(profile, name, 31);
+    let owner = sv_net::probe::round_outcome(profile, name).unwrap().token();
     sv_net::probe::publish_round_outcome(
         profile,
         name,
         sv_net::probe::Outcome::NoAlternative,
         4,
-        4,
+        owner,
     );
     let finished = sv_net::probe::round_outcome(profile, name).unwrap();
     assert!(finished.published());
@@ -244,13 +407,17 @@ async fn a_superseded_round_cannot_publish_into_a_newer_rounds_slot() {
     assert_eq!(opened.base_rev, 9, "the slot now belongs to the newer round");
 
     // The old round's verdict arrives: refused, and nothing about the slot moves.
+    // The refusal is the **token**'s doing, not the rev's: `begin_round` moved the
+    // owner, so this measurement is a superseded round's whatever its `base_rev`
+    // happens to say.
+    assert!(old.round_gen < opened.round_gen, "begin_round is what advanced the owner");
     assert!(
         sv_net::probe::publish_round_outcome(
             profile,
             name,
             sv_net::probe::Outcome::NoAlternative,
             3,
-            3,
+            old.token(),
         )
         .is_none(),
         "a superseded round no longer owns the slot"
@@ -299,7 +466,7 @@ async fn a_superseded_round_cannot_publish_into_a_newer_rounds_slot() {
         name,
         sv_net::probe::Outcome::NoAlternative,
         9,
-        9,
+        opened.token(),
     )
     .expect("the current round publishes");
     assert!(published.published(), "the slot is published at last");
@@ -344,13 +511,13 @@ async fn the_await_needs_a_round_at_the_intent_rev_or_later() {
     let _guard = guard();
     let (profile, name) = ("round-rev", "round-rev.example");
     install_round_row(profile, &[name], 7);
-    sv_net::probe::join_round(profile, name, 51);
+    let owner = sv_net::probe::join_round(profile, name, 51).unwrap().token();
     sv_net::probe::publish_round_outcome(
         profile,
         name,
         sv_net::probe::Outcome::NoAlternative,
         7,
-        7,
+        owner,
     );
     let slot = sv_net::probe::round_outcome(profile, name).unwrap();
     let before = slot.at_ms.saturating_sub(1);
@@ -370,13 +537,13 @@ async fn the_await_refuses_a_publication_that_predates_the_intent() {
     let _guard = guard();
     let (profile, name) = ("round-await", "round-await.example");
     install_round_row(profile, &[name], 5);
-    sv_net::probe::join_round(profile, name, 61);
+    let owner = sv_net::probe::join_round(profile, name, 61).unwrap().token();
     sv_net::probe::publish_round_outcome(
         profile,
         name,
         sv_net::probe::Outcome::NoAlternative,
         5,
-        5,
+        owner,
     );
 
     // An intent stamped *after* that publication is a new intent: what sits in
@@ -411,7 +578,7 @@ async fn the_await_refuses_a_publication_that_predates_the_intent() {
                 route: sv_net::RouteId { state: sv_smart::State::Free, pin_fp: 6 },
             },
             5,
-            5,
+            owner,
         );
     });
     let hit = sv_net::probe::await_round_outcome(
@@ -464,7 +631,7 @@ async fn a_scheduled_round_publishes_the_rev_it_started_at() {
         name,
         sv_net::probe::Outcome::NoAlternative,
         0,
-        opened.base_rev,
+        opened.token(),
     )
     .expect("a round with no joiner still publishes");
     assert_eq!(published.base_rev, 6, "the stamp a joiner would have set");

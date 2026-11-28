@@ -406,10 +406,23 @@ impl Domain {
     /// current state and the hysteresis streak alone. `Slow` is a success: a slow
     /// address still serves the domain, and it never counts against itself.
     ///
+    /// `tunnel` is §3.3's fourth vote: what this **same** round's tunnel probe
+    /// (`sv_net::probe::tunnel_probe`, §16) made of the tunnel, already narrowed
+    /// to `TunnelSample`. It only matters once every selected direct family has
+    /// failed, and there it is decisive in the negative direction: `Tunnel` is
+    /// committed on `Validated` alone, because stage three is a route the round
+    /// proved, not the place a direct failure falls to.
+    ///
     /// `now_ms` is measured on the caller's clock. Residency is a comparison of
     /// two values from that clock, which is why tests can advance 60 seconds
     /// without sleeping.
-    pub fn apply(&mut self, v4: Sample, v6: Sample, now_ms: u64) -> Option<State> {
+    pub fn apply(
+        &mut self,
+        v4: Sample,
+        v6: Sample,
+        tunnel: TunnelSample,
+        now_ms: u64,
+    ) -> Option<State> {
         // Each selected family updates its own display sample; NotMeasured is
         // "not selected", not a failed measurement.
         if v4 != Sample::NotMeasured {
@@ -419,7 +432,7 @@ impl Domain {
             self.last.v6 = v6;
         }
 
-        let target = classify(&self.exit_set(), v4, v6)?;
+        let target = classify(&self.exit_set(), v4, v6, tunnel)?;
         if target == self.state {
             self.pending = None;
             self.streak = 0;
@@ -679,6 +692,28 @@ impl Smart {
     }
 }
 
+/// The failure half of [`classify`], on its own: every **selected** family
+/// answered `Failed` or `Absent`, and none of them is `Inconclusive` or
+/// `NotMeasured`. That is the round's answer "nothing direct serves this domain",
+/// which is the only situation where a tunnel measurement is worth taking — so
+/// `sv_net`'s probe asks it before spending §16's tunnel budget, and both
+/// questions have one answer here rather than two implementations that can drift.
+///
+/// A row with no selected family at all is not a failure vote: the tunnel is its
+/// only exit regardless of what this round measured (§3.3).
+pub fn direct_failure_vote(exits: &Exits, v4: Sample, v6: Sample) -> bool {
+    use Sample::{Absent, Failed, Inconclusive, NotMeasured};
+    if exits.families.is_empty() {
+        return false;
+    }
+    let v4_failed = !exits.family_enabled(Family::V4) || matches!(v4, Failed | Absent);
+    let v6_failed = !exits.family_enabled(Family::V6) || matches!(v6, Failed | Absent);
+    let unknown = (exits.family_enabled(Family::V4)
+        && matches!(v4, Inconclusive | NotMeasured))
+        || (exits.family_enabled(Family::V6) && matches!(v6, Inconclusive | NotMeasured));
+    v4_failed && v6_failed && !unknown
+}
+
 /// The transition table, filtered by what the row may use.
 ///
 /// Only selected families are evidence, and the two verdicts of a completed
@@ -687,12 +722,27 @@ impl Smart {
 /// `slow_ms = 800` stays direct (the pin and the hosts record carry that
 /// address). A success on any selected family means direct — `Free` when both
 /// selected families answered, `ForceV4`/`ForceV6` when only one did. Every
-/// selected family failing (`Failed` or `Absent`) means the tunnel when the user
-/// allows it, otherwise direct with no family choice. Unselected, `NotMeasured`
-/// and `Inconclusive` samples never vote, so `None` means "no opinion, keep the
-/// current state".
-pub fn classify(exits: &Exits, v4: Sample, v6: Sample) -> Option<State> {
-    use Sample::{Absent, Failed, Fast, Inconclusive, NotMeasured, Slow};
+/// selected family failing (`Failed` or `Absent`) means the tunnel **only when
+/// this same round validated the tunnel** (§3.3, §16) — see below. Unselected,
+/// `NotMeasured` and `Inconclusive` samples never vote, so `None` means "no
+/// opinion, keep the current state".
+///
+/// The all-failed arm is where `tunnel` decides. A direct failure on its own used
+/// to fall through to `State::Tunnel` whenever the user allowed the tunnel, which
+/// is how a row ended up on a node that was also broken: the switch was never
+/// measured, and the flow that prompted the round was killed on the strength of a
+/// guess. `Tunnel` is now committed on `TunnelSample::Validated` alone — the
+/// verdict of a dial that reached a node and got the target method to answer, in
+/// this round. `Failed`, `Inconclusive` and `NotMeasured` keep the row exactly
+/// where it is, pin and hosts record included, and the caller says so to the
+/// flows that asked (§15.4).
+///
+/// A row with **no selected direct family at all** is the exception, and it is not
+/// a switch: the tunnel is its only exit, so the row is on stage three whatever
+/// this round measured, and `decide` sends it there on the exit set rather than on
+/// the state. The tunnel probe for such a row is §17's job.
+pub fn classify(exits: &Exits, v4: Sample, v6: Sample, tunnel: TunnelSample) -> Option<State> {
+    use Sample::{Fast, Slow};
 
     let v4_ok = exits.family_enabled(Family::V4) && matches!(v4, Fast | Slow);
     let v6_ok = exits.family_enabled(Family::V6) && matches!(v6, Fast | Slow);
@@ -709,14 +759,14 @@ pub fn classify(exits: &Exits, v4: Sample, v6: Sample) -> Option<State> {
         return exits.tunnel.then_some(State::Tunnel);
     }
 
-    let v4_failed = !exits.family_enabled(Family::V4) || matches!(v4, Failed | Absent);
-    let v6_failed = !exits.family_enabled(Family::V6) || matches!(v6, Failed | Absent);
-    let unknown = (exits.family_enabled(Family::V4)
-        && matches!(v4, Inconclusive | NotMeasured))
-        || (exits.family_enabled(Family::V6) && matches!(v6, Inconclusive | NotMeasured));
-
-    if v4_failed && v6_failed && !unknown {
-        return Some(if exits.tunnel { State::Tunnel } else { State::Free });
+    if direct_failure_vote(exits, v4, v6) {
+        if !exits.tunnel {
+            return Some(State::Free);
+        }
+        return match tunnel {
+            TunnelSample::Validated => Some(State::Tunnel),
+            TunnelSample::NotMeasured | TunnelSample::Failed | TunnelSample::Inconclusive => None,
+        };
     }
     None
 }
