@@ -350,6 +350,58 @@ fn install_startup_groups(path: &std::path::Path) -> usize {
     n
 }
 
+/// How long one `run_relay` call may live before it tears the machine back down
+/// on its own. The whole contract of the `seconds` argument, stated once:
+///
+/// - `0` — **no deadline.** The run ends only on an explicit stop
+///   (`quit`/`stop_requested`), the caller's own traffic ceiling (`max_mb`), or
+///   a real data-plane failure (Wintun receive error, netstack stopped
+///   consuming). This is what the resident engine passes.
+/// - nonzero — a bounded run: the caller gets a window it can rely on ending,
+///   which is what the one-shot `tun-relay` harness needs so a hand-run probe
+///   can never leave the machine captured. (`tun-smoke` does not come through
+///   here: `sv_net::run` owns its own, tighter 30 s window.)
+///
+/// A timer here is not a safety net for the engine: the deadline ends the accept
+/// loop, and the tail teardown deletes every route and drops every live flow.
+/// The engine used to pass 3600, so the machine was rebuilt once an hour and
+/// every connection in flight died with it; anything shorter was worse (a 120 s
+/// budget looked like periodic disconnects while browsing). `0` must never be
+/// turned into a one-second or otherwise clamped budget — a clamped zero makes
+/// the engine flap its routes dozens of times a minute.
+#[cfg(any(windows, test))]
+pub fn relay_run_budget(seconds: u64) -> Option<Duration> {
+    (seconds != 0).then(|| Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+mod run_budget_tests {
+    use super::relay_run_budget;
+    use std::time::Duration;
+
+    /// The engine's value. Zero means "run until someone says stop": nothing in
+    /// this process may delete the routes on a clock.
+    #[test]
+    fn zero_seconds_arms_no_deadline() {
+        assert_eq!(
+            relay_run_budget(0),
+            None,
+            "0 must mean no deadline, not a clamped one-second run"
+        );
+    }
+
+    /// The one-shot command keeps its bounded window: `tun-relay --seconds 20`
+    /// still comes back on its own, and so does the old hourly value if anyone
+    /// asks for it by hand.
+    #[test]
+    fn nonzero_seconds_stay_bounded() {
+        assert_eq!(relay_run_budget(1), Some(Duration::from_secs(1)));
+        assert_eq!(relay_run_budget(6), Some(Duration::from_secs(6)));
+        assert_eq!(relay_run_budget(20), Some(Duration::from_secs(20)));
+        assert_eq!(relay_run_budget(3600), Some(Duration::from_secs(3600)));
+    }
+}
+
 #[cfg(not(windows))]
 pub fn run_relay(
     _sub: &str,
@@ -2025,11 +2077,18 @@ mod imp {
                 );
             }
 
-            // Honour the caller's budget. Capping it here tore down every live
-            // connection (and the routes) every two minutes, which looked like
-            // periodic disconnects while browsing; the loop already polls
-            // `stop_requested()` every 500 ms, so a long budget is safe.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds.max(1));
+            // The caller's run length, in one place: `0` arms no deadline at all,
+            // nonzero arms a bounded window. Nothing below may reintroduce a
+            // clock — when the deadline fires the tail deletes every route and
+            // drops every connection that was still carrying traffic, which is
+            // exactly the periodic disconnect the engine must never do. The ways
+            // out that stay are the real ones: `stop` (the caller's traffic
+            // ceiling), `stop_requested()` (an explicit quit), and
+            // `data_plane_failed` (the device or netstack stopped working). All
+            // three are polled on the same 500 ms tick, so an unbounded run is
+            // still an answerable one.
+            let deadline =
+                super::relay_run_budget(seconds).map(|b| tokio::time::Instant::now() + b);
             let mut next_v6_dns_check = tokio::time::Instant::now() + Duration::from_secs(5);
             // Concurrent flows are the other half of the memory ceiling: every
             // accepted socket carries its own TCP buffers, so an unbounded
@@ -2080,17 +2139,24 @@ mod imp {
                 }
                 let stream = match accept {
                     Ok(Some((stream, _a, _b))) => stream,
+                    // The accept stream closed by itself (netstack stopped handing
+                    // out streams): nothing further can be accepted, so the run
+                    // ends and the tail puts the machine back. This is not a
+                    // clock — with `seconds == 0` there is no deadline to reach.
                     Ok(None) => break,
                     Err(_) => {
-                        // `stop` is the traffic-ceiling flag; the global one is
-                        // what the tray's 退出 sets. Without this the join in
-                        // `serve` waited for the full budget (an hour) while the
-                        // routes stayed installed — the machine was captured
-                        // with no visible app.
+                        // Every way out of an unbounded run, all polled on this
+                        // 500 ms tick: the caller's traffic ceiling (`stop`), an
+                        // explicit quit (`stop_requested()` — without it the
+                        // shutdown tail waited while the routes stayed installed,
+                        // a captured machine with no visible app), a dead data
+                        // plane, and the caller's own window when it asked for
+                        // one. The engine passes 0, so for it that last term is
+                        // never true.
                         if stop.load(Ordering::Relaxed)
                             || crate::stop_requested()
                             || data_plane_failed.load(Ordering::Relaxed)
-                            || tokio::time::Instant::now() >= deadline
+                            || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
                         {
                             break;
                         }

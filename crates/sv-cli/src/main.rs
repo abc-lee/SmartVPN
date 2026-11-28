@@ -87,6 +87,8 @@ enum Cmd {
     TunSmoke {
         #[arg(long, default_value = "203.0.113.9")]
         dest: String,
+        /// Window in seconds, capped at 30: a smoke run is always bounded, so it
+        /// can never leave the machine captured.
         #[arg(long, default_value_t = 6)]
         seconds: u64,
         #[arg(long)]
@@ -99,6 +101,11 @@ enum Cmd {
         sub: String,
         #[arg(long, default_value = "hk-example-1")]
         node: String,
+        /// Window in seconds. `0` = no window: the run then ends only when the
+        /// data plane dies or `--max-mb` is reached (this is what the resident
+        /// engine runs). A hand-run has no quit path, so stopping it means
+        /// killing the process, and a killed process cannot undo the routing —
+        /// run `smartvpn repair` afterwards.
         #[arg(long, default_value_t = 20)]
         seconds: u64,
         #[arg(long, default_value_t = false)]
@@ -2941,6 +2948,33 @@ fn claim_single_instance() -> bool {
 /// a cap, from their own `--max-mb`.
 const ENGINE_RELAY_CAP_MB: Option<u64> = None;
 
+/// How long the engine's relay run is allowed to live. `0` = no deadline: the run
+/// ends only on a real event — someone asks the engine to quit, the data plane
+/// dies, the accept stream closes, or the profile/adapter setup fails outright.
+/// It used to be 3600, and before that 120 — a deadline at this level is not a
+/// watchdog, it is a timer that deletes every route and drops every live flow
+/// while the supervision loop reinstalls them. `sv_net::relay::relay_run_budget`
+/// states the contract; `the_engine_relay_run_arms_no_deadline` below keeps it
+/// that way.
+const ENGINE_RELAY_SECONDS: u64 = 0;
+
+/// How long a relay run has to survive to count as a session rather than a failed
+/// attempt. Routes were installed, the adapter answered, traffic flowed: that run
+/// earned a prompt restart. Anything shorter is a run that died while coming up,
+/// and restarting it immediately would add and delete the default routes several
+/// times a second — a route flap is worse for the machine than staying down while
+/// the backoff ladder waits.
+const ENGINE_RELAY_MIN_HELD: Duration = Duration::from_secs(60);
+
+/// Whether a relay run that ended with nobody asking it to stop was a session
+/// (restart promptly, reset the backoff) or a failed attempt (pace it through the
+/// backoff ladder). With no deadline the only ways here are a closed accept
+/// stream or a data-plane teardown, so both have to be paced until one proves it
+/// can hold the machine.
+fn relay_run_was_held(ok: bool, held: Duration) -> bool {
+    ok && held >= ENGINE_RELAY_MIN_HELD
+}
+
 /// Does this probe round prove the tunnel works through some node **other**
 /// than the one that stalled? The stalled flow's own node is not its own
 /// witness: it reported the stall, and a round in which it is the only working
@@ -3874,15 +3908,25 @@ async fn serve(
             );
             // A VPN that silently stops capturing is the same class of failure
             // as an outage. If the relay returns while nobody asked it to stop,
-            // restart it with backoff and say so in the panel.
+            // restart it and say so in the panel. With no deadline (see
+            // `ENGINE_RELAY_SECONDS`) a return here is always a real event: the
+            // accept stream closed, the data plane died, or the adapter/profile
+            // setup failed.
             let mut attempt = 0u32;
             let mut backoff = 2u64;
             loop {
+                let run_started = Instant::now();
                 let report = sv_net::relay::run_relay(
-                    &sub, &node, 3600, None, false, false, false, None, None, false, false, None,
-                    ENGINE_RELAY_CAP_MB,
+                    &sub, &node, ENGINE_RELAY_SECONDS, None, false, false, false, None, None,
+                    false, false, None, ENGINE_RELAY_CAP_MB,
                 );
-                eprintln!("tun: stopped, ok={} notes={:?}", report.ok, report.notes);
+                let held = run_started.elapsed();
+                eprintln!(
+                    "tun: stopped after {}s, ok={} notes={:?}",
+                    held.as_secs(),
+                    report.ok,
+                    report.notes
+                );
                 if sv_net::stop_requested() {
                     *running.tun_note.lock().expect("tun_note poisoned") =
                         "已停止（用户退出）".into();
@@ -3890,8 +3934,9 @@ async fn serve(
                 }
                 let raw = if report.ok {
                     format!(
-                        "转发结束（{} 个决定）",
-                        report.direct_ok + report.proxied_ok + report.rejected
+                        "转发结束（{} 个决定，{}s）",
+                        report.direct_ok + report.proxied_ok + report.rejected,
+                        held.as_secs()
                     )
                 } else {
                     report
@@ -3900,19 +3945,26 @@ async fn serve(
                         .cloned()
                         .unwrap_or_else(|| "无原因".into())
                 };
-                if report.ok {
-                    // `run_relay` returns after its 120 s budget by design; that
-                    // is a healthy run, not an interruption. Without this reset
-                    // the engine gave up after six good runs (~12 minutes).
+                if relay_run_was_held(report.ok, held) {
+                    // A run that held the machine for a real session and then
+                    // ended on its own is a new session, not a symptom: reset the
+                    // ladder and come back promptly. This branch used to be the
+                    // normal path — the deadline ended every run, so the engine
+                    // rebuilt the machine on a clock and had to keep forgiving
+                    // itself for it. Nothing does that now.
                     attempt = 0;
                     backoff = 2;
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    relay_beating_sleep(200);
                     continue;
                 }
                 // Never give up: a logon start can beat the network by a
                 // minute (DHCP/VPN dial), and the old five-attempt cap left the
                 // machine uncaptured until a manual restart. Backoff is capped
                 // at 30 s, so recovery is prompt once the adapter is usable.
+                // The ladder is also what keeps a run that dies while coming up
+                // from becoming a route flap: adding and deleting the default
+                // routes several times a second hurts more than staying down
+                // between attempts (`relay_run_was_held`).
                 attempt = attempt.saturating_add(1);
                 *running.tun_note.lock().expect("tun_note poisoned") =
                     format!("转发中断，{backoff}s 后第 {attempt} 次重试：{raw}");
@@ -4443,6 +4495,42 @@ mod tests {
             ENGINE_RELAY_CAP_MB,
             None,
             "serve must pass None to run_relay; a cap belongs to the tun commands"
+        );
+    }
+
+    /// The other half of the same rule: the engine's run must not carry a clock
+    /// either. A deadline ends the accept loop, and the tail teardown then
+    /// deletes every route and drops every flow that was still carrying traffic.
+    /// 3600 here meant a rebuild of the machine once an hour; 120 meant one every
+    /// two minutes, which users reported as periodic disconnects.
+    #[test]
+    fn the_engine_relay_run_arms_no_deadline() {
+        assert_eq!(
+            sv_net::relay::relay_run_budget(ENGINE_RELAY_SECONDS),
+            None,
+            "serve must pass 0 to run_relay: only quit, the traffic cap or a dead data \
+             plane may end it, never a clock"
+        );
+    }
+
+    /// A relay run that ended on its own with no quit request has to be paced.
+    /// With no deadline the honest cases are "it held the machine for a long time
+    /// and the accept stream closed" (restart promptly) and "it died while coming
+    /// up" (back off). Restarting the second case immediately is a route flap:
+    /// default routes added and deleted several times a second.
+    #[test]
+    fn only_a_run_that_held_the_machine_restarts_promptly() {
+        assert!(
+            relay_run_was_held(true, Duration::from_secs(4000)),
+            "a long clean run was a session; reset the backoff"
+        );
+        assert!(
+            !relay_run_was_held(true, Duration::from_millis(5)),
+            "a clean run that died at once must be paced, not restarted at once"
+        );
+        assert!(
+            !relay_run_was_held(false, Duration::from_secs(4000)),
+            "a failed run is never a session, however long it lasted"
         );
     }
 

@@ -9,9 +9,9 @@
 >
 > **live：PID `21888`，`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「三十八、netstack socket 生命周期修复（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十、引擎不再按时钟拆机（2026-11-28）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
-最后更新：2026-11-27
+最后更新：2026-11-28
 
 ## 一、现在能做什么（已实测）
 
@@ -392,7 +392,8 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
 ### 代码审查（2026-11-22，四路并行）已修
 
 - 引擎监督循环：`run_relay` 每 120 秒正常返回一次，旧代码把“正常结束”算成一次中断，六次后（约 12 分钟）
-  永久放弃转发。现在成功返回会清零重试计数。
+  永久放弃转发。现在成功返回会清零重试计数。（**已过时**：清零只是把每小时一次的拆机容忍下来，引擎后来传的是
+  3600；2026-11-28 起引擎传 `0`，根本没有时钟 —— 见 §四十）
 - `measure()` 旧实现把参数 `nodes` 用整份订阅覆盖，所以“只探一个节点”实际探了全部 58 个，`probe_ok()`
   还取第一个完成的节点结果；现在只探传入的列表，`probe_ok` 按名字取行。
 - `dial_out` 在被 TUN 接管时不再回退到普通 `connect`（那会连进自己的 netstack，死节点探测成“通”）。
@@ -436,7 +437,8 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
   `engine.json` / `panel.url` / `engine.log` 并驱动 SYSTEM 引擎。单用户机器上可接受，多用户机器需要
   收紧 ACL（只给 SYSTEM + 当前用户）或把控制面改成命名管道 + 用户 SID 校验。
 - 引擎监督循环原来把“正常运行到时间预算”当失败，六次后放弃转发；已在 `report.ok` 分支清零（连带把
-  `run_relay` 的 120 秒硬上限去掉，它每两分钟会掐断所有连接）。
+  `run_relay` 的 120 秒硬上限去掉，它每两分钟会掐断所有连接）。（**已过时**：那条“去掉”只是换成 3600，
+  机器仍然每小时被拆一次；现在 `seconds = 0`，生产路径上没有任何 deadline —— 见 §四十）
 
 ### 退出与清理（实测）
 
@@ -1280,3 +1282,29 @@ target\release\smartvpn.exe repair
   - `oversized_log_is_truncated_at_runtime`（持有 append 写句柄时截断后继续写）
   - live 重启后 PID `21888`，`run.log` 大小/时间戳保持不变，`tun:true`
 - 旧的 `run.log` 不会被自动删除；需要清理时由用户删除。
+
+## 四十、引擎不再按时钟拆机（B1，2026-11-28）
+
+- 问题：`serve` 的转发监督循环把 `run_relay` 的 `seconds` 传成 **3600**（更早是 120）。到点之后 accept
+  循环退出，尾巴上的 `teardown` 删掉**全部**路由并丢掉当时正在跑的所有连接，监督循环 200 ms 后又把机器
+  装回去。于是每小时一次「断网」；120 s 那版就是用户报的「每两分钟断一次」。
+- 契约现在写死在一处：`sv_net::relay::relay_run_budget(seconds)`（`crates/sv-net/src/relay.rs`）。
+  - `0` = **没有 deadline**。引擎传 `ENGINE_RELAY_SECONDS = 0`，只会因为这些原因结束：用户退出
+    （`stop_requested()`，500 ms 一拍都查）、调用方自己要的流量上限（引擎传 `None`，所以引擎永远不走
+    这条）、数据面死了（Wintun 接收失败 / netstack 不再收包 / `Offer::Closed`）、accept 流自己关掉、
+    或者订阅/adapter/会话在启动阶段失败。
+  - 非 `0` = 有界窗口，给一次性的 `tun-relay` 用。`tun-smoke` 走的是另一个函数（`sv_net::run`，自带
+    30 s 上限），不受这次改动影响，照旧一定有界。
+  - `0` 绝不再被 `.max(1)` 抬成 1 秒：那等于把「每小时拆一次」改成「每秒拆一次」。
+- 监督循环（`crates/sv-cli/src/main.rs`）：没有时钟之后 `run_relay` 自己返回就是真事件，所以「正常结束 →
+  200 ms 后重启」这条老路取消了。现在只有 `ok` 且跑满 `ENGINE_RELAY_MIN_HELD = 60s` 的运行算一次会话
+  （清零退避、200 ms 后重启）；其余全部走 2→4→…→30 s 退避，永不放弃 —— 否则「起来就死」的循环会每秒
+  增删默认路由，比安静地停着更伤机器。等待仍然用 `relay_beating_sleep` 打心跳，watchdog 不会把退避误读成卡死。
+- 判据（纯函数，不碰 TUN，不联网）：
+  - `relay::run_budget_tests::zero_seconds_arms_no_deadline`
+  - `relay::run_budget_tests::nonzero_seconds_stay_bounded`
+  - `tests::the_engine_relay_run_arms_no_deadline` —— 先红过：`ENGINE_RELAY_SECONDS` 还是 3600 时它失败
+  - `tests::only_a_run_that_held_the_machine_restarts_promptly` —— 先红过：老实现只看 `ok`，不看时长
+- 验证：`cargo test -p sv-net -p sv-cli` 与 `cargo test --workspace` 全绿。**未**重启/停止 live，**未**跑
+  `repair`，**未**起第二个 boot，**未**改 policy/hosts/routes。本条只改代码与文档，线上进程要拿到它需要
+  用户自己批准的重启。
