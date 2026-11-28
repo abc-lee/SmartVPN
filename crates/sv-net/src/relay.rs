@@ -353,14 +353,17 @@ fn install_startup_groups(path: &std::path::Path) -> usize {
 /// How long one `run_relay` call may live before it tears the machine back down
 /// on its own. The whole contract of the `seconds` argument, stated once:
 ///
-/// - `0` — **no deadline.** The run ends only on an explicit stop
-///   (`quit`/`stop_requested`), the caller's own traffic ceiling (`max_mb`), or
-///   a real data-plane failure (Wintun receive error, netstack stopped
-///   consuming). This is what the resident engine passes.
-/// - nonzero — a bounded run: the caller gets a window it can rely on ending,
-///   which is what the one-shot `tun-relay` harness needs so a hand-run probe
-///   can never leave the machine captured. (`tun-smoke` does not come through
-///   here: `sv_net::run` owns its own, tighter 30 s window.)
+/// - `0` — **no deadline.** The run ends only on a real event: an explicit stop
+///   (`quit` → `stop_requested`), the caller's own traffic ceiling (`max_mb`), a
+///   data-plane failure (Wintun receive error, netstack stopped consuming or
+///   sending), the accept stream closing, or a setup failure before there is
+///   anything to forward. This is what the resident engine passes.
+/// - nonzero — a bounded run. The window is evaluated at the top of every
+///   accept-loop iteration and on every idle tick, so a machine that keeps
+///   handing out new connections cannot carry the run past it. That is what the
+///   one-shot `tun-relay` harness relies on: a hand-run probe cannot leave the
+///   machine captured. (`tun-smoke` does not come through here: `sv_net::run`
+///   owns its own, tighter 30 s window.)
 ///
 /// A timer here is not a safety net for the engine: the deadline ends the accept
 /// loop, and the tail teardown deletes every route and drops every live flow.
@@ -374,10 +377,35 @@ pub fn relay_run_budget(seconds: u64) -> Option<Duration> {
     (seconds != 0).then(|| Duration::from_secs(seconds))
 }
 
+/// Whether the accept loop must stop taking work **this iteration**: an explicit
+/// quit, the caller's traffic ceiling, a dead data plane, or the caller's own
+/// window having elapsed (`None` = no window was asked for).
+///
+/// The loop asks twice per iteration — before waiting for the next stream, and
+/// again on the idle tick — because the arm that *received* a stream is the busy
+/// one. At `406f180` this condition lived only in the timeout arm, so a machine
+/// that produced a new connection every iteration never evaluated it: a
+/// `tun-relay --seconds N` window overran under load, and a quit waited on the
+/// packet path draining rather than on the loop. Asking up front bounds the
+/// delay to one accept wait (500 ms) plus teardown, with no new timer, thread or
+/// allocation. The data-plane flag is also checked after an accepted stream, so
+/// a dead device still stops the loop without waiting for the next tick.
+///
+/// `T` is the loop's clock type, which keeps the rule testable without a runtime.
+fn relay_run_over<T: PartialOrd + Copy>(
+    stop: bool,
+    quit: bool,
+    data_plane_failed: bool,
+    now: T,
+    deadline: Option<T>,
+) -> bool {
+    stop || quit || data_plane_failed || deadline.is_some_and(|d| now >= d)
+}
+
 #[cfg(test)]
 mod run_budget_tests {
-    use super::relay_run_budget;
-    use std::time::Duration;
+    use super::{relay_run_budget, relay_run_over};
+    use std::time::{Duration, Instant};
 
     /// The engine's value. Zero means "run until someone says stop": nothing in
     /// this process may delete the routes on a clock.
@@ -399,6 +427,43 @@ mod run_budget_tests {
         assert_eq!(relay_run_budget(6), Some(Duration::from_secs(6)));
         assert_eq!(relay_run_budget(20), Some(Duration::from_secs(20)));
         assert_eq!(relay_run_budget(3600), Some(Duration::from_secs(3600)));
+    }
+
+    /// The arm that **received** a stream used to consult nothing but the
+    /// data-plane flag (false below), so a busy machine — a new TUN connection
+    /// every iteration, which is exactly what a live browser does — never
+    /// evaluated the window, the quit, or the traffic ceiling. The predicate the
+    /// loop now asks at the top of every iteration must answer "over" there.
+    #[test]
+    fn a_busy_accept_iteration_still_honours_window_and_stop() {
+        let t0 = Instant::now();
+        let window = Some(t0 + Duration::from_secs(20));
+        assert!(
+            relay_run_over(false, false, false, t0 + Duration::from_secs(25), window),
+            "25 s into a 20 s window: the iteration that got a stream must end the run"
+        );
+        assert!(
+            relay_run_over(false, true, false, t0, window),
+            "a quit while accepts keep arriving must end the run"
+        );
+        assert!(
+            relay_run_over(true, false, false, t0, window),
+            "the caller's traffic ceiling must end the run whatever the accept stream is doing"
+        );
+        assert!(
+            relay_run_over(false, false, true, t0, None),
+            "a dead data plane ends the run even with no window"
+        );
+        // And the answers must not be "always yes": the engine has no window at
+        // all, and a bounded run must not end before its window.
+        assert!(
+            !relay_run_over(false, false, false, t0 + Duration::from_secs(86_400), None),
+            "the engine runs until someone says stop"
+        );
+        assert!(
+            !relay_run_over(false, false, false, t0 + Duration::from_secs(19), window),
+            "19 s into a 20 s window: a bounded run keeps going"
+        );
     }
 }
 
@@ -2081,14 +2146,29 @@ mod imp {
             // nonzero arms a bounded window. Nothing below may reintroduce a
             // clock — when the deadline fires the tail deletes every route and
             // drops every connection that was still carrying traffic, which is
-            // exactly the periodic disconnect the engine must never do. The ways
-            // out that stay are the real ones: `stop` (the caller's traffic
-            // ceiling), `stop_requested()` (an explicit quit), and
-            // `data_plane_failed` (the device or netstack stopped working). All
-            // three are polled on the same 500 ms tick, so an unbounded run is
-            // still an answerable one.
+            // exactly the periodic disconnect the engine must never do.
             let deadline =
                 super::relay_run_budget(seconds).map(|b| tokio::time::Instant::now() + b);
+            // The one question that ends this loop: an explicit quit
+            // (`stop_requested()` — without it the shutdown tail waited while the
+            // routes stayed installed, a captured machine with no visible app),
+            // the caller's traffic ceiling (`stop`), a dead data plane, and the
+            // caller's own window when it asked for one (the engine passes 0, so
+            // for it that term is never true). Asked at the top of every
+            // iteration **and** on the idle tick: the arm that received a stream
+            // is the busy one, so checking only when the accept wait times out
+            // would let a machine that keeps producing new connections postpone a
+            // quit and overrun a bounded window. Worst case now: one 500 ms
+            // accept wait, then teardown.
+            let run_over = || {
+                super::relay_run_over(
+                    stop.load(Ordering::Relaxed),
+                    crate::stop_requested(),
+                    data_plane_failed.load(Ordering::Relaxed),
+                    tokio::time::Instant::now(),
+                    deadline,
+                )
+            };
             let mut next_v6_dns_check = tokio::time::Instant::now() + Duration::from_secs(5);
             // Concurrent flows are the other half of the memory ceiling: every
             // accepted socket carries its own TCP buffers, so an unbounded
@@ -2097,6 +2177,11 @@ mod imp {
             let flow_slots = Arc::new(tokio::sync::Semaphore::new(super::MAX_CONCURRENT_FLOWS));
             let refuse_log = std::sync::Mutex::new(None::<std::time::Instant>);
             loop {
+                // Ask before waiting for the next stream, or a stream that never
+                // idles would postpone the answer indefinitely.
+                if run_over() {
+                    break;
+                }
                 // Poll in slices so a traffic-ceiling stop can end the loop and
                 // let the normal cleanup path run.
                 let accept =
@@ -2145,19 +2230,10 @@ mod imp {
                     // clock — with `seconds == 0` there is no deadline to reach.
                     Ok(None) => break,
                     Err(_) => {
-                        // Every way out of an unbounded run, all polled on this
-                        // 500 ms tick: the caller's traffic ceiling (`stop`), an
-                        // explicit quit (`stop_requested()` — without it the
-                        // shutdown tail waited while the routes stayed installed,
-                        // a captured machine with no visible app), a dead data
-                        // plane, and the caller's own window when it asked for
-                        // one. The engine passes 0, so for it that last term is
-                        // never true.
-                        if stop.load(Ordering::Relaxed)
-                            || crate::stop_requested()
-                            || data_plane_failed.load(Ordering::Relaxed)
-                            || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
-                        {
+                        // Idle tick: the same question as at the top of the loop
+                        // (`run_over` — quit, traffic ceiling, dead data plane,
+                        // and the caller's own window when it asked for one).
+                        if run_over() {
                             break;
                         }
                         continue;

@@ -1290,9 +1290,12 @@ target\release\smartvpn.exe repair
   装回去。于是每小时一次「断网」；120 s 那版就是用户报的「每两分钟断一次」。
 - 契约现在写死在一处：`sv_net::relay::relay_run_budget(seconds)`（`crates/sv-net/src/relay.rs`）。
   - `0` = **没有 deadline**。引擎传 `ENGINE_RELAY_SECONDS = 0`，只会因为这些原因结束：用户退出
-    （`stop_requested()`，500 ms 一拍都查）、调用方自己要的流量上限（引擎传 `None`，所以引擎永远不走
-    这条）、数据面死了（Wintun 接收失败 / netstack 不再收包 / `Offer::Closed`）、accept 流自己关掉、
+    （`stop_requested()`）、调用方自己要的流量上限（引擎传 `None`，所以引擎永远不走这条）、
+    数据面死了（Wintun 接收失败 / netstack 不再收包 / `Offer::Closed`）、accept 流自己关掉、
     或者订阅/adapter/会话在启动阶段失败。
+  - 这条判断（`relay_run_over`）在 **每一轮 accept 循环开头**和空转拍各问一次。以前只在
+    「等流超时」那条分支问：机器每秒都在建新连接时那一支永远不超时，于是 `tun-relay --seconds N`
+    会在负载下超窗，退出请求也要等包路径排空才被看见。现在最坏只多等一次 500 ms 的 accept 等待。
   - 非 `0` = 有界窗口，给一次性的 `tun-relay` 用。`tun-smoke` 走的是另一个函数（`sv_net::run`，自带
     30 s 上限），不受这次改动影响，照旧一定有界。
   - `0` 绝不再被 `.max(1)` 抬成 1 秒：那等于把「每小时拆一次」改成「每秒拆一次」。

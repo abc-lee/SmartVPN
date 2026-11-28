@@ -101,8 +101,10 @@ enum Cmd {
         sub: String,
         #[arg(long, default_value = "hk-example-1")]
         node: String,
-        /// Window in seconds. `0` = no window: the run then ends only when the
-        /// data plane dies or `--max-mb` is reached (this is what the resident
+        /// Window in seconds, re-checked on every accept-loop iteration, so a
+        /// busy machine cannot carry the run past it. `0` = no window: the run
+        /// then ends only on a real event — `--max-mb`, a dead data plane, the
+        /// accept stream closing, or a setup failure (this is what the resident
         /// engine runs). A hand-run has no quit path, so stopping it means
         /// killing the process, and a killed process cannot undo the routing —
         /// run `smartvpn repair` afterwards.
