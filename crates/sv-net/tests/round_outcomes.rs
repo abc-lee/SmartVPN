@@ -665,3 +665,123 @@ async fn a_scheduled_round_publishes_the_rev_it_started_at() {
         "and the await takes it as the answer to a rev-6 intent (§15.2)"
     );
 }
+
+/// A row as a **committed** round leaves it: state, pin and the bumped rev, with
+/// the pin stamped at that same rev (§6).
+fn install_pinned_row(profile: &str, name: &str, rev: u64, addr: &str) {
+    let mut row = sv_smart::Domain::new(name);
+    row.selection_rev = rev;
+    row.next_check_ms = u64::MAX;
+    row.state = sv_smart::State::Free;
+    row.pin = Some(sv_smart::Pin {
+        family: sv_smart::Family::V4,
+        ips: vec![addr.into()],
+        source: "probe".into(),
+        at_ms: 1_000,
+        target: String::new(),
+        rev_stamp: rev,
+    });
+    let mut model = sv_smart::Smart::default();
+    model.domains = vec![row];
+    sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+        profile,
+        smart: Arc::new(model),
+    });
+}
+
+/// Publishes a round the way the scheduler does, against the row as it is live
+/// right now — which is what `base_rev` and the verification both read.
+fn published(
+    profile: &str,
+    name: &str,
+    validated_rev: u64,
+    outcome: sv_net::probe::Outcome,
+) -> sv_net::probe::RoundOutcome {
+    let opened = sv_net::probe::begin_round(profile, name).expect("a live row opens the round");
+    sv_net::probe::publish_round_outcome(profile, name, outcome, validated_rev, opened.token())
+        .expect("the round's own publication")
+}
+
+/// §15.4 (tests 22/43): what the failure pass closes on is not "the route moved"
+/// but "the live selection **is** the one this round validated": the published
+/// rev, the published route and the live row have to agree.
+#[test]
+fn a_round_answers_only_with_a_commit_the_live_row_still_carries() {
+    let _guard = guard();
+    let (profile, name) = ("pass-verify", "pass-verify.example");
+    install_pinned_row(profile, name, 9, "203.0.113.50");
+    let route = sv_net::route_id(name).expect("a pinned row has a route");
+
+    let slot = published(profile, name, 9, sv_net::probe::Outcome::Alternative { route });
+    assert_eq!(
+        sv_net::probe::round_commit(profile, name, &slot),
+        Some(9),
+        "the rev the receipt published, and nothing else about the row moved"
+    );
+    // A pin installed after the validated rev: the rev moved **and** the address
+    // did (test 19's third pin).
+    install_pinned_row(profile, name, 10, "203.0.113.51");
+    assert_eq!(
+        sv_net::probe::round_commit(profile, name, &slot),
+        None,
+        "the row the round validated is no longer the live one"
+    );
+
+    // The same rev, a different address: the route identity moved on its own.
+    install_pinned_row(profile, name, 9, "203.0.113.52");
+    assert_eq!(
+        sv_net::probe::round_commit(profile, name, &slot),
+        None,
+        "a third pin after the validated rev is not this round's alternative"
+    );
+
+    // A pin cleared at the same rev: pin_fp 0, so the route the round named is gone.
+    install_round_row(profile, &[name], 9);
+    assert_eq!(sv_net::probe::round_commit(profile, name, &slot), None, "the pin was withdrawn");
+
+    // A name this profile stopped managing has no configured row to verify at all.
+    install_round_row(profile, &["pass-verify-gone.example"], 9);
+    assert_eq!(sv_net::probe::round_commit(profile, name, &slot), None, "no live row");
+    assert_eq!(
+        sv_net::probe::round_commit("pass-verify-other", name, &slot),
+        None,
+        "and another profile never sees this answer"
+    );
+}
+
+/// The tunnel answer verifies the same way, against the tunnel route: state
+/// `Tunnel`, no pin, the receipt's rev.
+#[test]
+fn a_tunnel_answer_verifies_against_the_published_tunnel_route() {
+    let _guard = guard();
+    let (profile, name) = ("pass-tunnel", "pass-tunnel.example");
+    let mut row = sv_smart::Domain::new(name);
+    row.selection_rev = 12;
+    row.next_check_ms = u64::MAX;
+    row.state = sv_smart::State::Tunnel;
+    let mut model = sv_smart::Smart::default();
+    model.domains = vec![row];
+    sv_net::install_routing(sv_net::RoutingUpdate::Smart { profile, smart: Arc::new(model) });
+    let route = sv_net::route_id(name).expect("a stage-three row has a route");
+
+    let slot = published(profile, name, 12, sv_net::probe::Outcome::Tunnel {
+        group: 3,
+        node: "hk".into(),
+        route,
+    });
+    assert_eq!(sv_net::probe::round_commit(profile, name, &slot), Some(12));
+
+    // A round that finished with nothing usable has no rev to close on, and a
+    // route-named outcome with no §7 receipt is not a promise (§7, test 13).
+    let empty = published(profile, name, 0, sv_net::probe::Outcome::NoAlternative);
+    assert_eq!(sv_net::probe::round_commit(profile, name, &empty), None);
+    let unreceipted = sv_net::probe::RoundOutcome {
+        validated_rev: 0,
+        ..slot.clone()
+    };
+    assert_eq!(
+        sv_net::probe::round_commit(profile, name, &unreceipted),
+        None,
+        "no receipt, no close, whatever the published route says"
+    );
+}

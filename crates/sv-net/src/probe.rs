@@ -1815,6 +1815,48 @@ pub async fn await_round_outcome(
     tokio::time::timeout(budget, wait).await.unwrap_or(None)
 }
 
+/// §15.4's confirmation: the live selection **is** the one this round validated.
+///
+/// Not "the route moved", which is what the shipped pass asked: a route that moved
+/// to something else says nothing about the alternative this round measured. The
+/// triple that has to hold is the receipt, the rev and the route —
+///
+/// - the round published an `Alternative`/`Tunnel` **with** a §7 receipt, and
+///   `validated_rev` is that receipt's rev ([`round_publication`] refuses every
+///   route-named outcome without one). A hosts write that did not apply, or whose
+///   resolver flush failed, never produced a receipt, so this is where "hosts
+///   receipt clean" is decided; the `0` guard is here because the pass closes on
+///   the answer this returns, not on the publisher's discipline;
+/// - the live row **of this profile** still carries that rev: a pin installed or
+///   cleared after the round, or a reload that bumped the row, moves it;
+/// - the live route identity is the one the outcome named. Another group taking the
+///   name over, or a different address under the same state, fails here.
+///
+/// `None` is not a failure of the round: §15.4 latches the covered flows
+/// `StaleGeneration` and spends nothing.
+pub fn round_commit(profile: &str, domain: &str, slot: &RoundOutcome) -> Option<u64> {
+    let route = match slot.outcome.as_ref()? {
+        Outcome::Alternative { route } => *route,
+        Outcome::Tunnel { route, .. } => *route,
+        Outcome::NoAlternative | Outcome::Inconclusive => return None,
+    };
+    if slot.validated_rev == 0 {
+        return None;
+    }
+    let routing = crate::routing::routing_snapshot();
+    if routing.profile != profile {
+        return None;
+    }
+    let row = routing
+        .smart
+        .domains
+        .iter()
+        .find(|entry| entry.domain.as_str() == domain)?;
+    (row.selection_rev == slot.validated_rev
+        && crate::smart::route_id_for(row) == route)
+        .then_some(slot.validated_rev)
+}
+
 /// Milliseconds since the Unix epoch: the clock the scheduler, persistence and
 /// the failure counter share.
 pub fn now_ms() -> u64 {
@@ -2800,6 +2842,72 @@ mod imp {
             node: node.name.clone(),
             endpoint_fp: token,
             method_ms,
+        }
+    }
+
+    /// §17: the node pass's candidates — the group's own dial order with the
+    /// blamed node taken out, in order, capped by [`MAX_NODE_CANDIDATES`]. The
+    /// coordinator is a serial consumer, so the pass is bounded rather than
+    /// opportunistic: at most two candidates, each inside
+    /// [`TUNNEL_PROBE_CAP_MS`], `NODE_PROBE_TOTAL_BUDGET_MS` over all of them.
+    /// Parked nodes are already absent from the order, so a node the pass parked
+    /// on an earlier pass cannot come back as its own replacement.
+    pub(crate) fn node_candidates_from(
+        group: usize,
+        nodes: &[sv_model::Node],
+        blamed: &str,
+    ) -> Vec<String> {
+        crate::select::flow_order_from(group, nodes)
+            .into_iter()
+            .map(|n| n.name)
+            .filter(|name| name != blamed)
+            .take(MAX_NODE_CANDIDATES)
+            .collect()
+    }
+
+    /// §17's stale-order rule, against a node list the caller holds. After the
+    /// park and the `note_ok`, the fix has to be **observable**: the blamed node
+    /// must be gone from the order entirely (not merely not first) and the
+    /// validated node must be the head. "Validated somewhere ahead" is not
+    /// enough — the next flow dials the head, so any other order means that flow
+    /// re-fails on the same node and this pass bought nothing.
+    pub(crate) fn node_order_fixed_from(
+        group: usize,
+        nodes: &[sv_model::Node],
+        validated: &str,
+        blamed: &str,
+    ) -> bool {
+        let order = crate::select::flow_order_from(group, nodes);
+        !order.iter().any(|n| n.name == blamed)
+            && order.first().map(|n| n.name.as_str()) == Some(validated)
+    }
+
+    /// The live-list pair of [`node_candidates_from`]: the group as the flow's
+    /// identity names it, the nodes as the relay has them.
+    pub fn node_candidates(group: u32, blamed: &str) -> Vec<String> {
+        node_candidates_from(group as usize, &crate::live_nodes(), blamed)
+    }
+
+    /// The live-list pair of [`node_order_fixed_from`], re-read **after** the park.
+    pub fn node_order_fixed(group: u32, validated: &str, blamed: &str) -> bool {
+        node_order_fixed_from(group as usize, &crate::live_nodes(), validated, blamed)
+    }
+
+    /// §17: one candidate's measurement, named. The pass validates its own path,
+    /// so this is the only forced-node entry point in the codebase — the
+    /// scheduled round always measures the head (§16). A name that is not a live
+    /// node has nothing to measure.
+    ///
+    /// Both arguments are owned so the returned future owns its own inputs: the
+    /// coordinator holds one identity and hands candidate after candidate to this,
+    /// and a borrow of either would not outlive the call.
+    pub async fn node_probe(identity: ProbeIdentity, node: String) -> TunnelVerdict {
+        match crate::live_nodes().into_iter().find(|n| n.name == node) {
+            Some(candidate) => tunnel_probe(&identity, Some(&candidate)).await,
+            None => {
+                tracing::debug!("smart probe: node {node} is no longer a live node; no measurement");
+                TunnelVerdict::Unavailable
+            }
         }
     }
 
@@ -4478,6 +4586,12 @@ mod imp {
 }
 
 pub use imp::spawn;
+
+/// §17: the node pass's probe side. The coordinator owns the pass because it is
+/// the only place that holds the flow's identity; these are the three calls that
+/// need the node list, the selector's order and the dial.
+#[cfg(windows)]
+pub use imp::{node_candidates, node_order_fixed, node_probe};
 
 #[cfg(all(test, windows))]
 pub(crate) use imp::evaluate_sync_round;
@@ -7462,6 +7576,76 @@ mod tests {
         assert!(
             super::imp::tunnel_decision(&direct_pipeline(), "tunnel-route.example", &nodes, &groups).is_none(),
             "the row is not a stage-three row: nothing to measure"
+        );
+    }
+
+    /// §17 (test 52): the node pass's candidates are the group's own dial order
+    /// with the blamed node removed, capped at two. The blamed node is never its
+    /// own replacement, and a serial coordinator never walks past the cap — the
+    /// budget arithmetic (§25) is only honest because the list is bounded.
+    #[cfg(windows)]
+    #[test]
+    fn the_node_pass_candidates_are_the_order_behind_the_blamed_node() {
+        let nodes = [
+            ("np-blamed", 1),
+            ("np-second", 2),
+            ("np-third", 3),
+            ("np-fourth", 4),
+        ]
+        .iter()
+        .map(|(name, cost)| {
+            let mut n = node_named(name, "198.51.100.9", 443);
+            n.cost_multiplier = *cost;
+            n
+        })
+        .collect::<Vec<_>>();
+
+        let picked = super::imp::node_candidates_from(0, &nodes, "np-blamed");
+        assert_eq!(picked, ["np-second", "np-third"], "in dial order, behind the blamed node");
+        assert_eq!(picked.len(), super::MAX_NODE_CANDIDATES, "and no further");
+
+        // A parked node is already out of the order, so a node this pass parked
+        // earlier cannot come back as a candidate.
+        crate::health::park("np-blamed");
+        assert_eq!(
+            super::imp::node_candidates_from(0, &nodes, "np-blamed"),
+            ["np-second", "np-third"],
+            "parking changes nothing about the cap or the order"
+        );
+    }
+
+    /// §17 (tests 51/52): the stale-order rule. After the park and the `note_ok`,
+    /// the blamed node has to be gone from the order **entirely** and the validated
+    /// node has to be the head: the next flow dials the head, so any other order
+    /// means it re-fails and this pass bought nothing observable.
+    #[cfg(windows)]
+    #[test]
+    fn the_node_pass_needs_the_witness_at_the_head_and_the_blamed_node_gone() {
+        let nodes = [("np-head", 1), ("np-next", 2)]
+            .iter()
+            .map(|(name, cost)| {
+                let mut n = node_named(name, "198.51.100.10", 443);
+                n.cost_multiplier = *cost;
+                n
+            })
+            .collect::<Vec<_>>();
+
+        // Nothing parked: the blamed node is still the head, so a candidate that
+        // answered is not the route the next flow would take.
+        assert!(
+            !super::imp::node_order_fixed_from(0, &nodes, "np-next", "np-head"),
+            "the blamed node is still at the head: the fix is not observable"
+        );
+
+        crate::health::note_ok("np-next", crate::health::endpoint_fp(&nodes[1]), 60.0);
+        crate::health::park("np-head");
+        assert!(
+            super::imp::node_order_fixed_from(0, &nodes, "np-next", "np-head"),
+            "parked out, witness at the head"
+        );
+        assert!(
+            !super::imp::node_order_fixed_from(0, &nodes, "np-late-witness", "np-head"),
+            "a validated node that is not the head does not satisfy the rule"
         );
     }
 

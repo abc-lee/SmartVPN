@@ -2898,42 +2898,6 @@ fn relay_run_was_held(ok: bool, held: Duration) -> bool {
     ok && held >= ENGINE_RELAY_MIN_HELD
 }
 
-/// Does this probe round prove the tunnel works through some node **other**
-/// than the one that stalled? The stalled flow's own node is not its own
-/// witness: it reported the stall, and a round in which it is the only working
-/// node says nothing about the leg being broken. A discarded (`stale`) round has
-/// no rows at all, so it confirms nothing either.
-fn node_confirms_other(round: &Value, failed: &str) -> bool {
-    round["rows"].as_array().is_some_and(|rows| {
-        rows.iter().any(|row| {
-            row["ok"].as_bool() == Some(true) && row["node"].as_str() != Some(failed)
-        })
-    })
-}
-
-/// Did the route a stalled smart flow was opened under actually go away? The
-/// prompted probe counts only when the **same profile** now publishes a
-/// different route identity for the name: another state, or another address.
-/// The routing epoch is not part of the answer — it moves on every install,
-/// including the ones that change nothing — and a profile change is a different
-/// group taking the name over, not this route moving, so it confirms nothing.
-/// No route at all means the probe produced no route to move to.
-fn smart_route_confirmed(
-    profile: &str,
-    route: sv_net::smart::RouteId,
-    now_profile: &str,
-    now_route: Option<sv_net::smart::RouteId>,
-) -> bool {
-    now_profile == profile && now_route.is_some_and(|now| now != route)
-}
-
-/// How long a smart confirmation may wait for the prompted probe to land. A
-/// fixed sleep would either decide before the probe finished or outlast it, so
-/// the coordinator polls the model instead and stops at the first tick that
-/// shows the route moved.
-const SMART_CONFIRM_BUDGET: Duration = Duration::from_secs(10);
-const SMART_CONFIRM_POLL: Duration = Duration::from_millis(250);
-
 /// The cooldown key for a scope: the endpoint or the route it names, never a
 /// fingerprint or a route *identity* — both move every time the route does, and
 /// a key that moves with them restarts the backoff ladder on every refresh.
@@ -2968,96 +2932,333 @@ fn close_after_gate(
     Some(n)
 }
 
-/// What one Smart pass decided, so the verdict is testable apart from a live
-/// model and the coordinator only has to turn it into a log line.
+/// What one §15 failure pass decided, so the verdict is testable apart from a
+/// live model and a TUN, and the coordinator only has to turn it into a log line.
 #[cfg(windows)]
 #[derive(Debug)]
 enum SmartPass {
-    /// Entitled to close, and `n` of the flows the watchdog blamed closed.
-    Closed(usize),
-    /// Entitled to close, but the scope is still inside its cooldown.
-    Cooldown,
-    /// The route identity never moved inside the confirm budget: nothing closed.
-    RouteUnchanged,
+    /// The round's commit **verified**: `pooled` direct-origin flows left on the
+    /// old route entered the pool at step (a), then `closed` of the flows the
+    /// watchdog blamed closed through the ladder at step (b). A `0` here means the
+    /// scope held nothing unhealthy to close, and no ladder step was spent.
+    Committed { rev_new: u64, pooled: usize, closed: usize },
+    /// Verified, but the scope is inside its cooldown: no step spent, and the
+    /// flows step (a) pooled are still closed by the next reaper scan, not by the
+    /// 300 s residency sweep (§15.4's P4 ordering).
+    GateRefused { rev_new: u64, pooled: usize },
+    /// Nothing usable: the round finished with `NoAlternative`/`Inconclusive`, or
+    /// its `Tunnel` answer did not pass §17's order check. No commit, no close, no
+    /// pin or hosts change, no gate step; the covered flows latch
+    /// `NoAlternative` and live until the TCP/application timeout.
+    /// `tunnel_unconfirmed` says which of the two it was.
+    NoAlternative { tunnel_unconfirmed: bool },
+    /// The budget expired with the round still running (§14.4). This is **not** a
+    /// verdict: the flows stay `ProbePending`, nothing is closed, and the
+    /// publication wake delivers the late outcome.
+    Running,
+    /// The published answer is no longer the live selection (§15.4's last row):
+    /// the covered flows latch `StaleGeneration` and the pass spends nothing.
+    Stale,
 }
 
-/// One Smart reset pass: reprobe, confirm, close through the gate.
+/// §15's failure pass: **probe, then commit, then close**.
 ///
-/// `reprobe` is the probe-side half — quarantine the pin the flow failed on and
-/// ask the scheduler to choose again — and `published` is what the model
-/// publishes for the name now: the owning profile and its route identity. Both
-/// are arguments because the pass must be decided without a live model or a TUN.
+/// `reprobe` is §15.2's first step: quarantine the pin or peer the flow failed on
+/// and ask the scheduler to choose again, on the prompt channel — a route change is
+/// not a passive trigger and must not wait out the backoff. `outcome` is the await
+/// for that round's published verdict, bounded by the caller with
+/// [`sv_net::probe::PROBE_PASS_BUDGET_MS`]: the pass waits for the **answer the
+/// round owes the flows that joined it**, not for the model to start looking
+/// different.
 ///
-/// The confirmation is what separates a route that is merely slow from one that
-/// is black-holed, and it only means anything for a flow that has an identity to
-/// watch: `pin_fp` is the address half of the route. A flow opened before its
-/// row published a pin carries `pin_fp` 0, where the row's state is the whole of
-/// its route, and a name the installed model stopped managing has no route at
-/// all. For such a flow "wait until this route moves" is not evidence of a
-/// blackhole — it is a condition the flow cannot observe, so the budget expires,
-/// the pass reports an unchanged route, and the stalled flow is left black-holed
-/// forever. The no-identity pass has nothing to confirm against, so it goes
-/// straight to the gate, exactly like B: the same gate, cap and scope match, so
-/// the cooldown ladder — not an unobservable route move — is what bounds it.
+/// `verify` is §15.4's confirmation — the receipt's rev, the route the outcome
+/// named and the live row agreeing on one commit — and it replaces the shipped "did
+/// the route move" test, which a move to something else entirely also satisfied.
+/// `tunnel_ok` is §17's order check, the only thing allowed to close a flow on a
+/// `Tunnel` answer.
+///
+/// The ladder accounting is the shipped trio in [`close_after_gate`], unchanged:
+/// `ready()` reads the cooldown without consuming it, `cancel_unhealthy_scope` takes
+/// only the flows the watchdog blamed, and `commit` moves the ladder **only when
+/// something really closed**. What §15 narrows is reachability: that trio sits at
+/// step (b) below and nowhere else in the pass, so one `rev_new` spends at most one
+/// rung (§15.4's charge invariant, D32). An all-fail round, a round still running,
+/// an unverified answer and a `Tunnel` answer that failed the order check never
+/// reach it, and step (a)'s `pool_superseded` is forbidden from touching the gate at
+/// any entry count (§10.3 step 0). Pool **then** gate is deliberate (P4): a refusal
+/// leaves the flows step (a) pooled to the 20 s grace scan rather than the 300 s
+/// sweep, and still charges nothing.
 #[cfg(windows)]
 async fn smart_reset_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
-    confirm_budget: Duration,
-    mut reprobe: impl FnMut(&str, &str, sv_net::smart::RouteId),
-    published: impl Fn() -> (String, Option<sv_net::smart::RouteId>),
+    reprobe: impl FnOnce(),
+    outcome: impl std::future::Future<Output = Option<sv_net::probe::RoundOutcome>>,
+    verify: impl FnOnce(&sv_net::probe::RoundOutcome) -> Option<u64>,
+    tunnel_ok: impl FnOnce(&sv_net::probe::RoundOutcome) -> bool,
 ) -> SmartPass {
-    let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, route } = *scope else {
-        unreachable!("only a Smart intent reaches the smart pass");
+    use sv_net::probe::Outcome;
+    use sv_net::watchdog::{FlowLatch, SupersedeReason};
+    let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, .. } = *scope else {
+        unreachable!("only a smart scope reaches the smart pass");
     };
-    reprobe(profile, domain, route);
-    // Profile + domain: the route identity moves every time the route does, so
-    // a gate keyed on it would restart the backoff ladder on every pin refresh.
-    let key = reset_gate_key(scope);
-    // Only a flow that carries a pin identity has a confirmation to satisfy. A
-    // row that never published a pin carries `pin_fp` 0 — its state is the whole
-    // of its route — and a name the installed model dropped has no route at all:
-    // for either, the loop below cannot ever report a move, so the budget buys
-    // nothing but a delayed log line that says "no reset", and the stalled flow
-    // stays black-holed for the next flow to report the same thing. The gate and
-    // the scope match are what bound this pass instead.
-    if route.pin_fp != 0 {
-        let deadline = Instant::now() + confirm_budget;
-        let moved = loop {
-            let (now_profile, now_route) = published();
-            if smart_route_confirmed(profile, route, &now_profile, now_route) {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            tokio::time::sleep(SMART_CONFIRM_POLL).await;
-        };
-        if !moved {
-            return SmartPass::RouteUnchanged;
+    reprobe();
+    let Some(slot) = outcome.await else {
+        // §14.4: no verdict, and the absence of one is not a verdict either. The
+        // flows stay `ProbePending`; the publication wake applies the late answer.
+        return SmartPass::Running;
+    };
+    let now = Instant::now();
+    let (route, tunnel) = match slot.outcome {
+        Some(Outcome::Alternative { route }) => (route, false),
+        Some(Outcome::Tunnel { route, .. }) => (route, true),
+        // The round finished and found nothing usable: no commit, no close, no pin
+        // or hosts change, and the covered flows latch `NoAlternative` — which is
+        // what stops this same flow probing again.
+        Some(_) => {
+            sv_net::watchdog::note_round_outcome(&slot, FlowLatch::NoAlternative, now);
+            return SmartPass::NoAlternative { tunnel_unconfirmed: false };
         }
+        None => return SmartPass::Running,
+    };
+    let Some(rev_new) = verify(&slot) else {
+        sv_net::watchdog::note_round_outcome(&slot, FlowLatch::StaleGeneration, now);
+        return SmartPass::Stale;
+    };
+    if tunnel && !tunnel_ok(&slot) {
+        sv_net::watchdog::note_round_outcome(&slot, FlowLatch::NoAlternative, now);
+        return SmartPass::NoAlternative { tunnel_unconfirmed: true };
     }
-    match close_after_gate(gate, &key, scope) {
-        None => SmartPass::Cooldown,
-        Some(n) => SmartPass::Closed(n),
+    // (a) pool first. A `Tunnel` answer pools nothing: the pool admits an entry only
+    // where a §7 receipt superseded a **direct** selection (§10.2's origin filter,
+    // §17), and a stage-three commit withdraws the pin instead of moving it, so
+    // there is no `rev_new` for an entry's `rev` to be compared against.
+    let pooled = if tunnel {
+        0
+    } else {
+        sv_net::watchdog::pool_superseded(
+            profile,
+            domain,
+            rev_new,
+            route,
+            SupersedeReason::Failure,
+            now,
+        )
+    };
+    // (b) then the ladder — the only charge this `rev_new` will ever make. Profile +
+    // domain is the key: a route identity moves with every pin refresh, and a key
+    // that moves restarts the backoff ladder on a refresh that changed nothing.
+    match close_after_gate(gate, &reset_gate_key(scope), scope) {
+        None => {
+            sv_net::watchdog::note_round_outcome(&slot, FlowLatch::GateRefused, now);
+            SmartPass::GateRefused { rev_new, pooled }
+        }
+        Some(closed) => {
+            // The flows this pass actually closed — plus the ones `RESET_CAP` left
+            // open, which §19.3 sweeps — take `Committed`. A verified commit that
+            // found nothing unhealthy leaves its joiners on the mark step (a) wrote.
+            let latch = if closed > 0 { FlowLatch::Committed } else { FlowLatch::Normal };
+            sv_net::watchdog::note_round_outcome(&slot, latch, now);
+            SmartPass::Committed { rev_new, pooled, closed }
+        }
     }
 }
 
-/// B's pass. The flow reported the whole case itself — it sent a request and no
-/// upstream byte came back for a full [`NO_PROGRESS`](sv_net::watchdog::NO_PROGRESS)
-/// window — so there is nothing to confirm it against: another node working says
-/// nothing about this leg, and a route that has not moved yet says nothing about
-/// a request that was never answered. Waiting for either only keeps a flow that
-/// is already dead open for the confirmation budget. What bounds this pass
-/// instead is the scope: the flows the watchdog blamed, the route or target this
-/// flow was dialling, `RESET_CAP` per pass, and the same cooldown ladder.
+/// The pass wired to the live process: the await for the round this intent joined,
+/// §15.4's verification against the installed model, and §17's order check against
+/// the live node list. The budget is the coordinator's, and it is the only owner of
+/// that timeout (§3.1).
 #[cfg(windows)]
-fn close_no_response_flows(
+async fn run_smart_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
-) -> Option<usize> {
-    let key = reset_gate_key(scope);
-    close_after_gate(gate, &key, scope)
+    identity: &sv_net::watchdog::ProbeIdentity,
+    reprobe: impl FnOnce(),
+) -> SmartPass {
+    use sv_net::probe::Outcome;
+    let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, .. } = *scope else {
+        unreachable!("only a smart scope reaches the smart pass");
+    };
+    let budget = Duration::from_millis(sv_net::probe::PROBE_PASS_BUDGET_MS);
+    // §15.2: the answer has to be this intent's — published at the intent's rev or
+    // later, and **after** the intent existed, so an entry an earlier round left
+    // behind inside its 90 s TTL is never read as this flow's verdict.
+    let outcome = sv_net::probe::await_round_outcome(
+        profile,
+        domain,
+        identity.selection_rev,
+        identity.intent_at,
+        budget,
+    );
+    smart_reset_pass(
+        gate,
+        scope,
+        reprobe,
+        outcome,
+        |slot| sv_net::probe::round_commit(profile, domain, slot),
+        |slot| match (&slot.outcome, identity.node.as_deref()) {
+            // §15.4: a `Tunnel` answer closes a flow only through §17's order
+            // check, and only for a flow that is actually sitting on a node.
+            (Some(Outcome::Tunnel { group, node, .. }), Some(blamed)) => {
+                sv_net::probe::node_order_fixed(*group, node, blamed)
+            }
+            _ => false,
+        },
+    )
+    .await
+}
+
+/// What one §17 node pass decided.
+#[cfg(windows)]
+#[derive(Debug)]
+enum NodePass {
+    /// A candidate answered the stalled flow's **own request**, the blamed node is
+    /// parked out of the order and the candidate is the head of it: `closed` of the
+    /// flows the scope names closed, on the `node:{node}` ladder.
+    Closed { candidate: String, closed: usize },
+    /// Entitled to close, inside the cooldown.
+    Cooldown { candidate: String },
+    /// No candidate validated, or the order check failed: nothing closed, and the
+    /// flows resting on the scope latch `NoAlternative`.
+    Unconfirmed { candidates: usize },
+}
+
+/// §17: the node pass, owned by the coordinator because the coordinator is the only
+/// place that holds the flow's identity. It validates **its own path**: it measures
+/// the candidates behind the blamed node with the stalled request, and it never
+/// consults the domain's round outcome — the round measures the head of the order,
+/// and the whole point of this pass is that the head is the node that stalled.
+///
+/// The coordinator is a serial consumer, so the pass is bounded rather than
+/// opportunistic: at most [`sv_net::probe::MAX_NODE_CANDIDATES`] candidates, each
+/// inside [`sv_net::probe::TUNNEL_PROBE_CAP_MS`], and a candidate is only started if
+/// the whole-pass budget [`sv_net::probe::NODE_PROBE_TOTAL_BUDGET_MS`] still has
+/// room for a full one — the second candidate of a failing pass therefore costs
+/// nothing instead of pushing the pass past its ceiling.
+///
+/// `park` penalises the blamed endpoint (`health::park`) and `order_ok` is the
+/// stale-order re-read; both are arguments so the pass can be decided without a live
+/// node or a TUN. The scheduled round never grows a forced-node parameter: this is
+/// the only place that names a candidate, and it does not touch the round's outcome
+/// or the selection rev.
+///
+/// It pools nothing, bumps no `selection_rev` and returns no §7 receipt. The flows
+/// it closes are the unhealthy ones inside its own `node:{node}` scope, and it
+/// remains the only closer of a stale **tunnel** flow (§10.2, owner rule 6).
+#[cfg(windows)]
+async fn node_reset_pass<F>(
+    gate: &sv_net::watchdog::ResetGate,
+    scope: &sv_net::watchdog::ResetScope,
+    blamed: &str,
+    candidates: Vec<String>,
+    total: Duration,
+    mut probe: impl FnMut(String) -> F,
+    order_ok: impl Fn(&str) -> bool,
+    park: impl Fn(&str),
+) -> NodePass
+where
+    F: std::future::Future<Output = sv_net::probe::TunnelVerdict>,
+{
+    use sv_net::watchdog::FlowLatch;
+    let started = Instant::now();
+    let mut tried = 0usize;
+    let mut validated: Option<String> = None;
+    for candidate in candidates.into_iter().take(sv_net::probe::MAX_NODE_CANDIDATES) {
+        // A candidate only starts if there is room to finish one: the ceiling is on
+        // the whole pass, not on the average candidate.
+        if total.saturating_sub(started.elapsed())
+            < Duration::from_millis(sv_net::probe::TUNNEL_PROBE_CAP_MS)
+        {
+            tracing::info!(
+                "watchdog: node {blamed}: no measurement budget left for {candidate}; pass stops"
+            );
+            break;
+        }
+        tried += 1;
+        let verdict = probe(candidate.clone()).await;
+        if verdict.validated() {
+            validated = Some(candidate);
+            break;
+        }
+    }
+    let Some(candidate) = validated else {
+        let latched = sv_net::watchdog::note_scope_outcome(scope, FlowLatch::NoAlternative, Instant::now());
+        tracing::info!(
+            "watchdog: node {blamed} stalled and {tried} candidate(s) proved nothing; no reset ({latched} flow(s) latched)"
+        );
+        return NodePass::Unconfirmed { candidates: tried };
+    };
+    // The witness is believed only when the fix is observable: park the blamed
+    // endpoint, then require it **gone** from the order and the witness at its head.
+    // "Validated somewhere ahead" is not enough — the next flow dials the head.
+    park(blamed);
+    if !order_ok(&candidate) {
+        let latched = sv_net::watchdog::note_scope_outcome(scope, FlowLatch::NoAlternative, Instant::now());
+        tracing::info!(
+            "watchdog: node {candidate} answered, but the order did not move to it; no reset ({latched} flow(s) latched)"
+        );
+        return NodePass::Unconfirmed { candidates: tried };
+    }
+    match close_after_gate(gate, &reset_gate_key(scope), scope) {
+        None => {
+            sv_net::watchdog::note_scope_outcome(scope, FlowLatch::GateRefused, Instant::now());
+            NodePass::Cooldown { candidate }
+        }
+        Some(closed) => {
+            let latch = if closed > 0 { FlowLatch::Committed } else { FlowLatch::Normal };
+            sv_net::watchdog::note_scope_outcome(scope, latch, Instant::now());
+            NodePass::Closed { candidate, closed }
+        }
+    }
+}
+
+/// The node pass wired to the live process: the candidates are the group's own dial
+/// order behind the blamed node, and each measurement is the stalled identity's
+/// request through that node (§16's probe, forced).
+#[cfg(windows)]
+async fn run_node_pass(
+    gate: &sv_net::watchdog::ResetGate,
+    scope: &sv_net::watchdog::ResetScope,
+    identity: &sv_net::watchdog::ProbeIdentity,
+) -> NodePass {
+    let sv_net::watchdog::ResetScope::Node { ref node, .. } = *scope else {
+        unreachable!("only a node intent reaches the node pass");
+    };
+    let Some(group) = identity.group else {
+        // §17's candidates come from the flow's own group; a flow registered with no
+        // group has no order to look behind, so there is nothing to measure.
+        tracing::info!("watchdog: node {node} stalled, but the flow carries no group; no node pass");
+        return NodePass::Unconfirmed { candidates: 0 };
+    };
+    let candidates = sv_net::probe::node_candidates(group, node);
+    node_reset_pass(
+        gate,
+        scope,
+        node,
+        candidates,
+        Duration::from_millis(sv_net::probe::NODE_PROBE_TOTAL_BUDGET_MS),
+        |candidate| sv_net::probe::node_probe(identity.clone(), candidate),
+        |candidate| sv_net::probe::node_order_fixed(group, candidate, node),
+        |blamed| sv_net::health::park(blamed),
+    )
+    .await
+}
+
+/// §18: a target-only stall is reported and latched, never probed and never closed.
+/// With no target canary nothing can tell a dead destination from an application
+/// that stopped talking, and a flow with no row has no configured request to
+/// re-measure. The latch is what keeps it from spamming the channel.
+#[cfg(windows)]
+fn target_stall(scope: &sv_net::watchdog::ResetScope, identity: &sv_net::watchdog::ProbeIdentity) {
+    let latched = sv_net::watchdog::note_flow_outcome(
+        identity.id,
+        sv_net::watchdog::FlowLatch::NoAlternative,
+        Instant::now(),
+    );
+    tracing::info!(
+        "watchdog: target-only stall {scope:?}; no reset (no target canary){}",
+        if latched { ", flow latched no-alternative" } else { "" }
+    );
 }
 
 /// §13 (R1): does this intent still describe the request the user configured?
@@ -3090,205 +3291,199 @@ fn abandon_if_identity_moved(identity: &sv_net::watchdog::ProbeIdentity) -> bool
 /// turns an accusation into a verdict. Must run before `run_relay`: a flow that
 /// starts first has no channel and can only report itself unhealthy.
 ///
-/// A confirmed pass is **confirm → `ready` → cancel → `commit`**: an independent
-/// measurement first (another node working, or the smart route having moved),
-/// then the gate read without consuming it, then only the flows the watchdog
-/// actually blamed, and the cooldown is spent only if something was really
-/// closed. Two passes skip the confirmation, because neither has an independent
-/// measurement to wait for: B (`NoResponse`), where the flow is its own witness,
-/// and a Smart intent whose scope carries no pin identity — see
-/// [`smart_reset_pass`]. Both still pay `ready` → cancel → `commit` on the same
-/// scope. Target intents are logged and never reset anything: no target canary
-/// exists, so an IP-only stall has nothing to confirm against.
+/// Every intent that may close a flow runs one shape: the §13 identity check, then
+/// **probe first**, then verify that probe's own answer, and only then `ready` →
+/// cancel → `commit`, inside [`close_after_gate`]. The verification is never "the
+/// situation started looking different": a smart scope requires the round's published
+/// commit to still be the live selection ([`smart_reset_pass`], §15.4); a node scope
+/// requires a candidate that answered *this* flow's request and ended up at the head
+/// of the re-read order ([`node_reset_pass`], §17). A pass that finds nothing closes
+/// nothing, spends no cooldown, leaves the pin and hosts record untouched, and labels
+/// the flows it waited on — which is what stops the same flow probing again (§14.5).
 ///
-/// Every smart-scope pass starts with the §13 identity check
-/// ([`abandon_if_identity_moved`]): an intent for a request the user has since
-/// edited abandons the pass, latches its flow `Abandoned` and spends nothing.
+/// One `rev_new` charges the ladder at most once (§15.4's charge invariant, D32):
+/// `pool_superseded` is not a gate step at any entry count, and no arm reaches the
+/// trio anywhere but at the single site inside the pass that owns it.
+///
+/// Every pass starts with the §13 identity check ([`abandon_if_identity_moved`]),
+/// before any measurement: a §17 probe dials with the flow's own request, so an
+/// intent for a request the user has since edited abandons the pass, latches its flow
+/// `Abandoned` and spends nothing.
 #[cfg(windows)]
-fn spawn_reset_coordinator(engine: Arc<EngineState>) {
+fn spawn_reset_coordinator() {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
     sv_net::watchdog::set_intent_sender(tx);
     tokio::spawn(async move {
         let gate = sv_net::watchdog::ResetGate::default();
         while let Some(intent) = rx.recv().await {
             match intent {
-                sv_net::watchdog::ResetIntent::Node(scope, _) => {
-                    let sv_net::watchdog::ResetScope::Node { ref node, .. } = scope else {
-                        continue;
-                    };
-                    // The node name, not its fingerprint: the fingerprint moves
-                    // when the node's address does, and the cooldown exists to
-                    // bound how often one node may be reset.
-                    let key = reset_gate_key(&scope);
-                    let dash = engine.clone();
-                    let failed = node.clone();
-                    // A routine round, on a blocking task: it dials every
-                    // unparked node, so it is the engine's own answer to "is the
-                    // tunnel up at all?". The coordinator must not block the
-                    // runtime on it.
-                    let round = tokio::task::spawn_blocking(move || {
-                        dash.probe_filtered(&[], &[], false)
-                    })
-                    .await
-                    .unwrap_or_default();
-                    if !node_confirms_other(&round, &failed) {
-                        tracing::info!(
-                            "watchdog: node {node} stalled, but no other node proved working; no reset"
-                        );
+                sv_net::watchdog::ResetIntent::Node(scope, identity) => {
+                    if abandon_if_identity_moved(&identity) {
                         continue;
                     }
-                    // The scope as the flow reported it: node + fingerprint +
-                    // peer, intersected with the flow's own domain/state when it
-                    // has one, so a neighbour multiplexed onto the same endpoint
-                    // survives.
-                    match close_after_gate(&gate, &key, &scope) {
-                        None => {
-                            tracing::info!(
-                                "watchdog: node {node} confirmed, but its reset is still inside the cooldown"
-                            );
-                            continue;
-                        }
-                        Some(n) => {
-                            tracing::info!("watchdog: node {node} confirmed: closed {n} stalled flow(s)")
-                        }
-                    }
+                    // The node name, not its fingerprint: the fingerprint moves when
+                    // the node's address does, and the cooldown exists to bound how
+                    // often one node may be reset.
+                    log_node_pass(&scope, run_node_pass(&gate, &scope, &identity).await);
                 }
                 sv_net::watchdog::ResetIntent::Smart(scope, identity) => {
-                    // §13 (R1) first, before any gate or probe: this pass answers
-                    // the request the flow was dialled under.
                     if abandon_if_identity_moved(&identity) {
                         continue;
                     }
-                    let sv_net::watchdog::ResetScope::Smart {
-                        ref domain,
-                        route,
-                        ..
-                    } = scope
-                    else {
-                        continue;
-                    };
-                    let pass = smart_reset_pass(
-                        &gate,
-                        &scope,
-                        SMART_CONFIRM_BUDGET,
-                        |profile, domain, route| {
-                            // The live flow is the authority: quarantine the pin
-                            // it failed on before asking the scheduler to choose
-                            // again.
-                            sv_net::probe::mark_pin_bad_for_route(
-                                profile, domain, route.pin_fp,
-                            );
-                            // The prompt channel, not `request_now`: a route
-                            // change is not a passive trigger and must not wait
-                            // out the backoff.
-                            sv_net::probe::request_prompt(domain);
-                        },
-                        || {
-                            let routing = sv_net::routing_snapshot();
-                            (routing.profile.clone(), sv_net::route_id(domain))
-                        },
-                    )
+                    let pass = run_smart_pass(&gate, &scope, &identity, || {
+                        reprobe_scope(&scope, None);
+                    })
                     .await;
-                    match pass {
-                        SmartPass::Closed(n) => tracing::info!(
-                            "watchdog: smart {domain} {}: closed {n} stalled flow(s)",
-                            if route.pin_fp == 0 {
-                                "has no route identity to confirm against"
-                            } else {
-                                "route moved"
-                            },
-                        ),
-                        SmartPass::Cooldown => tracing::info!(
-                            "watchdog: smart {domain} entitled to a reset, but it is still inside the cooldown"
-                        ),
-                        SmartPass::RouteUnchanged => tracing::info!(
-                            "watchdog: smart {domain}: its route is unchanged in {}s; no reset",
-                            SMART_CONFIRM_BUDGET.as_secs()
-                        ),
-                    }
+                    log_smart_pass(&scope, pass);
                 }
                 sv_net::watchdog::ResetIntent::NoResponse(scope, identity) => {
-                    // §13 (R1): B closes without a probe, which makes it the one
-                    // pass that could act on a request the user already deleted.
                     if abandon_if_identity_moved(&identity) {
                         continue;
                     }
-                    // B: no probe confirms the failure, but the flow is its own
-                    // witness. Quarantine the pin it failed on and ask for an
-                    // alternative before closing; otherwise the app reconnects
-                    // to the same address.
-                    if let sv_net::watchdog::ResetScope::Smart {
-                        ref domain,
-                        ref profile,
-                        route,
-                    } = scope
-                    {
-                        sv_net::probe::mark_pin_bad_for_route(profile, domain, route.pin_fp);
-                        sv_net::probe::request_prompt(domain);
-                    }
-                    // B: no probe, no route movement, no waiting. The flow
-                    // reported the whole case itself and it is already dead, so
-                    // the pass closes the scope it named — which is never the
-                    // node, and only ever the flows the watchdog blamed.
-                    match close_no_response_flows(&gate, &scope) {
-                        None => {
-                            tracing::info!(
-                                "watchdog: no response on {scope:?}, but its reset is still inside the cooldown"
-                            );
-                        }
-                        Some(n) => {
-                            tracing::info!("watchdog: no response on {scope:?}: closed {n} stalled flow(s)")
-                        }
-                    }
+                    run_no_response_pass(&gate, &scope, None, &identity).await;
                 }
                 sv_net::watchdog::ResetIntent::NoResponsePeer(scope, peer, identity) => {
-                    // §13 (R1): same rule as B — this pass closes on its own
-                    // evidence, so it checks the request first.
                     if abandon_if_identity_moved(&identity) {
                         continue;
                     }
-                    // A half-dead stream is its own witness. Quarantine both the
-                    // persisted pin and the peer the flow actually used, then
-                    // close and prompt an alternative.
-                    if let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, .. } = scope {
-                        if let Some(peer) = peer {
-                            sv_net::probe::mark_address_bad(profile, domain, peer.ip());
-                        } else {
-                            let sv_net::watchdog::ResetScope::Smart { route, .. } = scope else {
-                                unreachable!();
-                            };
-                            sv_net::probe::mark_pin_bad_for_route(profile, domain, route.pin_fp);
-                        }
-                        sv_net::probe::request_prompt(domain);
-                    }
-                    match close_no_response_flows(&gate, &scope) {
-                        None => {
-                            tracing::info!(
-                                "watchdog: retrans-stall on {scope:?}, but its reset is still inside the cooldown"
-                            );
-                        }
-                        Some(n) => {
-                            tracing::info!("watchdog: retrans-stall on {scope:?}: closed {n} stalled flow(s)")
-                        }
-                    }
+                    run_no_response_pass(&gate, &scope, peer, &identity).await;
                 }
-                sv_net::watchdog::ResetIntent::Target(scope, _) => {
-                    // Deferred until a target canary exists: nothing here can
-                    // tell a dead destination from an app that simply stopped
-                    // talking, so the stall is reported and the flow is left
-                    // alone.
-                    tracing::info!("watchdog: target-only stall {scope:?}; no reset (no target canary)");
+                sv_net::watchdog::ResetIntent::Target(scope, identity) => {
+                    target_stall(&scope, &identity);
                 }
             }
         }
     });
 }
 
-/// The flow registry and the watchdog that feeds it are Windows-only (the
-/// sampler is `TCP_INFO_v0`), so off Windows there is nothing to coordinate: no
-/// flow can report itself unhealthy, and no reset is ever asked for.
+/// On a non-Windows build the relay never starts, so there is no flow registry to
+/// feed: no channel means no flow can report itself unhealthy, and no reset is ever
+/// asked for.
 #[cfg(not(windows))]
-fn spawn_reset_coordinator(_engine: Arc<EngineState>) {}
+fn spawn_reset_coordinator() {}
+
+/// §15.2's probe-side half, for whatever the scope can name: quarantine the address
+/// this flow failed on — the pin its row published, or the peer it actually dialled,
+/// which is the address an app reconnect would otherwise reuse — and ask the scheduler
+/// to choose again, on the prompt channel: a route change is not a passive trigger and
+/// must not wait out the backoff, and `request_now` is documented as not moving a
+/// route. A scope with no name of its own (a bare target, or a node) has neither a pin
+/// to quarantine nor a route to move; §17 penalises a node endpoint through
+/// `health::park`, on its own measurement.
+#[cfg(windows)]
+fn reprobe_scope(scope: &sv_net::watchdog::ResetScope, peer: Option<std::net::SocketAddr>) {
+    let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, route } = *scope else {
+        return;
+    };
+    match peer {
+        Some(peer) => sv_net::probe::mark_address_bad(profile, domain, peer.ip()),
+        None => {
+            sv_net::probe::mark_pin_bad_for_route(profile, domain, route.pin_fp);
+        }
+    }
+    sv_net::probe::request_prompt(domain);
+}
+
+/// The name a scope can name, for a log line. A bare target has none: it was never a
+/// configured row, which is the whole reason §18 defers it.
+#[cfg(windows)]
+fn scope_domain(scope: &sv_net::watchdog::ResetScope) -> Option<&str> {
+    match scope {
+        sv_net::watchdog::ResetScope::Smart { domain, .. } => Some(domain),
+        sv_net::watchdog::ResetScope::Node { domain: Some(domain), .. } => Some(domain),
+        sv_net::watchdog::ResetScope::Node { .. } | sv_net::watchdog::ResetScope::Target(_) => None,
+    }
+}
+
+/// §15.4's target-only row, reached by a `NoResponse` intent. The flow reported the
+/// whole case itself — it sent a request and no upstream byte came back for a full
+/// [`NO_PROGRESS`](sv_net::watchdog::NO_PROGRESS) window — and it has no row of its
+/// own: no name to key a round by, and no `selection_rev` for a commit to be compared
+/// against. So the round is a cost here, not a precondition, and there is nothing to
+/// verify: the scope, `RESET_CAP` and the cooldown ladder are what bound the pass, and
+/// the flows it closes are still only the ones the watchdog blamed. This is **not**
+/// §18's target arm: that one is for a stall with no response evidence at all.
+#[cfg(windows)]
+fn no_response_pass(
+    gate: &sv_net::watchdog::ResetGate,
+    scope: &sv_net::watchdog::ResetScope,
+    reprobe: impl FnOnce(),
+) -> Option<usize> {
+    reprobe();
+    close_after_gate(gate, &reset_gate_key(scope), scope)
+}
+
+/// The `NoResponse` / `NoResponsePeer` family, dispatched by what the scope can name
+/// (§15.4's three rows): a **node** scope is §17's leg of the same stall, a **smart**
+/// route goes through §15.4's verified arm like any other `Smart` intent, and a bare
+/// **target** has nothing to round-trip and goes straight to the ladder.
+#[cfg(windows)]
+async fn run_no_response_pass(
+    gate: &sv_net::watchdog::ResetGate,
+    scope: &sv_net::watchdog::ResetScope,
+    peer: Option<std::net::SocketAddr>,
+    identity: &sv_net::watchdog::ProbeIdentity,
+) {
+    match scope {
+        sv_net::watchdog::ResetScope::Node { .. } => {
+            log_node_pass(scope, run_node_pass(gate, scope, identity).await)
+        }
+        sv_net::watchdog::ResetScope::Smart { .. } => {
+            let pass = run_smart_pass(gate, scope, identity, || reprobe_scope(scope, peer)).await;
+            log_smart_pass(scope, pass)
+        }
+        sv_net::watchdog::ResetScope::Target { .. } => {
+            match no_response_pass(gate, scope, || reprobe_scope(scope, peer)) {
+                None => tracing::info!(
+                    "watchdog: no response on {scope:?}, but its reset is still inside the cooldown"
+                ),
+                Some(n) => tracing::info!("watchdog: no response on {scope:?}: closed {n} stalled flow(s)"),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn log_smart_pass(scope: &sv_net::watchdog::ResetScope, pass: SmartPass) {
+    let domain = scope_domain(scope).unwrap_or("?");
+    match pass {
+        SmartPass::Committed { rev_new, pooled, closed } => tracing::info!(
+            "watchdog: smart {domain}: rev {rev_new} verified, {pooled} flow(s) pooled, closed {closed} stalled flow(s)"
+        ),
+        SmartPass::GateRefused { rev_new, pooled } => tracing::info!(
+            "watchdog: smart {domain}: rev {rev_new} verified and {pooled} pooled, but the reset is still inside the cooldown"
+        ),
+        SmartPass::NoAlternative { tunnel_unconfirmed } => tracing::info!(
+            "watchdog: smart {domain}: {} proved nothing; the stalled flows stay open to their own timeout",
+            if tunnel_unconfirmed { "the tunnel answer's node order" } else { "the round" },
+        ),
+        SmartPass::Running => tracing::info!(
+            "watchdog: smart {domain}: its round had no answer inside {}ms; the flows keep waiting for the late verdict",
+            sv_net::probe::PROBE_PASS_BUDGET_MS,
+        ),
+        SmartPass::Stale => tracing::info!(
+            "watchdog: smart {domain}: the round's commit is no longer the live selection; nothing closed"
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn log_node_pass(scope: &sv_net::watchdog::ResetScope, pass: NodePass) {
+    let sv_net::watchdog::ResetScope::Node { node, .. } = scope else {
+        return;
+    };
+    match pass {
+        NodePass::Closed { candidate, closed } => tracing::info!(
+            "watchdog: node {node}: closed {closed} stalled flow(s); {candidate} answers this flow's request and heads the order"
+        ),
+        NodePass::Cooldown { candidate } => tracing::info!(
+            "watchdog: node {node} confirmed by {candidate}, but its reset is still inside the cooldown"
+        ),
+        NodePass::Unconfirmed { candidates } => tracing::info!(
+            "watchdog: node {node}: {candidates} candidate(s) measured, nothing confirmed; the stalled flows stay open to their own timeout"
+        ),
+    }
+}
 
 /// The engine's one superseded-flow reaper: a 1 s loop that closes the direct
 /// flows a verified commit retired, once they have gone quiet for
@@ -3855,7 +4050,7 @@ async fn serve(
         // The channel goes in before the relay can start a flow: a flow that
         // opens with no channel installed still runs its watchdog and still
         // reports itself unhealthy, but it has nobody to ask for a reset.
-        spawn_reset_coordinator(engine.clone());
+        spawn_reset_coordinator();
         // The superseded-flow reaper starts with the engine and never stops: a
         // flow whose address a verified commit retired is closed by this loop's
         // grace timer, and nothing else in the design closes it.
@@ -6290,54 +6485,7 @@ mod tests {
         assert!(!stderr_should_redirect(true, &None));
     }
 
-    // ---- Task 6: the reset coordinator's two confirmations ----
-
-    #[test]
-    fn a_node_reset_needs_a_different_node_to_work() {
-        // The stalled node is not believed on its own flow's word: another node
-        // has to prove the tunnel is up before its flows are closed.
-        let round = json!({"rows": [
-            {"node": "hk", "latency_ms": null, "ok": false},
-            {"node": "jp", "latency_ms": 88.0, "ok": true},
-        ]});
-        assert!(node_confirms_other(&round, "hk"));
-        assert!(!node_confirms_other(&round, "jp"), "the failed node is not its own witness");
-        let alone = json!({"rows": [{"node": "hk", "latency_ms": 12.0, "ok": true}]});
-        assert!(!node_confirms_other(&alone, "hk"), "the stalled node working again proves nothing");
-        assert!(!node_confirms_other(&json!({"stale": true}), "hk"), "a discarded round confirms nothing");
-    }
-
-    #[test]
-    fn a_smart_reset_needs_the_route_identity_to_have_moved() {
-        // The prompt probe only counts once the route the stalled flow was
-        // opened under is gone: the same profile now publishes another state or
-        // another address for the name. An epoch bump or a re-stamped pin is not
-        // a move, and another group's model says nothing about this route.
-        use sv_net::smart::RouteId;
-        use sv_smart::State;
-        let route = RouteId { state: State::Free, pin_fp: 7 };
-        assert!(!smart_route_confirmed("A", route, "A", Some(route)), "nothing moved");
-        assert!(
-            smart_route_confirmed("A", route, "A", Some(RouteId { state: State::Free, pin_fp: 8 })),
-            "the published address moved"
-        );
-        assert!(
-            smart_route_confirmed("A", route, "A", Some(RouteId { state: State::Tunnel, pin_fp: 7 })),
-            "the state moved"
-        );
-        assert!(
-            !smart_route_confirmed("A", route, "B", Some(route)),
-            "another group owns the name now"
-        );
-        assert!(
-            !smart_route_confirmed("A", route, "B", Some(RouteId { state: State::Tunnel, pin_fp: 9 })),
-            "a different group's route is not this route moving"
-        );
-        assert!(
-            !smart_route_confirmed("A", route, "A", None),
-            "no route at all means the probe produced nothing to move to"
-        );
-    }
+    // ---- Task 13: §15's failure pass, §17's node pass, §18's target arm ----
 
     /// A stalled flow on one scope, plus a healthy neighbour and a stalled flow
     /// on another route, so a pass that closes has to close exactly the one.
@@ -6361,6 +6509,8 @@ mod tests {
                     target: format!("{addr}:443").parse().unwrap(), via: "direct",
                     identity: sv_net::watchdog::ProbeIdentity {
                         domain: domain.into(),
+                        route: Some(route),
+                        selection_rev: 7,
                         ..sv_net::watchdog::ProbeIdentity::unmanaged(
                             "A",
                             format!("{addr}:443").parse().unwrap(),
@@ -6389,178 +6539,367 @@ mod tests {
         (guards, ctls)
     }
 
+    /// The superseded pool is one process-global table and these cells count its
+    /// entries, so the cells that read it run one at a time. Flow registration is
+    /// per-domain and needs no such guard; counting the pool does, because a count
+    /// says nothing about which name it came from.
+    static PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn pool_guard() -> std::sync::MutexGuard<'static, ()> {
+        PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The round outcome a pass waits on, built the way the scheduler publishes
+    /// one: the join set is the flow ids that emitted an intent for it (§14.3).
+    fn round_outcome(
+        base_rev: u64,
+        joined: &[u64],
+        validated_rev: u64,
+        outcome: sv_net::probe::Outcome,
+    ) -> sv_net::probe::RoundOutcome {
+        sv_net::probe::RoundOutcome {
+            base_rev,
+            round_gen: 1,
+            validated_rev,
+            join_set: joined.iter().copied().collect(),
+            outcome: Some(outcome),
+            at_ms: 1_000,
+        }
+    }
+
+    /// The flows of [`stalled_trio`] back in the state the watchdog leaves them
+    /// in: breached, and resting on the round this pass is waiting for.
+    fn armed(ctls: &[std::sync::Arc<sv_net::watchdog::FlowControl>]) -> Vec<u64> {
+        let now = Instant::now();
+        ctls
+            .iter()
+            .map(|c| {
+                assert!(c.arm_probe(now), "a Normal flow may emit its intent");
+                c.meta.id
+            })
+            .collect()
+    }
+
     #[cfg(windows)]
     #[tokio::test]
-    async fn a_stalled_flow_with_a_pin_identity_waits_for_that_route_to_move() {
-        // A named route may recover on its own: the prompted reprobe can publish
-        // a better address and the flow can start answering again without
-        // anything being closed. So the pass watches the identity for the whole
-        // budget, and a budget that shows no move closes nothing and spends no
-        // cooldown.
+    async fn a_failure_pass_that_finds_no_alternative_closes_nothing() {
+        // §15.4 / test 21: an all-fail round is a verdict, not a licence to close.
+        // Nothing is cancelled, no cooldown is spent, the pin and hosts record are
+        // untouched — and the flows that joined the round are latched, which is
+        // what stops this same stall probing again every `NO_PROGRESS` window.
+        use sv_net::probe::Outcome;
         use sv_net::smart::RouteId;
-        use sv_net::watchdog::{ResetGate, ResetScope};
+        use sv_net::watchdog::{FlowLatch, ResetGate, ResetScope};
         let route = RouteId { state: sv_smart::State::Free, pin_fp: 11 };
         let other = RouteId { state: sv_smart::State::Free, pin_fp: 12 };
         let scope = ResetScope::Smart {
-            domain: "pin-wait.example".into(), profile: "A".into(), route,
+            domain: "all-fail.example".into(), profile: "A".into(), route,
         };
-        let (_guards, ctls) = stalled_trio("pin-wait.example", "203.0.113.51", route, other);
+        let (_guards, ctls) = stalled_trio("all-fail.example", "203.0.113.51", route, other);
+        let joined = armed(&ctls);
         let gate = ResetGate::default();
         let asked = std::cell::Cell::new(0usize);
-        let budget = Duration::from_millis(200);
         let started = Instant::now();
         let pass = smart_reset_pass(
-            &gate, &scope, budget,
-            |_, _, _| asked.set(asked.get() + 1),
-            || ("A".to_string(), Some(route)),
-        ).await;
-        assert!(matches!(pass, SmartPass::RouteUnchanged), "a route that sat still: {pass:?}");
-        assert_eq!(asked.get(), 1, "the pin is quarantined and the reprobe asked for once");
+            &gate,
+            &scope,
+            || asked.set(asked.get() + 1),
+            std::future::ready(Some(round_outcome(7, &joined, 0, Outcome::NoAlternative))),
+            |_| None,
+            |_| true,
+        )
+        .await;
+        assert!(matches!(pass, SmartPass::NoAlternative { tunnel_unconfirmed: false }), "{pass:?}");
+        assert_eq!(asked.get(), 1, "quarantine and prompt come first, before the wait (§15.2)");
         assert!(
-            started.elapsed() >= budget,
-            "the pass watched the identity for the budget, not decided early: {:?}",
+            started.elapsed() < Duration::from_millis(500),
+            "the pass waits for the verdict, not for a route to move: {:?}",
             started.elapsed(),
         );
         for ctl in &ctls {
+            assert_eq!(ctl.grace().latch, FlowLatch::NoAlternative, "labelled by the round it joined");
+            assert!(
+                !ctl.arm_probe(Instant::now()),
+                "and it cannot ask again until a commit or a timeout moves it"
+            );
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
-                "no flow of any kind is closed while the route sits still"
+                "an all-fail round closes no flow: it lives until the TCP/application timeout"
             );
         }
         assert!(
             gate.ready(&reset_gate_key(&scope), Instant::now()),
-            "a pass that closed nothing leaves the cooldown ladder where it was"
+            "and it spends no rung of the cooldown ladder"
         );
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn a_stalled_flow_closes_once_its_pin_identity_has_moved() {
-        // The same scope, the same budget: this time the prompted reprobe
-        // published another address for the name, which is the confirmation the
-        // pass was waiting for. Only the blamed flow on that route closes.
+    async fn a_verified_alternative_pools_before_it_charges_the_gate() {
+        // §15.4 (tests 37/43, D32): the confirmation is the round's commit still
+        // being the live selection, not the route having moved. The flows on the
+        // retired selection go into the pool first, and the ladder moves exactly
+        // once, for the flows the watchdog actually blamed.
+        use sv_net::probe::Outcome;
         use sv_net::smart::RouteId;
-        use sv_net::watchdog::{ResetGate, ResetScope};
+        use sv_net::watchdog::{superseded_pool_stats, FlowLatch, ResetGate, ResetScope};
         let route = RouteId { state: sv_smart::State::Free, pin_fp: 13 };
         let other = RouteId { state: sv_smart::State::Free, pin_fp: 14 };
+        let published = RouteId { state: sv_smart::State::Free, pin_fp: 15 };
         let scope = ResetScope::Smart {
-            domain: "pin-moved.example".into(), profile: "A".into(), route,
+            domain: "verified.example".into(), profile: "A".into(), route,
         };
-        let (_guards, ctls) = stalled_trio("pin-moved.example", "203.0.113.52", route, other);
+        let (_guards, ctls) = stalled_trio("verified.example", "203.0.113.52", route, other);
+        let joined = armed(&ctls[..1]);
         let gate = ResetGate::default();
-        let started = Instant::now();
+        let _pool = pool_guard();
+        let pool_before = superseded_pool_stats(Instant::now()).entries;
         let pass = smart_reset_pass(
-            &gate, &scope, Duration::from_secs(10),
-            |_, _, _| {},
-            || ("A".to_string(), Some(RouteId { state: sv_smart::State::Free, pin_fp: 15 })),
-        ).await;
-        assert!(matches!(pass, SmartPass::Closed(1)), "one blamed flow on the route: {pass:?}");
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "the first tick that shows the move decides; it does not wait out the budget: {:?}",
-            started.elapsed(),
+            &gate,
+            &scope,
+            || {},
+            std::future::ready(Some(round_outcome(7, &joined, 9, Outcome::Alternative { route: published }))),
+            |_| Some(9),
+            |_| true,
+        )
+        .await;
+        assert!(matches!(pass, SmartPass::Committed { rev_new: 9, closed: 1, .. }), "{pass:?}");
+        let SmartPass::Committed { pooled, .. } = pass else { unreachable!() };
+        assert_eq!(pooled, 3, "every direct flow of that name on the retired selection, healthy ones included");
+        assert_eq!(
+            superseded_pool_stats(Instant::now()).entries - pool_before,
+            pooled,
+            "and they are in the pool, which is step (a)"
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), ctls[0].cancelled()).await.is_ok(),
-            "the blamed flow on the moved route closes"
+            "the blamed flow on the scope's route closes, and the app redials"
         );
         for ctl in [&ctls[1], &ctls[2]] {
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
-                "a healthy flow, or a flow on a route the scope does not name, survives"
+                "a healthy flow, or a flow on a route this scope does not name, is not closed here"
             );
         }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn a_stalled_flow_with_no_pin_identity_closes_without_the_route_move() {
-        // B2b: the flow was opened before its row ever published a pin, so its
-        // route identity is `pin_fp` 0, and this pass has no route to watch —
-        // the model publishes nothing for the name at all. Waiting the budget
-        // out is not a confirmation, it is the blackhole staying black-holed. So
-        // the pass re-probes and closes the blamed flow under the gate, inside
-        // the budget it did not spend.
-        use sv_net::smart::RouteId;
-        use sv_net::watchdog::{ResetGate, ResetScope};
-        let route = RouteId { state: sv_smart::State::Free, pin_fp: 0 };
-        let other = RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 };
-        let scope = ResetScope::Smart {
-            domain: "no-pin.example".into(), profile: "A".into(), route,
-        };
-        let (_guards, ctls) = stalled_trio("no-pin.example", "203.0.113.53", route, other);
-        let gate = ResetGate::default();
-        let asked = std::cell::Cell::new(0usize);
-        let started = Instant::now();
-        let pass = smart_reset_pass(
-            &gate, &scope, SMART_CONFIRM_BUDGET,
-            |_, _, _| asked.set(asked.get() + 1),
-            || ("A".to_string(), None),
-        ).await;
-        assert!(matches!(pass, SmartPass::Closed(1)), "the no-identity pass closes the blamed flow: {pass:?}");
-        assert_eq!(asked.get(), 1, "the stalled route is still quarantined and re-probed first");
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "no identity to watch means no {}s wait: {:?}",
-            SMART_CONFIRM_BUDGET.as_secs(),
-            started.elapsed(),
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), ctls[0].cancelled()).await.is_ok(),
-            "the stalled flow on the name's route closes, and the app redials"
-        );
-        for ctl in [&ctls[1], &ctls[2]] {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
-                "bypassing the wait must not widen the scope: a healthy flow and a \
-                 flow on another route survive"
-            );
-        }
-        assert!(!gate.ready(&reset_gate_key(&scope), Instant::now()), "the close spent one ladder step");
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn the_no_identity_close_is_still_rate_limited_by_the_gate() {
-        // The no-identity pass has no confirmation, so the cooldown is the only
-        // thing bounding it. A second stall on the same name inside the cooldown
-        // re-probes and then leaves the flow alone: no cooldown-only loop, but
-        // no second close either.
-        use sv_net::smart::RouteId;
-        use sv_net::watchdog::{ResetGate, ResetScope};
-        let route = RouteId { state: sv_smart::State::Free, pin_fp: 0 };
-        let other = RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 };
-        let scope = ResetScope::Smart {
-            domain: "no-pin-loop.example".into(), profile: "A".into(), route,
-        };
-        let gate = ResetGate::default();
+        assert_eq!(ctls[0].grace().latch, FlowLatch::Committed, "the pass closed it, so the pass labels it");
         let key = reset_gate_key(&scope);
-        let asked = std::cell::Cell::new(0usize);
+        assert!(!gate.ready(&key, Instant::now() + Duration::from_secs(59)), "exactly one rung, not one per step");
+        assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "and the normal 60s ladder");
+    }
 
-        let (_guards_a, _ctls_a) = stalled_trio("no-pin-loop.example", "203.0.113.54", route, other);
-        let first = smart_reset_pass(
-            &gate, &scope, SMART_CONFIRM_BUDGET,
-            |_, _, _| asked.set(asked.get() + 1),
-            || ("A".to_string(), None),
-        ).await;
-        assert!(matches!(first, SmartPass::Closed(1)), "the first pass closes: {first:?}");
-
-        let (_guards_b, ctls_b) = stalled_trio("no-pin-loop.example", "203.0.113.54", route, other);
-        let second = smart_reset_pass(
-            &gate, &scope, SMART_CONFIRM_BUDGET,
-            |_, _, _| asked.set(asked.get() + 1),
-            || ("A".to_string(), None),
-        ).await;
-        assert!(matches!(second, SmartPass::Cooldown), "the second pass is inside the cooldown: {second:?}");
-        assert_eq!(asked.get(), 2, "a refused pass still re-probes the name");
-        for ctl in ctls_b {
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_refused_gate_still_leaves_the_pooled_flows_to_the_reaper() {
+        // §15.4's P4 ordering, decided by code and not by a comment: pooling is not
+        // a gate step, so a refused pass still retires the flows on the old
+        // selection, and the grace scan — not the 300 s residency sweep — closes
+        // them. The cooldown is still exactly where it was.
+        use sv_net::probe::Outcome;
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{
+            reap_superseded, superseded_pool_stats, FlowLatch, ResetGate, ResetScope,
+            SUPERSEDED_GRACE_MS,
+        };
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 16 };
+        let other = RouteId { state: sv_smart::State::Free, pin_fp: 17 };
+        let scope = ResetScope::Smart {
+            domain: "refused.example".into(), profile: "A".into(), route,
+        };
+        let (_guards, ctls) = stalled_trio("refused.example", "203.0.113.55", route, other);
+        let joined = armed(&ctls[..1]);
+        let gate = ResetGate::default();
+        let _pool = pool_guard();
+        let pool_before = superseded_pool_stats(Instant::now()).entries;
+        let key = reset_gate_key(&scope);
+        gate.commit(&key, Instant::now());
+        let pass = smart_reset_pass(
+            &gate,
+            &scope,
+            || {},
+            std::future::ready(Some(round_outcome(7, &joined, 9, Outcome::Alternative {
+                route: RouteId { state: sv_smart::State::Free, pin_fp: 18 },
+            }))),
+            |_| Some(9),
+            |_| true,
+        )
+        .await;
+        assert!(matches!(pass, SmartPass::GateRefused { rev_new: 9, pooled: 3 }), "{pass:?}");
+        assert_eq!(ctls[0].grace().latch, FlowLatch::GateRefused, "the refusal is labelled, not retried");
+        for ctl in &ctls {
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
-                "the gate refuses, so the newly stalled flow is left alone"
+                "a refused pass closes nothing through the ladder"
             );
         }
-        assert!(!gate.ready(&key, Instant::now() + Duration::from_secs(59)), "and one step of the ladder was spent");
-        assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "the normal 60s ladder, not a permanent block");
+        assert_eq!(
+            superseded_pool_stats(Instant::now()).entries - pool_before,
+            3,
+            "but step (a) already pooled them"
+        );
+        assert!(
+            reap_superseded(Instant::now() + Duration::from_millis(SUPERSEDED_GRACE_MS + 1), 32) >= 3,
+            "and the grace scan closes them 20 s later"
+        );
+        for ctl in &ctls {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_ok(),
+                "the pooled flows are gone without a ladder step"
+            );
+        }
+        assert!(
+            !gate.ready(&key, Instant::now() + Duration::from_millis(SUPERSEDED_GRACE_MS + 1)),
+            "the pass itself charged nothing on top of the pre-existing step"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_answer_that_is_no_longer_the_live_selection_closes_nothing() {
+        // §15.4's last row (test 19): the round published an alternative, and by the
+        // time the pass looked a third pin, a withdrawn pin or another group's model
+        // had taken the name. `round_commit` says no, and the pass spends nothing.
+        use sv_net::probe::Outcome;
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{FlowLatch, ResetGate, ResetScope};
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 19 };
+        let other = RouteId { state: sv_smart::State::Free, pin_fp: 20 };
+        let scope = ResetScope::Smart {
+            domain: "stale-answer.example".into(), profile: "A".into(), route,
+        };
+        let (_guards, ctls) = stalled_trio("stale-answer.example", "203.0.113.56", route, other);
+        let joined = armed(&ctls);
+        let gate = ResetGate::default();
+        let _pool = pool_guard();
+        let pool_before = sv_net::watchdog::superseded_pool_stats(Instant::now()).entries;
+        let pass = smart_reset_pass(
+            &gate,
+            &scope,
+            || {},
+            std::future::ready(Some(round_outcome(7, &joined, 9, Outcome::Alternative {
+                route: RouteId { state: sv_smart::State::Free, pin_fp: 21 },
+            }))),
+            |_| None,
+            |_| true,
+        )
+        .await;
+        assert!(matches!(pass, SmartPass::Stale), "{pass:?}");
+        for ctl in &ctls {
+            assert_eq!(ctl.grace().latch, FlowLatch::StaleGeneration, "the flows the round covered step aside");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "an unverified answer closes nothing"
+            );
+        }
+        assert_eq!(
+            sv_net::watchdog::superseded_pool_stats(Instant::now()).entries,
+            pool_before,
+            "and nothing is pooled, because there is no verified commit to retire them"
+        );
+        assert!(gate.ready(&reset_gate_key(&scope), Instant::now()), "and no ladder step is spent");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_round_still_running_is_not_a_verdict() {
+        // §14.4 / test 31: the budget expired with the round in flight. The flows
+        // stay `ProbePending` — not `NoAlternative`, not `Committed` — so the
+        // publication wake can apply the late answer, and the pass touches nothing.
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{FlowLatch, ResetGate, ResetScope};
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 22 };
+        let other = RouteId { state: sv_smart::State::Free, pin_fp: 23 };
+        let scope = ResetScope::Smart {
+            domain: "still-running.example".into(), profile: "A".into(), route,
+        };
+        let (_guards, ctls) = stalled_trio("still-running.example", "203.0.113.57", route, other);
+        armed(&ctls);
+        let gate = ResetGate::default();
+        let _pool = pool_guard();
+        let pool_before = sv_net::watchdog::superseded_pool_stats(Instant::now()).entries;
+        let pass = smart_reset_pass(
+            &gate,
+            &scope,
+            || {},
+            std::future::ready(None),
+            |_| Some(9),
+            |_| true,
+        )
+        .await;
+        assert!(matches!(pass, SmartPass::Running), "{pass:?}");
+        for ctl in &ctls {
+            assert_eq!(ctl.grace().latch, FlowLatch::ProbePending, "still waiting for its round");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "and still open"
+            );
+        }
+        assert_eq!(sv_net::watchdog::superseded_pool_stats(Instant::now()).entries, pool_before);
+        assert!(gate.ready(&reset_gate_key(&scope), Instant::now()), "a timeout is not a charge");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_tunnel_answer_closes_only_when_the_node_order_moves_to_it() {
+        // §15.4 (tests 48/51): a round whose winner is the tunnel closes nothing on
+        // its own — the tunnel leg is §17's to confirm, and until the order names
+        // the node that answered, closing would only redial the node that stalled.
+        use sv_net::probe::Outcome;
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{superseded_pool_stats, FlowLatch, ResetGate, ResetScope};
+        let tunnel = RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 };
+        for (n, order_ok) in [("unconfirmed", false), ("confirmed", true)] {
+            let domain = format!("tunnel-answer-{n}.example");
+            let scope = ResetScope::Smart {
+                domain: domain.clone(), profile: "A".into(), route: tunnel,
+            };
+            // The third flow of the trio opened under a different route identity of
+            // the same name, so the scope names only one of the two stalled flows.
+            let (_guards, ctls) = stalled_trio(
+                &domain,
+                "203.0.113.58",
+                tunnel,
+                RouteId { state: sv_smart::State::Free, pin_fp: 0 },
+            );
+            let joined = armed(&ctls[..1]);
+            let gate = ResetGate::default();
+            let _pool = pool_guard();
+            let before = superseded_pool_stats(Instant::now()).entries;
+            let pass = smart_reset_pass(
+                &gate,
+                &scope,
+                || {},
+                std::future::ready(Some(round_outcome(7, &joined, 12, Outcome::Tunnel {
+                    group: 3,
+                    node: "hk".into(),
+                    route: tunnel,
+                }))),
+                |_| Some(12),
+                |_| order_ok,
+            )
+            .await;
+            if !order_ok {
+                assert!(matches!(pass, SmartPass::NoAlternative { tunnel_unconfirmed: true }), "{pass:?}");
+                for ctl in &ctls {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                        "a tunnel answer whose order did not move closes nothing"
+                    );
+                }
+                assert_eq!(ctls[0].grace().latch, FlowLatch::NoAlternative);
+                assert!(gate.ready(&reset_gate_key(&scope), Instant::now()), "and spends no rung");
+            } else {
+                assert!(matches!(pass, SmartPass::Committed { rev_new: 12, pooled: 0, closed: 1 }), "{pass:?}");
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), ctls[0].cancelled()).await.is_ok(),
+                    "with the witness at the head of the order, the blamed flow closes"
+                );
+                assert_eq!(
+                    superseded_pool_stats(Instant::now()).entries,
+                    before,
+                    "and a stage-three answer pools nothing: there is no superseded direct rev"
+                );
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -6617,78 +6956,16 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn a_no_response_stall_closes_its_route_with_no_probe_and_no_move() {
-        // R6: B is the stalled flow's own whole case — it sent a request and no
-        // upstream byte came back for a full window. No other node's probe
-        // confirms or refutes that, and a route that has not moved says nothing
-        // about it, so this pass must not wait for either: it closes the stalled
-        // flows on the route the flow was dialling, and nothing else.
-        use sv_net::smart::RouteId;
-        use sv_net::watchdog::{register_flow, FlowMeta, ResetGate, ResetScope, Trigger};
-        let route = RouteId { state: sv_smart::State::Free, pin_fp: 7 };
-        let scope = ResetScope::Smart {
-            domain: "no-response.example".into(),
-            profile: "A".into(),
-            route,
-        };
-        let meta = |route: RouteId| FlowMeta {
-            id: 0, key: "no-response.example:443".into(),
-            domain: Some("no-response.example".into()),
-            state: Some(sv_smart::State::Free),
-            profile: "A".into(), route: Some(route),
-            node: None, endpoint_fp: 0, peer: None,
-            target: "203.0.113.31:443".parse().unwrap(), via: "direct",
-            identity: sv_net::watchdog::ProbeIdentity {
-                domain: "no-response.example".into(),
-                route: Some(route),
-                ..sv_net::watchdog::ProbeIdentity::unmanaged(
-                    "A",
-                    "203.0.113.31:443".parse().unwrap(),
-                    None,
-                    0,
-                )
-            },
-        };
-        let (_guard_stalled, stalled) = register_flow(meta(route));
-        // A healthy flow on the very same route, and a stalled flow that opened
-        // after the pin refresh, so on a route this scope does not name.
-        let (_guard_healthy, healthy) = register_flow(meta(route));
-        let (_guard_moved, moved) = register_flow(meta(RouteId { state: sv_smart::State::Free, pin_fp: 8 }));
-        for ctl in [&stalled, &moved] {
-            ctl.mark_breach(Trigger::NoResponse);
-        }
-
-        let gate = ResetGate::default();
-        let started = Instant::now();
-        assert_eq!(close_no_response_flows(&gate, &scope), Some(1));
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "no probe and no confirm budget to wait out: {:?}",
-            started.elapsed(),
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_ok(),
-            "the stalled flow on the route is closed"
-        );
-        for ctl in [&healthy, &moved] {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
-                "a healthy flow or a flow on another route survives"
-            );
-        }
-        // Something really closed, so the cooldown ladder moved on.
-        assert!(!gate.ready(&reset_gate_key(&scope), Instant::now()));
-    }
-
+    /// §15.4's target-only row, and the only close in the design that runs no
+    /// probe and no verification. A `NoResponse` flow on a **named** route now goes
+    /// through [`smart_reset_pass`] like any other smart intent (the cells above),
+    /// and a `NoResponse` on a node scope goes through §17; only a flow with no row
+    /// of its own has nothing to round-trip. It is its own witness — it sent a
+    /// request and no upstream byte came back for a full window — and it is already
+    /// dead, so the scope, `RESET_CAP` and the ladder are what bound the pass.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_no_response_stall_on_a_bare_target_closes_that_flow() {
-        // A C/RTT stall on a flow with no route identity is only reported: no
-        // target canary exists, so nothing tells a dead destination from an app
-        // that stopped talking. B is the exception — the flow itself is the
-        // evidence, and it is already dead, so its own target scope closes.
         use sv_net::watchdog::{register_flow, FlowMeta, ResetGate, ResetScope, Trigger};
         let scope = ResetScope::Target("203.0.113.32:443".parse().unwrap());
         let meta = |addr: &str| FlowMeta {
@@ -6711,7 +6988,7 @@ mod tests {
         }
 
         let gate = ResetGate::default();
-        assert_eq!(close_no_response_flows(&gate, &scope), Some(1));
+        assert_eq!(no_response_pass(&gate, &scope, || {}), Some(1));
         assert!(tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_ok());
         for ctl in [&healthy, &elsewhere] {
             assert!(
@@ -6744,12 +7021,12 @@ mod tests {
             ),
         };
 
-        assert_eq!(close_no_response_flows(&gate, &scope), Some(0), "nothing stalled in scope");
+        assert_eq!(no_response_pass(&gate, &scope, || {}), Some(0), "nothing stalled in scope");
         assert!(gate.ready(&key, Instant::now()), "a pass that closed nothing spent no cooldown");
 
         let (_guard, stalled) = register_flow(meta());
         stalled.mark_breach(Trigger::NoResponse);
-        assert_eq!(close_no_response_flows(&gate, &scope), Some(1));
+        assert_eq!(no_response_pass(&gate, &scope, || {}), Some(1));
         assert!(!gate.ready(&key, Instant::now()), "the pass that closed a flow spent one step");
         assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "and it is the normal ladder");
     }

@@ -457,6 +457,35 @@ impl FlowControl {
         g.clone()
     }
 
+    /// §15.4/§17: the verdict one failure pass or node pass reached **for this
+    /// flow**. The pass owns the label of every flow that joined the round it
+    /// waited on, which is what keeps `ProbePending` from becoming a resting
+    /// state once an answer exists: the publication wake deliberately leaves a
+    /// covered flow where it is, because the arm is the pass's to run.
+    ///
+    /// `NoAlternative` and `Normal` are never applied to a marked flow (§14.5's
+    /// second invariant): it goes back to its mark, because the pool entry — not
+    /// the latch — is what will close it. `Committed` is the exception: a flow the
+    /// pass pooled *and* closed has been closed by that pass, and the residual a
+    /// `RESET_CAP`-bounded pass leaves open is labelled with the pass's verdict
+    /// (§19.3), which is exactly the flow a sweep is allowed to attribute.
+    ///
+    /// Like every other label here, this writes; it never closes and never touches
+    /// the gate.
+    pub fn note_outcome(&self, latch: FlowLatch, now: Instant) -> GraceState {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        let next = if g.marked() && matches!(latch, FlowLatch::NoAlternative | FlowLatch::Normal) {
+            FlowLatch::Superseded
+        } else {
+            latch
+        };
+        if g.latch != next {
+            g.latch = next;
+            g.latched_at = Some(now);
+        }
+        g.clone()
+    }
+
     /// §19.3's eligibility test for the residency sweep: a `ProbePending` flow
     /// that has been resting for the whole 90 s.
     pub fn probe_pending_overdue(&self, now: Instant) -> bool {
@@ -547,15 +576,16 @@ pub enum ResetIntent {
     Node(ResetScope, ProbeIdentity),
     Smart(ResetScope, ProbeIdentity),
     /// B: the flow sent a request and no upstream byte came back for a whole
-    /// [`NO_PROGRESS`] window. That is the flow's own whole evidence — no other
-    /// node and no route change can confirm or refute it — so the coordinator
-    /// closes the scope straight away instead of looking for a witness. The
-    /// scope is the same route-or-target scope a smart flow would name; B is
-    /// never evidence about a node leg, so this is never a node scope.
+    /// [`NO_PROGRESS`] window. §15/§21 made this probe-first like every other
+    /// breach: the coordinator quarantines what the flow blames, asks the
+    /// scheduler for an alternative and **waits for the round's published
+    /// verdict**, and closes only on a commit it can verify. An all-fail round
+    /// closes nothing. A direct flow names its route or target here; a flow
+    /// sitting on a node names the node instead (§17).
     NoResponse(ResetScope, ProbeIdentity),
     /// A half-dead stream (retransmits + no upstream application progress).
-    /// Like B it closes immediately, but carries the actual peer so a v4 pin
-    /// cannot hide a bad IPv6 connection (or vice versa).
+    /// Probe-first like B, but carries the actual peer so a v4 pin cannot hide a
+    /// bad IPv6 connection (or vice versa).
     NoResponsePeer(ResetScope, Option<SocketAddr>, ProbeIdentity),
     Target(ResetScope, ProbeIdentity),
 }
@@ -1431,10 +1461,15 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetInten
     // registration, so they cannot describe two different flows.
     let mut identity = meta.identity.clone();
     identity.intent_at = intent_at;
-    // Only C and sustained RTT describe the connection itself, so only they may
-    // name the node leg.
-    if matches!(trigger, Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall)
-        && meta.via == "node"
+    // §17: every breach of a flow sitting on a node names that node's leg,
+    // including B. The old rule sent a `NoResponse` on a node flow into the Smart
+    // scope, where a row that had never published a pin carried `pin_fp` 0 and the
+    // coordinator closed it with nothing to confirm against; the node intent is the
+    // honest scope for it, and §17's node pass is what may close it.
+    if matches!(
+        trigger,
+        Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall
+    ) && meta.via == "node"
     {
         return ResetIntent::Node(ResetScope::Node {
             node: meta.node.clone().unwrap_or_default(),
@@ -1684,6 +1719,73 @@ pub fn abandon_flow(id: u64, now: Instant) -> bool {
         Some(c) => { c.abandon(now); true }
         None => false,
     }
+}
+
+/// §13/§15.4/§17: the pass's verdict for one flow it knows by registry id —
+/// `Abandoned` for an intent whose request the user edited, `NoAlternative` for a
+/// target-only stall (§18), `GateRefused`/`StaleGeneration` for the arms that
+/// spend nothing. The registry is the only place that maps an id back to a live
+/// flow, so a flow that ended between the emit and the verdict is simply not
+/// found. Returns whether it was still registered.
+pub fn note_flow_outcome(id: u64, latch: FlowLatch, now: Instant) -> bool {
+    let found = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    match found {
+        Some(c) => { c.note_outcome(latch, now); true }
+        None => false,
+    }
+}
+
+/// §15.4: the pass's verdict for the flows it acted on — the join set of the
+/// round it waited on, which is exactly §14.3's coverage set. `Committed` after a
+/// verified close (including the flows a `RESET_CAP`-bounded pass left open, which
+/// §19.3 then sweeps), `NoAlternative` when the round finished with nothing
+/// usable. A flow that did not join this round is never labelled by its outcome,
+/// and a marked flow keeps its mark ([`FlowControl::note_outcome`]).
+///
+/// This is a label, not a close: the pass closes through
+/// [`cancel_unhealthy_scope`], and the pool closes what it pooled. Returns how
+/// many of the joiners were still registered.
+pub fn note_round_outcome(slot: &crate::probe::RoundOutcome, latch: FlowLatch, now: Instant) -> usize {
+    let flows: Vec<Arc<FlowControl>> = {
+        let r = registry().lock().unwrap_or_else(|e| e.into_inner());
+        slot.join_set.iter().filter_map(|id| r.get(id).cloned()).collect()
+    };
+    for c in &flows {
+        c.note_outcome(latch, now);
+    }
+    flows.len()
+}
+
+/// §17: the node pass's verdict for the flows resting inside its own scope. The
+/// node pass runs no round, so it has no join set to name its covered flows: it
+/// takes the flows the scope matches that are waiting on a probe, which are the
+/// flows whose intent started this pass. `Committed` is the residual of a pass
+/// that closed what the cap allowed; `NoAlternative` is its stale-order refusal.
+///
+/// Only a `ProbePending` flow is relabelled. A `Normal` flow in the same scope
+/// never asked for anything and is not this pass's to label, and a marked or
+/// terminal flow is left alone. Returns how many were labelled.
+pub fn note_scope_outcome(scope: &ResetScope, latch: FlowLatch, now: Instant) -> usize {
+    // Same discipline as [`publication_wake`]: the registry guard is released
+    // before any latch is read or written, so the registry lock never nests
+    // inside a flow's grace lock or the other way round.
+    let scope_hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| c.meta.matches(scope))
+        .cloned()
+        .collect();
+    let flows: Vec<Arc<FlowControl>> = scope_hits
+        .into_iter()
+        .filter(|c| c.grace().latch == FlowLatch::ProbePending)
+        .collect();
+    for c in &flows {
+        c.note_outcome(latch, now);
+    }
+    flows.len()
 }
 
 #[cfg(test)]
@@ -2020,23 +2122,48 @@ mod tests {
     }
 
     #[test]
-    fn no_response_never_names_the_node() {
-        // B means the node leg looked healthy and nothing came back: the only
-        // recovery is closing this flow's own route or target, and it needs no
-        // witness, so it arrives as its own intent.
+    fn no_response_on_a_direct_flow_never_names_the_node() {
+        // B on a direct flow is evidence about this flow's own route or target:
+        // the node leg is not involved, so the scope stays the route. §15 made the
+        // **disposition** probe-first; what it did not change is which scope a
+        // direct stall names.
         assert_eq!(
-            reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse, 1_000),
+            reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse, 1_000),
             ResetIntent::NoResponse(ResetScope::Smart {
                 domain: "example.com".into(),
                 profile: "A".into(),
-                route: RouteId { state: sv_smart::State::Free, pin_fp: 6 },
-            }, ProbeIdentity { intent_at: 1_000, ..smart_node_meta(9010, "hk").identity.clone() }),
+                route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 },
+            }, ProbeIdentity { intent_at: 1_000, ..direct_meta(Some("example.com")).identity.clone() }),
         );
         assert_eq!(
-            reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse, 1_000),
-            ResetIntent::NoResponse(ResetScope::Target("203.0.113.7:443".parse().unwrap()),
-                ProbeIdentity { intent_at: 1_000, ..node_meta(9011, "hk").identity.clone() }),
+            reset_intent(&direct_meta(None), Trigger::NoResponse, 1_000),
+            ResetIntent::NoResponse(ResetScope::Target("1.1.1.1:443".parse().unwrap()),
+                ProbeIdentity { intent_at: 1_000, ..direct_meta(None).identity.clone() }),
         );
+    }
+
+    /// §17 (test 53): a flow that is sitting on a node **has** node identity, so a
+    /// B on it names that node. The shipped rule sent it into the Smart scope,
+    /// where a row that had never published a pin carries `pin_fp == 0` and the
+    /// coordinator's shortcut closed the flow with nothing to confirm against.
+    #[test]
+    fn a_no_response_on_a_node_flow_names_the_node() {
+        match reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse, 1_000) {
+            ResetIntent::Node(
+                ResetScope::Node { node, endpoint_fp, peer, domain, state },
+                identity,
+            ) => {
+                assert_eq!((node.as_str(), endpoint_fp, peer), ("hk", 9010, "203.0.113.7:443".parse().unwrap()));
+                assert_eq!((domain.as_deref(), state), (Some("example.com"), Some(sv_smart::State::Free)));
+                assert_eq!(identity.intent_at, 1_000, "the stamp rides with the intent (§15.2)");
+            }
+            other => panic!("B on a via=node flow must name the node, got {other:?}"),
+        }
+        // Unmanaged too: the node leg is still the only thing it can accuse.
+        assert!(matches!(
+            reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse, 0),
+            ResetIntent::Node(ResetScope::Node { .. }, _),
+        ));
     }
 
     #[test]
@@ -3305,6 +3432,79 @@ mod tests {
             LatchDisposition::Covered
         );
         assert_eq!(control.grace().latch, FlowLatch::ProbePending, "the arm owns the next label");
+    }
+
+    /// §15.4 (tests 21/30/41): the pass labels the flows **it acted on**, which is
+    /// the round's join set — §14.3's coverage set. A flow that never joined is
+    /// never labelled by an outcome it did not wait for, and a marked flow is never
+    /// labelled `NoAlternative`: the pool entry is what closes it, and the label
+    /// stays honest (§14.5's second invariant).
+    #[test]
+    fn the_pass_labels_the_flows_that_joined_its_round() {
+        let (_guard, joined) = register_flow(smart_meta("pass-arm.example"));
+        let (_guard, bystander) = register_flow(smart_meta("pass-arm.example"));
+        let (_guard, marked) = register_flow(smart_meta("pass-arm.example"));
+        let t0 = Instant::now();
+        for c in [&joined, &bystander, &marked] {
+            assert!(c.arm_probe(t0), "all three asked");
+        }
+        let marked_state = marked.mark_superseded(SupersedeReason::Failure, t0);
+
+        let slot = round_slot(7, &[joined.meta.id, marked.meta.id], Some(none()));
+        assert_eq!(
+            note_round_outcome(&slot, FlowLatch::NoAlternative, t0),
+            2,
+            "the join set, not every flow of the domain"
+        );
+        assert_eq!(joined.grace().latch, FlowLatch::NoAlternative, "test 21: no re-probe for this flow");
+        assert!(!joined.arm_probe(t0 + Duration::from_secs(5)), "and it cannot ask again");
+        assert_eq!(bystander.grace().latch, FlowLatch::ProbePending, "a joiner of another round is not labelled here");
+        let after = marked.grace();
+        assert_eq!(after.latch, FlowLatch::Superseded, "a marked flow returns to its mark, never NoAlternative");
+        assert_eq!(after.superseded_at, marked_state.superseded_at, "with its clock intact");
+
+        // The same helper carries the commit's verdict: the flows the pass closed,
+        // and the ones `RESET_CAP` left open, become `Committed` (§19.3 sweeps the
+        // residual, never the pool).
+        assert_eq!(note_round_outcome(&slot, FlowLatch::Committed, t0), 2);
+        assert_eq!(joined.grace().latch, FlowLatch::Committed);
+        assert_eq!(marked.grace().latch, FlowLatch::Committed, "a closed marked flow may take the pass's label");
+    }
+
+    /// §17 (test 52): the node pass runs no round, so it has no join set. Its
+    /// verdict reaches the flows through its own scope, and only the ones resting
+    /// on a probe: a `Normal` flow that never asked is not this pass's to label,
+    /// and a terminal one is never re-armed.
+    #[test]
+    fn a_scope_outcome_relabels_only_flows_resting_on_a_probe() {
+        let scope = ResetScope::Node {
+            node: "hk".into(),
+            endpoint_fp: 7_700,
+            peer: "203.0.113.7:443".parse().unwrap(),
+            domain: None,
+            state: None,
+        };
+        let (_guard, waiting) = register_flow(node_meta(7_700, "hk"));
+        let (_guard, resting) = register_flow(node_meta(7_700, "hk"));
+        let (_guard, normal) = register_flow(node_meta(7_700, "hk"));
+        let (_guard, elsewhere) = register_flow(node_meta(7_701, "sg"));
+        let t0 = Instant::now();
+        for c in [&waiting, &resting, &normal] {
+            c.mark_breach(Trigger::NoResponse);
+        }
+        for c in [&waiting, &resting, &elsewhere] {
+            assert!(c.arm_probe(t0));
+        }
+
+        assert_eq!(
+            note_scope_outcome(&scope, FlowLatch::Committed, t0),
+            2,
+            "the two probe-pending flows on this endpoint, not the healthy one, not another node"
+        );
+        assert_eq!(waiting.grace().latch, FlowLatch::Committed);
+        assert_eq!(resting.grace().latch, FlowLatch::Committed);
+        assert_eq!(normal.grace().latch, FlowLatch::Normal, "a flow that never asked is untouched");
+        assert_eq!(elsewhere.grace().latch, FlowLatch::ProbePending, "another endpoint is another scope");
     }
 
     #[test]
