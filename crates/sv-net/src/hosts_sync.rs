@@ -26,12 +26,13 @@ pub(crate) struct Plan {
 const NO_ADDRESS: &str = "无可用地址";
 const INVALID_ADDRESS: &str = "地址无效";
 const INVALID_NAME: &str = "域名不合法";
-/// A transient failure (failed dial or method probe) is not evidence that the
-/// record is wrong: keep the last address and report the round as degraded.
+/// A transient failure — a failed dial, a failed method, or an absence on every
+/// selected family — is not evidence that the record is wrong: keep the last
+/// address and report the round as degraded.
 const MEASURE_FAILED: &str = "本轮测量失败，保留上次地址";
 /// No candidate completed a TCP connection. That is a failed round, not proof
-/// that the previous address is dead: keep it until an absence or a successful
-/// replacement is measured.
+/// that the previous address is dead: keep it until a successful replacement is
+/// measured.
 const DIAL_FAILED: &str = "本轮无法建连，保留上次地址";
 
 fn skip(plan: &mut Plan, domain: &str, reason: &str) {
@@ -81,9 +82,12 @@ fn committed_address(domain: &Domain, probe: &LastProbe) -> Option<String> {
 ///
 /// Startup (`probe` returns `None`) rebuilds from the persisted pin, so the
 /// managed block exists before the first probe completes. A round that could
-/// not confirm an address keeps the previous pin and is reported as a warning;
-/// only a genuine absence, or a dial that proved the old address dead, removes
-/// it.
+/// not confirm an address — a failed dial, a failed method, or an absence on
+/// every selected family (§3.2) — keeps the previous pin and is reported as a
+/// warning: no measurement outcome withdraws a pinned row's record. What
+/// removes a record is the row's own decision: a `Tunnel` state, whose commit
+/// withdraws the pin (§4), or an exit set that no longer selects a direct
+/// family.
 pub(crate) fn plan<F>(smart: Option<&Smart>, probe: F) -> Plan
 where
     F: Fn(&str) -> Option<LastProbe>,
@@ -230,11 +234,15 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
             .filter(|(family, _)| families.contains(family))
             .map(|(_, side)| side)
             .collect();
-            // A real absence on every selected family removes the record. Any
-            // other combination keeps the previous pin, so a transient failure
-            // can never hand the name back to the poisoned system resolver.
+            // §3.2/§4: an absence on every selected family is a **failure
+            // vote**, the same shape as a round that could not connect. It is
+            // not proof the record is wrong — a poisoned system resolver, a
+            // custom target whose name has no record in this family, or a
+            // resolver outage all answer "no such address" — so the all-fail
+            // rule keeps the previous pin and its record, and the round is
+            // reported as degraded.
             if sides.iter().all(|side| side.sample == Sample::Absent) {
-                return None;
+                return keep_previous(plan, domain, MEASURE_FAILED);
             }
             // Nothing connected this round. The candidates are not the
             // persisted pin, so this is not proof the pin is dead: keep it.
@@ -262,9 +270,11 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
                 &probe.v6
             };
             match side.sample {
-                // A real "no such address" is the end of the road for this
-                // family; the stale pin must not resurrect it.
-                Sample::Absent => None,
+                // §3.2/§4: the forced family answered "no such address". That
+                // is a failure vote, not evidence the pinned address is dead,
+                // so the previous pin and its record stay and the round is
+                // reported as degraded.
+                Sample::Absent => keep_previous(plan, domain, MEASURE_FAILED),
                 // Nothing completed a TCP connection: the round failed, but
                 // the persisted pin was not the address that failed. Keep it.
                 Sample::Failed if side.addr.is_none() => {
@@ -862,15 +872,80 @@ mod tests {
         assert!(plan.requests.is_empty(), "{plan:?}");
     }
 
+    /// §3.2/§4: an all-family absence is a **failure vote**, not proof that the
+    /// record is wrong. The all-fail rule keeps the previous pin and therefore
+    /// the hosts record; the round is reported as degraded.
     #[test]
-    fn a_fresh_absent_round_does_not_resurrect_the_pin() {
+    fn an_all_absent_round_is_a_failure_vote_that_keeps_the_record() {
+        let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
+        let plan = plan(Some(&smart), |_| {
+            Some(probe((Sample::Absent, None, None), (Sample::Absent, None, None)))
+        });
+        assert_eq!(
+            plan.requests[0].ips,
+            vec!["203.0.113.9".to_string()],
+            "absence on every family must not hand the name back to the resolver"
+        );
+        assert!(plan.skipped.is_empty(), "a kept record is not a skip");
+        assert_eq!(plan.warnings.len(), 1, "{plan:?}");
+        assert!(plan.warnings[0].reason.contains("保留上次地址"));
+    }
+
+    /// The forced-family branch follows the same rule: the family the state
+    /// forces answered "no such address", and the pinned address stays.
+    #[test]
+    fn a_force_v4_absent_round_keeps_the_previous_pin() {
         let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
         let plan = plan(Some(&smart), |_| {
             Some(probe((Sample::Absent, None, None), (Sample::NotMeasured, None, None)))
         });
-        assert!(plan.requests.is_empty());
-        assert_eq!(plan.skipped[0].reason, "无可用地址");
-        assert!(plan.warnings.is_empty(), "absence is not a degraded round");
+        assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
+        assert!(plan.skipped.is_empty(), "{plan:?}");
+        assert_eq!(plan.warnings.len(), 1, "{plan:?}");
+        assert!(plan.warnings[0].reason.contains("保留上次地址"));
+    }
+
+    /// A row with no tunnel escape is exactly where withdrawing the record on
+    /// an absence hurts: the name goes straight to the poisoned system
+    /// resolver. Both paths agree the committed record stays — the live round
+    /// publishes its own committed address, and a round hosts may not use
+    /// (measured before the row moved) falls back to the pin instead of
+    /// removing the entry.
+    #[test]
+    fn an_all_absent_round_keeps_the_committed_record_of_a_tunnel_disabled_row() {
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(
+            vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            false,
+        ));
+        entry.selection_rev = 4;
+        entry.pin.as_mut().unwrap().rev_stamp = 4;
+        let smart = snapshot(vec![entry]);
+
+        // The round that carries the row's live rev: its commit installed the
+        // pin it reports, and the record is that address.
+        let mut live = probe((Sample::Absent, None, None), (Sample::Absent, None, None));
+        live.selected = Some(crate::probe::Selected {
+            family: sv_smart::Family::V4,
+            addr: "203.0.113.9".into(),
+            method_ms: None,
+            tcp_ms: None,
+        });
+        live.selection_rev = 4;
+        let kept = plan(Some(&smart), |_| Some(live.clone()));
+        assert_eq!(kept.requests[0].ips, vec!["203.0.113.9".to_string()], "{kept:?}");
+
+        // The same round at a rev the row has moved past: hosts falls back to
+        // the persisted pin. An all-absent round must not withdraw the entry.
+        live.selection_rev = 3;
+        let stale = plan(Some(&smart), |_| Some(live.clone()));
+        assert_eq!(
+            stale.requests[0].ips,
+            vec!["203.0.113.9".to_string()],
+            "absence is a failure vote; the previous pin and its record stay"
+        );
+        assert!(stale.skipped.is_empty(), "{stale:?}");
+        assert_eq!(stale.warnings.len(), 1, "{stale:?}");
     }
 
     #[test]
@@ -961,16 +1036,6 @@ mod tests {
         });
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
         assert!(plan.warnings.is_empty(), "inconclusive is not a failure");
-    }
-
-    #[test]
-    fn free_removes_the_record_only_when_both_families_are_absent() {
-        let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| {
-            Some(probe((Sample::Absent, None, None), (Sample::Absent, None, None)))
-        });
-        assert!(plan.requests.is_empty());
-        assert_eq!(plan.skipped[0].reason, "无可用地址");
     }
 
     #[test]

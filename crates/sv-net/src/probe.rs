@@ -1994,8 +1994,11 @@ mod imp {
                 let bad = bad_pin_ips(&spec.profile, &spec.domain);
                 // Whether *this* round installed the address, as opposed to
                 // leaving an older one in place. Only an installed pin gets a
-                // fresh stamp (§6).
+                // fresh stamp (§6). `adopted` marks the case where that stamp
+                // was not already the live rev, which is a persisted change on
+                // its own.
                 let mut installed = false;
+                let mut adopted = false;
                 if let Some(mut pin) =
                     chosen_pin(entry.state, &entry.exit_set().families, &probes.0, &probes.1, now_ms)
                 {
@@ -2063,14 +2066,27 @@ mod imp {
                 // therefore refused as a stale decision (§8 step 3).
                 if installed {
                     if let Some(pin) = entry.pin.as_mut() {
+                        // The comparison is against the stamp the **row** carried
+                        // into this round, not the freshly built pin (which always
+                        // starts unstamped): a re-measurement of a pin that already
+                        // matches the rev stays a no-op. A stamp that does not
+                        // match is a decision the store still describes as legacy
+                        // (a row upgraded from before the rev, or one that moved
+                        // while this address stayed). Adopting it is a change worth
+                        // writing even though the address did not move: otherwise
+                        // the file keeps `rev_stamp 0` forever and §8 step 3
+                        // refuses the row's own live choice after every restart.
+                        adopted = pin_before.as_ref().map(|pin| pin.rev_stamp)
+                            != Some(entry.selection_rev);
                         pin.rev_stamp = entry.selection_rev;
                     }
                 }
-                if transitioned || changed {
-                    // Persist whenever the state or the address moved: startup
-                    // rebuilds the hosts block from the file, so an in-memory-only
-                    // pin would leave the next start empty. The committed clone is
-                    // the token the receipt and the hosts guard are checked against.
+                if transitioned || changed || adopted {
+                    // Persist whenever the state, the address or the adopted
+                    // stamp moved: startup rebuilds the hosts block from the
+                    // file, so an in-memory-only pin would leave the next start
+                    // empty. The committed clone is the token the receipt and
+                    // the hosts guard are checked against.
                     committed = Some(entry.clone());
                 }
             });
@@ -5123,10 +5139,13 @@ mod tests {
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
 
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
-        assert!(
-            super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 2_000, 0)
-                .is_none(),
-            "the same address is not a move, so nothing is persisted"
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 2_000, 0)
+            .expect("the adopted stamp is a change worth persisting, the address is not");
+        assert_eq!(updated.selection_rev, 5, "re-measuring the pin invents no move");
+        assert_eq!(
+            updated.pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(5),
+            "the address this round installed is stamped with the live rev"
         );
         let live = crate::routing_snapshot();
         let row = &live.smart.domains[0];
@@ -5134,7 +5153,7 @@ mod tests {
         assert_eq!(
             row.pin.as_ref().map(|pin| pin.rev_stamp),
             Some(5),
-            "the address this round installed is stamped with the live rev"
+            "and the live row carries it"
         );
 
         install(sv_smart::Smart::default(), "A");
@@ -5236,6 +5255,88 @@ mod tests {
             legacy.domains[0].pin.as_ref().map(|pin| pin.rev_stamp),
             Some(0),
             "and an old pin has no stamp"
+        );
+
+        install(sv_smart::Smart::default(), "A");
+        cleanup(&path);
+    }
+
+    /// §6: a stamp this round adopted has to reach the store. A legacy pin whose
+    /// address stays stable would otherwise stay legacy forever — the file says
+    /// `rev_stamp 0` while the row sits at 5 — and §8 step 3 would refuse the
+    /// row's own live choice after every restart. Persisting the stamp must not
+    /// pretend the address moved.
+    #[cfg(windows)]
+    #[test]
+    fn an_adopted_stamp_survives_a_write_and_a_reload() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "example.com";
+        let path = temp_path("adopted-stamp");
+        // A row the engine moved five times, whose pin predates the stamp and
+        // still holds the address the next round measures again. `generation`
+        // and the exit set match what the round below carries, so the round is
+        // accepted and changes nothing but the stamp.
+        std::fs::write(
+            &path,
+            r#"{
+  "version": 2,
+  "profiles": [
+    {
+      "group": "A",
+      "resolvers": [],
+      "domains": [
+        {
+          "domain": "example.com",
+          "method": "tls",
+          "state": "force_v4",
+          "manual": false,
+          "exits": {"families": ["v4"], "tunnel": false},
+          "selection_rev": 5,
+          "pin": {"family": "v4", "ips": ["203.0.113.9"], "source": "probe", "at_ms": 1, "target": "example.com", "rev_stamp": 0}
+        }
+      ]
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+        let target = target_of(name, "", Method::Tls);
+        let model = sv_smart::SmartFile::from_json(&std::fs::read_to_string(&path).unwrap())
+            .expect("the store is a v2 file")
+            .profile_smart("A")
+            .expect("A has a profile");
+        let epoch = install(model, "A");
+        let spec = super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target,
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch,
+            families: vec![sv_smart::Family::V4],
+        };
+
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 2_000, 0)
+            .expect("an adopted stamp is a change worth persisting");
+        assert_eq!(updated.selection_rev, 5, "keeping the address invents no move");
+        assert_eq!(updated.pin.as_ref().map(|pin| pin.rev_stamp), Some(5));
+        assert!(
+            persist_transition(&path, &updated, "A", epoch),
+            "the row is written"
+        );
+
+        let reloaded = profile_of(&path, "A");
+        assert_eq!(reloaded.domains[0].selection_rev, 5, "the rev stayed put");
+        assert_eq!(
+            reloaded.domains[0].pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(5),
+            "the adopted stamp is on disk, so a restart does not lose it"
         );
 
         install(sv_smart::Smart::default(), "A");
@@ -5454,8 +5555,16 @@ mod tests {
         install(sv_smart::Smart::default(), "A");
     }
 
+    /// §4/§7: the retired contract was "every round overwrites the stored one".
+    /// The live contract is "a round is stored once its commit receipt verifies",
+    /// so what the planner is left with is a **failed** round — this family
+    /// answered nothing — that still committed an address through the other one,
+    /// carrying the rev the receipt published. A round that verifies nothing
+    /// leaves the prior round alone; `a_round_is_recorded_only_once_its_commit_verifies`
+    /// covers that half.
+    #[cfg(windows)]
     #[test]
-    fn a_failed_round_overwrites_the_previous_last_probe() {
+    fn a_verified_failed_round_replaces_the_previous_last_probe() {
         let name = "last-probe.example";
         record_last_probe(
             name,
@@ -5474,22 +5583,65 @@ mod tests {
                 tunnel: sv_smart::TunnelSample::NotMeasured,
             },
         );
-        record_last_probe(
-            name,
-            LastProbe {
-                at_ms: 20,
-                target: String::new(),
-                v4: ProbeFamily { sample: Sample::Absent, addr: None, method_ms: None, tcp_ms: None, ok: false },
-                v6: ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false },
-                selected: None,
-                selection_rev: 2,
-                tunnel: sv_smart::TunnelSample::NotMeasured,
-            },
+        let spec = super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch: 0,
+            families: vec![sv_smart::Family::V4, sv_smart::Family::V6],
+        };
+        // The v4 family stopped answering; the row moved to the v6 address it
+        // already served, and that commit wrote the record.
+        let mut updated = Domain::new(name);
+        updated.state = State::ForceV6;
+        updated.exits = Some(Exits::new(
+            vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            false,
+        ));
+        updated.selection_rev = 2;
+        updated.pin = Some(Pin {
+            family: sv_smart::Family::V6,
+            ips: vec!["2001:db8::9".into()],
+            source: "probe".into(),
+            at_ms: 20,
+            target: String::new(),
+            rev_stamp: 2,
+        });
+        let probes = (
+            ProbeFamily { sample: Sample::Absent, addr: None, method_ms: None, tcp_ms: None, ok: false },
+            ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true },
         );
+        let landed = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: name.into(),
+                ip: "2001:db8::9".into(),
+            }],
+            ..Default::default()
+        };
+        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 20, true, &landed)
+            .expect("the record confirms the commit");
+
         let last = last_probe(name).expect("recorded");
-        assert_eq!(last.at_ms, 20);
-        assert!(last.v4.addr.is_none(), "the planner must see this round's failure");
-        assert_eq!(last.v6.sample, Sample::NotMeasured);
+        assert_eq!(last.at_ms, 20, "the verified round replaced the older one");
+        assert_eq!(last.selection_rev, receipt.rev());
+        assert_eq!(
+            last.v4.sample,
+            Sample::Absent,
+            "the planner must see this round's failure, not the previous round's success"
+        );
+        assert!(last.v4.addr.is_none());
+        assert_eq!(
+            last.selected.as_ref().map(|s| (s.addr.as_str(), s.family)),
+            Some(("2001:db8::9", sv_smart::Family::V6)),
+            "and the address this commit installed"
+        );
     }
 
     #[test]
