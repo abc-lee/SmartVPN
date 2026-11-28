@@ -36,6 +36,17 @@ fn pin_key(profile: &str, domain: &str) -> String {
     )
 }
 
+/// Records one live-flow verdict inside a row's entry. An address that is
+/// already quarantined gets its stamp refreshed: the TTL is measured from the
+/// newest bad moment, so a second failure cannot be pruned on the first
+/// verdict's schedule and re-pin an address the application just failed on.
+fn note_bad_address(entry: &mut Vec<(IpAddr, u64)>, addr: IpAddr, at_ms: u64) {
+    match entry.iter_mut().find(|(bad, _)| *bad == addr) {
+        Some((_, marked_at)) => *marked_at = at_ms,
+        None => entry.push((addr, at_ms)),
+    }
+}
+
 /// Marks the current pin's addresses as unusable after a real flow failed.
 pub fn mark_pin_bad(profile: &str, domain: &str) -> bool {
     let Some(snapshot) = crate::smart_snapshot() else {
@@ -55,9 +66,7 @@ pub fn mark_pin_bad(profile: &str, domain: &str) -> bool {
     let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
     let entry = pins.entry(pin_key(profile, domain)).or_default();
     for ip in ips {
-        if !entry.iter().any(|(bad, _)| *bad == ip) {
-            entry.push((ip, now));
-        }
+        note_bad_address(entry, ip, now);
     }
     true
 }
@@ -84,9 +93,7 @@ pub fn mark_address_bad(profile: &str, domain: &str, addr: IpAddr) {
 fn mark_address_bad_at(profile: &str, domain: &str, addr: IpAddr, at_ms: u64) {
     let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
     let entry = pins.entry(pin_key(profile, domain)).or_default();
-    if !entry.iter().any(|(bad, _)| *bad == addr) {
-        entry.push((addr, at_ms));
-    }
+    note_bad_address(entry, addr, at_ms);
 }
 
 pub fn clear_bad_pin(profile: &str, domain: &str) {
@@ -3135,6 +3142,13 @@ mod tests {
             super::bad_pin_ips("A", "bad-pin.example.com"),
             vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()]
         );
+        // The same pin failing again refreshes that address's verdict; it must
+        // not double-count it.
+        assert!(super::mark_pin_bad("A", "bad-pin.example.com"));
+        assert_eq!(
+            super::bad_pin_ips("A", "bad-pin.example.com"),
+            vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()]
+        );
         super::clear_bad_pin("A", "bad-pin.example.com");
         assert!(super::bad_pin_ips("A", "bad-pin.example.com").is_empty());
     }
@@ -3183,10 +3197,41 @@ mod tests {
             super::bad_pin_ips_at("A", key, super::QUARANTINE_TTL_MS).is_empty(),
             "after the TTL the address must be retried"
         );
-        // The expiry is recorded in the map itself, so a later write at the
-        // old stamp cannot resurrect the dead verdict.
+        // The expiry is recorded in the map itself: after the prune a fresh
+        // verdict has to carry its own new stamp, and this write does.
         super::mark_address_bad_at("A", key, ip, super::QUARANTINE_TTL_MS * 2);
         assert_eq!(super::bad_pin_ips_at("A", key, super::QUARANTINE_TTL_MS * 2), vec![ip]);
+        super::clear_bad_pin("A", key);
+    }
+
+    /// A quarantine is measured from the newest bad moment. A second
+    /// real-flow failure on an address that is already quarantined must
+    /// refresh that address's stamp, or the fresh verdict would be pruned on
+    /// the first stamp's schedule and a probe could re-pin the address the
+    /// application just failed on.
+    #[test]
+    fn a_repeated_live_flow_failure_refreshes_the_quarantine_ttl() {
+        let key = "quarantine-refresh.example";
+        let ip = "203.0.113.8".parse::<std::net::IpAddr>().unwrap();
+        let second = 1_000u64;
+        super::mark_address_bad_at("A", key, ip, 0);
+        // Another live flow fails on the very same address, inside the TTL.
+        super::mark_address_bad_at("A", key, ip, second);
+
+        assert_eq!(
+            super::bad_pin_ips_at("A", key, super::QUARANTINE_TTL_MS),
+            vec![ip],
+            "past the first verdict's TTL, the newer one must still hold"
+        );
+        assert_eq!(
+            super::bad_pin_ips_at("A", key, second + super::QUARANTINE_TTL_MS - 1),
+            vec![ip],
+            "and it protects the address for the full TTL of the newest mark"
+        );
+        assert!(
+            super::bad_pin_ips_at("A", key, second + super::QUARANTINE_TTL_MS).is_empty(),
+            "the refreshed TTL still ends, so the address is eventually retried"
+        );
         super::clear_bad_pin("A", key);
     }
 
