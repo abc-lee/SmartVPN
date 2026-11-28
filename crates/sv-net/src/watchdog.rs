@@ -209,6 +209,11 @@ pub struct FlowMeta {
     pub peer: Option<SocketAddr>,
     pub target: SocketAddr,
     pub via: &'static str,
+    /// §13: the row this flow was dialled under. `register_flow` stamps its `id`
+    /// together with [`FlowMeta::id`], and the two never disagree because the
+    /// relay builds the scope fields (`domain`/`profile`/`route`/`node`/
+    /// `endpoint_fp`) from this same value.
+    pub identity: ProbeIdentity,
 }
 
 /// The set of flows a reset may disturb. A node reset names the exact endpoint
@@ -265,6 +270,10 @@ pub struct FlowControl {
     /// breach, and the copy can be stopped a whole tick after the tick that
     /// recorded it, so this is what the flow reports as its reset reason.
     last_trigger: Mutex<Option<Trigger>>,
+    /// §14.1: the latch and the supersession mark, in one locked struct. The
+    /// commit site writes all three mark fields in a single acquisition; every
+    /// reader takes one clone of the whole snapshot.
+    grace: Mutex<GraceState>,
 }
 
 impl FlowControl {
@@ -297,9 +306,122 @@ impl FlowControl {
 
     /// A tick that blames nothing. The flow stops reading as stalled; the
     /// probe-gate latch stays down, because one quiet tick is not evidence that
-    /// the route recovered.
+    /// the route recovered. This does **not** re-arm the recovery latch either
+    /// (§14.6): a quiet tick never lets a `ProbePending` or terminal flow ask
+    /// again.
     pub fn clear_current(&self) {
         *self.current_trigger.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// One clone of the whole grace state, taken under the lock (§14.1): the
+    /// tick, the reaper, the admission test and the panel all evaluate *this*
+    /// snapshot and never read two fields in separate acquisitions.
+    pub fn grace(&self) -> GraceState {
+        self.grace.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// §14.1: the commit site's mark. `supersede_reason`, `superseded_at` and
+    /// `latch = Superseded` are written in **one** acquisition, which is what
+    /// makes the invariant `supersede_reason.is_some() == superseded_at.is_some()`
+    /// true at every point a reader can observe. The returned snapshot is what
+    /// the pool entry copies its `superseded_at` from, so entry and field cannot
+    /// disagree (Task 12).
+    ///
+    /// A later commit at a new rev re-writes all three; whether a re-mark at the
+    /// *same* rev leaves `superseded_at` alone is the pool's rule to apply,
+    /// because only the pool entry carries that rev (§10.3).
+    ///
+    /// This labels; it never closes. The only superseded close is Task 12's
+    /// independent reaper, so a mark on its own leaves the socket running.
+    pub fn mark_superseded(&self, reason: SupersedeReason, now: Instant) -> GraceState {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        g.supersede_reason = Some(reason);
+        g.superseded_at = Some(now);
+        g.latch = FlowLatch::Superseded;
+        if g.latched_at.is_none() {
+            g.latched_at = Some(now);
+        }
+        g.clone()
+    }
+
+    /// §14.5's first two columns: may this flow emit an intent, and if so the
+    /// latch moves to `ProbePending` before the send. A `Superseded` flow may
+    /// emit, and the emit does **not** clear, move or re-stamp its mark — the
+    /// flow stays a reaper candidate throughout.
+    pub fn arm_probe(&self, now: Instant) -> bool {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(g.latch, FlowLatch::Normal | FlowLatch::Superseded) {
+            return false;
+        }
+        g.latch = FlowLatch::ProbePending;
+        g.latched_at = Some(now);
+        g.pending_dropped = false;
+        true
+    }
+
+    /// The channel refused this flow's intent (§14.6). The flow keeps
+    /// `ProbePending`; only the next round-outcome publication re-arms it, and
+    /// after [`PROBE_PENDING_MAX_MS`] it becomes sweep-eligible instead of
+    /// retrying on its own tick.
+    pub fn note_dropped_intent(&self) {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        if g.latch == FlowLatch::ProbePending {
+            g.pending_dropped = true;
+        }
+    }
+
+    /// §15.2's terminal verdict for a flow whose request no longer matches the
+    /// live row: the user edited the request, port or method between the dial and
+    /// the reset, so this flow's evidence is about a different connection. The
+    /// pass is abandoned with **no gate step**.
+    pub fn abandon(&self, now: Instant) -> GraceState {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        g.latch = FlowLatch::Abandoned;
+        g.latched_at = Some(now);
+        g.clone()
+    }
+
+    /// §19.3's eligibility test for the residency sweep: a `ProbePending` flow
+    /// that has been resting for the whole 90 s.
+    pub fn probe_pending_overdue(&self, now: Instant) -> bool {
+        let g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        g.latch == FlowLatch::ProbePending
+            && g.latched_at
+                .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(PROBE_PENDING_MAX_MS))
+    }
+
+    /// Applies §14.5's disposition column under the grace lock and returns what
+    /// it decided. The mark fields are never written here: only a verified
+    /// commit writes them (§14.5's first invariant). A published outcome spends
+    /// the flow's one dropped-intent re-arm.
+    pub fn settle_after_round(
+        &self,
+        slot: Option<&crate::probe::RoundOutcome>,
+        now: Instant,
+    ) -> LatchDisposition {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        let verdict = disposition(&g, &self.meta.identity, slot, now);
+        if slot.is_some_and(|s| s.outcome.is_some()) {
+            // The publication is the re-arm, and it is spent whether the flow
+            // lands back at `Normal` or waits for its arm (§14.6).
+            g.pending_dropped = false;
+        }
+        let next = match verdict {
+            LatchDisposition::Covered
+            | LatchDisposition::Waiting
+            | LatchDisposition::SweepEligible
+            | LatchDisposition::Terminal => None,
+            LatchDisposition::Normal => Some(FlowLatch::Normal),
+            LatchDisposition::Superseded => Some(FlowLatch::Superseded),
+            LatchDisposition::NoAlternative => Some(FlowLatch::NoAlternative),
+        };
+        if let Some(latch) = next {
+            if g.latch != latch {
+                g.latch = latch;
+                g.latched_at = Some(now);
+            }
+        }
+        verdict
     }
 
     /// Resolves once the flow has been cancelled (also if that already happened).
@@ -317,22 +439,28 @@ impl FlowControl {
 /// A flow's request that something upstream be reset. The CLI coordinator
 /// (Task 6) confirms with a probe before acting, and the [`ResetGate`] bounds
 /// how often the same scope may be reset.
+///
+/// Every variant carries the emitting flow's [`ProbeIdentity`] (§13): the
+/// coordinator compares the five user-owned fields against the live row and
+/// abandons the pass — latching that flow `Abandoned`, no gate step — when the
+/// user edited the request under it. `intent_at` is stamped at emit and is what
+/// lets §15.2 require the satisfying publication to be newer than the intent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResetIntent {
-    Node(ResetScope),
-    Smart(ResetScope),
+    Node(ResetScope, ProbeIdentity),
+    Smart(ResetScope, ProbeIdentity),
     /// B: the flow sent a request and no upstream byte came back for a whole
     /// [`NO_PROGRESS`] window. That is the flow's own whole evidence — no other
     /// node and no route change can confirm or refute it — so the coordinator
     /// closes the scope straight away instead of looking for a witness. The
     /// scope is the same route-or-target scope a smart flow would name; B is
     /// never evidence about a node leg, so this is never a node scope.
-    NoResponse(ResetScope),
+    NoResponse(ResetScope, ProbeIdentity),
     /// A half-dead stream (retransmits + no upstream application progress).
     /// Like B it closes immediately, but carries the actual peer so a v4 pin
     /// cannot hide a bad IPv6 connection (or vice versa).
-    NoResponsePeer(ResetScope, Option<SocketAddr>),
-    Target(ResetScope),
+    NoResponsePeer(ResetScope, Option<SocketAddr>, ProbeIdentity),
+    Target(ResetScope, ProbeIdentity),
 }
 
 #[derive(Default)]
@@ -417,18 +545,342 @@ impl Drop for FlowGuard {
 pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
     let id = NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed);
     meta.id = id;
+    // One id, one stamp: the identity that travels with every intent is the
+    // registry's own key, so the coordinator can latch *this* flow (§13).
+    meta.identity.id = id;
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let c = Arc::new(FlowControl {
         meta, cancel_tx, _cancel_rx: cancel_rx, healthy: AtomicBool::new(true),
         current_trigger: Mutex::new(None), last_trigger: Mutex::new(None),
+        grace: Mutex::new(GraceState {
+            latch: FlowLatch::Normal,
+            latched_at: None,
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: false,
+        }),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (FlowGuard(id), c)
 }
 
 fn unregister_flow(id: u64) {
+    // The registry guard is released before the join-set prune: the publication
+    // wake walks the registry while the outcome map is already unlocked, and the
+    // two locks must never nest in the opposite order (§10.3's discipline).
     registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    crate::probe::leave_rounds(id);
 }
+
+/// What a flow is, as far as recovery is concerned, **as the row said it**.
+///
+/// §13's identity: the five user-owned fields (`method`, `request`, `target`,
+/// `port`, `tls`), the `selection_rev` the flow's route was published under, the
+/// route it actually dialled, the node/group/endpoint it sits on, and the clock
+/// stamp it waited on. It is captured once, from the same snapshot the flow's
+/// `state`/`route` came from, and travels with every [`ResetIntent`].
+///
+/// It deliberately does **not** carry the row's `generation`: the engine bumps
+/// that on every committed transition, including a `Tunnel` → direct recovery a
+/// poll commits between the flow's dial and its reset. Keying the identity on it
+/// would abandon a flow whose route merely improved, where §9/§10 prescribe
+/// `Superseded`/`NoAlternative`. An engine transition moves `selection_rev`
+/// alone, and §15 handles that; only an *edit* moves the five fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeIdentity {
+    /// The registry id of the flow carrying this identity: what lets the
+    /// coordinator latch *this* flow `Abandoned` (§13) rather than guessing from
+    /// the scope. `register_flow` stamps it, exactly as it stamps [`FlowMeta::id`].
+    pub id: u64,
+    pub profile: String,
+    /// The configured row name. Empty means the flow has no row (an IP-only or
+    /// plain-node flow), so there is no configured request to move.
+    pub domain: String,
+    pub method: sv_smart::Method,
+    pub request: String,
+    /// The name the row's probe resolves and sends SNI for
+    /// ([`crate::probe::resolve_name`] of [`crate::probe::target_of`]) — so a
+    /// custom URL that moved the target is an identity move even when the row
+    /// name did not change.
+    pub target: String,
+    pub port: u16,
+    pub tls: bool,
+    /// The row's `selection_rev` the flow's route was published under (§6).
+    pub selection_rev: u64,
+    pub route: Option<crate::smart::RouteId>,
+    /// The policy group, when the flow is `via = "node"`.
+    pub group: Option<u32>,
+    pub node: Option<String>,
+    pub endpoint_fp: u64,
+    /// Monotonic ms at emit, from the same clock as
+    /// [`crate::probe::RoundOutcome::at_ms`]: §15.2 requires the publication that
+    /// satisfies this intent to be *newer* than the intent. `0` until emitted.
+    pub intent_at: u64,
+}
+
+impl ProbeIdentity {
+    /// The identity of a flow dialled under a smart row: the row's own request
+    /// shape (the port and TLS pair come from the same `target_of` the probe
+    /// dials, so the coordinator's later re-read and the flow's copy cannot
+    /// disagree), the rev the live row carries, and the route from that row.
+    pub fn for_row(
+        row: &sv_smart::Domain,
+        profile: &str,
+        node: Option<String>,
+        group: Option<u32>,
+        endpoint_fp: u64,
+    ) -> Self {
+        let target = crate::probe::target_of(&row.domain, &row.request, row.method);
+        ProbeIdentity {
+            id: 0,
+            profile: profile.to_string(),
+            domain: row.domain.clone(),
+            method: row.method,
+            request: row.request.clone(),
+            target: crate::probe::resolve_name(&row.domain, &target),
+            port: target.port,
+            tls: target.tls,
+            selection_rev: row.selection_rev,
+            route: Some(crate::smart::route_id_for(row)),
+            group,
+            node,
+            endpoint_fp,
+            intent_at: 0,
+        }
+    }
+
+    /// A flow with no smart row: there is no configured request to move, so the
+    /// identity carries the profile, the client's own target and the endpoint
+    /// facts. §18 defers any probe for it, and the latch is what keeps it from
+    /// spamming the channel.
+    pub fn unmanaged(profile: &str, target: SocketAddr, node: Option<String>, endpoint_fp: u64) -> Self {
+        ProbeIdentity {
+            id: 0,
+            profile: profile.to_string(),
+            domain: String::new(),
+            method: sv_smart::Method::default(),
+            request: String::new(),
+            target: target.ip().to_string(),
+            port: target.port(),
+            tls: false,
+            selection_rev: 0,
+            route: None,
+            group: None,
+            node,
+            endpoint_fp,
+            intent_at: 0,
+        }
+    }
+
+    /// The identity as it stands for `domain` in the **live** row, or `None`
+    /// when the name is not a configured row of the installed profile. This is
+    /// what [`Self::same_user_request`] compares a flow's copy against (§13).
+    pub fn live(domain: &str) -> Option<Self> {
+        let routing = crate::routing_snapshot();
+        if routing.profile.is_empty() || !routing.smart.has_entries() {
+            return None;
+        }
+        let row = routing
+            .smart
+            .domains
+            .iter()
+            .find(|entry| entry.domain.as_str() == domain)?;
+        Some(ProbeIdentity::for_row(row, &routing.profile, None, None, 0))
+    }
+
+    /// §13: the identity test. Only the five user-owned fields mark an edit; an
+    /// engine transition (`selection_rev`, `route`, `node`, `group`,
+    /// `endpoint_fp`) is not an identity move.
+    pub fn same_user_request(&self, other: &Self) -> bool {
+        self.method == other.method
+            && self.request == other.request
+            && self.target == other.target
+            && self.port == other.port
+            && self.tls == other.tls
+    }
+
+    /// §14.3's coverage predicate: this flow joined this round **and** its route
+    /// was published under the rev the round started against.
+    pub fn covered_by(&self, slot: &crate::probe::RoundOutcome) -> bool {
+        slot.join_set.contains(&self.id) && self.selection_rev == slot.base_rev
+    }
+}
+
+/// Where a flow's recovery intent currently stands (§14.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowLatch {
+    /// No intent outstanding, no mark.
+    Normal,
+    /// An intent is in flight (or was dropped and not yet re-armed): a round for
+    /// this flow is running, so this flow may not emit again.
+    ProbePending,
+    /// The route moved under a verified commit (§10.2). A *mark*, not a wait: it
+    /// survives every other latch move.
+    Superseded,
+    NoAlternative,
+    Committed,
+    GateRefused,
+    HostsFailed,
+    StaleGeneration,
+    Abandoned,
+}
+
+impl FlowLatch {
+    /// §14.6: a terminal latch never re-arms — no intents, no probes, no gate
+    /// steps from that flow.
+    pub fn terminal(self) -> bool {
+        matches!(
+            self,
+            FlowLatch::NoAlternative
+                | FlowLatch::Committed
+                | FlowLatch::GateRefused
+                | FlowLatch::HostsFailed
+                | FlowLatch::StaleGeneration
+                | FlowLatch::Abandoned
+        )
+    }
+
+    /// Stable name for the panel and the log (§23).
+    pub fn label(self) -> &'static str {
+        match self {
+            FlowLatch::Normal => "normal",
+            FlowLatch::ProbePending => "probe-pending",
+            FlowLatch::Superseded => "superseded",
+            FlowLatch::NoAlternative => "no-alternative",
+            FlowLatch::Committed => "committed",
+            FlowLatch::GateRefused => "gate-refused",
+            FlowLatch::HostsFailed => "hosts-failed",
+            FlowLatch::StaleGeneration => "stale-generation",
+            FlowLatch::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// Why a verified commit retired the route a flow was dialling (§10.2, option B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupersedeReason {
+    /// The retired route was discredited: quarantine, a blamed flow, the counter,
+    /// a `Failed` verdict, or a round that measured no success on that address.
+    Failure,
+    /// A scheduled poll found a faster address and the retired one answered the
+    /// configured request.
+    Preference,
+}
+
+impl SupersedeReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            SupersedeReason::Failure => "failure",
+            SupersedeReason::Preference => "preference",
+        }
+    }
+}
+
+/// The four grace fields of one flow, in **one** locked struct (§14.1, P2): the
+/// commit writes the mark and the latch together, and the tick, the reaper and
+/// the admission test all read them, so a reader must never see
+/// `supersede_reason` set while `latch` still names the pre-commit state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraceState {
+    pub latch: FlowLatch,
+    /// `None` until the latch first moves.
+    pub latched_at: Option<Instant>,
+    /// `None` until the flow is marked (P3).
+    pub superseded_at: Option<Instant>,
+    pub supersede_reason: Option<SupersedeReason>,
+    /// The intent this flow emitted could not be queued (§14.6). It is spent by
+    /// the next publication, which re-arms the flow **once**; the flow's own
+    /// tick never re-arms it.
+    pub pending_dropped: bool,
+}
+
+impl GraceState {
+    pub fn marked(&self) -> bool {
+        self.supersede_reason.is_some()
+    }
+
+    /// §14.1 P3: the mark is one fact. There is no state with one of the two
+    /// fields set and the other not, so the silence window never has to guess.
+    pub fn mark_is_whole(&self) -> bool {
+        self.supersede_reason.is_some() == self.superseded_at.is_some()
+    }
+}
+
+/// What §14.5 says to do with a flow when a round outcome is published (or when
+/// the wake finds the flow outside that outcome's reach).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatchDisposition {
+    /// Covered, and the outcome names a route: the flow takes that arm (§15.4).
+    /// The pass owns the next label, so the latch stays put here.
+    Covered,
+    /// §14.4: the round this flow is waiting on is still running, so
+    /// `ProbePending` is a legitimate rest — never `NoAlternative`.
+    Waiting,
+    /// Back to the pre-emit latch: `Normal`.
+    Normal,
+    /// Back to `Superseded`, with the original `superseded_at` (§14.5's last
+    /// column, and the only resting place for a marked `ProbePending` flow).
+    Superseded,
+    /// The covered flow's outcome says the round finished with nothing usable.
+    NoAlternative,
+    /// `ProbePending` past [`PROBE_PENDING_MAX_MS`]: sweep-eligible (§19.3).
+    SweepEligible,
+    /// A terminal latch is unchanged by a round outcome (§14.6).
+    Terminal,
+}
+
+/// §14.5, the one transition table's disposition column, as a pure function of
+/// the flow's grace snapshot, its identity and the round slot for its
+/// (profile, domain). Every cell of that table is asserted in the tests; nothing
+/// else in the design states an emitter filter or a join disposition.
+pub fn disposition(
+    state: &GraceState,
+    identity: &ProbeIdentity,
+    slot: Option<&crate::probe::RoundOutcome>,
+    now: Instant,
+) -> LatchDisposition {
+    if state.latch.terminal() {
+        return LatchDisposition::Terminal;
+    }
+    let published = slot.is_some_and(|s| s.outcome.is_some());
+    let overdue = state.latch == FlowLatch::ProbePending
+        && state
+            .latched_at
+            .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(PROBE_PENDING_MAX_MS));
+    // A marked flow is never covered: its identity rev predates the commit that
+    // marked it while every round starts at the live rev, and no rule re-stamps
+    // it. Checking `marked` first is what keeps that invariant true even for a
+    // fixture whose join set and rev would otherwise line up (§14.5's second
+    // invariant — the authority for the `ProbePending` and `Superseded` cells).
+    if published && !state.marked() && slot.is_some_and(|s| identity.covered_by(s)) {
+        return match slot.and_then(|s| s.outcome.as_ref()) {
+            Some(crate::probe::Outcome::NoAlternative)
+            | Some(crate::probe::Outcome::Inconclusive) => LatchDisposition::NoAlternative,
+            _ => LatchDisposition::Covered,
+        };
+    }
+    if state.marked() {
+        return LatchDisposition::Superseded;
+    }
+    match state.latch {
+        FlowLatch::ProbePending => {
+            if published {
+                LatchDisposition::Normal
+            } else if overdue {
+                LatchDisposition::SweepEligible
+            } else {
+                LatchDisposition::Waiting
+            }
+        }
+        FlowLatch::Superseded => LatchDisposition::Superseded,
+        _ => LatchDisposition::Normal,
+    }
+}
+
+/// How long a `ProbePending` flow may rest before §19.3's residency sweep may
+/// take it: the same 90 s as a round outcome's TTL, so an uncovered joiner and a
+/// dropped intent both end up closable rather than immortal.
+pub const PROBE_PENDING_MAX_MS: u64 = 90_000;
 
 /// How many open flows of `domain` are still healthy. The timed probe loop uses
 /// this as its gate: a healthy flow is stronger evidence than a synthetic probe,
@@ -481,7 +933,12 @@ pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
 /// working, or the route not having moved yet, says nothing about a request that
 /// went unanswered — and waiting for either keeps a flow that is already dead
 /// open for the whole confirmation budget.
-fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
+fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetIntent {
+    // §13: the identity the flow was dialled under, stamped with the clock its
+    // await orders on. The scope fields and the identity come from the same
+    // registration, so they cannot describe two different flows.
+    let mut identity = meta.identity.clone();
+    identity.intent_at = intent_at;
     // Only C and sustained RTT describe the connection itself, so only they may
     // name the node leg.
     if matches!(trigger, Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall)
@@ -495,7 +952,7 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
             // this endpoint, so the scope stays inside this flow's route.
             domain: meta.domain.clone(),
             state: meta.state,
-        });
+        }, identity);
     }
     let scope = match (meta.domain.clone(), meta.route) {
         (Some(domain), Some(route)) => ResetScope::Smart {
@@ -509,10 +966,10 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
         // The flow itself carried the evidence. Do not wait for a probe or a
         // route confirmation: close it and let the coordinator quarantine the
         // pin and ask for an alternative.
-        Trigger::NoResponse => ResetIntent::NoResponse(scope),
-        Trigger::RetransStall => ResetIntent::NoResponsePeer(scope, meta.peer),
-        _ if matches!(scope, ResetScope::Smart { .. }) => ResetIntent::Smart(scope),
-        _ => ResetIntent::Target(scope),
+        Trigger::NoResponse => ResetIntent::NoResponse(scope, identity),
+        Trigger::RetransStall => ResetIntent::NoResponsePeer(scope, meta.peer, identity),
+        _ if matches!(scope, ResetScope::Smart { .. }) => ResetIntent::Smart(scope, identity),
+        _ => ResetIntent::Target(scope, identity),
     }
 }
 
@@ -527,12 +984,13 @@ pub enum CopyOutcome {
 }
 
 /// Copies both directions while sampling TCP_INFO once a second. A stall that
-/// the watchdog confirms becomes a [`ResetIntent`], at most one per
-/// [`NO_PROGRESS`] window, and the copy keeps running until the reset path
+/// the watchdog confirms becomes a [`ResetIntent`] — one per flow, and only from
+/// a latch that §14.5 lets emit — and the copy keeps running until the reset path
 /// cancels it or the transfer ends. `intents` is `None` until the CLI
 /// coordinator installs a channel: the copy then runs with no intent at all,
-/// which is a degraded flow, not a dead one. A full intent channel defers the
-/// intent to a later tick; it never blocks the copy. The watchdog is borrowed so
+/// which is a degraded flow, not a dead one. A full intent channel drops the
+/// intent and marks it `pending_dropped`: the flow does **not** retry it on a
+/// later tick (§14.6), and the copy never blocks. The watchdog is borrowed so
 /// the caller keeps it — [`Watchdog::last_sample`] carries the RTT/in-flight
 /// numbers into the flow record. B is judged from the application-payload
 /// counters alone, so it fires even when TCP_INFO cannot be read and stays armed
@@ -564,7 +1022,6 @@ where
     let copy = tokio::io::copy_bidirectional(client, upstream);
     tokio::pin!(copy);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let mut intent_sent_at: Option<Instant> = None;
     loop {
         tokio::select! {
             r = &mut copy => return CopyOutcome::Done(r),
@@ -602,18 +1059,42 @@ where
                     // straight away, even inside the intent window, and the
                     // trigger becomes the breach the flow is living under.
                     control.mark_breach(trigger);
-                    if intent_sent_at.map_or(true, |at| now.duration_since(at) >= NO_PROGRESS) {
+                    // §15.1 / §14.5: the latch, not a timer, is the one-intent
+                    // bound. Only a `Normal` or `Superseded` flow may ask; a
+                    // `ProbePending` or terminal flow stays silent and waits for
+                    // the publication wake. The join happens before the send, so
+                    // a refused channel still leaves this flow a joiner of the
+                    // round that follows, and it keeps `ProbePending` with
+                    // `pending_dropped` instead of retrying on a later tick
+                    // (§14.6).
+                    if control.arm_probe(now) {
+                        // Only a configured name has a round at all (§14.2/§18):
+                        // a target-only or plain-node flow carries no row, so it
+                        // joins nothing and can only end via §19.3's sweep or the
+                        // app's own timeout. It is still latched here, so it may
+                        // not spam the channel meanwhile.
+                        if !control.meta.identity.domain.is_empty() {
+                            crate::probe::join_round(
+                                &control.meta.identity.profile,
+                                &control.meta.identity.domain,
+                                control.meta.id,
+                            );
+                        }
                         // try_send, never send: a coordinator that stopped
                         // reading must not park this loop, which is also what
                         // notices copy completion and cancel(). With no channel
                         // installed there is nobody to ask, and that is not a
-                        // reason to stop watching the flow. The window is only
-                        // stamped once the intent is actually queued, so a full
-                        // channel is retried on a later tick.
-                        let queued = intents
-                            .is_some_and(|tx| tx.try_send(reset_intent(&control.meta, trigger)).is_ok());
-                        if queued {
-                            intent_sent_at = Some(now);
+                        // reason to stop watching the flow.
+                        let queued = intents.is_some_and(|tx| {
+                            tx.try_send(reset_intent(
+                                &control.meta,
+                                trigger,
+                                crate::probe::now_ms(),
+                            ))
+                            .is_ok()
+                        });
+                        if !queued {
+                            control.note_dropped_intent();
                         }
                     }
                 } else {
@@ -643,6 +1124,54 @@ where
                 );
             }
         }
+    }
+}
+
+/// §3.1's publication wake: a round outcome just landed for
+/// `(profile, domain)`, so every flow of that domain that is resting on a round
+/// re-reads the table. The registry is walked once and the guard is released
+/// before any latch is touched — the outcome map is already unlocked by then, so
+/// the two locks never nest (§10.3's discipline).
+///
+/// What the wake does, per §14.5:
+/// * an uncovered flow goes back to its pre-emit latch — `Normal`, or
+///   `Superseded` with its original `superseded_at` for a marked flow;
+/// * a covered flow stays `ProbePending`: the pass's arm (§15.4) owns its next
+///   label, and Task 13 runs that arm;
+/// * a flow whose intent was dropped is re-armed **once** by this wake. Nothing
+///   else re-arms it: not its own tick, and not a second publication.
+///
+/// It closes nothing and spends no gate token. Returns how many flows were
+/// re-evaluated.
+pub fn publication_wake(profile: &str, domain: &str, slot: &crate::probe::RoundOutcome, now: Instant) -> usize {
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| {
+            c.meta.identity.profile == profile
+                && c.meta.identity.domain == domain
+                && c.meta.identity.domain != ""
+        })
+        .cloned()
+        .collect();
+    for c in &hits {
+        c.settle_after_round(Some(slot), now);
+    }
+    hits.len()
+}
+
+/// §13: the coordinator's verdict that the live row no longer describes the
+/// request this flow was dialled under. The pass is abandoned with no gate step
+/// and no probe, and the flow is latched `Abandoned` so it stops asking. Returns
+/// whether the flow was still registered.
+pub fn abandon_flow(id: u64, now: Instant) -> bool {
+    let found = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    match found {
+        Some(c) => { c.abandon(now); true }
+        None => false,
     }
 }
 
@@ -777,6 +1306,7 @@ mod tests {
             profile: "A".into(), route: None,
             node: Some(node.into()), endpoint_fp: fp, peer: Some(target),
             target, via: "node",
+            identity: ProbeIdentity::unmanaged("A", target, Some(node.to_string()), fp),
         }
     }
 
@@ -834,7 +1364,8 @@ mod tests {
         let t = "1.1.1.1:443".parse().unwrap();
         let a = FlowMeta { id: 1, key: "a".into(), domain: None, state: None,
             profile: "A".into(), route: None,
-            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node" };
+            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node",
+            identity: ProbeIdentity::unmanaged("A", t, Some("hk".into()), 7) };
         let b = FlowMeta { id: 2, ..a.clone() };
         let scope = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
             domain: None, state: None };
@@ -853,7 +1384,8 @@ mod tests {
         let smart = FlowMeta { id: 1, key: "a".into(), domain: Some("example.com".into()),
             state: Some(sv_smart::State::Free), profile: "A".into(),
             route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 4 }),
-            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node" };
+            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node",
+            identity: ProbeIdentity::unmanaged("A", t, Some("hk".into()), 7) };
         let neighbour = FlowMeta { domain: Some("other.com".into()), ..smart.clone() };
         let scoped = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
             domain: Some("example.com".into()), state: Some(sv_smart::State::Free) };
@@ -878,7 +1410,8 @@ mod tests {
         let m = FlowMeta { id: 1, key: "d".into(), domain: Some("example.com".into()),
             state: Some(sv_smart::State::Free), profile: "A".into(), route: Some(route),
             node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            identity: ProbeIdentity::unmanaged("A", "1.1.1.1:443".parse().unwrap(), None, 0) };
         let same = ResetScope::Smart { domain: "example.com".into(), profile: "A".into(), route };
         let other_profile = ResetScope::Smart { domain: "example.com".into(), profile: "B".into(), route };
         assert!(m.matches(&same));
@@ -898,7 +1431,8 @@ mod tests {
             state: Some(sv_smart::State::Free), profile: "A".into(),
             route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 0 }),
             node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            identity: ProbeIdentity::unmanaged("A", "1.1.1.1:443".parse().unwrap(), None, 0) };
         assert!(m.matches(&ResetScope::Smart { domain: "example.com".into(), profile: "A".into(),
             route: RouteId { state: sv_smart::State::Free, pin_fp: 0 } }));
         assert!(!m.matches(&ResetScope::Smart { domain: "example.com".into(), profile: "A".into(),
@@ -915,6 +1449,7 @@ mod tests {
             id: 0, key: domain.into(), domain: Some(domain.into()),
             state: Some(sv_smart::State::Free), profile: "A".into(), route: Some(route),
             node: None, endpoint_fp: 0, peer: None, target, via: "direct",
+            identity: ProbeIdentity::unmanaged("A", target, None, 0),
         };
         let old = RouteId { state: sv_smart::State::Free, pin_fp: 1 };
         let (_old_a, a) = register_flow(meta(old));
@@ -942,7 +1477,8 @@ mod tests {
     fn target_scope_matches_the_flow_target_only() {
         let m = FlowMeta { id: 1, key: "d".into(), domain: None, state: None,
             profile: "A".into(), route: None, node: None,
-            endpoint_fp: 0, peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+            endpoint_fp: 0, peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            identity: ProbeIdentity::unmanaged("A", "1.1.1.1:443".parse().unwrap(), None, 0) };
         assert!(m.matches(&ResetScope::Target("1.1.1.1:443".parse().unwrap())));
         assert!(!m.matches(&ResetScope::Target("1.1.1.2:443".parse().unwrap())));
     }
@@ -959,6 +1495,7 @@ mod tests {
     }
 
     fn direct_meta(domain: Option<&str>) -> FlowMeta {
+        let target: SocketAddr = "1.1.1.1:443".parse().unwrap();
         FlowMeta {
             id: 0, key: "d".into(),
             domain: domain.map(str::to_string),
@@ -966,7 +1503,8 @@ mod tests {
             profile: "A".into(),
             route: domain.map(|_| RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 }),
             node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            target, via: "direct",
+            identity: ProbeIdentity::unmanaged("A", target, None, 0),
         }
     }
 
@@ -976,16 +1514,17 @@ mod tests {
         // recovery is closing this flow's own route or target, and it needs no
         // witness, so it arrives as its own intent.
         assert_eq!(
-            reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse),
+            reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse, 1_000),
             ResetIntent::NoResponse(ResetScope::Smart {
                 domain: "example.com".into(),
                 profile: "A".into(),
                 route: RouteId { state: sv_smart::State::Free, pin_fp: 6 },
-            }),
+            }, ProbeIdentity { intent_at: 1_000, ..smart_node_meta(9010, "hk").identity.clone() }),
         );
         assert_eq!(
-            reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse),
-            ResetIntent::NoResponse(ResetScope::Target("203.0.113.7:443".parse().unwrap())),
+            reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse, 1_000),
+            ResetIntent::NoResponse(ResetScope::Target("203.0.113.7:443".parse().unwrap()),
+                ProbeIdentity { intent_at: 1_000, ..node_meta(9011, "hk").identity.clone() }),
         );
     }
 
@@ -997,28 +1536,28 @@ mod tests {
         let meta = FlowMeta { route: None, ..direct_meta(Some("example.com")) };
         for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
             assert!(matches!(
-                reset_intent(&meta, trigger),
-                ResetIntent::Target(ResetScope::Target(_)),
+                reset_intent(&meta, trigger, 0),
+                ResetIntent::Target(ResetScope::Target(_), _),
             ), "no route identity + {trigger:?}");
         }
         assert!(matches!(
-            reset_intent(&meta, Trigger::NoResponse),
-            ResetIntent::NoResponse(ResetScope::Target(_)),
+            reset_intent(&meta, Trigger::NoResponse, 0),
+            ResetIntent::NoResponse(ResetScope::Target(_), _),
         ), "no route identity + NoResponse");
         // A node flow with C or sustained RTT still names its own endpoint,
         // route identity or no route identity.
         let node = FlowMeta { route: None, ..smart_node_meta(9014, "hk") };
         assert!(matches!(
-            reset_intent(&node, Trigger::InFlightStall),
-            ResetIntent::Node(ResetScope::Node { .. }),
+            reset_intent(&node, Trigger::InFlightStall, 0),
+            ResetIntent::Node(ResetScope::Node { .. }, _),
         ));
     }
 
     #[test]
     fn stall_and_sustained_rtt_on_a_node_flow_name_the_node() {
         for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
-            match reset_intent(&node_meta(9012, "hk"), trigger) {
-                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, domain, state }) => {
+            match reset_intent(&node_meta(9012, "hk"), trigger, 0) {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, domain, state }, _) => {
                     assert_eq!((node.as_str(), endpoint_fp), ("hk", 9012));
                     assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
                     assert_eq!((domain, state), (None, None), "an unmanaged flow narrows nothing");
@@ -1029,8 +1568,8 @@ mod tests {
         // Evidence about the connection outranks the smart bookkeeping, but a
         // smart-managed flow still intersects the endpoint with its own
         // domain/state so a neighbour on the same node survives.
-        match reset_intent(&smart_node_meta(9013, "hk"), Trigger::InFlightStall) {
-            ResetIntent::Node(ResetScope::Node { domain, state, .. }) => {
+        match reset_intent(&smart_node_meta(9013, "hk"), Trigger::InFlightStall, 0) {
+            ResetIntent::Node(ResetScope::Node { domain, state, .. }, _) => {
                 assert_eq!(domain.as_deref(), Some("example.com"));
                 assert_eq!(state, Some(sv_smart::State::Free));
             }
@@ -1042,26 +1581,26 @@ mod tests {
     fn direct_flows_take_the_smart_scope_or_the_target() {
         for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
             assert!(matches!(
-                reset_intent(&direct_meta(Some("example.com")), trigger),
-                ResetIntent::Smart(ResetScope::Smart { .. }),
+                reset_intent(&direct_meta(Some("example.com")), trigger, 0),
+                ResetIntent::Smart(ResetScope::Smart { .. }, _),
             ), "direct flow + {trigger:?}");
             assert!(matches!(
-                reset_intent(&direct_meta(None), trigger),
-                ResetIntent::Target(ResetScope::Target(_)),
+                reset_intent(&direct_meta(None), trigger, 0),
+                ResetIntent::Target(ResetScope::Target(_), _),
             ), "direct flow + {trigger:?} without domain/state");
         }
         // B keeps the same scope, but arrives as its own intent: the coordinator
         // must not go looking for a route change to confirm it.
         assert!(matches!(
-            reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse),
-            ResetIntent::NoResponse(ResetScope::Smart { .. }),
+            reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse, 0),
+            ResetIntent::NoResponse(ResetScope::Smart { .. }, _),
         ));
         // RetransStall closes immediately and carries the actual peer so the
         // quarantine cannot name a pin the failed flow never used.
         let mut stalled = direct_meta(Some("example.com"));
         stalled.peer = Some("104.21.45.58:443".parse().unwrap());
-        match reset_intent(&stalled, Trigger::RetransStall) {
-            ResetIntent::NoResponsePeer(ResetScope::Smart { .. }, peer) => {
+        match reset_intent(&stalled, Trigger::RetransStall, 0) {
+            ResetIntent::NoResponsePeer(ResetScope::Smart { .. }, peer, _) => {
                 assert!(peer.is_some(), "the live flow peer must travel with the intent");
             }
             other => panic!("retrans-stall must be a peer-carrying no-response, got {other:?}"),
@@ -1191,7 +1730,8 @@ mod tests {
         let (_guard, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
             domain: Some("example.com".into()), state: None, profile: "A".into(), route: None,
             node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct" });
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            identity: ProbeIdentity::unmanaged("A", "1.1.1.1:443".parse().unwrap(), None, 0) });
         assert_eq!(active_domain_count("example.com"), 1);
         c.mark_unhealthy();
         assert_eq!(active_domain_count("example.com"), 0);
@@ -1514,8 +2054,12 @@ mod tests {
         assert!(control.is_healthy(), "a finished copy must not mark the flow unhealthy");
     }
 
+    /// What moved in Task 11: the one-intent bound is the **latch**, not a
+    /// 60-second window. The first breach tick emits and latches the flow
+    /// `ProbePending`; every later tick finds the latch closed and stays quiet
+    /// until the publication wake. Sampling is unchanged.
     #[tokio::test]
-    async fn guarded_copy_samples_every_second_and_sends_one_intent_per_window() {
+    async fn guarded_copy_sends_one_intent_per_flow_and_latches_probe_pending() {
         // Seed the watchdog so the stall is already older than NO_PROGRESS:
         // the first real tick then triggers, and every later tick does too.
         let t0 = Instant::now();
@@ -1545,14 +2089,17 @@ mod tests {
 
             assert!(source.calls() >= 3, "expected a sample about every second, got {}", source.calls());
             match rx.try_recv().expect("the stall must emit an intent") {
-                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }) => {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }, identity) => {
                     assert_eq!(node, "hk");
                     assert_eq!(endpoint_fp, 9006);
                     assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
+                    assert_eq!(identity.id, control.meta.id, "the intent names its own flow");
+                    assert!(identity.intent_at > 0, "and carries the await's clock stamp");
                 }
                 other => panic!("a node flow must emit a node intent, got {other:?}"),
             }
-            assert!(rx.try_recv().is_err(), "one intent per 60s window at most");
+            assert!(rx.try_recv().is_err(), "the latch, not a timer, is the one-intent bound");
+            assert_eq!(control.grace().latch, FlowLatch::ProbePending);
 
             control.cancel();
             copy.await
@@ -1581,7 +2128,10 @@ mod tests {
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
         let (_guard, control) = register_flow(node_meta(9007, "hk"));
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(1);
-        let foreign = ResetIntent::Target(ResetScope::Target("198.51.100.9:443".parse().unwrap()));
+        let foreign = ResetIntent::Target(
+            ResetScope::Target("198.51.100.9:443".parse().unwrap()),
+            ProbeIdentity::unmanaged("A", "198.51.100.9:443".parse().unwrap(), None, 0),
+        );
         tx.try_send(foreign.clone()).expect("the channel starts empty");
         let source = FixedSource::new(stuck);
 
@@ -1596,18 +2146,19 @@ mod tests {
         }
         assert!(source.calls() >= 2, "a full channel must not stop the tick loop, got {}", source.calls());
 
-        // Make room: the copy is still being driven, so a later tick retries the
-        // intent that could not go out.
+        // Make room. The dropped intent does **not** go out on a later tick:
+        // §14.6 forbids a flow from re-arming itself, so the loop keeps ticking
+        // and the flow stays `ProbePending` with `pending_dropped` set until the
+        // round-outcome publication re-arms it once (§14.5).
         assert_eq!(rx.try_recv(), Ok(foreign));
         tokio::select! {
             r = &mut copy => panic!("a full channel must not end the copy: {r:?}"),
             _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
         }
+        assert!(source.calls() >= 3, "the tick loop must keep running, got {}", source.calls());
         match rx.try_recv() {
-            Ok(ResetIntent::Node(ResetScope::Node { node, endpoint_fp, .. })) => {
-                assert_eq!((node.as_str(), endpoint_fp), ("hk", 9007));
-            }
-            other => panic!("a full channel must be retried on a later tick, got {other:?}"),
+            Ok(other) => panic!("a dropped intent must not be retried by the flow's own tick, got {other:?}"),
+            Err(_) => {}
         }
 
         control.cancel();
@@ -1648,7 +2199,7 @@ mod tests {
             }
             assert!(source.calls() >= 1, "the tick must still try TCP_INFO, got {}", source.calls());
             match rx.try_recv().expect("B must fire without TCP_INFO") {
-                ResetIntent::NoResponse(ResetScope::Smart { domain, profile, route }) => {
+                ResetIntent::NoResponse(ResetScope::Smart { domain, profile, route }, _) => {
                     assert_eq!(
                         (domain.as_str(), profile.as_str(), route),
                         (
@@ -1723,7 +2274,7 @@ mod tests {
                 _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
             }
             match rx.try_recv() {
-                Ok(ResetIntent::NoResponse(ResetScope::Smart { domain, .. })) => {
+                Ok(ResetIntent::NoResponse(ResetScope::Smart { domain, .. }, _)) => {
                     assert_eq!(domain.as_str(), "r7-handshake.example");
                 }
                 other => panic!("an unanswered request must still fire B, got {other:?}"),
@@ -1880,6 +2431,408 @@ mod tests {
             other => panic!("the stop must carry the breach, got {other:?}"),
         }
         assert!(w.last_sample().is_some(), "the sample the breach was judged on is kept");
+    }
+
+    // ---- Task 11: the per-flow latch, the round outcome and §14.5 ----
+
+    /// Seeds a flow's grace state through the same lock the product writes it
+    /// under, so the table tests exercise the real snapshot without a
+    /// production setter.
+    fn seed_grace(control: &FlowControl, grace: GraceState) {
+        *control.grace.lock().unwrap_or_else(|e| e.into_inner()) = grace;
+    }
+
+    fn fresh_grace(latch: FlowLatch) -> GraceState {
+        GraceState {
+            latch,
+            latched_at: (latch != FlowLatch::Normal).then(Instant::now),
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: false,
+        }
+    }
+
+    /// A smart-managed flow whose identity says: profile `A`, `latch.example`,
+    /// the row rev 7, TLS on 443, `/` over `tls`.
+    fn smart_meta(domain: &str) -> FlowMeta {
+        FlowMeta {
+            identity: ProbeIdentity {
+                id: 0,
+                profile: "A".into(),
+                domain: domain.into(),
+                method: sv_smart::Method::Tls,
+                request: String::new(),
+                target: domain.into(),
+                port: 443,
+                tls: true,
+                selection_rev: 7,
+                route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 4 }),
+                group: None,
+                node: None,
+                endpoint_fp: 0,
+                intent_at: 0,
+            },
+            ..direct_meta(Some(domain))
+        }
+    }
+
+    /// A round-outcome slot, built directly: the map's own rules are tested in
+    /// `probe`, these cells only ask what a published round does to a latch.
+    fn round_slot(base_rev: u64, joined: &[u64], outcome: Option<crate::probe::Outcome>) -> crate::probe::RoundOutcome {
+        crate::probe::RoundOutcome {
+            base_rev,
+            validated_rev: 0,
+            join_set: joined.iter().copied().collect(),
+            outcome,
+            at_ms: 1_000,
+        }
+    }
+
+    fn alt() -> crate::probe::Outcome {
+        crate::probe::Outcome::Alternative { route: RouteId { state: sv_smart::State::ForceV4, pin_fp: 9 } }
+    }
+    fn tun() -> crate::probe::Outcome {
+        crate::probe::Outcome::Tunnel {
+            group: 3,
+            node: "hk".into(),
+            route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 },
+        }
+    }
+    fn none() -> crate::probe::Outcome {
+        crate::probe::Outcome::NoAlternative
+    }
+    fn inconclusive() -> crate::probe::Outcome {
+        crate::probe::Outcome::Inconclusive
+    }
+
+    #[test]
+    fn only_a_normal_or_superseded_flow_may_emit_an_intent() {
+        // §14.5's first two columns, one row per latch.
+        let cells = [
+            (FlowLatch::Normal, true),
+            (FlowLatch::ProbePending, false),
+            (FlowLatch::Superseded, true),
+            (FlowLatch::NoAlternative, false),
+            (FlowLatch::Committed, false),
+            (FlowLatch::GateRefused, false),
+            (FlowLatch::HostsFailed, false),
+            (FlowLatch::StaleGeneration, false),
+            (FlowLatch::Abandoned, false),
+        ];
+        for (latch, may_emit) in cells {
+            let (_guard, control) = register_flow(smart_meta("emit.example"));
+            seed_grace(&control, fresh_grace(latch));
+            let before = control.grace();
+            assert_eq!(control.arm_probe(Instant::now()), may_emit, "latch {latch:?} may emit?");
+            if may_emit {
+                let after = control.grace();
+                assert_eq!(after.latch, FlowLatch::ProbePending, "on emit the latch moves");
+                assert!(after.latched_at.is_some(), "and latched_at is stamped");
+            } else {
+                assert_eq!(control.grace(), before, "a flow that may not emit keeps its latch");
+            }
+        }
+    }
+
+    #[test]
+    fn an_emit_from_superseded_keeps_the_mark_untouched() {
+        // §14.5's third row: the emit moves the latch and nothing else.
+        let (_guard, control) = register_flow(smart_meta("mark-emit.example"));
+        let t0 = Instant::now();
+        let marked = control.mark_superseded(SupersedeReason::Failure, t0);
+        assert!(control.arm_probe(t0 + Duration::from_secs(30)));
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::ProbePending);
+        assert_eq!(after.superseded_at, marked.superseded_at, "superseded_at is not re-stamped");
+        assert_eq!(after.supersede_reason, marked.supersede_reason, "nor is the reason");
+    }
+
+    #[tokio::test]
+    async fn a_superseded_mark_never_cancels_a_flow() {
+        // Task 11 stores the mark and nothing else: the close is Task 12's
+        // reaper's, so the label alone must leave the socket running.
+        let (_guard, control) = register_flow(smart_meta("mark-no-close.example"));
+        control.mark_superseded(SupersedeReason::Preference, Instant::now());
+        assert_eq!(control.grace().latch, FlowLatch::Superseded);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), control.cancelled()).await.is_err(),
+            "a marked flow is not cancelled by the mark"
+        );
+    }
+
+    #[test]
+    fn the_mark_is_written_as_one_snapshot() {
+        // §14.1 P2/P3: all three mark fields in one acquisition, and the mark is
+        // never half-set.
+        let (_guard, control) = register_flow(smart_meta("mark-whole.example"));
+        let unmarked = control.grace();
+        assert_eq!(unmarked.latch, FlowLatch::Normal);
+        assert_eq!(unmarked.superseded_at, None, "an unmarked flow has no superseded_at");
+        assert!(unmarked.mark_is_whole());
+
+        let marked = control.mark_superseded(SupersedeReason::Failure, Instant::now());
+        assert_eq!(marked.latch, FlowLatch::Superseded);
+        assert_eq!(marked.supersede_reason, Some(SupersedeReason::Failure));
+        assert!(marked.superseded_at.is_some());
+        assert!(marked.mark_is_whole());
+        // A reader takes one clone, so it can only ever see the whole mark.
+        let read = control.grace();
+        assert_eq!(read, marked, "the snapshot a reader sees is the written one");
+    }
+
+    #[test]
+    fn coverage_needs_membership_and_the_base_rev_together() {
+        // §14.3: both halves or neither.
+        let (_guard, control) = register_flow(smart_meta("cover.example"));
+        let id = control.meta.id;
+        let identity = control.meta.identity.clone();
+        assert!(identity.covered_by(&round_slot(7, &[id], Some(none()))), "member at the base rev");
+        assert!(!identity.covered_by(&round_slot(7, &[id + 1], Some(none()))), "not a member");
+        assert!(
+            !identity.covered_by(&round_slot(9, &[id], Some(none()))),
+            "a joiner at another rev is not covered"
+        );
+    }
+
+    #[test]
+    fn the_disposition_table_is_total() {
+        // §14.5's last two columns, one row per cell.
+        struct Cell {
+            latch: FlowLatch,
+            marked: bool,
+            joined: bool,
+            base_rev: u64,
+            outcome: Option<crate::probe::Outcome>,
+            overdue: bool,
+            want: LatchDisposition,
+        }
+        let id = 42u64;
+        let identity = ProbeIdentity { id, selection_rev: 7, ..smart_meta("cell.example").identity.clone() };
+        let cells = [
+            // Covered: id in the join set at the base rev.
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: Some(alt()), overdue: false, want: LatchDisposition::Covered },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: Some(tun()), overdue: false, want: LatchDisposition::Covered },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::NoAlternative },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: Some(inconclusive()), overdue: false, want: LatchDisposition::NoAlternative },
+            // Still running: never a terminal label (§14.4).
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: None, overdue: false, want: LatchDisposition::Waiting },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 9, outcome: None, overdue: false, want: LatchDisposition::Waiting },
+            // Past PROBE_PENDING_MAX_MS the wait is over even mid-round (§19.3).
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: None, overdue: true, want: LatchDisposition::SweepEligible },
+            // Not covered: back to the pre-emit latch.
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Normal },
+            Cell { latch: FlowLatch::ProbePending, marked: true, joined: true, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            Cell { latch: FlowLatch::ProbePending, marked: true, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            Cell { latch: FlowLatch::Superseded, marked: true, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            Cell { latch: FlowLatch::Superseded, marked: true, joined: false, base_rev: 9, outcome: Some(alt()), overdue: false, want: LatchDisposition::Superseded },
+            Cell { latch: FlowLatch::Normal, marked: false, joined: false, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Normal },
+            Cell { latch: FlowLatch::Normal, marked: true, joined: false, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            // No slot at all (a target-only flow): it waits, then ages out.
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 0, outcome: None, overdue: false, want: LatchDisposition::Waiting },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 0, outcome: None, overdue: true, want: LatchDisposition::SweepEligible },
+            // Terminal: nothing re-arms it (§14.6).
+            Cell { latch: FlowLatch::NoAlternative, marked: false, joined: true, base_rev: 7, outcome: Some(alt()), overdue: false, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::Committed, marked: false, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::GateRefused, marked: true, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::HostsFailed, marked: false, joined: false, base_rev: 9, outcome: None, overdue: true, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::StaleGeneration, marked: false, joined: false, base_rev: 9, outcome: None, overdue: true, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::Abandoned, marked: false, joined: false, base_rev: 9, outcome: None, overdue: true, want: LatchDisposition::Terminal },
+        ];
+        for cell in cells {
+            let joined: Vec<u64> = if cell.joined { vec![id] } else { vec![] };
+            let slot = (cell.base_rev != 0 || cell.outcome.is_some())
+                .then(|| round_slot(cell.base_rev, &joined, cell.outcome.clone()));
+            let marked_at = Instant::now();
+            let state = GraceState {
+                latch: cell.latch,
+                latched_at: (cell.latch != FlowLatch::Normal).then_some(marked_at),
+                superseded_at: cell.marked.then_some(marked_at),
+                supersede_reason: cell.marked.then_some(SupersedeReason::Failure),
+                pending_dropped: false,
+            };
+            let now = marked_at + Duration::from_millis(if cell.overdue { PROBE_PENDING_MAX_MS + 1 } else { 1_000 });
+            assert_eq!(
+                disposition(&state, &identity, slot.as_ref(), now),
+                cell.want,
+                "latch {:?} marked {} joined {} base_rev {} outcome {:?} overdue {}",
+                cell.latch, cell.marked, cell.joined, cell.base_rev, cell.outcome, cell.overdue,
+            );
+        }
+    }
+
+    #[test]
+    fn settle_after_round_writes_the_disposition_and_keeps_the_mark() {
+        // §14.5 last column for a marked flow: `Superseded` with the ORIGINAL
+        // `superseded_at`, never `Normal`, never `NoAlternative` (test 69).
+        let (_guard, control) = register_flow(smart_meta("rest.example"));
+        let t0 = Instant::now();
+        let marked = control.mark_superseded(SupersedeReason::Failure, t0);
+        let id = control.meta.id;
+        assert!(control.arm_probe(t0 + Duration::from_secs(5)));
+        // A later all-fail round at a newer rev: this flow joined it, but its
+        // identity rev predates the commit that marked it, so it is not covered.
+        let slot = round_slot(9, &[id], Some(none()));
+        assert_eq!(
+            control.settle_after_round(Some(&slot), t0 + Duration::from_secs(10)),
+            LatchDisposition::Superseded
+        );
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::Superseded);
+        assert_eq!(after.superseded_at, marked.superseded_at, "clocks are not re-stamped");
+        assert!(after.mark_is_whole());
+        assert!(!after.pending_dropped, "the publication spends the one re-arm");
+    }
+
+    #[test]
+    fn a_running_round_never_latches_no_alternative() {
+        // §14.4 / test 31: the flow stays `ProbePending` for the late wake.
+        let (_guard, control) = register_flow(smart_meta("running.example"));
+        let t0 = Instant::now();
+        assert!(control.arm_probe(t0));
+        let slot = round_slot(7, &[control.meta.id], None);
+        assert_eq!(control.settle_after_round(Some(&slot), t0), LatchDisposition::Waiting);
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending);
+        // The late publication then lands at a newer rev.
+        let late = round_slot(7, &[control.meta.id], Some(tun()));
+        assert_eq!(
+            control.settle_after_round(Some(&late), t0 + Duration::from_secs(3)),
+            LatchDisposition::Covered
+        );
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending, "the arm owns the next label");
+    }
+
+    #[test]
+    fn a_terminal_latch_never_re_arms() {
+        // §14.6 / test 28, 29: no intents, no probes, no gate steps; a quiet
+        // tick does not re-arm and `healthy` stays one-way.
+        let (_guard, control) = register_flow(smart_meta("terminal.example"));
+        control.mark_breach(Trigger::NoResponse);
+        seed_grace(&control, GraceState { latch: FlowLatch::Abandoned, ..fresh_grace(FlowLatch::Abandoned) });
+        for _ in 0..3 {
+            control.clear_current();
+            assert!(!control.arm_probe(Instant::now()), "a terminal latch never emits");
+        }
+        assert!(!control.is_healthy(), "healthy stays one-way");
+        // Only a verified commit puts it back on the grace path (§10.2).
+        control.mark_superseded(SupersedeReason::Preference, Instant::now());
+        assert!(control.arm_probe(Instant::now()), "a re-mark re-arms the grace path, not the intent");
+    }
+
+    #[test]
+    fn the_probe_pending_clock_expires_at_ninety_seconds() {
+        let (_guard, control) = register_flow(smart_meta("pending-clock.example"));
+        let t0 = Instant::now();
+        assert!(!control.probe_pending_overdue(t0), "not pending yet");
+        assert!(control.arm_probe(t0));
+        assert!(!control.probe_pending_overdue(t0 + Duration::from_millis(PROBE_PENDING_MAX_MS - 1)));
+        assert!(control.probe_pending_overdue(t0 + Duration::from_millis(PROBE_PENDING_MAX_MS)));
+    }
+
+    #[test]
+    fn the_publication_wake_rearms_a_dropped_intent_once() {
+        // §14.6 / test 35: the publication is what re-arms it, once.
+        let (_guard, control) = register_flow(smart_meta("wake.example"));
+        let t0 = Instant::now();
+        assert!(control.arm_probe(t0));
+        control.note_dropped_intent();
+        assert!(control.grace().pending_dropped);
+        let slot = round_slot(9, &[], Some(none()));
+        assert_eq!(publication_wake("A", "wake.example", &slot, t0 + Duration::from_secs(4)), 1);
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::Normal, "back to the pre-emit latch");
+        assert!(!after.pending_dropped);
+        assert!(control.arm_probe(t0 + Duration::from_secs(5)), "re-armed: it may ask once more");
+    }
+
+    #[test]
+    fn the_wake_leaves_a_covered_flow_and_other_domains_alone() {
+        let (_guard, control) = register_flow(smart_meta("wake-covered.example"));
+        let (_guard, neighbour) = register_flow(smart_meta("wake-other.example"));
+        let t0 = Instant::now();
+        assert!(control.arm_probe(t0));
+        assert!(neighbour.arm_probe(t0));
+        let slot = round_slot(7, &[control.meta.id], Some(alt()));
+        assert_eq!(publication_wake("A", "wake-covered.example", &slot, t0), 1);
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending, "the pass's arm labels it");
+        assert_eq!(neighbour.grace().latch, FlowLatch::ProbePending, "another domain is untouched");
+    }
+
+    #[test]
+    fn identity_move_means_only_the_five_user_fields() {
+        // §13 / test 33, 34: an engine transition moves `selection_rev` alone and
+        // is never an identity move.
+        let base = smart_meta("identity.example").identity.clone();
+        let moves: [(&str, ProbeIdentity, bool); 7] = [
+            ("the engine re-ranked the row", ProbeIdentity { selection_rev: 9, route: Some(RouteId { state: sv_smart::State::ForceV4, pin_fp: 8 }), ..base.clone() }, false),
+            ("the method changed", ProbeIdentity { method: sv_smart::Method::Http, ..base.clone() }, true),
+            ("the request was edited", ProbeIdentity { request: "/api/v2".into(), ..base.clone() }, true),
+            ("the resolved target moved", ProbeIdentity { target: "other.example".into(), ..base.clone() }, true),
+            ("the port changed", ProbeIdentity { port: 8443, ..base.clone() }, true),
+            ("tls was turned off", ProbeIdentity { tls: false, ..base.clone() }, true),
+            ("the node moved under it", ProbeIdentity { node: Some("hk".into()), endpoint_fp: 9, group: Some(3), ..base.clone() }, false),
+        ];
+        for (why, other, moved) in moves {
+            assert_eq!(base.same_user_request(&other), !moved, "{why}");
+        }
+    }
+
+    #[test]
+    fn an_intent_carries_the_identity_it_was_dialled_under() {
+        // §13: every ResetIntent carries the identity, stamped at emit.
+        let (_guard, control) = register_flow(smart_meta("intent-identity.example"));
+        let before = crate::probe::now_ms();
+        let intent = reset_intent(&control.meta, Trigger::NoResponse, before + 5);
+        match intent {
+            ResetIntent::NoResponse(scope, identity) => {
+                assert!(matches!(scope, ResetScope::Smart { .. }), "{scope:?}");
+                assert_eq!(identity.id, control.meta.id);
+                assert_eq!(identity.profile, "A");
+                assert_eq!(identity.domain, "intent-identity.example");
+                assert_eq!(identity.selection_rev, 7);
+                assert_eq!((identity.port, identity.tls), (443, true));
+                assert_eq!(identity.method, sv_smart::Method::Tls);
+                assert_eq!(identity.target, "intent-identity.example");
+                assert_eq!(identity.route, Some(RouteId { state: sv_smart::State::Free, pin_fp: 4 }));
+                assert_eq!(identity.intent_at, before + 5, "intent_at is the emit clock");
+            }
+            other => panic!("expected a no-response smart intent, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_breached_flow_emits_one_intent_and_waits_for_the_round() {
+        // §15.1: the first breach arms the latch and emits; a second breach on
+        // the same flow is silence (§14.5's second row).
+        let t0 = Instant::now();
+        let stuck = sample(10_000, 8192, 100, 200);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(60));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta("one-intent.example"));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let source = FixedSource::new(stuck);
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("a stalled copy stays open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(2_200)) => {}
+        }
+        match rx.try_recv().expect("the stall must emit an intent") {
+            ResetIntent::Smart(ResetScope::Smart { domain, .. }, identity) => {
+                assert_eq!(domain, "one-intent.example");
+                assert!(identity.intent_at > 0, "the intent stamps the clock it waits on");
+            }
+            other => panic!("an in-flight stall on a smart flow must emit a smart intent, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "the latch, not a timer, is the one-per-flow bound");
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending);
+        control.cancel();
     }
 
     #[test]

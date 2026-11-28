@@ -1244,6 +1244,15 @@ pub fn request_now(domain: &str) {
 /// before passive triggers, does not consult the passive [`TriggerGate`], and a
 /// request for a domain that is already probing is queued for the next tick
 /// instead of being dropped. Like [`request_now`] it only records and wakes.
+///
+/// It deliberately does **not** open a round slot: this function is reachable
+/// from inside [`crate::routing::update_smart`]'s write region (the failure
+/// counter at `smart.rs` prompts an alternative while the model is being
+/// committed), and opening a slot needs a routing read, which would nest a read
+/// inside that write on the same thread. §14.2's stamping rule — the **first
+/// accepted intent** opens the slot at the live row's rev — is what sets
+/// `base_rev`; a scheduled round that no flow asked about publishes one with
+/// nothing joined.
 pub fn request_prompt(domain: &str) {
     if domain.is_empty() {
         return;
@@ -1254,6 +1263,281 @@ pub fn request_prompt(domain: &str) {
     }
     drop(set);
     imp::wake();
+}
+
+// ---- The round outcome, one slot per domain (design §14.2) ----
+
+/// How long a published round outcome stays a usable answer. The same 90 s as
+/// [`crate::watchdog::PROBE_PENDING_MAX_MS`], so an uncovered joiner ages out on
+/// the same clock the outcome expires on.
+pub const ROUND_OUTCOME_TTL_MS: u64 = 90_000;
+/// §3.1: the worst-case bound for one failure pass's wait for a round outcome
+/// (queue + direct round + tunnel legs + margin). The coordinator passes it to
+/// [`await_round_outcome`]; a budget that expires leaves the flow
+/// `ProbePending`, never terminal (§14.4).
+pub const PROBE_PASS_BUDGET_MS: u64 = 19_250;
+
+/// What a round decided about one domain (§14.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// A direct alternative won: the route the commit installed.
+    Alternative { route: crate::smart::RouteId },
+    /// The tunnel exit won (§16/§17): the group, the node and the route it
+    /// installed.
+    Tunnel { group: u32, node: String, route: crate::smart::RouteId },
+    /// The round finished and found nothing usable.
+    NoAlternative,
+    /// The round finished but measured nothing trustworthy (§3.1). A fact, not a
+    /// timeout guess.
+    Inconclusive,
+}
+
+/// One domain's current round: what it started against, who is waiting on it,
+/// and what it has published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundOutcome {
+    /// The live row's `selection_rev` when the round started — never an
+    /// intent's [`crate::watchdog::ProbeIdentity::selection_rev`] (§14.2).
+    pub base_rev: u64,
+    /// The §7 receipt rev; `0` while nothing committed.
+    pub validated_rev: u64,
+    /// The flow ids that emitted an intent for this round: §14.3's coverage.
+    pub join_set: std::collections::HashSet<u64>,
+    /// `None` while the round is still running. Reading a running round as
+    /// `NoAlternative` is exactly what §14.4 forbids.
+    pub outcome: Option<Outcome>,
+    /// Creation ms while running, publication ms afterwards. Compared against
+    /// `ProbeIdentity::intent_at` (§15.2), so it shares that clock.
+    pub at_ms: u64,
+}
+
+impl RoundOutcome {
+    pub fn published(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    pub fn running(&self) -> bool {
+        self.outcome.is_none()
+    }
+}
+
+fn round_outcomes() -> &'static Mutex<HashMap<(String, String), RoundOutcome>> {
+    static ROUNDS: OnceLock<Mutex<HashMap<(String, String), RoundOutcome>>> = OnceLock::new();
+    ROUNDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn round_wake() -> &'static tokio::sync::Notify {
+    static WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
+/// The `selection_rev` of the live row a round starts against. `None` when the
+/// installed profile is not `profile` or the name is not configured: with no live
+/// row there is no base rev, so no slot exists and nothing is awaited.
+fn live_selection_rev(profile: &str, domain: &str) -> Option<u64> {
+    let routing = crate::routing_snapshot();
+    if routing.profile != profile {
+        return None;
+    }
+    routing
+        .smart
+        .domains
+        .iter()
+        .find(|entry| entry.domain.as_str() == domain)
+        .map(|entry| entry.selection_rev)
+}
+
+/// The TTL and capacity pass (§14.2): entries older than [`ROUND_OUTCOME_TTL_MS`]
+/// are dropped and the map never exceeds `MAX_DOMAINS`, oldest evicted. Runs with
+/// the map already locked.
+fn prune_rounds(map: &mut HashMap<(String, String), RoundOutcome>, now: u64) {
+    map.retain(|_, slot| now.saturating_sub(slot.at_ms) < ROUND_OUTCOME_TTL_MS);
+    while map.len() >= sv_smart::MAX_DOMAINS {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, slot)| slot.at_ms)
+            .map(|(key, _)| key.clone());
+        match oldest {
+            Some(key) => {
+                map.remove(&key);
+            }
+            None => break,
+        }
+    }
+}
+
+/// The current slot for `(profile, domain)`, as one clone.
+pub fn round_outcome(profile: &str, domain: &str) -> Option<RoundOutcome> {
+    round_outcomes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(profile.to_string(), domain.to_string()))
+        .cloned()
+}
+
+/// §14.2: a round is starting for this domain. The slot is opened, or rewritten
+/// **in place** — `base_rev`, `validated_rev`, `outcome` and `at_ms` all move,
+/// the join set stays, because an id whose recorded route no longer matches the
+/// new `base_rev` is uncovered by §14.3's rule rather than by being forgotten.
+///
+/// Callers must hold no routing lock: this reads the published snapshot to stamp
+/// `base_rev` from the live row, so it cannot run inside
+/// [`crate::routing::update_smart`]'s write region. Task 13's round start calls
+/// it from the scheduler, outside that region.
+pub fn begin_round(profile: &str, domain: &str) -> Option<RoundOutcome> {
+    if domain.is_empty() {
+        return None;
+    }
+    let base_rev = live_selection_rev(profile, domain)?;
+    let now = now_ms();
+    let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
+    prune_rounds(&mut map, now);
+    let slot = map
+        .entry((profile.to_string(), domain.to_string()))
+        .or_insert_with(|| RoundOutcome {
+            base_rev,
+            validated_rev: 0,
+            join_set: std::collections::HashSet::new(),
+            outcome: None,
+            at_ms: now,
+        });
+    slot.base_rev = base_rev;
+    slot.validated_rev = 0;
+    slot.outcome = None;
+    slot.at_ms = now;
+    Some(slot.clone())
+}
+
+/// §14.2: an accepted intent joins the round. The **first** one for the domain
+/// opens the slot, stamping `base_rev` from the live row; later ones only add
+/// their flow id. A slot already published keeps its outcome: a flow that joins
+/// after publication is covered by the outcome that exists and the §3.1 wake
+/// applies it immediately.
+pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutcome> {
+    if domain.is_empty() {
+        return None;
+    }
+    let base_rev = live_selection_rev(profile, domain)?;
+    let now = now_ms();
+    let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
+    prune_rounds(&mut map, now);
+    let slot = map
+        .entry((profile.to_string(), domain.to_string()))
+        .or_insert_with(|| RoundOutcome {
+            base_rev,
+            validated_rev: 0,
+            join_set: std::collections::HashSet::new(),
+            outcome: None,
+            at_ms: now,
+        });
+    // The join set is bounded by the flow cap; a flow can only join once, and it
+    // leaves the set when it unregisters ([`leave_rounds`]).
+    if slot.join_set.len() < crate::relay::MAX_CONCURRENT_FLOWS {
+        slot.join_set.insert(flow_id);
+    }
+    Some(slot.clone())
+}
+
+/// §14.2: the round finished. The slot is mutated **in place** — `outcome`,
+/// `validated_rev` and `at_ms` are rewritten and the join set is preserved, so
+/// ids that joined before the round started stay covered. Then the two wakes
+/// fire: the registry walk (§3.1) and the coordinator's await.
+///
+/// A slot nobody opened (a scheduled round no flow asked about) is created here
+/// with `base_rev` = the rev it validated: no flow joined, so no flow is covered
+/// by it either.
+pub fn publish_round_outcome(
+    profile: &str,
+    domain: &str,
+    outcome: Outcome,
+    validated_rev: u64,
+) -> Option<RoundOutcome> {
+    if domain.is_empty() {
+        return None;
+    }
+    let now = now_ms();
+    let published = {
+        let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
+        prune_rounds(&mut map, now);
+        let slot = map
+            .entry((profile.to_string(), domain.to_string()))
+            .or_insert_with(|| RoundOutcome {
+                base_rev: validated_rev,
+                validated_rev: 0,
+                join_set: std::collections::HashSet::new(),
+                outcome: None,
+                at_ms: now,
+            });
+        slot.outcome = Some(outcome);
+        slot.validated_rev = validated_rev;
+        slot.at_ms = now;
+        slot.clone()
+    };
+    // Both wakes run with the map unlocked: the registry must never be walked
+    // while the outcome map is held, or `unregister_flow`'s prune inverts the
+    // order and deadlocks (§10.3).
+    #[cfg(windows)]
+    crate::watchdog::publication_wake(profile, domain, &published, std::time::Instant::now());
+    round_wake().notify_waiters();
+    Some(published)
+}
+
+/// A flow left the registry: take it out of every join set, so a set cannot grow
+/// past the live-flow cap by remembering closed flows (§14.2).
+pub fn leave_rounds(flow_id: u64) -> usize {
+    let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
+    let mut left = 0usize;
+    for slot in map.values_mut() {
+        if slot.join_set.remove(&flow_id) {
+            left += 1;
+        }
+    }
+    left
+}
+
+/// §15.2: is this slot the answer to that intent? It must be published (a
+/// publication means the round finished), it must have started at the intent's
+/// rev or later, and it must have been published **after** the intent existed: an
+/// entry left by an earlier round inside its 90 s TTL is never this intent's
+/// result, and the TTL is not extended to make it one.
+fn satisfying_round(
+    profile: &str,
+    domain: &str,
+    from_rev: u64,
+    intent_at: u64,
+) -> Option<RoundOutcome> {
+    let slot = round_outcome(profile, domain)?;
+    (slot.published() && slot.base_rev >= from_rev && slot.at_ms > intent_at).then_some(slot)
+}
+
+/// The coordinator's wait for one failure pass: the publication for
+/// `(profile, domain)` that this intent is entitled to, bounded by `budget`
+/// (the caller passes [`PROBE_PASS_BUDGET_MS`]).
+///
+/// `None` means the budget expired with the round still running. That is not a
+/// verdict: the flow stays `ProbePending` and §14.4's wake delivers the late
+/// outcome. Nothing here latches, closes or resets anything.
+pub async fn await_round_outcome(
+    profile: &str,
+    domain: &str,
+    from_rev: u64,
+    intent_at: u64,
+    budget: std::time::Duration,
+) -> Option<RoundOutcome> {
+    let wait = async {
+        loop {
+            // Register the wakeup *before* re-reading the map, so a publication
+            // that lands between the check and the await cannot be lost.
+            let notified = round_wake().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(slot) = satisfying_round(profile, domain, from_rev, intent_at) {
+                return Some(slot);
+            }
+            notified.await;
+        }
+    };
+    tokio::time::timeout(budget, wait).await.unwrap_or(None)
 }
 
 /// Milliseconds since the Unix epoch: the clock the scheduler, persistence and
@@ -3982,6 +4266,12 @@ mod tests {
             route: Some(crate::smart::RouteId { state: State::Free, pin_fp: 1 }),
             node: None, endpoint_fp: 0, peer: None,
             target: "203.0.113.9:443".parse().unwrap(), via: "direct",
+            identity: crate::watchdog::ProbeIdentity::unmanaged(
+                "A",
+                "203.0.113.9:443".parse().unwrap(),
+                None,
+                0,
+            ),
         }
     }
 
@@ -5820,6 +6110,53 @@ mod tests {
             Some(State::Free)
         );
         cleanup(&path);
+    }
+
+    // ---- Task 11: the round-outcome slot (design §14.2, §15.2) ----
+    //
+    // The slot's behaviour through the public API lives in
+    // `crates/sv-net/tests/round_outcomes.rs`: these tests install profiles into
+    // the process-wide routing slot, and `sv-net`'s unit tests do the same
+    // without a shared lock, so the round tests run in their own binary. What
+    // stays here is the bookkeeping that needs the private map.
+
+    #[test]
+    fn round_slots_expire_and_stay_inside_the_domain_cap() {
+        let now = 1_000_000u64;
+        let slot = |at_ms: u64| RoundOutcome {
+            base_rev: 1,
+            validated_rev: 1,
+            join_set: HashSet::new(),
+            outcome: Some(Outcome::NoAlternative),
+            at_ms,
+        };
+        // The TTL is a hard edge: an answer at exactly 90 s is gone, one ms
+        // inside it survives.
+        let mut map = HashMap::new();
+        map.insert(("p".to_string(), "fresh.example".to_string()), slot(now - ROUND_OUTCOME_TTL_MS + 1));
+        map.insert(("p".to_string(), "stale.example".to_string()), slot(now - ROUND_OUTCOME_TTL_MS));
+        prune_rounds(&mut map, now);
+        assert!(map.contains_key(&("p".to_string(), "fresh.example".to_string())));
+        assert!(
+            !map.contains_key(&("p".to_string(), "stale.example".to_string())),
+            "a 90-second-old answer stops being an answer"
+        );
+
+        // Capacity is the configured domain count, oldest evicted, and the pass
+        // leaves room for the slot the caller is about to write.
+        let mut map = HashMap::new();
+        for i in 0..sv_smart::MAX_DOMAINS {
+            map.insert(
+                ("p".to_string(), format!("cap-{i}.example")),
+                slot(now - i as u64),
+            );
+        }
+        prune_rounds(&mut map, now);
+        assert_eq!(map.len(), sv_smart::MAX_DOMAINS - 1, "one slot's room for the write");
+        assert!(
+            !map.contains_key(&("p".to_string(), format!("cap-{}.example", sv_smart::MAX_DOMAINS - 1))),
+            "the oldest published slot goes first"
+        );
     }
 }
 

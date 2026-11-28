@@ -2664,10 +2664,9 @@ mod imp {
                                             token,
                                             peer,
                                             target,
-                                            passive_domain.as_deref(),
-                                            smart_entry.map(|entry| entry.state),
+                                            smart_entry,
+                                            Some(group as u32),
                                             &routing.profile,
-                                            smart_entry.map(crate::smart::route_id_for),
                                         );
                                         let (_flow_guard, control) =
                                             crate::watchdog::register_flow(meta);
@@ -2872,18 +2871,44 @@ mod imp {
                                     // moves where the name goes without moving its
                                     // state), and a reset may only disturb the
                                     // route this flow is actually using.
+                                    // §13: the same snapshot stamps the identity
+                                    // every intent carries. The five user-owned
+                                    // fields and the resolved name come from the
+                                    // row this decision matched; a flow with no
+                                    // row carries its own target and no rev, so
+                                    // the coordinator has nothing to compare and
+                                    // no round to wait on. The scope fields below
+                                    // are derived **from** that identity, so the
+                                    // two cannot describe different requests.
+                                    let identity = match smart_entry {
+                                        Some(row) => crate::watchdog::ProbeIdentity::for_row(
+                                            row,
+                                            &routing.profile,
+                                            None,
+                                            None,
+                                            0,
+                                        ),
+                                        None => crate::watchdog::ProbeIdentity::unmanaged(
+                                            &routing.profile,
+                                            target,
+                                            None,
+                                            0,
+                                        ),
+                                    };
                                     let meta = crate::watchdog::FlowMeta {
                                         id: 0,
                                         key: target.to_string(),
-                                        domain: passive_domain.clone(),
+                                        domain: (!identity.domain.is_empty())
+                                            .then(|| identity.domain.clone()),
                                         state: smart_entry.map(|entry| entry.state),
-                                        profile: routing.profile.clone(),
-                                        route: smart_entry.map(crate::smart::route_id_for),
+                                        profile: identity.profile.clone(),
+                                        route: identity.route,
                                         node: None,
                                         endpoint_fp: 0,
                                         peer: upstream.peer_addr().ok(),
                                         target,
                                         via: "direct",
+                                        identity,
                                     };
                                     let (_flow_guard, control) =
                                         crate::watchdog::register_flow(meta);
@@ -4709,23 +4734,38 @@ fn node_meta(
     endpoint_fp: u64,
     peer: std::net::SocketAddr,
     target: std::net::SocketAddr,
-    domain: Option<&str>,
-    state: Option<sv_smart::State>,
+    row: Option<&sv_smart::Domain>,
+    group: Option<u32>,
     profile: &str,
-    route: Option<crate::smart::RouteId>,
 ) -> crate::watchdog::FlowMeta {
+    // §13: everything that identifies *which request* this flow answers comes
+    // from the row this decision matched — the name, method, request, port, tls
+    // and the row's current `selection_rev` — and everything that identifies the
+    // dial comes from the decision: group, node, fingerprint. The scope fields
+    // below are then derived **from** that identity, so a flow can never carry a
+    // scope that describes one request and an identity that describes another.
+    let identity = match row {
+        Some(row) => crate::watchdog::ProbeIdentity::for_row(row, profile, Some(name.to_string()), group, endpoint_fp),
+        None => crate::watchdog::ProbeIdentity::unmanaged(
+            profile,
+            target,
+            Some(name.to_string()),
+            endpoint_fp,
+        ),
+    };
     crate::watchdog::FlowMeta {
         id: 0,
         key: target.to_string(),
-        domain: domain.map(str::to_string),
-        state,
+        domain: (!identity.domain.is_empty()).then(|| identity.domain.clone()),
+        state: row.map(|row| row.state),
         profile: profile.to_string(),
-        route,
+        route: identity.route,
         node: Some(name.to_string()),
         endpoint_fp,
         peer: Some(peer),
         target,
         via: "node",
+        identity,
     }
 }
 
@@ -4924,16 +4964,18 @@ mod node_meta_tests {
     /// disturb every node in it, and the panel would show a name nobody dialed.
     #[test]
     fn a_node_flow_records_the_actual_endpoint_not_the_group() {
-        let route = crate::smart::RouteId { state: sv_smart::State::Tunnel, pin_fp: 7 };
+        let mut row = sv_smart::Domain::new("example.com");
+        row.state = sv_smart::State::Tunnel;
+        row.selection_rev = 5;
+        let route = crate::smart::route_id_for(&row);
         let meta = super::node_meta(
             "hk-1",
             42,
             "2.2.2.2:443".parse().unwrap(),
             "1.1.1.1:443".parse().unwrap(),
-            Some("example.com"),
-            Some(sv_smart::State::Tunnel),
+            Some(&row),
+            Some(7),
             "A",
-            Some(route),
         );
         assert_eq!(meta.node.as_deref(), Some("hk-1"));
         assert_eq!(meta.endpoint_fp, 42);
@@ -4950,6 +4992,22 @@ mod node_meta_tests {
         assert_eq!(meta.key, "1.1.1.1:443");
         // `register_flow` owns the id; a caller must never invent one.
         assert_eq!(meta.id, 0);
+        // §13: the same snapshot also stamps the identity every intent carries.
+        // The five user-owned fields come from the row, the three dial fields from
+        // this decision, and the scope fields above are derived from the identity,
+        // so the two halves cannot describe different requests.
+        let identity = &meta.identity;
+        assert_eq!(identity.profile, "A");
+        assert_eq!(identity.domain, "example.com");
+        assert_eq!(identity.selection_rev, 5, "the rev this flow was dialled under");
+        assert_eq!(identity.node.as_deref(), Some("hk-1"));
+        assert_eq!(identity.group, Some(7), "the group this decision routed through");
+        assert_eq!(identity.endpoint_fp, 42);
+        assert_eq!(identity.route, Some(route));
+        assert_eq!(
+            identity.target, "example.com",
+            "the name the row's probe resolves and sends SNI for, not the dial target"
+        );
     }
 }
 

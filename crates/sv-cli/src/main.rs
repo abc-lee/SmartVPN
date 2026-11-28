@@ -3060,6 +3060,32 @@ fn close_no_response_flows(
     close_after_gate(gate, &key, scope)
 }
 
+/// §13 (R1): does this intent still describe the request the user configured?
+/// The five user-owned fields — method, request, the resolved target, port, tls —
+/// are compared against the live row. Any difference is an edit made while the
+/// flow was open: the pass is abandoned, the emitting flow is latched
+/// `Abandoned`, and nothing else happens — no gate token, no probe, no pin
+/// quarantine, no hosts change, no close. An engine transition moves
+/// `selection_rev` alone and belongs to §6/§15, never to this check, and a name
+/// with no live row in this profile has no configured request to compare
+/// against, so it is not a move either.
+#[cfg(windows)]
+fn abandon_if_identity_moved(identity: &sv_net::watchdog::ProbeIdentity) -> bool {
+    let live = match sv_net::watchdog::ProbeIdentity::live(&identity.domain) {
+        Some(live) if live.profile == identity.profile => live,
+        _ => return false,
+    };
+    if identity.same_user_request(&live) {
+        return false;
+    }
+    sv_net::watchdog::abandon_flow(identity.id, std::time::Instant::now());
+    tracing::info!(
+        "watchdog: identity-moved on {}: the request this flow was dialled under is no longer the configured one; pass abandoned, no gate step",
+        identity.domain
+    );
+    true
+}
+
 /// Installs the flow registry's intent channel and starts the coordinator that
 /// turns an accusation into a verdict. Must run before `run_relay`: a flow that
 /// starts first has no channel and can only report itself unhealthy.
@@ -3074,6 +3100,10 @@ fn close_no_response_flows(
 /// [`smart_reset_pass`]. Both still pay `ready` → cancel → `commit` on the same
 /// scope. Target intents are logged and never reset anything: no target canary
 /// exists, so an IP-only stall has nothing to confirm against.
+///
+/// Every smart-scope pass starts with the §13 identity check
+/// ([`abandon_if_identity_moved`]): an intent for a request the user has since
+/// edited abandons the pass, latches its flow `Abandoned` and spends nothing.
 #[cfg(windows)]
 fn spawn_reset_coordinator(engine: Arc<EngineState>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
@@ -3082,7 +3112,7 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
         let gate = sv_net::watchdog::ResetGate::default();
         while let Some(intent) = rx.recv().await {
             match intent {
-                sv_net::watchdog::ResetIntent::Node(scope) => {
+                sv_net::watchdog::ResetIntent::Node(scope, _) => {
                     let sv_net::watchdog::ResetScope::Node { ref node, .. } = scope else {
                         continue;
                     };
@@ -3123,7 +3153,12 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                         }
                     }
                 }
-                sv_net::watchdog::ResetIntent::Smart(scope) => {
+                sv_net::watchdog::ResetIntent::Smart(scope, identity) => {
+                    // §13 (R1) first, before any gate or probe: this pass answers
+                    // the request the flow was dialled under.
+                    if abandon_if_identity_moved(&identity) {
+                        continue;
+                    }
                     let sv_net::watchdog::ResetScope::Smart {
                         ref domain,
                         route,
@@ -3172,7 +3207,12 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                         ),
                     }
                 }
-                sv_net::watchdog::ResetIntent::NoResponse(scope) => {
+                sv_net::watchdog::ResetIntent::NoResponse(scope, identity) => {
+                    // §13 (R1): B closes without a probe, which makes it the one
+                    // pass that could act on a request the user already deleted.
+                    if abandon_if_identity_moved(&identity) {
+                        continue;
+                    }
                     // B: no probe confirms the failure, but the flow is its own
                     // witness. Quarantine the pin it failed on and ask for an
                     // alternative before closing; otherwise the app reconnects
@@ -3201,7 +3241,12 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                         }
                     }
                 }
-                sv_net::watchdog::ResetIntent::NoResponsePeer(scope, peer) => {
+                sv_net::watchdog::ResetIntent::NoResponsePeer(scope, peer, identity) => {
+                    // §13 (R1): same rule as B — this pass closes on its own
+                    // evidence, so it checks the request first.
+                    if abandon_if_identity_moved(&identity) {
+                        continue;
+                    }
                     // A half-dead stream is its own witness. Quarantine both the
                     // persisted pin and the peer the flow actually used, then
                     // close and prompt an alternative.
@@ -3227,7 +3272,7 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                         }
                     }
                 }
-                sv_net::watchdog::ResetIntent::Target(scope) => {
+                sv_net::watchdog::ResetIntent::Target(scope, _) => {
                     // Deferred until a target canary exists: nothing here can
                     // tell a dead destination from an app that simply stopped
                     // talking, so the stall is reported and the flow is left
@@ -6278,6 +6323,15 @@ mod tests {
                     profile: "A".into(), route: Some(route),
                     node: None, endpoint_fp: 0, peer: None,
                     target: format!("{addr}:443").parse().unwrap(), via: "direct",
+                    identity: sv_net::watchdog::ProbeIdentity {
+                        domain: domain.into(),
+                        ..sv_net::watchdog::ProbeIdentity::unmanaged(
+                            "A",
+                            format!("{addr}:443").parse().unwrap(),
+                            None,
+                            0,
+                        )
+                    },
                 },
                 unhealthy,
             )
@@ -6493,6 +6547,16 @@ mod tests {
             profile: profile.into(), route: Some(route),
             node: None, endpoint_fp: 0, peer: None,
             target: "203.0.113.9:443".parse().unwrap(), via: "direct",
+            identity: sv_net::watchdog::ProbeIdentity {
+                domain: "reset-gate.example".into(),
+                route: Some(route),
+                ..sv_net::watchdog::ProbeIdentity::unmanaged(
+                    profile,
+                    "203.0.113.9:443".parse().unwrap(),
+                    None,
+                    0,
+                )
+            },
         };
         let (_guard_a, a) = register_flow(meta("A", route));
         let (_guard_b, b) = register_flow(meta("B", route));
@@ -6540,6 +6604,16 @@ mod tests {
             profile: "A".into(), route: Some(route),
             node: None, endpoint_fp: 0, peer: None,
             target: "203.0.113.31:443".parse().unwrap(), via: "direct",
+            identity: sv_net::watchdog::ProbeIdentity {
+                domain: "no-response.example".into(),
+                route: Some(route),
+                ..sv_net::watchdog::ProbeIdentity::unmanaged(
+                    "A",
+                    "203.0.113.31:443".parse().unwrap(),
+                    None,
+                    0,
+                )
+            },
         };
         let (_guard_stalled, stalled) = register_flow(meta(route));
         // A healthy flow on the very same route, and a stalled flow that opened
@@ -6586,6 +6660,12 @@ mod tests {
             profile: "A".into(), route: None,
             node: None, endpoint_fp: 0, peer: None,
             target: addr.parse().unwrap(), via: "direct",
+            identity: sv_net::watchdog::ProbeIdentity::unmanaged(
+                "A",
+                addr.parse().unwrap(),
+                None,
+                0,
+            ),
         };
         let (_guard_stalled, stalled) = register_flow(meta("203.0.113.32:443"));
         let (_guard_healthy, healthy) = register_flow(meta("203.0.113.32:443"));
@@ -6620,6 +6700,12 @@ mod tests {
             profile: "A".into(), route: None,
             node: None, endpoint_fp: 0, peer: None,
             target: "203.0.113.34:443".parse().unwrap(), via: "direct",
+            identity: sv_net::watchdog::ProbeIdentity::unmanaged(
+                "A",
+                "203.0.113.34:443".parse().unwrap(),
+                None,
+                0,
+            ),
         };
 
         assert_eq!(close_no_response_flows(&gate, &scope), Some(0), "nothing stalled in scope");
