@@ -277,8 +277,8 @@ pub struct FlowControl {
     /// never stick for a flow nobody is watching yet.
     _cancel_rx: watch::Receiver<bool>,
     /// Cleared the first time the watchdog breaches on this flow. A stalled
-    /// flow is not evidence that the route is fine, so it must stop counting as a
-    /// healthy flow: [`active_domain_count`] drops it, and it is the flow
+    /// flow is not evidence that the route is fine, so [`Self::is_healthy`]
+    /// reports it as unhealthy from then on, and it is the flow
     /// [`cancel_unhealthy_scope`] is allowed to close. One-way on purpose: a quiet
     /// second proves nothing, so this never goes back to `true`.
     healthy: AtomicBool,
@@ -502,13 +502,15 @@ impl FlowControl {
     }
 
     /// §19.3's eligibility test for the residency sweep, for the **unmarked**
-    /// case: a `ProbePending` flow that has been resting for the whole 90 s. A
-    /// marked flow rests on the pool's silence clock instead
-    /// ([`LATCHED_FLOW_MAX_MS`], 300 s), which is what [`sweep_latched`] asks of
-    /// it.
+    /// case: a `ProbePending` flow that has been resting for the whole 90 s, and
+    /// never a marked one. A marked flow rests on the pool's silence clock
+    /// instead ([`LATCHED_FLOW_MAX_MS`], 300 s), which is what [`sweep_latched`]
+    /// asks of it — and a marked flow can still reach `ProbePending`, because
+    /// [`arm_probe`] keeps the mark (§14.5).
     pub fn probe_pending_overdue(&self, now: Instant) -> bool {
         let g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
-        g.latch == FlowLatch::ProbePending
+        !g.marked()
+            && g.latch == FlowLatch::ProbePending
             && g.latched_at
                 .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(PROBE_PENDING_MAX_MS))
     }
@@ -1047,19 +1049,6 @@ pub fn disposition(
 /// silence predicate rather than by this bound, and so is every terminal latch.
 pub const PROBE_PENDING_MAX_MS: u64 = 90_000;
 
-/// How many open flows of `domain` are still healthy — the flow registry's own
-/// count, and what [`FlowControl::mark_unhealthy`] narrows. A breached flow stops
-/// counting and never starts again: it is the reason a reset is asked for, so
-/// `cancel_unhealthy_scope` reads this flag. It is **not** a probe gate: a managed
-/// row is measured on its schedule whatever its traffic looks like.
-pub fn active_domain_count(domain: &str) -> usize {
-    registry()
-        .lock().unwrap_or_else(|e| e.into_inner())
-        .values()
-        .filter(|c| c.is_healthy() && c.meta.domain.as_deref() == Some(domain))
-        .count()
-}
-
 /// Cancels at most `cap` flows in `scope` and reports how many were told.
 pub fn cancel_scope(scope: &ResetScope, cap: usize) -> usize {
     let hits: Vec<Arc<FlowControl>> = registry()
@@ -1549,14 +1538,14 @@ pub enum CopyOutcome {
 /// numbers into the flow record. B is judged from the application-payload
 /// counters alone, so it fires even when TCP_INFO cannot be read and stays armed
 /// while the peer answers with nothing but protocol bytes, and any trigger clears
-/// the flow's healthy flag so it stops counting towards [`active_domain_count`],
-/// recording that trigger as the flow's current breach; a tick that finds nothing
-/// clears the current breach without restoring the flag. Every tick also refreshes the
-/// flow record ([`crate::flows::refresh`]) with the newest sample and the
-/// current verdict — `stalled` while a breach is current, `open` once the ticks
-/// stop blaming it: the latch and the healthy flag are evidence for a reset, not
-/// a statement about this second. The relay only writes that record at dial and
-/// at the end, so the tick is what keeps a flow alive past the record's window. A
+/// the flow's healthy flag, recording that trigger as the flow's current breach;
+/// a tick that finds nothing clears the current breach without restoring the
+/// flag. Every tick also refreshes the flow record ([`crate::flows::refresh`])
+/// with the newest sample and the current verdict — `stalled` while a breach is
+/// current, `open` once the ticks stop blaming it: the latch and the healthy flag
+/// are evidence for a reset, not a statement about this second. The relay only
+/// writes that record at dial and at the end, so the tick is what keeps a flow
+/// alive past the record's window. A
 /// stop reports the trigger that blamed the flow ([`FlowControl::last_trigger`]), or
 /// [`Trigger::ResetRequested`] when nothing ever did.
 pub async fn copy_with_watchdog<C, U>(
@@ -2202,6 +2191,22 @@ mod tests {
         }
     }
 
+    /// How many flows for `domain` the registry is still holding, asked through
+    /// the scope the guard tests register into. This is the registration itself:
+    /// the guard owns the entry, so the entry is the thing the guard tests watch.
+    fn registered_flows(domain: &str) -> usize {
+        let scope = ResetScope::Smart {
+            domain: domain.into(),
+            profile: "A".into(),
+            route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 },
+        };
+        registry()
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.meta.matches(&scope))
+            .count()
+    }
+
     #[test]
     fn no_response_on_a_direct_flow_never_names_the_node() {
         // B on a direct flow is evidence about this flow's own route or target:
@@ -2381,16 +2386,17 @@ mod tests {
 
     /// The registry must not outlive the flow it describes. Every explicit
     /// `unregister_flow` sat at the end of a long relay arm, so an early return
-    /// or a panic left a dead flow in the table forever: its domain kept
-    /// counting as healthy and the timed probe loop stood down for a socket
-    /// that no longer existed.
+    /// or a panic left a dead flow in the table forever: it kept reading as an
+    /// open flow to every scope cancel and residency sweep, for a socket that no
+    /// longer existed.
     #[test]
     fn dropping_the_flow_guard_unregisters_the_flow() {
-        let (guard, _control) = register_flow(direct_meta(Some("guard-drop.example")));
-        assert_eq!(active_domain_count("guard-drop.example"), 1);
+        let (guard, control) = register_flow(direct_meta(Some("guard-drop.example")));
+        assert!(control.is_healthy(), "a flow nobody has blamed is still healthy");
+        assert_eq!(registered_flows("guard-drop.example"), 1);
         drop(guard);
         assert_eq!(
-            active_domain_count("guard-drop.example"),
+            registered_flows("guard-drop.example"),
             0,
             "the registry must let go the moment the flow's scope ends",
         );
@@ -2403,11 +2409,12 @@ mod tests {
         fn dial_failed(domain: &str) -> bool {
             let (_guard, control) = register_flow(direct_meta(Some(domain)));
             // The copy never started; the arm bails out here.
+            assert_eq!(registered_flows(domain), 1, "registered while the scope runs");
             control.is_healthy()
         }
         assert!(dial_failed("guard-early.example"));
         assert_eq!(
-            active_domain_count("guard-early.example"),
+            registered_flows("guard-early.example"),
             0,
             "an early return must not leave the flow registered",
         );
@@ -2422,13 +2429,13 @@ mod tests {
         std::panic::set_hook(Box::new(|_| {}));
         let unwound = std::panic::catch_unwind(|| {
             let (_guard, _control) = register_flow(direct_meta(Some(domain)));
-            assert_eq!(active_domain_count(domain), 1, "registered while the scope runs");
+            assert_eq!(registered_flows(domain), 1, "registered while the scope runs");
             panic!("the flow task died mid-transfer");
         });
         std::panic::set_hook(quiet);
         assert!(unwound.is_err(), "the fixture must actually panic");
         assert_eq!(
-            active_domain_count(domain),
+            registered_flows(domain),
             0,
             "a panicked flow scope must still leave the registry",
         );
@@ -2440,20 +2447,6 @@ mod tests {
     fn the_flow_guard_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<FlowGuard>();
-    }
-
-    #[test]
-    fn active_domain_count_ignores_unhealthy_flows() {
-        // A stalled flow is evidence for a reset, not evidence that the route is
-        // fine: the healthy count has to drop the flow that just breached.
-        let (_guard, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
-            domain: Some("example.com".into()), state: None, profile: "A".into(), route: None,
-            node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
-            identity: ProbeIdentity::unmanaged("A", "1.1.1.1:443".parse().unwrap(), None, 0) });
-        assert_eq!(active_domain_count("example.com"), 1);
-        c.mark_unhealthy();
-        assert_eq!(active_domain_count("example.com"), 0);
     }
 
     /// The breach a flow is living under right now, and the breach it most
@@ -3704,6 +3697,25 @@ mod tests {
         assert!(control.arm_probe(t0));
         assert!(!control.probe_pending_overdue(t0 + Duration::from_millis(PROBE_PENDING_MAX_MS - 1)));
         assert!(control.probe_pending_overdue(t0 + Duration::from_millis(PROBE_PENDING_MAX_MS)));
+    }
+
+    /// The 90 s bound is only the **unmarked** predicate. §14.5 lets a marked
+    /// flow emit without clearing its mark, so a marked waiter really does sit at
+    /// `ProbePending` — and §19.3 ages it on the pool's 300 s silence clock, never
+    /// on this one.
+    #[test]
+    fn a_marked_probe_pending_flow_ignores_the_ninety_second_bound() {
+        let (_guard, control) = register_flow(smart_meta("marked-clock.example"));
+        let t0 = Instant::now();
+        control.mark_superseded(SupersedeReason::Preference, t0);
+        assert!(control.arm_probe(t0), "a marked flow may still emit an intent");
+        let g = control.grace();
+        assert_eq!(g.latch, FlowLatch::ProbePending, "and the emit moved the latch");
+        assert!(g.marked(), "without touching the mark");
+        assert!(
+            !control.probe_pending_overdue(t0 + Duration::from_millis(PROBE_PENDING_MAX_MS)),
+            "the marked waiter never turns overdue on the 90 s clock",
+        );
     }
 
     #[test]

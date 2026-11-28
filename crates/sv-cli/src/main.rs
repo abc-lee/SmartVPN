@@ -7099,7 +7099,7 @@ mod tests {
     /// a neighbour that does have a group still has its own measurement to run.
     #[cfg(windows)]
     #[tokio::test]
-    async fn a_node_flow_with_no_group_latches_its_scope_instead_of_resting() {
+    async fn a_node_flow_with_no_group_latches_itself_instead_of_resting() {
         use sv_net::watchdog::{register_flow, FlowLatch, FlowMeta, ResetGate, ResetScope, Trigger};
         let peer: std::net::SocketAddr = "203.0.113.41:443".parse().unwrap();
         let scope = ResetScope::Node {
