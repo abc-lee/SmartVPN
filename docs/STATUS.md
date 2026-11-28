@@ -1,15 +1,15 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `21888`，`tun:true`；未发布 Release。**
+> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `16956`（`0.2.7`，构建自 `70ff61a`），`tun:true`；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
 > 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `21888`，`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `16956`（`0.2.7`，构建自 `70ff61a`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「四十、引擎不再按时钟拆机（2026-11-28）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十二、自适应基线全删：按完整请求时间选路（2026-11-28）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-28
 
@@ -504,7 +504,7 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
 - 「测试」按钮已接线：每行立即双栈探测，显示两族 kind/建连耗时/选中地址与可展开候选表（`来源 → 地址 → 建连ms → 选中/未选中`）；`POST /api/smart/test` 复用调度器的 resolve/rank/method 探测与预算，不写 `smart.json`、不调用 `Domain::apply`。路由单测覆盖 200/400 与只读性；真实接管下的双栈实测留给整机验收。
 - 节点组缺失时卡片显示「节点组缺失 → 直连」。
 
-### 域基线（2026-11-24，未提交）
+### 域基线（2026-11-24，未提交；**2026-11-28 已作废并整条删除**，见文末「四十二」）
 
 - 每个智能域名一条**自适应分段折线**：`t`=本地当天分钟，初始单段 800ms 水平线；`α=0.05`；只存控制点（≤32），不存样本数组。
 - 只喂真实直连流的 `dial_ms`；探测的 TLS/HTTP 往返（method 总耗时）和隧道节点握手都不进曲线。
@@ -744,7 +744,7 @@ target\release\smartvpn.exe repair
 - 节点 dial 未用 `IP_UNICAST_IF` 硬绑物理网卡；靠 /32 豁免 + 失败不拨号。
 - `syn_dropped` 计入被拒 SYN 的重传，数值会高于“被拒连接数”。
 - 适配器删除尽力而为；强杀/断电不执行用户态清理，路由易失、重启自动消失；hosts 托管段由下次启动清理。
-- `smart-baseline.json` 的互斥写入与面板保存互不影响。
+- `smart-baseline.json` 的互斥写入与面板保存互不影响。（**已作废**：该文件不再写；启动时尽力删除残留，见文末「四十二」。）
 
 ### 下一步（压缩后第一个话题）
 
@@ -861,12 +861,12 @@ target\release\smartvpn.exe repair
 - 删除 TCP 预排名、旧 `resolve::rank` 智能探测路径；`packet-test` 仍保留 rank 作为只读首包诊断。
 - DNS 每族返回多少唯一地址，就全部并发跑选定 TLS/HTTP（无 4/16 上限）。
 - 一次探测同时采：`tcp_ms`（TCP 建连）与 `method_ms`（TLS/HTTP 完整方法）。
-- 选路只看 `tcp_ms`：`accept_ms = max(150ms, 直连基线×1.5)`；第一个**方法成功**用其 `tcp_ms` 判定，通过就选中并取消其余，超过就失败并取消其余。
-- `method_ms` 只作服务响应参考；4 秒方法超时视为不可用（防火墙内容过滤排队）。
+- 选路只看 `tcp_ms`：`accept_ms = max(150ms, 直连基线×1.5)`；第一个**方法成功**用其 `tcp_ms` 判定，通过就选中并取消其余，超过就失败并取消其余。（**2026-11-28 作废**：自适应基线与 TCP 接受门已删除，选路改看完整请求时间 `method_ms`，`tcp_ms` 只做并列时的次级判据，见文末「四十二」。）
+- `method_ms` 只作服务响应参考；4 秒方法超时视为不可用（防火墙内容过滤排队）。（**2026-11-28 作废**：`method_ms` 已是选路的排序键，不再是参考值；4 秒是连接 + 完整方法的唯一预算，预算内没跑完就是 `Failed`，见文末「四十二」。）
 - 取消的候选 `tested=false`；超时的候选 `tested=true, reason="方法超时"`；面板显示 `TCP xms / 方法 yms`。
 - 真机：GitHub `tcp_ms=89`、`method_ms=357`、`accepted=true`；opencode.ai `tcp_ms=209`、`method_ms=655`、`accepted=true`；失败/取消候选明确列出。
 - 自动挡一次探测失败→tunnel，成功→free/强制族；自动 tunnel 60 秒重探；manual 锁死；Inconclusive 不投票。
-- 基线只来自真实直连流量，探测不回喂。
+- 基线只来自真实直连流量，探测不回喂。（**2026-11-28 已作废**：自适应基线整体删除，没有回喂对象；被动侧只剩连续失败计数，见文末「四十二」。）
 
 ### 质量 / 测试
 
@@ -1344,4 +1344,66 @@ target\release\smartvpn.exe repair
 - 下一步：完成 Task A 并复审 → 实现 v9 的
   probe/tunnel/latch/selection_rev 与 SupersededPool/reaper → Task5 v6/AAAA、
   Task4 watcher → 72h soak。未重启 live，未跑 repair。
+
+## 四十二、自适应基线全删：按完整请求时间选路（2026-11-28，Task A，已提交 `41182d7` + `e39f7fd`）
+
+作废的旧契约（前面「域基线」「探测 / 智能路由（v0.2.2）」两节的对应条目已标作废）：
+自适应分段折线、`accept_ms = max(150ms, 直连基线×1.5)` 的 TCP 接受门、
+`stall_pct`/`min_samples` 被动阈值、`smart-baseline.json` 持久化。
+
+- 删除：`crates/sv-smart/src/baseline.rs`、`src/window.rs` 及其两个测试文件；
+  `Thresholds` 只剩 `slow_ms`；`WindowSummary`/`looks_slow`/`egress_fp`/`local_minute`
+  全部消失；`Observation`/`Outcome` 从被删的 `window.rs` 移到 `sv-net::smart`。
+- 选路（一个预算，无自适应门）：连接与完整方法共用 `METHOD_BUDGET_MS = 4000`
+  （`SMARTVPN_DIAL_MS`，地板 500）。只有**在预算内跑完选定方法**的候选才有资格；
+  胜出按 `method_ms` 最小，并列时看 `tcp_ms`；`tcp_ms` 永不作为门槛或判定。
+  成功按 `slow_ms` 标 `Fast`/`Slow`（两边都承载流量，900ms 的可用地址仍走直连），
+  预算内没跑完就是 `Failed`（4.2s 是 `Failed`，不是 `Slow`）；`Inconclusive`/
+  `NotMeasured` 不投票。`ProbeFamily`/`FamilyOutcome`/attempt 字段改成
+  `method_ms` + `tcp_ms`，attempt 标 `chosen`；hosts 发布的是本轮最快完整请求的地址。
+- 被动侧改成 §11 的失败计数：`FAILURE_STREAK = 2` 次连续失败流程（300s 视野）
+  触发一次带 `TriggerGate` 的探测，流程提交或 `rearm_fail_streak` 重新装填；
+  不再有窗口、样本数或倍率。直连 watchdog 的 RTT 线就是该行 `slow_ms`，地板 300ms。
+- 迁移：`smart.json` 里带 `stall_pct`/`min_samples` 的老行照样加载（未知字段被忽略），
+  写入只回 `slow_ms`；启动时尽力删除残留的 `smart-baseline.json`（失败只 warn），
+  并断言它不再被重建：探测提交（sv-net `persist_merges_only_engine_owned_fields`）、
+  激活（`activating_b_moves_both_halves_in_one_epoch`）与被拒绝的激活
+  （`an_unusable_target_profile_refuses_the_activation_and_leaves_the_pair_alone`）、
+  watcher 重载（sv-cli `a_pipeline_only_install_never_anchors_a_real_edit_away`）。
+  写入者本身已删除，重建只剩“代码里不存在”这一层保证。
+- 面板：删掉基线一行与 `.sbase`、删掉 `stall_pct`/`min_samples` 两个输入；
+  候选行显示 `TCP xms / 方法 yms` 与「通过 · 选中 / 通过 · 未选中」。
+- 面板补 `failed` 样本（`e39f7fd`）：`SMART_SAMPLES` 加 `failed`、`SMART_SAMPLE_ZH` 加
+  「失败」。缺这条时面板保存走整份 `PUT`，`smartDraftFrom` 会把实时的
+  `last.v4/v6 = failed` 悄悄改写成 `absent`，行上也不再显示这一族的结论。
+  取证：对提交前的面板源码求值 `smartDraftFrom` 得 `{"v4":"absent","v6":"absent"}`、
+  中文标签 `undefined`；修复后得 `{"v4":"failed","v6":"absent"}`、标签「失败」。
+  同一轮复跑：四个 crate 558 passed、`cargo test --workspace` 728 passed，0 failed。
+- 判据（示例）：`choice_ranks_by_the_full_method_not_the_tcp_leg`（172 的 TCP 更快、
+  方法更慢 → 输给 104）、`sample_mapping_is_strict_at_the_threshold_and_the_budget`
+  （4000→`Slow`、4001/4200→`Failed`）、`a_slow_success_stays_direct_and_never_votes_as_a_failure`、
+  `the_removed_threshold_fields_are_ignored_and_never_written`、
+  `startup_removes_a_legacy_curve_file`、`hosts_is_never_null_and_probe_overlays_only_the_root_domains`
+  （卡片只出 `method_ms`/`tcp_ms`）。
+- 验证（只跑测试与静态检查，**未**触碰 live、**未**跑 repair、**未**起第二个 boot）：
+  `cargo test -p sv-smart -p sv-net -p sv-cli -p sv-control` → 11 个 run 全部
+  `test result: ok`（sv-cli 90、sv-control 40、sv-net 346+3+1、sv-smart 12+66）；
+  `cargo test --workspace` → 28 个 run 全部 `test result: ok`，0 failed；
+  `scripts/check-test-result.ps1 -Package sv-cli` → ok（1/1 有最终 summary）；
+  `cd ui && node build.mjs` + `node scripts/check-page.mjs crates/sv-control/ui-dist/policy.html`
+  → 通过，`cmp` 源文件与产物一致。
+- 符号 grep（`\bWindow\b`、`WindowSummary`、`Window::`、`Baseline[A-Za-z_]*`、`\bbaseline\b`、
+  `accept_ms`、`smart-baseline`、`stall_pct`、`min_samples`、`looks_slow`、`egress_fp`、
+  `local_minute`）在 `crates/**/*.rs`、两份 `policy.html`、`skill/SKILL.md`、`README.md`、
+  `AGENTS.md` 上只剩三类：迁移必需的 `smart-baseline.json` 文件名字面量共 6 处 ——
+  启动删除调用 `crates/sv-cli/src/main.rs:3361`、它的测试夹具 `main.rs:4854`，
+  加上**四条**「不再产生」断言 `main.rs:5331`（watcher 重载）、
+  `crates/sv-net/src/probe.rs:4143`（探测提交）、`crates/sv-net/src/routing.rs:585`
+  （激活）与 `routing.rs:708`（拒绝激活）；上面那条老格式加载测试里的两个已删字段名
+  （`sv-smart/tests/model.rs:656,668,672`）；以及 CSS 的 `align-items:baseline`
+  （源文件与产物各三处）。没有任何 `Baseline*`/`WindowSummary`/`accept_ms`/`looks_slow`/
+  `egress_fp`/`local_minute` 标识符残留。
+- 仍未实现（后续任务，非本条）：probe-first 的 reset/tunnel/node 归属、
+  latch/`selection_rev` 提交回执、SupersededPool 与 1s reaper、`timed_probe_suppressed`
+  的删除。本条只完成选路核心；线上进程仍是旧构建，要到用户批准的重启才拿到这些改动。
 

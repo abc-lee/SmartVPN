@@ -1,7 +1,9 @@
 # 智能路由（Smart Routing）设计
 
 日期：2026-11-22（v2，吸收两轮实现/一致性评审）
-状态：待评审
+状态：**已被取代（2026-11-28）** —— 自适应域基线、被动样本阈值与 TCP 接受门已整条删除，
+选路改按完整请求时间；当前契约见 `.superpowers/sdd/smartvpn-audit/selection-reset-design-v9.md`
+与 `docs/STATUS.md` 第四十二节。本文件只作历史保留。
 关联：`docs/superpowers/specs/2026-11-20-smartvpn-design.md`
 
 ## 1. 问题

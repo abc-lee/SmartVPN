@@ -73,10 +73,12 @@ Never hand-edit `crates/sv-control/ui-dist/policy.html`.
 - TUN full takeover, IPv4 + IPv6 (Wintun on Windows, utun on macOS); router, not a proxy.
 - Three-stage first-match pipeline; policy groups are scenario profiles.
 - Smart routing: exact hostnames; automatic / force v4 / force v6 / tunnel.
-- Probe: DNS candidates all run the chosen TLS/HTTP method concurrently. The
-  first method success is judged by its **TCP connect time** against
-  `max(150ms, direct baseline × 1.5)`. Full method time is report/reference
-  only; a 4s method timeout is unusable even if TCP connected.
+- Probe: DNS candidates all run the chosen TLS/HTTP method concurrently inside one
+  4 s connect+method budget. Only a method that finishes inside it is a candidate
+  at all; the round ranks candidates by **full method time** (`method_ms`) and the
+  TCP connect time (`tcp_ms`) only breaks a tie. A 4 s method timeout is unusable
+  even if TCP connected. The row's `slow_ms` labels a success fast or slow — both
+  carry traffic; nothing adaptive gates acceptance.
 - Manual `/api/smart/test` is read-only.
 - No TCP-only probe, no fixed candidate cap.
 - Hosts pins only method-success addresses; failed rounds keep the previous pin.
