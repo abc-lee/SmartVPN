@@ -1154,13 +1154,18 @@ function smartCard(){
 }
 /* 轮询只换这一张卡片：下面的阶段里可能有正在输入的名字/条目，不能整条通道重画。 */
 const SMART_AGE_SPAN=/<span class="sage">([^<]*)<\/span>/g;
+/* 卡片有两条重画路：2s 轮询走 renderSmartCard，整条通道重画走 renderLane。
+   两条必须用同一个口径：签名里抹掉槽龄（lane 若写全文，轮询一比就不等 → 每 2s 白重排一次），
+   重画后都要补 title（lane 补不上就没有悬停全文，暂停刷新时更是永久没有）。 */
+const smartSig=h=>h.replace(SMART_AGE_SPAN,'<span class="sage"></span>');
+const smartTitles=root=>{for(const n of root.querySelectorAll(".sright .note"))n.title=n.textContent};
 function renderSmartCard(){
   const el=document.getElementById("smartCard");
   if(!el)return;
   const html=smartCard();
   // 签名里抹掉槽龄：槽龄每个周期都在涨，只有它变了就不重排整张卡片（按钮和读者的
   // 选区都留在原地），只换那几个文字节点。sage 里只有数字和「槽龄」，没有需要反转义的字符。
-  const sig=html.replace(SMART_AGE_SPAN,'<span class="sage"></span>');
+  const sig=smartSig(html);
   if(sig===SMARTSIG){
     const ages=[...html.matchAll(SMART_AGE_SPAN)].map(m=>m[1]);
     [...el.querySelectorAll(".sage")].forEach((n,i)=>{
@@ -1168,7 +1173,7 @@ function renderSmartCard(){
     });
   }else{ SMARTSIG=sig;el.innerHTML=html; }
   // 这一段被省略号截短时，title 给全文（含刚换上的槽龄）。
-  for(const n of el.querySelectorAll(".sright .note"))n.title=n.textContent;
+  smartTitles(el);
 }
 /* 卡片和对话框都跟着「查看中」的组走：读写一律带 ?group=VIEW。策略里有这个组但
    smart.json 里还没槽位，服务端就答一份空 profile（live:false），第一次保存建槽位；
@@ -1776,7 +1781,9 @@ async function saveSmartDialog(){
 function renderLane(){
   const g=group(),DEF=g.s3.def||"direct",defKind=destKind(DEF);
   const card=smartCard();
-  SMARTSIG=card;
+  // 签名口径与轮询一致：槽龄不算内容变化，否则这里写全文、轮询比抹过槽龄的签名，
+  // 两边永远不相等，卡片每 2s 被重排一次。
+  SMARTSIG=smartSig(card);
   document.getElementById("laneIn").innerHTML=
     `<div id="smartCard">${card}</div>`+
     stageBlock(0)+stageBlock(1)+`
@@ -1805,6 +1812,9 @@ function renderLane(){
       <span class="hits"><s><b data-stat="d|c">0</b><u>次</u></s><s><span data-stat="d|p">0</span><u>包</u></s><s><span data-stat="d|b">0</span></s></span></div>`;
   syncStats();
   renderHitRow();
+  // 卡片这一段被省略号截短时要靠 title 给全文：lane 这条路也重画了它，得补上。
+  const laneCard=document.getElementById("smartCard");
+  if(laneCard)smartTitles(laneCard);
 }
 /* 「命中」行按分流阶段各条目的服务端计数汇总（entries["2:序号"]） */
 function renderHitRow(){
