@@ -2953,8 +2953,11 @@ enum SmartPass {
     /// `tunnel_unconfirmed` says which of the two it was.
     NoAlternative { tunnel_unconfirmed: bool },
     /// The budget expired with the round still running (§14.4). This is **not** a
-    /// verdict: the flows stay `ProbePending`, nothing is closed, and the
-    /// publication wake delivers the late outcome.
+    /// verdict: nothing is closed, nothing is latched terminal, no ladder step is
+    /// spent. The flows that were waiting on the row's round go back to their
+    /// pre-emit latch, because the pass that owned their next label is finished. A
+    /// late publication then finds them free to join the next round rather than
+    /// resting `ProbePending` until §19.3 sweeps them closed.
     Running,
     /// The published answer is no longer the live selection (§15.4's last row):
     /// the covered flows latch `StaleGeneration` and the pass spends nothing.
@@ -3002,10 +3005,25 @@ async fn smart_reset_pass(
     let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, .. } = *scope else {
         unreachable!("only a smart scope reaches the smart pass");
     };
+    // Both ways this pass can end without an answer strand the same flows, so both
+    // go through one step: the flows waiting on the row's round go back to their
+    // pre-emit latch. The publication wake deliberately leaves a **covered** flow
+    // where it is because the pass's arm owns its next label (§14.5), and a pass
+    // that gave up has no arm left to run — leaving them `ProbePending` would mean
+    // a verdict published a second later labels nothing, and the flow rests until
+    // §19.3 sweeps it closed. A budget expiry still writes nothing terminal, closes
+    // nothing and charges nothing (§14.4).
+    let give_up_waiting = || sv_net::watchdog::rearm_waiting_flows(profile, domain, Instant::now());
     reprobe();
     let Some(slot) = outcome.await else {
-        // §14.4: no verdict, and the absence of one is not a verdict either. The
-        // flows stay `ProbePending`; the publication wake applies the late answer.
+        // §14.4: no verdict, and the absence of one is not a verdict either.
+        let rearmed = give_up_waiting();
+        tracing::debug!(
+            "smart reset: {}'s round had no answer inside {} ms; {} flow(s) back on their pre-emit latch",
+            domain,
+            sv_net::probe::PROBE_PASS_BUDGET_MS,
+            rearmed,
+        );
         return SmartPass::Running;
     };
     let now = Instant::now();
@@ -3019,7 +3037,11 @@ async fn smart_reset_pass(
             sv_net::watchdog::note_round_outcome(&slot, FlowLatch::NoAlternative, now);
             return SmartPass::NoAlternative { tunnel_unconfirmed: false };
         }
-        None => return SmartPass::Running,
+        // A slot with no outcome answers nobody, exactly like no slot at all.
+        None => {
+            give_up_waiting();
+            return SmartPass::Running;
+        }
     };
     let Some(rev_new) = verify(&slot) else {
         sv_net::watchdog::note_round_outcome(&slot, FlowLatch::StaleGeneration, now);
@@ -3225,18 +3247,26 @@ async fn run_node_pass(
         unreachable!("only a node intent reaches the node pass");
     };
     let Some(group) = identity.group else {
-        // §17's candidates come from the flow's own group; a flow registered with no
-        // group has no order to look behind, so there is nothing to measure. That is
-        // a verdict, not a skipped pass: the flows resting on this scope latch
-        // `NoAlternative`, or they would sit `ProbePending` for the full 90 s and
-        // then be swept as though a round had simply been slow.
-        let latched = sv_net::watchdog::note_scope_outcome(
-            scope,
+        // §17's candidates come from the flow's own group, so a flow registered with
+        // no group has no order to look behind and nothing to measure. That is a
+        // verdict, not a skipped pass: the flow that asked has to be told, or it
+        // would sit `ProbePending` for the full 90 s and then be swept as though a
+        // round had simply been slow.
+        //
+        // It is a verdict for **that flow alone**. A node scope with no domain of
+        // its own wildcard-matches every flow on the endpoint, and a neighbour that
+        // does carry a group has its own pass and its own candidates to measure;
+        // labelling the scope here would answer their intent with this flow's dead
+        // end and take their measurement away. `identity.id` is the flow that
+        // emitted this intent (§13), so the latch goes to it and nobody else.
+        let latched = sv_net::watchdog::note_flow_outcome(
+            identity.id,
             sv_net::watchdog::FlowLatch::NoAlternative,
             Instant::now(),
         );
         tracing::info!(
-            "watchdog: node {node} stalled, but the flow carries no group; no node pass ({latched} flow(s) latched)"
+            "watchdog: node {node} stalled, but the flow carries no group; no node pass ({})",
+            if latched { "flow latched no-alternative" } else { "its flow is already gone" }
         );
         return NodePass::Unconfirmed { candidates: 0 };
     };
@@ -3477,7 +3507,7 @@ fn log_smart_pass(scope: &sv_net::watchdog::ResetScope, pass: SmartPass) {
             if tunnel_unconfirmed { "the tunnel answer's node order" } else { "the round" },
         ),
         SmartPass::Running => tracing::info!(
-            "watchdog: smart {domain}: its round had no answer inside {}ms; the flows keep waiting for the late verdict",
+            "watchdog: smart {domain}: its round had no answer inside {}ms; its waiting flows are back on their pre-emit latch",
             sv_net::probe::PROBE_PASS_BUDGET_MS,
         ),
         SmartPass::Stale => tracing::info!(
@@ -6820,9 +6850,12 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_round_still_running_is_not_a_verdict() {
-        // §14.4 / test 31: the budget expired with the round in flight. The flows
-        // stay `ProbePending` — not `NoAlternative`, not `Committed` — so the
-        // publication wake can apply the late answer, and the pass touches nothing.
+        // §14.4 / test 31: the budget expired with the round in flight. Nothing is
+        // latched terminal — no `NoAlternative`, no close, no ladder step — because
+        // the absence of an answer is not an answer. What the expiry does own is the
+        // label these flows were waiting on: the pass has finished, so the flows go
+        // back to their pre-emit latch rather than resting `ProbePending` for a
+        // late verdict that no longer has a pass to act on it.
         use sv_net::smart::RouteId;
         use sv_net::watchdog::{FlowLatch, ResetGate, ResetScope};
         let route = RouteId { state: sv_smart::State::Free, pin_fp: 22 };
@@ -6846,10 +6879,18 @@ mod tests {
         .await;
         assert!(matches!(pass, SmartPass::Running), "{pass:?}");
         for ctl in &ctls {
-            assert_eq!(ctl.grace().latch, FlowLatch::ProbePending, "still waiting for its round");
+            assert_eq!(
+                ctl.grace().latch,
+                FlowLatch::Normal,
+                "no verdict, and not a wait either: the pass that owned the label is gone"
+            );
+            assert!(
+                ctl.arm_probe(Instant::now()),
+                "so the flow may join the round that is still running and get an answer"
+            );
             assert!(
                 tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
-                "and still open"
+                "a timeout closes nothing"
             );
         }
         assert_eq!(sv_net::watchdog::superseded_pool_stats(Instant::now()).entries, pool_before);
@@ -7052,8 +7093,10 @@ mod tests {
 
     /// §17: the candidates come from the flow's **own** group. A flow registered with
     /// no group has no order to look behind, and that is a verdict, not a skipped
-    /// pass — leaving its scope `ProbePending` would cost the full 90 s before §19.3
-    /// could sweep a flow that will never be answered.
+    /// pass — leaving its flow `ProbePending` would cost the full 90 s before §19.3
+    /// could sweep a flow that will never be answered. The verdict belongs to that
+    /// flow alone: a node scope with no domain names every flow on the endpoint, and
+    /// a neighbour that does have a group still has its own measurement to run.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_node_flow_with_no_group_latches_its_scope_instead_of_resting() {
@@ -7062,23 +7105,31 @@ mod tests {
         let scope = ResetScope::Node {
             node: "nogroup.example".into(), endpoint_fp: 4_401, peer, domain: None, state: None,
         };
-        let meta = |fp: u64| FlowMeta {
-            id: 0, key: format!("{fp}"), domain: None, state: None,
+        let meta = |fp: u64, domain: Option<&str>, group: Option<u32>| FlowMeta {
+            id: 0, key: format!("{fp}"), domain: domain.map(str::to_string), state: None,
             profile: "A".into(), route: None,
             node: Some("nogroup.example".into()), endpoint_fp: fp, peer: Some(peer),
             target: peer, via: "node",
-            identity: sv_net::watchdog::ProbeIdentity::unmanaged(
-                "A",
-                peer,
-                Some("nogroup.example".into()),
-                fp,
-            ),
+            identity: sv_net::watchdog::ProbeIdentity {
+                group,
+                ..sv_net::watchdog::ProbeIdentity::unmanaged(
+                    "A",
+                    peer,
+                    Some("nogroup.example".into()),
+                    fp,
+                )
+            },
         };
-        let (_guard_stalled, stalled) = register_flow(meta(4_401));
-        let (_guard_other, elsewhere) = register_flow(meta(4_402));
-        for ctl in [&stalled, &elsewhere] {
+        let (_guard_stalled, stalled) = register_flow(meta(4_401, None, None));
+        let (_guard_other, elsewhere) = register_flow(meta(4_402, None, None));
+        // The neighbour shares the node, the endpoint fingerprint and the peer, so
+        // this scope wildcard-matches it — but its identity carries a group, so a
+        // node pass of its own can measure the candidates behind the blamed node.
+        let (_guard_neighbour, neighbour) =
+            register_flow(meta(4_401, Some("nogroup-neighbour.example"), Some(3)));
+        for ctl in [&stalled, &elsewhere, &neighbour] {
             ctl.mark_breach(Trigger::NoResponse);
-            assert!(ctl.arm_probe(Instant::now()), "both reported the stall and are waiting on it");
+            assert!(ctl.arm_probe(Instant::now()), "all three reported the stall and are waiting on it");
         }
 
         let identity = stalled.meta.identity.clone();
@@ -7086,9 +7137,14 @@ mod tests {
         let gate = ResetGate::default();
         let pass = run_node_pass(&gate, &scope, &identity).await;
         assert!(matches!(pass, NodePass::Unconfirmed { candidates: 0 }), "{pass:?}");
-        assert_eq!(stalled.grace().latch, FlowLatch::NoAlternative, "no round exists for this scope, so the refusal is the verdict");
+        assert_eq!(stalled.grace().latch, FlowLatch::NoAlternative, "no order exists for this flow, so the refusal is its verdict");
         assert!(!stalled.arm_probe(Instant::now()), "and it never asks again");
         assert_eq!(elsewhere.grace().latch, FlowLatch::ProbePending, "another endpoint is another scope");
+        assert_eq!(
+            neighbour.grace().latch,
+            FlowLatch::ProbePending,
+            "a flow that does have a group is not this flow's verdict: its own pass measures its own candidates"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_err(),
             "the flow is labelled, not closed: nothing was measured"

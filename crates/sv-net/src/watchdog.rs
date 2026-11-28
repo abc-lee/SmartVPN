@@ -37,7 +37,9 @@ pub const REAPER_SCAN_MS: u64 = 1_000;
 
 /// How long a latched-but-open flow may sit before §19.3's residency sweep may
 /// close it. Distinct from the grace above: this is capacity housekeeping for
-/// flows the pool does not own, not a route-change verdict.
+/// flows the pool does not own, not a route-change verdict. It is the bound for
+/// every terminal latch and for a **marked** `ProbePending` flow; the unmarked
+/// `ProbePending` row ages on [`PROBE_PENDING_MAX_MS`] (90 s) instead.
 pub const LATCHED_FLOW_MAX_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,9 +277,10 @@ pub struct FlowControl {
     /// never stick for a flow nobody is watching yet.
     _cancel_rx: watch::Receiver<bool>,
     /// Cleared the first time the watchdog breaches on this flow. A stalled
-    /// flow is not evidence that the route is fine, so it must stop counting
-    /// towards the probe gate. One-way on purpose: a quiet second proves
-    /// nothing, so this never goes back to `true`.
+    /// flow is not evidence that the route is fine, so it must stop counting as a
+    /// healthy flow: [`active_domain_count`] drops it, and it is the flow
+    /// [`cancel_unhealthy_scope`] is allowed to close. One-way on purpose: a quiet
+    /// second proves nothing, so this never goes back to `true`.
     healthy: AtomicBool,
     /// What this flow is blamed for *right now*: the newest breach, cleared by
     /// the first tick that finds nothing. The flow record's `state` is read
@@ -437,8 +440,9 @@ impl FlowControl {
 
     /// The channel refused this flow's intent (§14.6). The flow keeps
     /// `ProbePending`; only the next round-outcome publication re-arms it, and
-    /// after [`PROBE_PENDING_MAX_MS`] it becomes sweep-eligible instead of
-    /// retrying on its own tick.
+    /// past its residency bound — [`PROBE_PENDING_MAX_MS`] (90 s), or the pool's
+    /// silence clock on [`LATCHED_FLOW_MAX_MS`] once the flow is marked — it
+    /// becomes sweep-eligible instead of retrying on its own tick.
     pub fn note_dropped_intent(&self) {
         let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
         if g.latch == FlowLatch::ProbePending {
@@ -497,8 +501,11 @@ impl FlowControl {
         g.clone()
     }
 
-    /// §19.3's eligibility test for the residency sweep: a `ProbePending` flow
-    /// that has been resting for the whole 90 s.
+    /// §19.3's eligibility test for the residency sweep, for the **unmarked**
+    /// case: a `ProbePending` flow that has been resting for the whole 90 s. A
+    /// marked flow rests on the pool's silence clock instead
+    /// ([`LATCHED_FLOW_MAX_MS`], 300 s), which is what [`sweep_latched`] asks of
+    /// it.
     pub fn probe_pending_overdue(&self, now: Instant) -> bool {
         let g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
         g.latch == FlowLatch::ProbePending
@@ -963,7 +970,10 @@ pub enum LatchDisposition {
     Superseded,
     /// The covered flow's outcome says the round finished with nothing usable.
     NoAlternative,
-    /// `ProbePending` past [`PROBE_PENDING_MAX_MS`]: sweep-eligible (§19.3).
+    /// An unmarked `ProbePending` flow past [`PROBE_PENDING_MAX_MS`] (90 s):
+    /// sweep-eligible (§19.3). A **marked** waiter never reports this — §14.5
+    /// sends it back to `Superseded`, and §19.3 judges it by the pool's silence
+    /// clock ([`LATCHED_FLOW_MAX_MS`], 300 s), not by this 90 s bound.
     SweepEligible,
     /// A terminal latch is unchanged by a round outcome (§14.6).
     Terminal,
@@ -1029,14 +1039,19 @@ pub fn disposition(
     }
 }
 
-/// How long a `ProbePending` flow may rest before §19.3's residency sweep may
-/// take it: the same 90 s as a round outcome's TTL, so an uncovered joiner and a
-/// dropped intent both end up closable rather than immortal.
+/// How long an **unmarked** `ProbePending` flow may rest before §19.3's residency
+/// sweep may take it: the same 90 s as a round outcome's TTL, so an uncovered
+/// joiner and a dropped intent both end up closable rather than immortal. Two
+/// other latches age on a different, longer clock — see [`LATCHED_FLOW_MAX_MS`]
+/// (300 s): a `ProbePending` flow that is **marked** is judged by the pool's
+/// silence predicate rather than by this bound, and so is every terminal latch.
 pub const PROBE_PENDING_MAX_MS: u64 = 90_000;
 
-/// How many open flows of `domain` are still healthy. The timed probe loop uses
-/// this as its gate: a healthy flow is stronger evidence than a synthetic probe,
-/// a breached one is not.
+/// How many open flows of `domain` are still healthy — the flow registry's own
+/// count, and what [`FlowControl::mark_unhealthy`] narrows. A breached flow stops
+/// counting and never starts again: it is the reason a reset is asked for, so
+/// `cancel_unhealthy_scope` reads this flag. It is **not** a probe gate: a managed
+/// row is measured on its schedule whatever its traffic looks like.
 pub fn active_domain_count(domain: &str) -> usize {
     registry()
         .lock().unwrap_or_else(|e| e.into_inner())
@@ -1345,8 +1360,9 @@ fn overdue(at: Option<Instant>, now: Instant, limit_ms: u64) -> bool {
 
 /// The pool's silence predicate read from the live mirror (§19.3, P5). A flow
 /// the pool refused, and a `ProbePending` row that was marked, share one clock
-/// with the pool: a flow that resumed carrying payload is not swept despite its
-/// latch.
+/// with the pool — [`LATCHED_FLOW_MAX_MS`] (300 s), measured from the mark and
+/// restarted by payload — not the 90 s `ProbePending` bound. A flow that resumed
+/// carrying payload is not swept despite its latch.
 fn silence_expired(control: &FlowControl, superseded_at: Option<Instant>, now: Instant, limit_ms: u64) -> bool {
     let Some(at) = superseded_at else { return false };
     let anchor = control.payload_at().map_or(at, |p| at.max(p));
@@ -1538,10 +1554,10 @@ pub enum CopyOutcome {
 /// clears the current breach without restoring the flag. Every tick also refreshes the
 /// flow record ([`crate::flows::refresh`]) with the newest sample and the
 /// current verdict — `stalled` while a breach is current, `open` once the ticks
-/// stop blaming it: the latch is evidence for the probe gate, not a statement
-/// about this second. The relay only writes that record at dial and at the end,
-/// so the tick is what keeps a flow alive past the record's window. A stop
-/// reports the trigger that blamed the flow ([`FlowControl::last_trigger`]), or
+/// stop blaming it: the latch and the healthy flag are evidence for a reset, not
+/// a statement about this second. The relay only writes that record at dial and
+/// at the end, so the tick is what keeps a flow alive past the record's window. A
+/// stop reports the trigger that blamed the flow ([`FlowControl::last_trigger`]), or
 /// [`Trigger::ResetRequested`] when nothing ever did.
 pub async fn copy_with_watchdog<C, U>(
     client: &mut C,
@@ -1612,9 +1628,9 @@ where
                     Err(_) => {}
                 }
                 if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall) {
-                    // A breached flow stops counting towards the probe gate
-                    // straight away, even inside the intent window, and the
-                    // trigger becomes the breach the flow is living under.
+                    // A breached flow stops counting as healthy straight away,
+                    // even inside the intent window, and the trigger becomes the
+                    // breach the flow is living under.
                     control.mark_breach(trigger);
                     // §15.1 / §14.5: the latch, not a timer, is the one-intent
                     // bound. Only a `Normal` or `Superseded` flow may ask; a
@@ -1694,7 +1710,8 @@ where
 /// * an uncovered flow goes back to its pre-emit latch — `Normal`, or
 ///   `Superseded` with its original `superseded_at` for a marked flow;
 /// * a covered flow stays `ProbePending`: the pass's arm (§15.4) owns its next
-///   label, and Task 13 runs that arm;
+///   label, and Task 13 runs that arm — except for a pass whose wait expired,
+///   which re-arms its own waiting flows at [`rearm_waiting_flows`];
 /// * a flow whose intent was dropped is re-armed **once** by this wake. Nothing
 ///   else re-arms it: not its own tick, and not a second publication.
 ///
@@ -1715,6 +1732,51 @@ pub fn publication_wake(profile: &str, domain: &str, slot: &crate::probe::RoundO
         c.settle_after_round(Some(slot), now);
     }
     hits.len()
+}
+
+/// §14.4/§15.4: the failure pass ran out of budget with its round still running,
+/// and the arm that owns a covered flow's next label went away with it. Left as
+/// it is, that flow sits `ProbePending` with nobody left to label it — even when
+/// the verdict it waited on lands a second later — until §19.3's residency sweep
+/// closes it. The expiry therefore takes the step the wake takes for an
+/// uncovered joiner: back to the **pre-emit latch**, `Normal`, or `Superseded`
+/// with its mark and mark clock untouched for a marked flow.
+///
+/// A budget expiry is not a verdict, so nothing terminal is written, nothing is
+/// closed and no gate token is spent: the flow simply becomes free to ask again,
+/// and a `join_round` for the new intent lands it in the round that is already
+/// running. Keyed by `(profile, domain)` like [`publication_wake`], not by the
+/// pass's scope: a smart scope names one route, while every flow of the row that
+/// joined the round waits on the same answer. A flow whose intent the channel
+/// refused keeps `ProbePending` (§14.6's single publication re-arm), a flow that
+/// was already given a verdict keeps it, and a flow that never asked is not this
+/// pass's to touch. Returns how many flows went home.
+pub fn rearm_waiting_flows(profile: &str, domain: &str, now: Instant) -> usize {
+    // Same discipline as [`publication_wake`]: the registry guard is released
+    // before any latch is read or written.
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| {
+            c.meta.identity.profile == profile
+                && c.meta.identity.domain == domain
+                && !domain.is_empty()
+        })
+        .cloned()
+        .collect();
+    let flows: Vec<Arc<FlowControl>> = hits
+        .into_iter()
+        .filter(|c| {
+            let g = c.grace();
+            g.latch == FlowLatch::ProbePending && !g.pending_dropped
+        })
+        .collect();
+    for c in &flows {
+        // `note_outcome` is the one writer: it maps a marked flow's `Normal` back
+        // onto its mark and never relabels a terminal latch.
+        c.note_outcome(FlowLatch::Normal, now);
+    }
+    flows.len()
 }
 
 /// §13: the coordinator's verdict that the live row no longer describes the
@@ -2382,8 +2444,8 @@ mod tests {
 
     #[test]
     fn active_domain_count_ignores_unhealthy_flows() {
-        // A stalled flow is evidence for a probe, not evidence against one: the
-        // probe gate must not be held shut by a flow that just breached.
+        // A stalled flow is evidence for a reset, not evidence that the route is
+        // fine: the healthy count has to drop the flow that just breached.
         let (_guard, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
             domain: Some("example.com".into()), state: None, profile: "A".into(), route: None,
             node: None, endpoint_fp: 0, peer: None,
@@ -2415,7 +2477,7 @@ mod tests {
         c.mark_breach(Trigger::RttSustained);
         assert_eq!(c.current(), Some(Trigger::RttSustained), "the newest blame is the current one");
         assert_eq!(c.last_trigger(), Some(Trigger::RttSustained));
-        assert!(!c.is_healthy(), "a breach still latches the probe gate shut");
+        assert!(!c.is_healthy(), "a breach clears the healthy flag for good");
     }
 
     /// A tick that finds nothing wrong is not a clean bill of health: the
@@ -2690,7 +2752,7 @@ mod tests {
         );
         assert!(
             !control.is_healthy(),
-            "the probe gate stays shut: a quiet tick is not a clean bill of health",
+            "the healthy flag stays cleared: a quiet tick is not a clean bill of health",
         );
 
         control.cancel();
@@ -3671,6 +3733,98 @@ mod tests {
         assert_eq!(publication_wake("A", "wake-covered.example", &slot, t0), 1);
         assert_eq!(control.grace().latch, FlowLatch::ProbePending, "the pass's arm labels it");
         assert_eq!(neighbour.grace().latch, FlowLatch::ProbePending, "another domain is untouched");
+    }
+
+    /// §14.4/§15.4: when the pass's wait expires, the arm that would label these
+    /// flows is gone, so the expiry re-arms them itself — back to the pre-emit
+    /// latch, never a verdict, never a close. Without this a covered flow whose
+    /// round answers late stays unlabelled until §19.3 sweeps it closed.
+    #[test]
+    fn a_pass_that_gave_up_on_its_round_rearms_its_waiting_flows() {
+        let domain = "pass-expired.example";
+        let t0 = Instant::now();
+        let mark = t0 - Duration::from_secs(30);
+        let (_guard, waiting) = register_flow(smart_meta(domain));
+        let (_guard, marked) = register_flow(smart_meta(domain));
+        let (_guard, dropped) = register_flow(smart_meta(domain));
+        let (_guard, resting) = register_flow(smart_meta(domain));
+        let (_guard, verdicted) = register_flow(smart_meta(domain));
+        let (_guard, neighbour) = register_flow(smart_meta("pass-expired-neighbour.example"));
+
+        assert!(waiting.arm_probe(t0));
+        assert!(marked.arm_probe(t0));
+        seed_grace(&marked, GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(t0),
+            superseded_at: Some(mark),
+            supersede_reason: Some(SupersedeReason::Failure),
+            pending_dropped: false,
+        });
+        assert!(dropped.arm_probe(t0));
+        dropped.note_dropped_intent();
+        seed_grace(&verdicted, fresh_grace(FlowLatch::NoAlternative));
+        assert!(neighbour.arm_probe(t0));
+        assert_eq!(resting.grace().latch, FlowLatch::Normal, "it never asked");
+
+        let late = t0 + Duration::from_millis(20_000);
+        assert_eq!(
+            rearm_waiting_flows("A", domain, late),
+            2,
+            "the two flows resting on the row's round go back to their pre-emit latch"
+        );
+        assert_eq!(waiting.grace().latch, FlowLatch::Normal, "an expired wait is not a verdict");
+        assert!(waiting.arm_probe(late), "and it is free to ask again");
+        let after = marked.grace();
+        assert_eq!(after.latch, FlowLatch::Superseded, "a marked flow lands back on its mark");
+        assert_eq!(after.superseded_at, Some(mark), "with the mark clock untouched");
+        assert_eq!(
+            dropped.grace().latch,
+            FlowLatch::ProbePending,
+            "§14.6 keeps the dropped intent for its one publication re-arm"
+        );
+        assert_eq!(verdicted.grace().latch, FlowLatch::NoAlternative, "a verdict already given stands");
+        assert_eq!(resting.grace().latch, FlowLatch::Normal, "a flow that never asked is untouched");
+        assert_eq!(neighbour.grace().latch, FlowLatch::ProbePending, "another row is another round");
+    }
+
+    /// §19.3: two residency clocks, not one. An **unmarked** `ProbePending` row is
+    /// sweep-eligible past `PROBE_PENDING_MAX_MS` (90 s); once the same row is
+    /// marked it ages on the pool's silence clock, `LATCHED_FLOW_MAX_MS` (300 s),
+    /// and the 90 s number says nothing about it.
+    #[test]
+    fn a_marked_probe_pending_row_ages_on_the_300s_clock_not_the_90s_one() {
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        // One clock reading for all three rows: sweeping at a later instant would
+        // reach across the registry into flows other cells are holding open.
+        let t0 = Instant::now();
+        let pending91 = t0 - Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000);
+        let mark301 = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let seed = |control: &FlowControl, latched_at: Instant, marked_at: Option<Instant>| {
+            seed_grace(control, GraceState {
+                latch: FlowLatch::ProbePending,
+                latched_at: Some(latched_at),
+                superseded_at: marked_at,
+                supersede_reason: marked_at.map(|_| SupersedeReason::Failure),
+                pending_dropped: false,
+            });
+        };
+        let (g_unmarked, unmarked) = register_flow(pool_meta("sweep-90s.example", "direct", 7));
+        seed(&unmarked, pending91, None);
+        let (g_recent, recent) = register_flow(pool_meta("sweep-marked-91s.example", "direct", 7));
+        seed(&recent, pending91, Some(pending91));
+        let (g_ancient, ancient) = register_flow(pool_meta("sweep-marked-301s.example", "direct", 7));
+        seed(&ancient, pending91, Some(mark301));
+
+        assert!(sweep_latched(t0, RESET_CAP) >= 2);
+        assert!(unmarked.cancel_issued(), "91 s of unmarked waiting is sweep-eligible");
+        assert!(!recent.cancel_issued(), "91 s of marked waiting is not: its bound is 300 s");
+        assert!(
+            ancient.cancel_issued(),
+            "silent for 301 s since the mark, the pool's clock closes it"
+        );
+        drop((g_unmarked, g_recent, g_ancient));
+        drain_superseded_pool();
     }
 
     #[test]

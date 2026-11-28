@@ -281,23 +281,6 @@ pub fn probing_enabled(domain: &Domain) -> bool {
     !domain.exit_set().families.is_empty()
 }
 
-/// Whether the **timed** round must skip `domain`: it already has a healthy live
-/// flow, and traffic that is actually moving is better evidence than a synthetic
-/// probe. Only the timed loop asks. A prompt (an exit-set change), a
-/// passive `Slow` trigger and a forced round are all cases where the flow is the
-/// thing being questioned, so they go ahead whatever the registry holds.
-#[cfg(windows)]
-pub fn timed_probe_suppressed(domain: &str) -> bool {
-    crate::watchdog::active_domain_count(domain) > 0
-}
-
-/// No flow registry off Windows (the watchdog is built on the Windows
-/// `TCP_INFO_v0` sampler), so no live flow can hold a timed round back.
-#[cfg(not(windows))]
-pub fn timed_probe_suppressed(_: &str) -> bool {
-    false
-}
-
 /// Never probe one domain more often than this, whatever `interval_s` says.
 pub const MIN_GAP_MS: u64 = 60_000;
 /// At most this many domain probes run at once.
@@ -1212,6 +1195,48 @@ fn drain_prompts(smart: &Smart, in_flight: &HashSet<String>, slots: &mut usize) 
     ready
 }
 
+/// The timed round's candidates for this tick: every row the snapshot manages
+/// that is not already probing, that still fits the concurrency cap, and that is
+/// due on both gates ([`is_due`]). Rows are taken in model order, so a busy tick
+/// favours the rows listed first; the cap is spent here so the loop body only
+/// sees rows it is allowed to start.
+///
+/// The row's own traffic is not a gate. A managed domain is measured on its
+/// schedule whether or not a healthy flow is moving bytes right now: the flow
+/// that answers today is the one that stalls tomorrow, and the alternative the
+/// §15 pass needs has to already be measured when it is asked for. What bounds a
+/// healthy row is the same thing that bounds every other row — the 60 s
+/// [`MIN_GAP_MS`] floor inside [`is_due`] — and the round still closes nothing:
+/// only a pass with a verified commit ([`crate::watchdog`], §15.4) may end a flow.
+fn due_domains<'a>(
+    snapshot: &'a Smart,
+    now: u64,
+    in_flight: &HashSet<String>,
+    last_probe: &HashMap<String, u64>,
+    slots: &mut usize,
+) -> Vec<&'a Domain> {
+    let mut ready = Vec::new();
+    for entry in &snapshot.domains {
+        if *slots == 0 {
+            break;
+        }
+        if !probing_enabled(entry) || in_flight.contains(&entry.domain) {
+            continue;
+        }
+        if !is_due(
+            now,
+            entry.next_check_ms,
+            last_probe.get(&entry.domain).copied(),
+            entry.retry_interval_s(),
+        ) {
+            continue;
+        }
+        *slots -= 1;
+        ready.push(entry);
+    }
+    ready
+}
+
 /// Asks the scheduler for one passive probe of `domain`.
 ///
 /// Called from the relay's passive failure counter on the flow's own task, so
@@ -1801,8 +1826,11 @@ fn satisfying_round(
 /// (the caller passes [`PROBE_PASS_BUDGET_MS`]).
 ///
 /// `None` means the budget expired with the round still running. That is not a
-/// verdict: the flow stays `ProbePending` and §14.4's wake delivers the late
-/// outcome. Nothing here latches, closes or resets anything.
+/// verdict, and nothing here latches, closes or resets anything. It does end the
+/// pass that was waiting, so the caller re-arms the flows it waited on
+/// ([`crate::watchdog::rearm_waiting_flows`]): they go back to their pre-emit
+/// latch and can join the round that is still running, instead of resting
+/// `ProbePending` for an answer that now has no pass to act on it.
 pub async fn await_round_outcome(
     profile: &str,
     domain: &str,
@@ -2291,31 +2319,11 @@ mod imp {
                 slots -= 1;
             }
 
-            for entry in &snapshot.domains {
-                if slots == 0 {
-                    break;
-                }
-                if !probing_enabled(entry) {
-                    continue;
-                }
-                if in_flight.contains(&entry.domain) {
-                    continue;
-                }
-                // The timed round only: a domain whose own traffic is moving is
-                // already measured, better than a synthetic probe can do. The
-                // prompt and passive paths above never consult this gate, and
-                // `schedule` stays gate-free so a forced round still runs.
-                if timed_probe_suppressed(&entry.domain) {
-                    continue;
-                }
-                if !is_due(
-                    now,
-                    entry.next_check_ms,
-                    last_probe.get(&entry.domain).copied(),
-                    entry.retry_interval_s(),
-                ) {
-                    continue;
-                }
+            // The timed round last, and only its own gates apply to it: the
+            // prompt and passive paths above never consult the timed scheduler's
+            // due/flow gates, and `schedule` stays gate-free so a forced round
+            // still runs.
+            for entry in due_domains(snapshot, now, &in_flight, &last_probe, &mut slots) {
                 round = round.wrapping_add(1);
                 schedule(
                     entry,
@@ -2327,7 +2335,6 @@ mod imp {
                     &mut jobs,
                     &mut in_flight,
                 );
-                slots -= 1;
             }
 
             if jobs.is_empty() {
@@ -2770,7 +2777,8 @@ mod imp {
             // The cap is already gone — the address check ate it. Opening a socket
             // that cannot finish says nothing about the tunnel, so this stays
             // `Inconclusive` rather than a `Failed` the pass would blame the node
-            // for.
+            // for. The method leg's zero grant follows the same rule
+            // ([`method_leg_verdict`]).
             tracing::debug!(
                 "smart probe: the {} ms tunnel cap was spent on the address check for {}; not dialled",
                 TUNNEL_PROBE_CAP_MS,
@@ -2825,21 +2833,28 @@ mod imp {
         let spent = measured.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let method_budget = leg_budget(spent, method_budget_ms());
         let started = Instant::now();
-        let method = tunnel_method(tunnel, identity, &spec_target);
-        let method_ok = tokio::time::timeout(Duration::from_millis(method_budget), method)
-            .await
-            .is_ok_and(|result| result.is_ok());
+        // A grant of zero means the legs above spent the whole cap, and the leg
+        // does not start at all: a request that could never finish is not evidence
+        // about the node. `method_leg_verdict` is what turns that into
+        // `Inconclusive`, and it is the only place the rule is stated.
+        let method_ok = if method_budget == 0 {
+            tracing::debug!(
+                "smart probe: the {} ms tunnel cap was spent by the legs before it for {}; the method leg never starts",
+                TUNNEL_PROBE_CAP_MS,
+                node.name
+            );
+            false
+        } else {
+            let method = tunnel_method(tunnel, identity, &spec_target);
+            tokio::time::timeout(Duration::from_millis(method_budget), method)
+                .await
+                .is_ok_and(|result| result.is_ok())
+        };
         let method_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        if !method_ok {
-            return TunnelVerdict::Failed {
-                phase: "method",
-                reason: format!(
-                    "{} did not answer through {} inside {} ms",
-                    identity.domain,
-                    node.name,
-                    method_budget
-                ),
-            };
+        if let Some(verdict) =
+            method_leg_verdict(method_budget, method_ok, &identity.domain, &node.name)
+        {
+            return verdict;
         }
         // The tunnel answered. Before this becomes a switch, §16: record the
         // success, then re-read the order and require this node at the head — a
@@ -2906,6 +2921,35 @@ mod imp {
     /// leaves the dial its full 9 s and gives the method leg the remainder.
     pub(super) fn leg_budget(spent_ms: u64, nominal_ms: u64) -> u64 {
         TUNNEL_PROBE_CAP_MS.saturating_sub(spent_ms).min(nominal_ms)
+    }
+
+    /// §16/§25: what the method leg's answer does to the measurement. `grant_ms`
+    /// is what [`leg_budget`] left the leg, `answered` whether the configured
+    /// request got through inside that grant. `None` lets the measurement stand
+    /// and the head rule decides; `Some` ends the tunnel probe with that verdict.
+    ///
+    /// A grant of zero is its own case: the legs before it spent the whole
+    /// [`TUNNEL_PROBE_CAP_MS`], so the leg never started and no request ever went
+    /// through the tunnel. That is the same fact the dial leg's zero grant
+    /// reports, and it gets the same answer — `Inconclusive`. A `Failed` here
+    /// would hand §15 a vote against the tunnel and §17 a node to park for a
+    /// measurement that never ran.
+    pub(super) fn method_leg_verdict(
+        grant_ms: u64,
+        answered: bool,
+        domain: &str,
+        node: &str,
+    ) -> Option<TunnelVerdict> {
+        if grant_ms == 0 {
+            return Some(TunnelVerdict::Inconclusive);
+        }
+        if answered {
+            return None;
+        }
+        Some(TunnelVerdict::Failed {
+            phase: "method",
+            reason: format!("{domain} did not answer through {node} inside {grant_ms} ms"),
+        })
     }
 
     /// Leg 3's transport: the same TLS-or-plain decision the direct probe makes
@@ -5242,37 +5286,81 @@ mod tests {
         assert_eq!(min_gap_ms(300), 270_000);
     }
 
+    /// A live flow is not a reason to skip a timed round: a managed row is
+    /// measured on its own schedule whatever its traffic looks like, because the
+    /// alternative has to be in hand the moment a later breach needs it. The
+    /// timed round only schedules, so measuring a healthy row cannot interrupt
+    /// the traffic it happens to be carrying. What still bounds the round is the
+    /// in-process floor: `MIN_GAP_MS` (60 s) between two probes of one row.
     #[cfg(windows)]
     #[test]
-    fn a_healthy_flow_suppresses_a_timed_round() {
-        // Real traffic that is moving is stronger evidence than a synthetic
-        // probe, so the timed loop stands down while the domain has one.
-        let (guard, _c) = crate::watchdog::register_flow(gate_meta("timed-gate-a.example"));
-        assert!(timed_probe_suppressed("timed-gate-a.example"));
-        drop(guard);
-        assert!(!timed_probe_suppressed("timed-gate-a.example"), "no flow, no suppression");
+    fn a_live_flow_does_not_hold_back_a_timed_round() {
+        let name = "timed-always-a.example";
+        let (_guard, ctl) = crate::watchdog::register_flow(live_flow_meta(name));
+        let mut smart = Smart::default();
+        let mut entry = Domain::new(name);
+        entry.interval_s = 60;
+        entry.next_check_ms = 200_000;
+        smart.domains.push(entry);
+
+        let mut slots = CONCURRENCY;
+        let due = due_domains(&smart, 200_000, &HashSet::new(), &HashMap::new(), &mut slots);
+        assert_eq!(
+            due.iter().map(|entry| entry.domain.as_str()).collect::<Vec<_>>(),
+            vec![name],
+            "the row is measured while its own traffic is moving"
+        );
+        assert!(!ctl.cancel_issued(), "the timed round schedules; it never closes a flow");
+
+        let mut last_probe = HashMap::new();
+        last_probe.insert(name.to_string(), 200_000 - 30_000);
+        let mut slots = CONCURRENCY;
+        assert!(
+            due_domains(&smart, 200_000, &HashSet::new(), &last_probe, &mut slots).is_empty(),
+            "30 s after its last probe the live flow does not make the row due early"
+        );
     }
 
-    #[cfg(windows)]
+    /// With the traffic gate gone the timed round is still bounded: the cap is
+    /// spent by the selector, and a row already probing is not started twice.
     #[test]
-    fn a_breached_flow_does_not_suppress_a_timed_round() {
-        // The flow that just stalled is the reason to probe, not evidence that
-        // the route is fine.
-        let (_guard, c) = crate::watchdog::register_flow(gate_meta("timed-gate-b.example"));
-        c.mark_unhealthy();
-        assert!(!timed_probe_suppressed("timed-gate-b.example"));
+    fn the_timed_round_still_spends_the_cap_and_skips_a_probing_row() {
+        let mut smart = Smart::default();
+        smart.domains.push(Domain::new("timed-cap-a.example"));
+        smart.domains.push(Domain::new("timed-cap-b.example"));
+
+        let mut slots = 1;
+        let due = due_domains(&smart, 900_000, &HashSet::new(), &HashMap::new(), &mut slots);
+        assert_eq!(
+            due.iter().map(|entry| entry.domain.as_str()).collect::<Vec<_>>(),
+            vec!["timed-cap-a.example"],
+            "one row per tick when one slot is left"
+        );
+        assert_eq!(slots, 0, "the selector pays for what it hands back");
+
+        let mut in_flight = HashSet::new();
+        in_flight.insert("timed-cap-a.example".to_string());
+        let mut slots = CONCURRENCY;
+        let due = due_domains(&smart, 900_000, &in_flight, &HashMap::new(), &mut slots);
+        assert_eq!(
+            due.iter().map(|entry| entry.domain.as_str()).collect::<Vec<_>>(),
+            vec!["timed-cap-b.example"],
+            "one probe per row at a time"
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn a_healthy_flow_does_not_hold_back_a_prompted_probe() {
-        // The gate belongs to the timed loop only. An exit-set change is
-        // a prompt: the flow that is running is exactly what the user changed
-        // the route for, so suppressing the probe would hide the answer.
+        // An exit-set change is a prompt: the flow that is running is exactly what
+        // the user changed the route for, so nothing may hold its probe back. The
+        // prompt path never consulted the old traffic gate, and the timed path no
+        // longer has one either (§21): a live flow is never a reason to skip a
+        // measurement.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "timed-gate-c.example";
         clear_prompt(name);
-        let (_guard, _c) = crate::watchdog::register_flow(gate_meta(name));
+        let (_guard, _c) = crate::watchdog::register_flow(live_flow_meta(name));
         let mut smart = Smart::default();
         smart.domains.push(Domain::new(name));
         let mut slots = CONCURRENCY;
@@ -5280,14 +5368,15 @@ mod tests {
         assert_eq!(
             drain_prompts(&smart, &HashSet::new(), &mut slots),
             vec![name.to_string()],
-            "the prompt path never consults the active-flow gate"
+            "a live flow is not in the prompt path's way"
         );
         assert_eq!(prompt_count(name), 0, "the drain consumed the request");
     }
 
-    /// A direct flow on one domain: the shape the probe gate reads.
+    /// A direct flow on one domain: the registry shape a live smart-managed flow
+    /// has, for the cells that ask what a running flow does (and does not) change.
     #[cfg(windows)]
-    fn gate_meta(domain: &str) -> crate::watchdog::FlowMeta {
+    fn live_flow_meta(domain: &str) -> crate::watchdog::FlowMeta {
         crate::watchdog::FlowMeta {
             id: 0, key: domain.into(), domain: Some(domain.into()),
             state: Some(State::Free), profile: "A".into(),
@@ -7486,7 +7575,7 @@ mod tests {
         let _pool = crate::watchdog::pool_test_lock();
         crate::watchdog::drain_superseded_pool();
         let name = "receipt-none.example";
-        let (_guard, c) = crate::watchdog::register_flow(gate_meta(name));
+        let (_guard, c) = crate::watchdog::register_flow(live_flow_meta(name));
         let ev = super::imp::RetiredEvidence {
             prev_addr: Some("203.0.113.9".into()),
             prev_state: Some(State::Free),
@@ -7511,7 +7600,7 @@ mod tests {
         // The row this round committed: rev 12, ForceV4, pinned to 203.0.113.9.
         let row = updated_domain();
         let published = crate::smart::route_id_for(&row);
-        let (_g_stale, stale) = crate::watchdog::register_flow(gate_meta(name));
+        let (_g_stale, stale) = crate::watchdog::register_flow(live_flow_meta(name));
         // A flow dialled **at** this commit: its rev and its recorded route are
         // the ones the round published, so §10.2's mismatch says it is current.
         let fresh = crate::watchdog::FlowMeta {
@@ -7519,9 +7608,9 @@ mod tests {
             identity: crate::watchdog::ProbeIdentity {
                 selection_rev: 12,
                 route: Some(published),
-                ..gate_meta(name).identity.clone()
+                ..live_flow_meta(name).identity.clone()
             },
-            ..gate_meta(name)
+            ..live_flow_meta(name)
         };
         let (_g_fresh, fresh) = crate::watchdog::register_flow(fresh);
         let now = std::time::Instant::now();
@@ -7616,8 +7705,8 @@ mod tests {
         let _pool = crate::watchdog::pool_test_lock();
         crate::watchdog::drain_superseded_pool();
         let name = "receipt-tunnel.example";
-        let (_g_direct, direct) = crate::watchdog::register_flow(gate_meta(name));
-        let node = crate::watchdog::FlowMeta { via: "node", ..gate_meta(name) };
+        let (_g_direct, direct) = crate::watchdog::register_flow(live_flow_meta(name));
+        let node = crate::watchdog::FlowMeta { via: "node", ..live_flow_meta(name) };
         let (_g_node, tunneled) = crate::watchdog::register_flow(node);
         let mut row = updated_domain();
         row.state = State::Tunnel;
@@ -7966,6 +8055,32 @@ mod tests {
         // leg — or open a socket — it cannot finish.
         assert_eq!(super::imp::leg_budget(super::TUNNEL_PROBE_CAP_MS, 9_000), 0);
         assert_eq!(super::imp::leg_budget(60_000, super::NODE_ADDR_CHECK_MS), 0);
+    }
+
+    /// §25/§16: a grant of zero says the legs before it spent the whole cap, so the
+    /// method leg never started and no request ever went through the tunnel. That is
+    /// the same fact the dial leg's zero grant reports, and it gets the same verdict:
+    /// `Inconclusive`, no vote against the tunnel. A `Failed` here would have §15/§17
+    /// blame — and §17 park — a node that was never measured.
+    #[test]
+    fn the_method_leg_the_cap_left_no_time_for_is_not_a_failed_tunnel() {
+        assert_eq!(
+            super::imp::method_leg_verdict(0, false, "m.example", "hk-1"),
+            Some(TunnelVerdict::Inconclusive),
+            "a leg that never ran says nothing about the node"
+        );
+
+        // A leg that did run and did not answer is still evidence about the node,
+        // and it names the phase so the pass can say what broke.
+        match super::imp::method_leg_verdict(4_000, false, "m.example", "hk-1") {
+            Some(TunnelVerdict::Failed { phase, reason }) => {
+                assert_eq!(phase, "method");
+                assert_eq!(reason, "m.example did not answer through hk-1 inside 4000 ms");
+            }
+            other => panic!("a leg that ran out of its grant names the phase: {other:?}"),
+        }
+
+        assert_eq!(super::imp::method_leg_verdict(4_000, true, "m.example", "hk-1"), None);
     }
 
     /// §25's outer cap: an expired measurement is `Inconclusive`, never a `Failed`

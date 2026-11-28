@@ -462,7 +462,10 @@ impl Domain {
 
     /// The next probe delay: a row that may use the tunnel retries the direct
     /// path quickly while it is in stage 3; every other row keeps the user's
-    /// interval.
+    /// interval. `TUNNEL_RETRY_S` is a ceiling on that wait, nothing more — the
+    /// poll is what notices a recovery, and the probe side's own
+    /// `probe::MIN_GAP_MS` keeps two probes of one row 60 s apart whatever this
+    /// returns.
     pub fn retry_interval_s(&self) -> u64 {
         if self.state == State::Tunnel && self.exit_set().tunnel {
             self.interval_s.min(TUNNEL_RETRY_S)
