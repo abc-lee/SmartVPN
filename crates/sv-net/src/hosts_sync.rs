@@ -58,8 +58,9 @@ fn family_address<'a>(probe: &'a LastProbe, family: sv_smart::Family) -> Option<
 }
 
 /// The best address this round actually confirmed among the families the row
-/// may use, preferring `fast` over a quicker `slow` measurement (a failed
-/// handshake can be fast and still useless).
+/// may use. One ordering, the same one the probe ranked the round by: the full
+/// method time, then the TCP time. Every candidate here completed the method,
+/// so there is no verdict to prefer over a faster answer.
 fn best_address_for<'a>(
     probe: &'a LastProbe,
     families: &[sv_smart::Family],
@@ -68,12 +69,7 @@ fn best_address_for<'a>(
         (sv_smart::Family::V4, &probe.v4),
         (sv_smart::Family::V6, &probe.v6),
     ];
-    let rank = |sample: Sample| match sample {
-        Sample::Fast => 0u8,
-        Sample::Slow => 1,
-        _ => 2,
-    };
-    let mut usable: Vec<(u8, u64, &str)> = candidates
+    let mut usable: Vec<(u64, u64, &str)> = candidates
         .into_iter()
         .filter_map(|(family, side)| {
             if !families.contains(&family) {
@@ -82,10 +78,16 @@ fn best_address_for<'a>(
             side.addr
                 .as_deref()
                 .filter(|_| side.ok && matches!(side.sample, Sample::Fast | Sample::Slow))
-                .map(|addr| (rank(side.sample), side.ms.unwrap_or(u64::MAX), addr))
+                .map(|addr| {
+                    (
+                        side.method_ms.unwrap_or(u64::MAX),
+                        side.tcp_ms.unwrap_or(u64::MAX),
+                        addr,
+                    )
+                })
         })
         .collect();
-    usable.sort_by_key(|(rank, ms, _)| (*rank, *ms));
+    usable.sort_by_key(|(method_ms, tcp_ms, _)| (*method_ms, *tcp_ms));
     usable.first().map(|(_, _, addr)| *addr)
 }
 
@@ -280,12 +282,12 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
                 Sample::Absent => None,
                 // Nothing completed a TCP connection: the round failed, but
                 // the persisted pin was not the address that failed. Keep it.
-                Sample::Slow if side.addr.is_none() => {
+                Sample::Failed if side.addr.is_none() => {
                     keep_previous(plan, domain, DIAL_FAILED)
                 }
                 // TCP answered but the method failed: keep the previous
                 // address, and mark the round degraded.
-                Sample::Slow => keep_previous(plan, domain, MEASURE_FAILED),
+                Sample::Failed => keep_previous(plan, domain, MEASURE_FAILED),
                 // Untrustworthy or deliberately skipped: keep the last good
                 // address rather than dropping a working record.
                 _ => persisted_pin(domain),
@@ -587,13 +589,15 @@ mod tests {
             v4: crate::probe::ProbeFamily {
                 sample: v4.0,
                 addr: v4.1.map(str::to_string),
-                ms: v4.2,
+                method_ms: v4.2,
+                tcp_ms: None,
                 ok: matches!(v4.0, Sample::Fast | Sample::Slow) && v4.1.is_some(),
             },
             v6: crate::probe::ProbeFamily {
                 sample: v6.0,
                 addr: v6.1.map(str::to_string),
-                ms: v6.2,
+                method_ms: v6.2,
+                tcp_ms: None,
                 ok: matches!(v6.0, Sample::Fast | Sample::Slow) && v6.1.is_some(),
             },
         }
@@ -602,8 +606,8 @@ mod tests {
     /// A method failure: TCP reached the address but the TLS/HTTP probe did
     /// not, so there is a dialed address but it is not publishable.
     fn failed_method_probe(ip: &str) -> LastProbe {
-        let mut round = probe((Sample::Slow, Some(ip), Some(5)), (Sample::NotMeasured, None, None));
-        round.v4.ok = false;
+        let mut round = probe((Sample::Failed, Some(ip), None), (Sample::NotMeasured, None, None));
+        round.v4.tcp_ms = Some(5);
         round
     }
 
@@ -674,16 +678,30 @@ mod tests {
         assert!(fresh.prompts.is_empty());
     }
 
+    /// Hosts publishes the address the round ranked first, so the published
+    /// record and the probe's selection cannot disagree: the verdict label is
+    /// not a preference, the full method time is.
     #[test]
-    fn free_prefers_a_fast_family_over_a_quicker_slow_one() {
+    fn free_publishes_the_round_s_fastest_method_not_the_fast_verdict() {
         let smart = snapshot(vec![domain(State::Free, false, None)]);
-        let plan = plan(Some(&smart), |_| {
+        let slow_but_first = plan(Some(&smart), |_| {
             Some(probe(
-                (Sample::Slow, Some("203.0.113.9"), Some(5)),
+                (Sample::Slow, Some("203.0.113.9"), Some(120)),
                 (Sample::Fast, Some("2001:db8::9"), Some(500)),
             ))
         });
-        assert_eq!(plan.requests[0].ips, vec!["2001:db8::9".to_string()]);
+        assert_eq!(slow_but_first.requests[0].ips, vec!["203.0.113.9".to_string()]);
+
+        let quick_method_wins = plan(Some(&smart), |_| {
+            Some(probe(
+                (Sample::Slow, Some("203.0.113.9"), Some(900)),
+                (Sample::Fast, Some("2001:db8::9"), Some(300)),
+            ))
+        });
+        assert_eq!(
+            quick_method_wins.requests[0].ips,
+            vec!["2001:db8::9".to_string()]
+        );
     }
 
     #[test]
@@ -761,12 +779,12 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_round_without_an_address_keeps_the_previous_pin() {
+    fn a_dial_failed_round_keeps_the_previous_pin() {
         // No candidate connected, but that says nothing about the persisted
         // pin: a transient dial failure must not drop a working record.
         let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
         let plan = plan(Some(&smart), |_| {
-            Some(probe((Sample::Slow, None, None), (Sample::NotMeasured, None, None)))
+            Some(probe((Sample::Failed, None, None), (Sample::NotMeasured, None, None)))
         });
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
         assert!(plan.skipped.is_empty());
@@ -792,7 +810,7 @@ mod tests {
     fn free_keeps_the_pin_when_a_family_could_not_connect() {
         let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
         let plan = plan(Some(&smart), |_| {
-            Some(probe((Sample::Slow, None, None), (Sample::Inconclusive, None, None)))
+            Some(probe((Sample::Failed, None, None), (Sample::Inconclusive, None, None)))
         });
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
         assert!(plan.skipped.is_empty());
@@ -804,7 +822,7 @@ mod tests {
     fn a_failed_round_without_a_previous_pin_has_no_address() {
         let smart = snapshot(vec![domain(State::Free, false, None)]);
         let plan = plan(Some(&smart), |_| {
-            Some(probe((Sample::Slow, None, None), (Sample::Inconclusive, None, None)))
+            Some(probe((Sample::Failed, None, None), (Sample::Inconclusive, None, None)))
         });
         assert!(plan.requests.is_empty());
         assert_eq!(plan.skipped[0].reason, "无可用地址");

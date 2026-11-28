@@ -33,6 +33,15 @@ pub const CONSECUTIVE_EVALS: u8 = 1;
 /// to the tunnel on the first failed probe, and the first success moves it back.
 pub const MIN_RESIDENCY_MS: u64 = 0;
 
+/// The one budget a direct candidate gets: TCP connect + TLS + the request and
+/// response head, under a single deadline. It is both the eligibility gate and
+/// the outer edge of `Sample::Slow`: a candidate that finishes the method
+/// inside this budget is a success (and a candidate), whatever its absolute
+/// latency, and one that does not is `Sample::Failed`. The probe reads
+/// `SMARTVPN_DIAL_MS` to override it for a diagnostic run (floor 500 ms); the
+/// constant is what the verdict boundary in this crate is stated against.
+pub const METHOD_BUDGET_MS: u64 = 4000;
+
 /// `smart.json` as a whole.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Smart {
@@ -59,7 +68,8 @@ impl Default for Smart {
 /// One policy group's routing profile inside a v2 file.
 ///
 /// `group` is the identity: it matches a policy group name, and renaming is
-/// not supported (a rename would silently orphan the profile's baselines).
+/// not supported (a rename would silently orphan the profile's rows and every
+/// learned state they carry).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub group: String,
@@ -382,7 +392,7 @@ impl Domain {
     ///
     /// Returns `Some(new_state)` only on an actual commit. Only the selected
     /// families vote: `Sample::Fast` on any selected family is direct,
-    /// `Slow`/`Absent` on every selected family is a failure, and
+    /// `Slow`/`Failed`/`Absent` on every selected family is a failure, and
     /// `NotMeasured`/`Inconclusive` are not evidence at all — they leave the
     /// current state and the hysteresis streak alone.
     ///
@@ -477,15 +487,23 @@ impl Default for State {
 
 /// The result of one family's measurement.
 ///
-/// `Absent` is "this name has no address in that family", which is a valid
-/// fact and lets the other family decide alone. `Inconclusive` is "the
-/// measurement is untrustworthy" and must not move anything: a missing physical
-/// adapter or a reload in progress is not evidence about the domain.
+/// `Fast` and `Slow` are the two shapes of **success**: the configured method
+/// completed inside the [`METHOD_BUDGET_MS`] budget, and the row's `slow_ms`
+/// only says which side of the user's latency line it landed on. `Failed` is
+/// the failure vote: candidates existed and none of them completed the method
+/// inside the budget — the probe keeps the address it reached in `addr` when
+/// TCP answered but the method did not, and leaves it empty when no candidate
+/// connected at all. `Absent` is "this name has no address in that family",
+/// which is a valid fact and lets the other family decide alone.
+/// `Inconclusive` is "the measurement is untrustworthy" and must not move
+/// anything: a missing physical adapter or a reload in progress is not evidence
+/// about the domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sample {
     Fast,
     Slow,
+    Failed,
     Absent,
     Inconclusive,
     /// The family was deliberately not measured this round. It is not evidence
@@ -496,41 +514,16 @@ pub enum Sample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thresholds {
-    /// A dial slower than this is the user-visible "stuck" symptom.
+    /// A dial slower than this is the user-visible "stuck" symptom. It is also
+    /// the `Fast`/`Slow` line of a successful method: at or below it the sample
+    /// is `Fast`, above it `Slow`. Both are successes; only a method that did
+    /// not complete inside [`METHOD_BUDGET_MS`] is a failure.
     pub slow_ms: u32,
-    /// Percent of samples with truncation/failure that counts as bad.
-    pub stall_pct: u8,
-    /// Below this many samples the passive window says nothing.
-    pub min_samples: u32,
 }
 
 impl Default for Thresholds {
     fn default() -> Self {
-        Thresholds {
-            slow_ms: 800,
-            stall_pct: 20,
-            min_samples: 3,
-        }
-    }
-}
-
-/// A passive window summary: the relay aggregates raw flow samples, the model
-/// only answers the one question "does this look slow?". Keeping the whole
-/// five-minute ring out of this crate is what lets passive detection stay pure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WindowSummary {
-    pub samples: u32,
-    pub slow_pct: u8,
-    pub median_ms: u32,
-}
-
-impl WindowSummary {
-    /// The spec's slow test: enough samples first, then either signal. Both
-    /// comparisons are strict, so a configured threshold is the boundary and
-    /// not itself a failure.
-    pub fn looks_slow(&self, thresholds: &Thresholds) -> bool {
-        self.samples >= thresholds.min_samples
-            && (self.median_ms > thresholds.slow_ms || self.slow_pct > thresholds.stall_pct)
+        Thresholds { slow_ms: 800 }
     }
 }
 
@@ -644,18 +637,23 @@ impl Smart {
 
 /// The transition table, filtered by what the row may use.
 ///
-/// Only selected families are evidence. One selected family measured `Fast`
-/// means direct (both fast is `Free`, one is `ForceV4`/`ForceV6`). Every
-/// selected family failing means the tunnel when the user allows it, otherwise
-/// direct with no family choice. Unselected, `NotMeasured` and `Inconclusive`
-/// samples never vote, so `None` means "no opinion, keep the current state".
+/// Only selected families are evidence, and the two verdicts of a completed
+/// method are both **successes**: `Fast` and `Slow` differ only in the row's
+/// own latency line, so a row whose sole working address answers in 900 ms with
+/// `slow_ms = 800` stays direct (the pin and the hosts record carry that
+/// address). A success on any selected family means direct — `Free` when both
+/// selected families answered, `ForceV4`/`ForceV6` when only one did. Every
+/// selected family failing (`Failed` or `Absent`) means the tunnel when the user
+/// allows it, otherwise direct with no family choice. Unselected, `NotMeasured`
+/// and `Inconclusive` samples never vote, so `None` means "no opinion, keep the
+/// current state".
 pub fn classify(exits: &Exits, v4: Sample, v6: Sample) -> Option<State> {
-    use Sample::{Absent, Fast, Inconclusive, NotMeasured, Slow};
+    use Sample::{Absent, Failed, Fast, Inconclusive, NotMeasured, Slow};
 
-    let v4_fast = exits.family_enabled(Family::V4) && v4 == Fast;
-    let v6_fast = exits.family_enabled(Family::V6) && v6 == Fast;
-    if v4_fast || v6_fast {
-        return Some(match (v4_fast, v6_fast) {
+    let v4_ok = exits.family_enabled(Family::V4) && matches!(v4, Fast | Slow);
+    let v6_ok = exits.family_enabled(Family::V6) && matches!(v6, Fast | Slow);
+    if v4_ok || v6_ok {
+        return Some(match (v4_ok, v6_ok) {
             (true, true) => State::Free,
             (true, false) => State::ForceV4,
             (false, true) => State::ForceV6,
@@ -667,8 +665,8 @@ pub fn classify(exits: &Exits, v4: Sample, v6: Sample) -> Option<State> {
         return exits.tunnel.then_some(State::Tunnel);
     }
 
-    let v4_failed = !exits.family_enabled(Family::V4) || matches!(v4, Slow | Absent);
-    let v6_failed = !exits.family_enabled(Family::V6) || matches!(v6, Slow | Absent);
+    let v4_failed = !exits.family_enabled(Family::V4) || matches!(v4, Failed | Absent);
+    let v6_failed = !exits.family_enabled(Family::V6) || matches!(v6, Failed | Absent);
     let unknown = (exits.family_enabled(Family::V4)
         && matches!(v4, Inconclusive | NotMeasured))
         || (exits.family_enabled(Family::V6) && matches!(v6, Inconclusive | NotMeasured));

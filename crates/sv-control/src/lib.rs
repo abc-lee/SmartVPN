@@ -615,7 +615,7 @@ async fn reload(State(ctx): State<Arc<Ctx>>, body: Option<Json<Value>>) -> Respo
 ///
 /// A failure before the swap restores the previous text, so the file again names
 /// the group the engine is still running. After the swap the new group stays
-/// live: [`sv_net::routing::activate`] logs the curve and hosts errors it does
+/// live: [`sv_net::routing::activate`] logs the hosts errors it does
 /// not roll back, and the hosts block keeps its own retry schedule.
 async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Response {
     let Some(raw) = body.get("group").and_then(|v| v.as_str()) else {
@@ -627,7 +627,6 @@ async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Resp
     }
     let policy_path = sv_rules::policy::resolve_path();
     let store = smart_path();
-    let baseline = baseline_path();
     let outcome = sv_model::config_lock::with_config_lock(
         || -> Result<u64, (StatusCode, String)> {
             let Ok(text) = std::fs::read_to_string(&policy_path) else {
@@ -669,7 +668,7 @@ async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Resp
                     format!("{}: {e}", policy_path.display()),
                 ));
             }
-            match sv_net::routing::activate(pipeline, &file, &group, &store, &baseline) {
+            match sv_net::routing::activate(pipeline, &file, &group, &store) {
                 Ok(epoch) => Ok(epoch),
                 Err(problem) => {
                     // Pre-swap refusal: the previous text goes back, so the file
@@ -698,8 +697,8 @@ async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Resp
 }
 
 /// Retired: `active:` used to move through a name-only write, which left the
-/// smart profile, the learned curves and the managed hosts block belonging to the
-/// group it replaced. One path does that swap now.
+/// smart profile, the failure counters and the managed hosts block belonging to
+/// the group it replaced. One path does that swap now.
 async fn policy_activate_retired(Json(_body): Json<Value>) -> Response {
     (
         StatusCode::GONE,
@@ -967,8 +966,8 @@ fn empty_profile(group: &str) -> sv_smart::Profile {
 
 /// One domain as a copy takes it: the probe configuration — name, aliases,
 /// method, request, interval, thresholds — and none of the runtime state. The
-/// new group has measured nothing, so its state is free and the pin, the
-/// samples, the counters, the manual lock and the learned curves all stay with
+/// new group has measured nothing, so its state is free and the pin, the last
+/// samples, the failure counters and the manual lock all stay with
 /// the group that earned them. `auto_http` is derived from the request string,
 /// the same rule the save path uses, so a copied URL row is still a URL row.
 fn copied_domain(source: &sv_smart::Domain) -> sv_smart::Domain {
@@ -1202,16 +1201,6 @@ fn smart_path() -> std::path::PathBuf {
     std::path::PathBuf::from(base).join("SmartVPN").join("smart.json")
 }
 
-/// The curve file lives beside `smart.json`, so a test or a second install gets
-/// its own for free; `SMARTVPN_BASELINE` is the explicit escape hatch. Same rule
-/// as the engine's own helper, so the two of them name one file.
-fn baseline_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("SMARTVPN_BASELINE") {
-        return std::path::PathBuf::from(p);
-    }
-    smart_path().with_file_name("smart-baseline.json")
-}
-
 /// The v2 store: one profile per policy group. `Ok(empty)` means there is no
 /// file yet. An existing but unreadable file is an error: the panel must see it
 /// instead of receiving defaults it might save over the bytes the engine
@@ -1265,8 +1254,8 @@ fn active_group() -> Option<String> {
 /// The rule `/api/reload` and `PUT /api/policy` share: a submitted policy text
 /// has to name the group the engine already runs. Switching groups is a
 /// confirmed activation, so a reload or a stage edit that moves `active:` is
-/// refused rather than silently swapping the profile the probe rows, the learned
-/// curves and the managed hosts block all belong to.
+/// refused rather than silently swapping the profile the probe rows, the failure
+/// counters and the managed hosts block all belong to.
 ///
 /// With nothing installed and no readable policy there is no server-side active
 /// to preserve, so the write is left to the caller's own validation. A text that
@@ -1291,7 +1280,7 @@ fn active_conflict(text: &str) -> Option<String> {
 
 /// The other half of the PUT guard. The editor changes the stage bodies of the
 /// groups that exist; the **set** of group names is the identity of a profile —
-/// `smart.json` keys its slot, learned curves, pins and hosts records by it —
+/// `smart.json` keys its slot, learned state, pins and hosts records by it —
 /// so adding, deleting or renaming a group belongs to `POST /api/groups` and
 /// `DELETE /api/groups`, which write the policy group and its profile together
 /// inside one config-lock region. A PUT that renamed a group would leave that
@@ -1481,7 +1470,6 @@ async fn smart(
                         "next_check_at",
                         "last",
                         "pin",
-                        "baseline",
                     ] {
                         if let Some(value) = row.get(key) {
                             entry.insert(key.into(), value.clone());
@@ -2304,13 +2292,15 @@ mod tests {
                 v4: sv_net::probe::ProbeFamily {
                     sample: sv_smart::Sample::Fast,
                     addr: Some("203.0.113.7".into()),
-                    ms: Some(23),
+                    method_ms: Some(23),
+                    tcp_ms: Some(9),
                     ok: true,
                 },
                 v6: sv_net::probe::ProbeFamily {
                     sample: sv_smart::Sample::Absent,
                     addr: None,
-                    ms: None,
+                    method_ms: None,
+                    tcp_ms: None,
                     ok: false,
                 },
             },
@@ -2330,11 +2320,14 @@ mod tests {
         assert_eq!(root["probe"]["at_ms"], 1_700_000_000_000u64);
         assert_eq!(root["probe"]["v4"]["sample"], "fast");
         assert_eq!(root["probe"]["v4"]["addr"], "203.0.113.7");
-        assert_eq!(root["probe"]["v4"]["ms"], 23);
+        assert_eq!(root["probe"]["v4"]["method_ms"], 23);
+        assert_eq!(root["probe"]["v4"]["tcp_ms"], 9);
         assert_eq!(root["probe"]["v6"]["sample"], "absent");
         assert!(
-            root["probe"]["v6"].get("addr").is_none(),
-            "an absent family has no address: {root}"
+            root["probe"]["v6"].get("addr").is_none()
+                && root["probe"]["v6"].get("method_ms").is_none()
+                && root["probe"]["v6"].get("tcp_ms").is_none(),
+            "an absent family has no address and no measurement: {root}"
         );
         // A probe in the edit base would be saved back into smart.json by the
         // panel's next PUT.
@@ -2645,8 +2638,11 @@ ANY:  -> tunnel 1
         assert_eq!(live.profile, "B", "the profile half moved");
         assert_eq!(live.pipeline.first.name, "b", "the policy half moved with it");
         assert!(
-            sv_net::smart::baseline_views(0).contains_key("b.example.com"),
-            "the card now reads B's domains"
+            live.smart
+                .domains
+                .iter()
+                .any(|row| row.domain == "b.example.com"),
+            "the live model now reads B's domains"
         );
 
         h.shutdown();
@@ -2732,9 +2728,10 @@ ANY:  -> tunnel 1
 
     /// The editor changes the stage bodies of the groups that exist. The set of
     /// group names is the profile identity — `smart.json` keys the domains,
-    /// curves, pins and hosts records by it — so adding, deleting or renaming a
-    /// group is what the group endpoints are for: they write both files as a
-    /// unit. A PUT that only renamed a group would orphan the profile.
+    /// learned state, pins and hosts records by it — so adding, deleting or
+    /// renaming a group is what the group endpoints are for: they write both
+    /// files as a unit. A PUT that only renamed a group would orphan the
+    /// profile.
     #[tokio::test]
     async fn policy_put_cannot_add_delete_or_rename_a_group() {
         let _serial = SMART_ENV.lock().await;
@@ -2872,7 +2869,7 @@ ANY:  -> tunnel 1
         {"group":"A","resolvers":["8.8.8.8"],"domains":[
             {"domain":"a.example.com","aliases":["www.a.example.com"],"method":"http",
              "request":"https://a.example.com/","auto_http":false,"interval_s":120,
-             "thresholds":{"slow_ms":200,"stall_pct":30,"min_samples":5},
+             "thresholds":{"slow_ms":200},
              "exits":{"families":["v4"],"tunnel":true},
              "state":"tunnel","manual":true,"generation":7,"state_since_ms":1234,
              "next_check_ms":5678,
@@ -3029,7 +3026,7 @@ ANY:  -> tunnel 1
         assert_eq!(row["interval_s"], 120);
         assert_eq!(
             row["thresholds"],
-            json!({"slow_ms": 200, "stall_pct": 30, "min_samples": 5})
+            json!({"slow_ms": 200})
         );
         // The switch is derived from the request, exactly as the save path
         // derives it: a copied URL row is a URL row.
@@ -3917,7 +3914,7 @@ ANY:  -> tunnel 1
                     "request": "GET /v1/models HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
                     "auto_http": false,
                     "interval_s": 300,
-                    "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
+                    "thresholds": {"slow_ms": 900},
                     "state": "force_v4",
                     "manual": true,
                     "pin": {"family": "v4", "ips": ["203.0.113.9"], "source": "probe-direct", "at_ms": 1700000000000u64},
@@ -4077,7 +4074,7 @@ ANY:  -> tunnel 1
                     "method": "tls",
                     "interval_s": 300,
                     "exits": {"families": ["v4"], "tunnel": false},
-                    "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
+                    "thresholds": {"slow_ms": 900},
                 }]
             }]
         }))
@@ -4212,7 +4209,7 @@ ANY:  -> tunnel 1
                     "domain": "example.com",
                     "method": "tls",
                     "interval_s": 300,
-                    "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
+                    "thresholds": {"slow_ms": 900},
                 }]
             }]
         }))

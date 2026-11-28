@@ -2763,7 +2763,6 @@ mod imp {
                                             a,
                                             b,
                                             false,
-                                            false,
                                         );
                                         // The flow stops counting towards the probe
                                         // gate when this scope ends: the registry
@@ -2798,7 +2797,6 @@ mod imp {
                                     0,
                                     0,
                                     true,
-                                    false,
                                 );
                             }
                         }
@@ -2962,7 +2960,6 @@ mod imp {
                                         a,
                                         b,
                                         false,
-                                        true,
                                     );
                                     // The flow stops counting towards the probe
                                     // gate when this scope ends: the registry guard
@@ -3008,7 +3005,6 @@ mod imp {
                                         super::elapsed_ms(t_flow),
                                         0,
                                         0,
-                                        true,
                                         true,
                                     );
                                 }
@@ -4405,31 +4401,31 @@ fn http_host_of(buf: &[u8]) -> Option<String> {
     None
 }
 
-/// Classifies one completed smart-managed flow for the passive window.
+/// Classifies one completed smart-managed flow for the passive failure counter.
 ///
 /// `from_client`/`to_client` are the relay's own counters: `from_client` is
 /// client→upstream (the request side) and `to_client` is upstream→client (the
 /// response side). A zero-response flow is therefore `to_client == 0` with a
 /// request byte present. A policy `Reject` never reaches this helper; the only
 /// `Rejected` observation is the tunnel dial failure branch.
-fn passive_outcome(rejected: bool, from_client: u64, to_client: u64) -> sv_smart::Outcome {
+fn passive_outcome(rejected: bool, from_client: u64, to_client: u64) -> crate::smart::Outcome {
     if rejected {
-        sv_smart::Outcome::Rejected
+        crate::smart::Outcome::Rejected
     } else if to_client == 0 && from_client > 0 {
-        sv_smart::Outcome::ZeroByte
+        crate::smart::Outcome::ZeroByte
     } else {
-        sv_smart::Outcome::Closed
+        crate::smart::Outcome::Closed
     }
 }
 
-/// Delivers one passive sample at a flow end. `domain` is the configured entry
+/// Delivers one finished flow at a flow end. `domain` is the configured entry
 /// (not the learned ClientHello name); `None` means the flow was not smart
 /// managed and nothing is recorded.
 ///
-/// `direct` is the route the flow actually took. The passive window sees every
-/// flow (a tunnel rejection is still a real failure); the latency baseline only
-/// sees direct ones, because a node dial measures the handshake, not the
-/// domain.
+/// The route the flow took is not part of the observation: the counter asks only
+/// whether the flow failed, and a rejected or zero-response tunnel dial is a real
+/// failure of the route the client used. Latency never enters here — the
+/// watchdog judges that against an absolute line.
 ///
 /// Timers: `dial_ms` is the relay's existing per-dial `Instant`; `total_ms` is
 /// the task's `t_flow` clock (accept → end). No existing timer records the
@@ -4442,7 +4438,6 @@ fn note_passive(
     from_client: u64,
     to_client: u64,
     rejected: bool,
-    direct: bool,
 ) {
     let Some(domain) = domain else {
         return;
@@ -4450,14 +4445,13 @@ fn note_passive(
     crate::smart::observe(
         domain,
         now_ms,
-        sv_smart::Observation {
+        crate::smart::Observation {
             dial_ms,
             total_ms,
             bytes_in: to_client,
             bytes_out: from_client,
             outcome: passive_outcome(rejected, from_client, to_client),
         },
-        direct,
     );
 }
 
@@ -4687,14 +4681,16 @@ fn direct_dial_budget() -> std::time::Duration {
     std::time::Duration::from_millis(ms.max(500))
 }
 
-/// The RTT budget the direct flow's watchdog judges against. A smart domain has
-/// a time-of-day baseline, so it gets its own budget (1.5× the baseline, 150 ms
-/// floor); an IP-only flow has no curve to read, so it gets the flat line the
-/// watchdog documents. The threshold only decides when a flow is *suspect*: the
-/// recovery decision is the coordinator's, not the relay's.
+/// The RTT budget the direct flow's watchdog judges against: the row's own
+/// latency line, floored at the absolute line an IP-only flow gets. There is no
+/// learned budget — the watchdog's number and the probe's `Slow` threshold are
+/// the same configured number, so a flow is never suspect by day and acceptable
+/// by night. The threshold only decides when a flow is *suspect*: the recovery
+/// decision is the coordinator's, not the relay's.
 fn direct_threshold(domain: Option<&str>) -> u32 {
     match domain {
-        Some(name) => crate::smart::accept_ms_for(name, crate::local_minute() as u16) as u32,
+        Some(name) => crate::smart::slow_ms_for(name)
+            .max(u64::from(crate::watchdog::IP_ONLY_RTT_MS)) as u32,
         None => crate::watchdog::IP_ONLY_RTT_MS,
     }
 }
@@ -4778,14 +4774,59 @@ fn flow_verdict(
 
 #[cfg(test)]
 mod direct_threshold_tests {
-    #[test]
-    fn ip_only_direct_uses_300ms() {
-        assert_eq!(super::direct_threshold(None), 300);
-    }
+    use std::sync::Arc;
+    use sv_smart::{Domain, Smart, Thresholds};
 
+    /// The watchdog's line and the probe's `Slow` line are one configured number:
+    /// the row's `slow_ms`, floored at the absolute line an IP-only flow gets.
+    /// A row that allows 900 ms must not have its direct flows declared suspect at
+    /// 300 ms, and a row with a tiny line still gets the floor. Nothing is learned.
     #[test]
-    fn smart_direct_uses_the_baseline_floor() {
-        assert!(super::direct_threshold(Some("example.com")) >= 150);
+    fn a_smart_row_sets_the_budget_and_the_floor_holds() {
+        let _guard = crate::smart::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let install = |name: &str, slow_ms: u32| {
+            let mut model = Smart::default();
+            let mut entry = Domain::new(name);
+            entry.thresholds = Thresholds { slow_ms };
+            model.domains.push(entry);
+            crate::install_routing(crate::RoutingUpdate::Smart {
+                profile: "A",
+                smart: Arc::new(model),
+            });
+        };
+
+        assert_eq!(
+            super::direct_threshold(None),
+            300,
+            "an IP-only flow gets the flat line"
+        );
+
+        install("wide.example.com", 900);
+        assert_eq!(
+            super::direct_threshold(Some("wide.example.com")),
+            900,
+            "the row's own line is the budget"
+        );
+
+        install("tight.example.com", 100);
+        assert_eq!(
+            super::direct_threshold(Some("tight.example.com")),
+            300,
+            "a line below the IP-only floor still gets the floor"
+        );
+
+        assert_eq!(
+            super::direct_threshold(Some("absent.example.com")),
+            Thresholds::default().slow_ms as u32,
+            "a name the snapshot does not list falls back to the model default"
+        );
+
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::new(Smart::default()),
+        });
     }
 }
 
@@ -5632,7 +5673,7 @@ mod http_host_tests {
 #[cfg(test)]
 mod passive_tests {
     use super::passive_outcome;
-    use sv_smart::Outcome;
+    use crate::smart::Outcome;
 
     #[test]
     fn a_flow_is_zero_byte_only_when_a_request_got_no_response_byte() {
@@ -5646,6 +5687,27 @@ mod passive_tests {
     fn a_failed_tunnel_dial_is_the_only_rejected_end() {
         assert_eq!(passive_outcome(true, 0, 0), Outcome::Rejected);
         assert_eq!(passive_outcome(true, 10, 10), Outcome::Rejected);
+    }
+
+    /// The one question the passive counter asks, decided in one place: latency
+    /// never makes a flow a failure, only a broken end does.
+    #[test]
+    fn a_slow_answer_is_never_a_failure() {
+        let flow = |outcome, bytes_in, bytes_out| crate::smart::Observation {
+            dial_ms: 900,
+            total_ms: 1_000,
+            bytes_in,
+            bytes_out,
+            outcome,
+        };
+        assert!(flow(Outcome::ZeroByte, 0, 10).failed());
+        assert!(flow(Outcome::Rejected, 0, 0).failed());
+        assert!(
+            flow(Outcome::Closed, 0, 10).failed(),
+            "closed with no response byte"
+        );
+        assert!(!flow(Outcome::Closed, 1, 10).failed());
+        assert!(!flow(Outcome::Ok, 0, 0).failed());
     }
 }
 
@@ -6089,7 +6151,7 @@ mod policy_watch_tests {
     /// stopped working.
     #[test]
     fn a_hand_moved_active_line_does_not_move_the_live_pipeline() {
-        // The routing snapshot, the curve store and the prompt set are
+        // The routing snapshot, the failure counters and the prompt set are
         // process-wide: serialize with the tests that publish one.
         let _probe = crate::probe::PROMPT_TEST_LOCK
             .lock()

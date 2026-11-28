@@ -123,13 +123,12 @@ h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font
 .smartcard .sright{margin-left:auto;justify-content:flex-end;text-align:right;overflow:hidden}
 .smartcard .sleft .pill{flex:none}
 /* min-width:0 才有省略号：默认 min-width:auto 会让 note 撑到整段文字宽，
-   一行不缩反而溢出。右栏里 hosts 结论先让位，基线那段最后让位 ——
-   它的开头就是「当前」，14em 够显示当前值与倍率。 */
+   一行不缩反而溢出。右栏只剩 hosts 结论一段，面板窄时它先让位，
+   名字和探测结论再省略。 */
 .smartcard .sleft .note,.smartcard .sright .note{min-width:0;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 .smartcard .sright .note{flex:0 1 auto}
-.smartcard .sright .note:not(.sbase){flex-shrink:3}
-.smartcard .sright .sbase{flex-shrink:1;min-width:14em}
+.smartcard .sright .note{flex-shrink:3}
 .smartcard .sname{font-family:var(--mono);font-size:12.5px;color:var(--tx);min-width:0;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .smartcard .snote{padding:7px 12px;font-size:12px;color:var(--tx3);border-top:1px solid #1a2b33;
@@ -1073,7 +1072,7 @@ function smartCard(){
       // ok=false 表示方法探测失败：地址可能只是 TCP 可达，不是可用出口。
       if(f.ok!==true)continue;
       if(typeof f.addr!=="string"||!f.addr)continue;
-      const ms=(typeof f.ms==="number"&&Number.isFinite(f.ms))?` ${Math.trunc(f.ms)}ms`:"";
+      const ms=(typeof f.method_ms==="number"&&Number.isFinite(f.method_ms))?` ${Math.trunc(f.method_ms)}ms`:"";
       probeBits.push(`${fam} ${f.addr}${ms}`);
     }
     // 先写选中地址，再逐条列出 hosts 结论与错误：任一成立都要画出来，
@@ -1087,45 +1086,14 @@ function smartCard(){
     if(d.state==="tunnel")hostBits.push("隧道（出口由阶段三决定）");
     else if(d.state==="free"&&probeBits.length&&!wrote&&!conflicted&&!skipped&&!hostsErr)
       hostBits.push("探测最快："+probeBits.join(" / "));
-    // 只读基线行：当前本地分钟上的曲线值、本轮实测值与倍率、连续 breach 桶数
-    // （2 个就触发一次真实探测）。没有可编辑输入。
-    const bl=(live&&d.baseline&&typeof d.baseline==="object")?d.baseline:null;
-    let baselineLine="";
-    if(bl){
-      const value=(typeof bl.value_ms==="number"&&Number.isFinite(bl.value_ms))?bl.value_ms:800;
-      const initial=bl.initial===true;
-      const burst=Math.max(0,Math.min(2,Math.trunc(Number(bl.burst)||0)));
-      const sample=(typeof bl.sample_ms==="number"&&Number.isFinite(bl.sample_ms)&&bl.sample_ms>0)?bl.sample_ms:null;
-      // sample_ms 只有基线自己那一轮测量才有；引擎没测（或本轮没落盘）时，
-      // 「当前」退回本轮探测实测的那一族：优先 v4，其次 v6。两个都没有就
-      // 只报基线，不编一个当前值。
-      const famMs=fam=>{
-        const f=pr[fam];
-        if(!f||typeof f!=="object")return null;
-        if(f.sample!=="fast"&&f.sample!=="slow")return null;
-        if(f.ok!==true)return null;
-        return (typeof f.ms==="number"&&Number.isFinite(f.ms))?f.ms:null;
-      };
-      const current=sample!==null?sample:(famMs("v4")!==null?famMs("v4"):famMs("v6"));
-      // 「当前」排在最前：右栏窄到要省略时，先被吃掉的是基线/突发，
-      // 用户最关心的当前值与倍率不会被截掉。
-      const bits=[];
-      if(current!==null)
-        bits.push(`当前 ${Math.round(current)}ms（${(current/Math.max(1,value)).toFixed(1)}×）`);
-      bits.push(initial?`基线 ${Math.round(value)}ms（初始）`:`基线 ${hhmm(bl.minute)} ${Math.round(value)}ms`);
-      bits.push(`突发 ${burst}/2`);
-      if(bl.degraded===true)bits.push("持续异常");
-      baselineLine=`<span class="note mono sbase">${esc(bits.join(" · "))}</span>`;
-    }
     // 一行放完：左边是「这条配置是什么」（名字、状态、方式、间隔、样本），
-    // 右边靠右对齐是「引擎现在把它放到哪」（选中地址/hosts 结论、基线曲线）。
+    // 右边靠右对齐是「引擎现在把它放到哪」（选中地址/hosts 结论）。
     return `<div class="srow">
       <span class="sleft"><span class="sname">${esc(d.domain)}</span>
         <span class="pill ${st[1]}">${esc(st[0])}</span>
         <span class="pill" title="这一行允许的出口">出口 ${esc(exitText)}</span>
         <span class="note">${esc(method)} · ${esc(when)} · ${esc(samples)}</span></span>
-      <span class="sright">${hostBits.length?`<span class="note mono">${esc(hostBits.join(" · "))}</span>`:""}
-        ${baselineLine}</span></div>`;
+      <span class="sright">${hostBits.length?`<span class="note mono">${esc(hostBits.join(" · "))}</span>`:""}</span></div>`;
   }).join("");
   const body=ds.length?rows:`<div class="srow"><span class="note">尚未添加监测域名</span></div>`;
   // 命中计数是激活组的运行时账：非激活组没有这本账，只能说明这里只有配置。
@@ -1169,7 +1137,7 @@ const SMART_SAMPLES=["fast","slow","absent","inconclusive","not_measured"];
 const SMART_SAMPLE_ZH={fast:"快",slow:"慢",absent:"无地址",inconclusive:"不可信",not_measured:"未测"};
 function smartNewDomain(){
   return {domain:"",aliases:[],method:"tls",request:"",auto_http:false,interval_s:600,
-    thresholds:{slow_ms:800,stall_pct:20,min_samples:3},
+    thresholds:{slow_ms:800},
     exits:{families:["v4","v6"],tunnel:false},
     state:"free",manual:false,
     generation:0,state_since_ms:0,next_check_ms:0,pin:null,last:{v4:"absent",v6:"absent"}};
@@ -1218,9 +1186,7 @@ function smartDraftFrom(raw){
       auto_http: d.auto_http===true,
       interval_s: Math.max(60,Math.trunc(smartPick(d.interval_s,600))),
       thresholds: {
-        slow_ms: smartPick(th.slow_ms,800),
-        stall_pct: smartPick(th.stall_pct,20),
-        min_samples: smartPick(th.min_samples,3)
+        slow_ms: smartPick(th.slow_ms,800)
       },
       state: SMART_STATES.includes(d.state)?d.state:"free",
       exits: smartExits(d),
@@ -1350,7 +1316,7 @@ function appendSmartRow(d,focus){
   row._smart={
     request: typeof d.request==="string"?d.request:"",
     auto_http: d.auto_http===true,
-    thresholds: d.thresholds||{slow_ms:800,stall_pct:20,min_samples:3},
+    thresholds: d.thresholds||{slow_ms:800},
     exits: smartExits(d),
     state: SMART_STATES.includes(d.state)?d.state:"free",
     generation: smartPick(d.generation,0),
@@ -1412,8 +1378,8 @@ function smartTestFamilyText(f){
   const label=(f&&f.family==="v6")?"v6":"v4";
   const sample=(f&&typeof f.sample==="string")?(SMART_SAMPLE_ZH[f.sample]||"不可信"):"不可信";
   const bits=[label+" "+sample];
-  if(f&&typeof f.connect_ms==="number"&&Number.isFinite(f.connect_ms))
-    bits.push(Math.trunc(f.connect_ms)+"ms");
+  if(f&&typeof f.method_ms==="number"&&Number.isFinite(f.method_ms))
+    bits.push("方法 "+Math.trunc(f.method_ms)+"ms");
   if(f&&typeof f.chosen==="string"&&f.chosen)bits.push(f.chosen);
   return bits.join(" ");
 }
@@ -1464,7 +1430,7 @@ function smartTestRender(box,report){
       const status=!a.tested
         ? (a.reason||"未测/取消")
         : (a.ok
-          ? (a.accepted?"通过 · 选中":"通过 · 超阈值")
+          ? (a.chosen?"通过 · 选中":"通过 · 未选中")
           : ("失败"+(a.reason?" · "+a.reason:"")));
       item.textContent=source+" → "+addr+" → "+status+" → "+ms;
       detail.append(item);
@@ -1659,7 +1625,7 @@ function collectSmartDraft(live){
       request,
       auto_http:autoHttp,
       interval_s:every,
-      thresholds: extra.thresholds||{slow_ms:800,stall_pct:20,min_samples:3},
+      thresholds: extra.thresholds||{slow_ms:800},
       exits:{families,tunnel},
       manual:false,
       state_since_ms: Math.max(0,Math.trunc(smartPick(extra.state_since_ms,0))),

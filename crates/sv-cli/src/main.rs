@@ -87,8 +87,8 @@ enum Cmd {
     TunSmoke {
         #[arg(long, default_value = "203.0.113.9")]
         dest: String,
-        /// Window in seconds, capped at 30: a smoke run is always bounded, so it
-        /// can never leave the machine captured.
+        /// Run window in seconds, capped at 30: a smoke run is always bounded, so
+        /// it can never leave the machine captured.
         #[arg(long, default_value_t = 6)]
         seconds: u64,
         #[arg(long)]
@@ -101,7 +101,7 @@ enum Cmd {
         sub: String,
         #[arg(long, default_value = "hk-example-1")]
         node: String,
-        /// Window in seconds, re-checked on every accept-loop iteration, so a
+        /// Run window in seconds, re-checked on every accept-loop iteration, so a
         /// busy machine cannot carry the run past it. `0` = no window: the run
         /// then ends only on a real event — `--max-mb`, a dead data plane, the
         /// accept stream closing, or a setup failure (this is what the resident
@@ -1512,10 +1512,6 @@ impl Dashboard for EngineState {
         // (no entries), not "installed but quiet".
         let snapshot = sv_net::smart_snapshot();
         let enabled = snapshot.is_some();
-        // One local minute for the whole answer, so two rows rendered in the
-        // same poll cannot show values from different times.
-        let minute = sv_net::local_minute().floor().clamp(0.0, 1439.0) as u16;
-        let baselines = sv_net::smart::baseline_views(minute);
         let domains = match snapshot.as_deref() {
             Some(smart) => smart
                 .domains
@@ -1535,11 +1531,6 @@ impl Dashboard for EngineState {
                         // The address the last probe actually dialed, so the
                         // panel can show the current exit.
                         "pin": d.pin,
-                        // Read-only latency baseline: the value for this
-                        // local minute, the current bucket's mean and the
-                        // burst count toward 2. `null` only when the engine
-                        // has not built a view at all.
-                        "baseline": baselines.get(d.domain.as_str()),
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -1550,12 +1541,12 @@ impl Dashboard for EngineState {
             "enabled": enabled,
             "domains": domains,
             "hits": {"total": smart.total, "direct": smart.direct, "tunnel": smart.tunnel},
-            // Passive side of the loop: samples stored in windows, and probes
-            // the windows asked for. Visible so "no trigger" can be told apart
-            // from "no samples" without a debugger.
+            // Passive side of the loop: failed flows counted, and probes they
+            // asked for. Visible so "no trigger" can be told apart from "no
+            // failures" without a debugger.
             "passive": {
-                "samples": sv_net::smart::passive_samples(),
-                "triggers": sv_net::probe::passive_probes(),
+                "fail_events": sv_net::smart::fail_events(),
+                "triggers": sv_net::smart::fail_triggers(),
             },
         })
     }
@@ -1838,74 +1829,13 @@ fn smart_path() -> std::path::PathBuf {
     std::path::PathBuf::from(base).join("SmartVPN").join("smart.json")
 }
 
-/// The adaptive curves live next to `smart.json`, so a test or a second
-/// profile gets its own file for free. `SMARTVPN_BASELINE` is the explicit
-/// escape hatch for tests that do not want to touch the model path.
-fn baseline_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("SMARTVPN_BASELINE") {
-        return std::path::PathBuf::from(p);
-    }
-    smart_path().with_file_name("smart-baseline.json")
-}
-
-/// Forced write used by shutdown and by the smart watcher after a profile
-/// changed which domains are installed.
-///
-/// An empty snapshot is only legitimate when the user removed every smart
-/// domain. Before the first load (or when `install_baselines` has not run yet)
-/// writing it would truncate a file that still holds learned curves — that is
-/// exactly the startup skeleton that must never reach disk.
-fn persist_baselines() {
-    if sv_net::smart::baselines_snapshot().is_empty() {
-        if let Some(smart) = sv_net::smart::smart_snapshot() {
-            if !smart.domains.is_empty() {
-                tracing::warn!(
-                    "baseline: skip write, {} domain(s) configured but no curve loaded",
-                    smart.domains.len()
-                );
-                return;
-            }
-        }
-    }
-    let path = baseline_path();
-    if let Err(e) = sv_net::smart::merge_baseline_file(&path) {
-        tracing::warn!("baseline: cannot write {e}");
-    }
-}
-
-/// Periodic writer: every five minutes when the curves moved, or after 32 new
-/// observations, whichever comes first. A quiet engine never rewrites the
-/// file.
-fn watch_baselines(path: std::path::PathBuf) {
-    let mut last_samples = sv_net::smart::baseline_samples();
-    let mut last_revision = sv_net::smart::baseline_revision();
-    let mut last_write = std::time::Instant::now();
-    loop {
-        std::thread::sleep(Duration::from_secs(15));
-        if sv_net::stop_requested() {
-            break;
-        }
-        let samples = sv_net::smart::baseline_samples();
-        let revision = sv_net::smart::baseline_revision();
-        if revision == last_revision {
-            continue;
-        }
-        let due = samples.saturating_sub(last_samples) >= 32
-            || last_write.elapsed() >= Duration::from_secs(300);
-        if !due {
-            continue;
-        }
-        match sv_net::smart::merge_baseline_file(&path) {
-            Ok(()) => {
-                last_samples = samples;
-                last_revision = revision;
-                last_write = std::time::Instant::now();
-            }
-            Err(e) => tracing::warn!("baseline: cannot write {e}"),
-        }
-    }
-    if let Err(e) = sv_net::smart::merge_baseline_file(&path) {
-        tracing::warn!("baseline: final write failed: {e}");
+/// A previous build kept adaptive curves beside `smart.json`. The file is dead
+/// state now; remove it once at startup, best effort.
+fn remove_legacy_curve_file(path: &std::path::Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => tracing::info!("removed legacy curve file {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("cannot remove legacy curve file {}: {e}", path.display()),
     }
 }
 
@@ -2131,7 +2061,7 @@ where
 /// The watcher's identity for one profile: the group name plus its serialized
 /// body. Two equal digests mean the **live** profile did not change, so an edit
 /// that only touched another group's slot in the same file must not reinstall,
-/// bump the epoch, sync hosts or merge curves.
+/// bump the epoch or sync hosts.
 fn profile_digest(group: Option<&str>, smart: &sv_smart::Smart) -> String {
     let body = serde_json::to_string(smart).unwrap_or_default();
     format!("{}\u{0}{body}", group.unwrap_or("").trim())
@@ -2156,7 +2086,7 @@ struct LiveWatch {
 /// is still the outgoing one.
 ///
 /// An unchanged active profile updates nothing at all: no install, no epoch
-/// bump, no hosts sync, no curve merge.
+/// bump, no hosts sync.
 ///
 /// A file whose active group is not the live one never installs that group: the
 /// watcher keeps following the live profile — its own slot stays fresh — and an
@@ -2164,7 +2094,6 @@ struct LiveWatch {
 /// live one would route B's model under A's pipeline, pins and hosts records.
 fn reload_smart_if_changed(
     path: &std::path::Path,
-    baseline_path: &std::path::Path,
     group: Option<&str>,
     watch: &mut LiveWatch,
 ) -> bool {
@@ -2202,8 +2131,9 @@ fn reload_smart_if_changed(
         // The pair was swapped by someone else — an activation installed this
         // very profile, from this same file, under this same lock, together with
         // the policy half — and the store still holds exactly what it installed.
-        // Re-installing would drop the curves activation loaded, bump the epoch
-        // and re-sync hosts for nothing: anchor on what is live. Two cases do
+        // Re-installing would prune the failure counters activation left
+        // standing, bump the epoch and re-sync hosts for nothing: anchor on what
+        // is live. Two cases do
         // **not** qualify: a pipeline-only install of the group this watcher
         // already installed (its epoch bump says nothing about the model), and an
         // edit to the just-activated group that landed before this first tick —
@@ -2226,22 +2156,8 @@ fn reload_smart_if_changed(
     // The watcher is the live-install path for a panel PUT: rebuild the
     // managed block from the new model now, not on the next probe round.
     sv_net::hosts_sync::sync_now();
-    // The install dropped the curves of domains this profile no longer
-    // manages; the save merges them back from disk, so another profile's
-    // curves survive and only the active profile's are rewritten.
-    if let Err(e) = sv_net::smart::merge_baseline_file(baseline_path) {
-        tracing::warn!("baseline: cannot merge {e}");
-    }
-    // The other half of that merge, and the half an added domain needs: memory
-    // has no curve for a row the edit just introduced, and the install pruned
-    // everything the profile does not manage. Reading the curve file back is what
-    // lets a curve another group learned (or this group learned before the row
-    // was removed and re-added) serve the new domain from its first flow, exactly
-    // as activation does. `install_baselines` keeps only the live profile's
-    // domains, so every other group's curve stays in the file.
-    let curves = sv_net::smart::install_baselines(sv_net::smart::stored_baselines(baseline_path));
     tracing::info!(
-        "smart: reloaded {entries} domain(s) of profile {follow:?} from {} (epoch {epoch}, {curves} curve(s) loaded)",
+        "smart: reloaded {entries} domain(s) of profile {follow:?} from {} (epoch {epoch})",
         path.display()
     );
     true
@@ -2251,7 +2167,7 @@ fn reload_smart_if_changed(
 /// A deletion is a change too: removing the file turns the feature off.
 /// `watch` is the pair as startup installed it, so the first event of a tick
 /// that only moved another group's slot is skipped as well.
-fn watch_smart(path: &std::path::Path, baseline_path: std::path::PathBuf, mut watch: LiveWatch) {
+fn watch_smart(path: &std::path::Path, mut watch: LiveWatch) {
     let mut stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     loop {
         std::thread::sleep(Duration::from_secs(2));
@@ -2267,7 +2183,7 @@ fn watch_smart(path: &std::path::Path, baseline_path: std::path::PathBuf, mut wa
         // the two from interleaving into a pair that never existed.
         sv_model::config_lock::with_config_lock(|| {
             let group = active_group();
-            reload_smart_if_changed(path, &baseline_path, group.as_deref(), &mut watch);
+            reload_smart_if_changed(path, group.as_deref(), &mut watch);
         });
     }
 }
@@ -2296,9 +2212,6 @@ fn exit_engine_self() {
         cleanup();
         return;
     }
-    // Curves are cheap but learned slowly: force them out before the process
-    // leaves, or a restart would erase tonight's baseline.
-    persist_baselines();
     let hosts = sv_net::hosts_sync::shutdown();
     if let Some(error) = &hosts.error {
         eprintln!("hosts cleanup on exit: {error}");
@@ -3445,6 +3358,7 @@ async fn serve(
         // `smart.json` has no group of its own and migrates into this one.
         let group = active_group();
         let path = smart_path();
+        remove_legacy_curve_file(&path.with_file_name("smart-baseline.json"));
         // The snapshot has to be the active group's **pair** from the first flow
         // on: the routing slot starts on the seeded policy, so a start that
         // never saw a reload would decide every flow with rules the user's file
@@ -3458,20 +3372,7 @@ async fn serve(
             "smart: {entries} domain(s) of profile {group:?} from {} (gen {gen})",
             path.display()
         );
-        // The curves are engine state, not part of smart.json: loading after
-        // the snapshot lets `install_baselines` keep only the active profile's.
-        // The file keeps the curves of every other profile.
-        let baseline = baseline_path();
-        let loaded = sv_net::smart::stored_baselines(&baseline);
-        let loaded_count = loaded.len();
-        let installed = sv_net::smart::install_baselines(loaded);
-        if installed != loaded_count {
-            if let Err(e) = sv_net::smart::merge_baseline_file(&baseline) {
-                tracing::warn!("baseline: cannot merge {e}");
-            }
-        }
         let watch_path = path.clone();
-        let watch_baseline = baseline.clone();
         // The watcher starts from the profile startup installed: an edit that
         // leaves this profile's bytes alone is not a reload. The group is the
         // same install's, so a later pair swap it did not cause is visible, and
@@ -3480,8 +3381,7 @@ async fn serve(
             digest: profile_digest(group.as_deref(), &smart),
             group: group.clone().unwrap_or_default(),
         };
-        std::thread::spawn(move || watch_smart(&watch_path, watch_baseline, watch));
-        std::thread::spawn(move || watch_baselines(baseline));
+        std::thread::spawn(move || watch_smart(&watch_path, watch));
         // Active probing: one task for the process. It waits for `takeover_up`
         // itself, reads the live snapshot every round (so a file edit needs no
         // restart), and exits with `stop_requested`. `SMARTVPN_PROBE=off`
@@ -4943,64 +4843,26 @@ mod tests {
     static ROUTING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn baseline_save_merges_the_disk_file_instead_of_rewriting_it() {
-        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn startup_removes_a_legacy_curve_file() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir =
-            std::env::temp_dir().join(format!("sv-baseline-merge-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("sv-legacy-curve-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("smart-baseline.json");
-
-        // The file holds a curve per profile; memory only ever holds the
-        // active profile's curves.
-        let stored = sv_smart::BaselineFile::from_domains(vec![
-            sv_smart::Baseline::new("other-profile.example", 3),
-            sv_smart::Baseline::new("active.example", 3),
-        ]);
-        std::fs::write(&path, stored.to_json().unwrap()).unwrap();
-
-        let mut model = sv_smart::Smart::default();
-        model.domains = vec![sv_smart::Domain::new("active.example")];
-        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
-            profile: "A",
-            smart: std::sync::Arc::new(model),
-        });
-        let mut learned = sv_smart::Baseline::new("active.example", 3);
-        for _ in 0..30 {
-            learned.observe(3_600_000, 60.0, 100.0, true, 0);
-        }
-        assert_eq!(sv_net::smart::install_baselines(vec![learned]), 1);
-
-        sv_net::smart::merge_baseline_file(&path).expect("save");
-        let on_disk =
-            sv_smart::BaselineFile::parse(&std::fs::read_to_string(&path).unwrap()).expect("v1 file");
-        let names: Vec<&str> = on_disk.domains.iter().map(|c| c.domain.as_str()).collect();
-        assert_eq!(names.len(), 2, "the other profile's curve survives: {names:?}");
-        assert!(names.contains(&"other-profile.example"));
-        let active = on_disk
-            .domains
-            .iter()
-            .find(|c| c.domain == "active.example")
-            .expect("the active curve is there");
-        assert!(
-            (active.value_at(60.0) - 800.0).abs() > 1.0,
-            "the learned curve replaced the stored one"
-        );
-
-        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
-            profile: "A",
-            smart: std::sync::Arc::new(sv_smart::Smart::default()),
-        });
-        sv_net::smart::install_baselines(Vec::new());
+        std::fs::write(&path, "{not json").unwrap();
+        remove_legacy_curve_file(&path);
+        assert!(!path.exists(), "the dead curve file is removed");
+        remove_legacy_curve_file(&path);
+        assert!(!path.exists(), "a second startup is still quiet");
         std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The watcher's digest rule: an edit that only moves another group's slot
-    /// must not reinstall the live profile, bump the epoch, sync hosts or merge
-    /// curves — and the same digest must still notice an edit to the live one.
+    /// must not reinstall the live profile or bump the epoch — and the same
+    /// digest must still notice an edit to the live one.
     #[test]
     fn a_change_to_another_group_does_not_reload_the_live_profile() {
         let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5012,7 +4874,6 @@ mod tests {
             std::env::temp_dir().join(format!("sv-watch-digest-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
 
         std::fs::write(
             &path,
@@ -5042,7 +4903,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !reload_smart_if_changed(&path, &baseline, Some("A"), &mut watch),
+            !reload_smart_if_changed(&path, Some("A"), &mut watch),
             "an inactive profile changes nothing"
         );
         let live = sv_net::routing::routing_snapshot();
@@ -5057,7 +4918,6 @@ mod tests {
             vec!["a.example.com"],
             "the live model is exactly what startup installed"
         );
-        assert!(!baseline.exists(), "no curve merge ran");
 
         // The other direction: the live profile's own body moved.
         std::fs::write(
@@ -5101,7 +4961,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
         // The follow path installs, and an install syncs hosts: keep that write
         // inside the temp dir.
         std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
@@ -5127,7 +4986,7 @@ mod tests {
 
         // The tick after the hand-edit: the file names B, the engine routes A.
         assert!(
-            !reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            !reload_smart_if_changed(&path, Some("B"), &mut watch),
             "the file's active group is not the live one, so nothing installs"
         );
         let live = sv_net::routing::routing_snapshot();
@@ -5148,7 +5007,6 @@ mod tests {
                 .any(|entry| entry.domain == "b.example.com"),
             "B's model must not be installed under A's pipeline"
         );
-        assert!(!baseline.exists(), "no curve merge ran");
 
         // Following the live profile is not a frozen watcher: an edit to A's own
         // slot lands, while the policy still names B.
@@ -5161,7 +5019,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            reload_smart_if_changed(&path, Some("B"), &mut watch),
             "an edit to the live profile is still a reload"
         );
         let live = sv_net::routing::routing_snapshot();
@@ -5192,10 +5050,10 @@ mod tests {
     }
 
     /// The watcher against a confirmed activation. Activation installed group
-    /// B's profile together with B's pipeline (one write) and loaded B's curves
-    /// from the curve file. The next tick still believes A is live, so its
+    /// B's profile together with B's pipeline (one write) and pruned the failure
+    /// counters down to B's rows. The next tick still believes A is live, so its
     /// digest differs — and it must not re-install B from the store: that would
-    /// drop the curves activation loaded, bump the epoch and re-sync hosts for
+    /// prune those counters again, bump the epoch and re-sync hosts for
     /// nothing. It anchors on the live pair instead, and still notices a later
     /// edit to B's own slot.
     #[test]
@@ -5211,7 +5069,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
         // The reload path syncs hosts: keep that write inside the temp dir.
         std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
         const STORE: &str = r#"{"version":2,"profiles":[
@@ -5232,7 +5089,7 @@ mod tests {
         };
 
         // The activation, exactly as sv_net::routing::activate leaves it: both
-        // halves in one write, then the target's curves in memory.
+        // halves in one write.
         let file = sv_smart::SmartFile::from_json(STORE).expect("a v2 store");
         let mut pipeline = sv_rules::policy::Policy::seeded()
             .active_pipeline()
@@ -5244,15 +5101,9 @@ mod tests {
             smart: Arc::new(file.profile_smart("B").expect("B has a profile")),
             pipeline: Arc::new(pipeline),
         });
-        let mut learned = sv_smart::Baseline::new("b.example.com", 0);
-        for _ in 0..30 {
-            learned.observe(3_600_000, 60.0, 100.0, true, 0);
-        }
-        assert_eq!(sv_net::smart::install_baselines(vec![learned]), 1);
-
         // The tick: the watcher still believes A, the policy now says B.
         assert!(
-            !reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            !reload_smart_if_changed(&path, Some("B"), &mut watch),
             "an activation already installed the live profile"
         );
         let live = sv_net::routing::routing_snapshot();
@@ -5262,14 +5113,6 @@ mod tests {
             live.pipeline.decide.name, "激活",
             "the policy half stays with the profile it was activated with"
         );
-        let views = sv_net::smart::baseline_views(0);
-        assert!(
-            views
-                .get("b.example.com")
-                .is_some_and(|v| !v.initial && v.value_ms < 800.0),
-            "the curve activation loaded survives: {views:?}"
-        );
-
         // The anchor is real, not a frozen digest: an edit to B's own slot is a
         // reload again.
         std::fs::write(
@@ -5281,7 +5124,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            reload_smart_if_changed(&path, Some("B"), &mut watch),
             "an edit to the live profile after the anchor is still a reload"
         );
         let live = sv_net::routing::routing_snapshot();
@@ -5298,7 +5141,6 @@ mod tests {
             profile: "",
             smart: Arc::new(sv_smart::Smart::default()),
         });
-        sv_net::smart::install_baselines(Vec::new());
         std::env::remove_var("SMARTVPN_HOSTS");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -5320,7 +5162,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
         std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
         std::fs::write(
             &path,
@@ -5364,7 +5205,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            reload_smart_if_changed(&path, Some("B"), &mut watch),
             "an edit to the just-activated group is not already live"
         );
         let live = sv_net::routing::routing_snapshot();
@@ -5384,7 +5225,7 @@ mod tests {
         );
 
         assert!(
-            !reload_smart_if_changed(&path, &baseline, Some("B"), &mut watch),
+            !reload_smart_if_changed(&path, Some("B"), &mut watch),
             "the edit is live now"
         );
         assert_eq!(
@@ -5418,7 +5259,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
         std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
         std::fs::write(
             &path,
@@ -5456,7 +5296,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            reload_smart_if_changed(&path, &baseline, Some("A"), &mut watch),
+            reload_smart_if_changed(&path, Some("A"), &mut watch),
             "a real edit after a pipeline-only install still installs"
         );
         let live = sv_net::routing::routing_snapshot();
@@ -5477,7 +5317,7 @@ mod tests {
 
         // The next tick sees the same bytes: nothing moved, nothing installs.
         assert!(
-            !reload_smart_if_changed(&path, &baseline, Some("A"), &mut watch),
+            !reload_smart_if_changed(&path, Some("A"), &mut watch),
             "the edit is already live"
         );
         assert_eq!(
@@ -5485,142 +5325,18 @@ mod tests {
             reloaded + 1,
             "a quiet tick installs nothing"
         );
-
-        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
-            profile: "",
-            smart: Arc::new(sv_smart::Smart::default()),
-        });
-        std::env::remove_var("SMARTVPN_HOSTS");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// The curve half of an active-profile edit: a domain the edit **adds** has
-    /// no curve in memory, and the install prunes everything the profile does not
-    /// manage. The curve another group learned is in the curve file, so the reload
-    /// has to read the file back — otherwise the new row starts every flow against
-    /// the initial 800 ms line while the answer sits on disk.
-    #[test]
-    fn an_added_domain_reuses_the_curve_already_stored_on_disk() {
-        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("sv-watch-curve-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
-        std::env::set_var("SMARTVPN_HOSTS", dir.join("hosts"));
-        std::fs::write(
-            &path,
-            r#"{"version":2,"profiles":[
-                {"group":"A","domains":[{"domain":"a.example.com"}]}
-            ]}"#,
-        )
-        .unwrap();
-
-        // A learned curve for a domain no profile lists yet: another group's, or
-        // this group's before the row was removed. It exists only in the file.
-        let mut learned = sv_smart::Baseline::new("c.example.com", 0);
-        for _ in 0..30 {
-            learned.observe(3_600_000, 60.0, 100.0, true, 0);
-        }
-        let stored = sv_smart::BaselineFile::from_domains(vec![learned]);
-        std::fs::write(&baseline, stored.to_json().unwrap()).unwrap();
-
-        let model = load_smart_file(&path, Some("A"));
-        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
-            profile: "A",
-            smart: Arc::clone(&model),
-        });
-        let mut watch = LiveWatch {
-            digest: profile_digest(Some("A"), &model),
-            group: "A".into(),
-        };
+        // Neither the reload nor the install recreates the curve file a
+        // pre-removal build kept beside the store.
         assert!(
-            !sv_net::smart::baseline_views(0).contains_key("c.example.com"),
-            "the domain is not configured yet"
-        );
-
-        // The panel adds the domain to the live profile.
-        std::fs::write(
-            &path,
-            r#"{"version":2,"profiles":[
-                {"group":"A","domains":[{"domain":"a.example.com"},{"domain":"c.example.com"}]}
-            ]}"#,
-        )
-        .unwrap();
-        assert!(
-            reload_smart_if_changed(&path, &baseline, Some("A"), &mut watch),
-            "the edit installs"
-        );
-        let views = sv_net::smart::baseline_views(0);
-        let view = views
-            .get("c.example.com")
-            .expect("the added domain has a baseline view");
-        assert!(
-            !view.initial && view.value_ms < 800.0,
-            "the stored curve came back for the added domain: {view:?}"
-        );
-
-        // The merge still keeps the curve file whole: the curve is on disk after
-        // the reload, not only in memory.
-        let on_disk = sv_smart::BaselineFile::parse(&std::fs::read_to_string(&baseline).unwrap())
-            .expect("the curve file is still readable");
-        assert!(
-            on_disk.domains.iter().any(|c| c.domain == "c.example.com"),
-            "the curve stays in the file"
+            !path.with_file_name("smart-baseline.json").exists(),
+            "a reload leaves no legacy curve file behind"
         );
 
         sv_net::install_routing(sv_net::RoutingUpdate::Smart {
             profile: "",
             smart: Arc::new(sv_smart::Smart::default()),
         });
-        sv_net::smart::install_baselines(Vec::new());
         std::env::remove_var("SMARTVPN_HOSTS");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_missing_corrupt_or_future_baseline_file_rebuilds_from_800ms() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("sv-baseline-load-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        assert!(
-            sv_net::smart::stored_baselines(&dir.join("missing.json")).is_empty(),
-            "no file is an empty store, not a crash"
-        );
-
-        let bad = dir.join("bad.json");
-        std::fs::write(&bad, "{not json").unwrap();
-        assert!(sv_net::smart::stored_baselines(&bad).is_empty());
-
-        let future = dir.join("future.json");
-        std::fs::write(&future, r#"{"version":2,"domains":[]}"#).unwrap();
-        assert!(
-            sv_net::smart::stored_baselines(&future).is_empty(),
-            "another version is ignored and rebuilt"
-        );
-
-        let good = dir.join("good.json");
-        let text = sv_smart::BaselineFile::from_domains(vec![sv_smart::Baseline::new(
-            "example.com",
-            7,
-        )])
-        .to_json()
-        .unwrap();
-        std::fs::write(&good, text).unwrap();
-        let loaded = sv_net::smart::stored_baselines(&good);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].domain, "example.com");
-        assert!((loaded[0].value_at(360.0) - 800.0).abs() < 0.01);
-
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -144,11 +144,18 @@ pub struct ProbeFamily {
     pub sample: Sample,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
+    /// The full TLS/HTTP method time of the selected address: the number the
+    /// round ranked the candidates by. `None` when no candidate finished.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ms: Option<u64>,
-    /// The TCP dial reached the address **and** the method (TLS/HTTP)
-    /// succeeded. `addr` can still be present when `ok` is false: the address
-    /// answered TCP but the method failed, which does not prove it is dead.
+    pub method_ms: Option<u64>,
+    /// TCP connect time of the same address, kept as the tie-break and the
+    /// diagnostic it is: never a gate, never a verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_ms: Option<u64>,
+    /// The TLS dial reached the address **and** the method (TLS/HTTP)
+    /// succeeded — the one condition for `Fast`/`Slow`. `addr` can still be
+    /// present when `ok` is false: the address answered TCP but the method
+    /// failed, which does not prove it is dead.
     pub ok: bool,
 }
 
@@ -165,13 +172,13 @@ impl ProbeFamily {
     /// TCP reached this address, but the method probe failed. The address is
     /// not publishable, yet it is not proven dead either.
     pub(crate) fn method_failed(&self) -> bool {
-        !self.ok && self.addr.is_some()
+        self.sample == Sample::Failed && self.addr.is_some()
     }
 
     /// No candidate address completed a TCP connection: this family's address
     /// was just proven dead.
     pub(crate) fn dial_failed(&self) -> bool {
-        !self.ok && self.addr.is_none() && self.sample == Sample::Slow
+        self.sample == Sample::Failed && self.addr.is_none()
     }
 }
 
@@ -323,12 +330,14 @@ pub fn is_due(
     }
 }
 
-/// Maps one completed method attempt to a sample. A failure is a real path
-/// failure (`Slow`), not an untrusted measurement; the threshold is inclusive,
-/// matching `WindowSummary::looks_slow`'s strict-greater comparison.
+/// Maps one completed method attempt to a sample. A failure — the method
+/// errored, or it did not finish inside [`sv_smart::METHOD_BUDGET_MS`] — is the
+/// `Failed` vote, never `Slow`: an over-budget candidate is not a slow path, it
+/// is a path that did not answer. The `Fast`/`Slow` line is the row's
+/// configured `slow_ms`, inclusive, and both sides of it are successes.
 pub fn timed_sample(success: bool, elapsed_ms: u64, slow_ms: u32) -> Sample {
-    if !success {
-        Sample::Slow
+    if !success || elapsed_ms > sv_smart::METHOD_BUDGET_MS {
+        Sample::Failed
     } else if elapsed_ms <= slow_ms as u64 {
         Sample::Fast
     } else {
@@ -385,8 +394,9 @@ pub struct MethodAttempt {
     pub source: String,
     /// Whether the TLS/HTTP method itself passed.
     pub ok: bool,
-    /// Whether this result was accepted for routing (method passed and within accept_ms).
-    pub accepted: bool,
+    /// This round's single selection: the candidate the round ranked first
+    /// among the successes and published.
+    pub chosen: bool,
     /// False when the round ended before this candidate finished or was cancelled.
     pub tested: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -408,9 +418,9 @@ pub struct FamilyTest {
     pub chosen: Option<String>,
     /// Whether the TLS/HTTP method passed on that address.
     pub method_ok: bool,
-    /// TCP connect time of the accepted/chosen address.
-    pub connect_ms: Option<u64>,
-    /// Full TLS/HTTP method time of the accepted/chosen address.
+    /// TCP connect time of the selected address (tie-break and diagnostic).
+    pub tcp_ms: Option<u64>,
+    /// Full TLS/HTTP method time of the selected address: the ranking key.
     pub method_ms: Option<u64>,
     pub candidates: Vec<crate::resolve::Candidate>,
     /// Every candidate whose TLS/HTTP method was attempted, in order.
@@ -447,7 +457,7 @@ pub fn family_test(
     sample: Sample,
     chosen: Option<std::net::IpAddr>,
     method_ok: bool,
-    connect_ms: Option<u64>,
+    tcp_ms: Option<u64>,
     candidates: Vec<crate::resolve::Candidate>,
     attempts: Vec<MethodAttempt>,
     method_ms: Option<u64>,
@@ -458,7 +468,7 @@ pub fn family_test(
         sample,
         chosen: chosen.map(|addr| addr.to_string()),
         method_ok,
-        connect_ms,
+        tcp_ms,
         candidates,
         attempts,
         method_ms,
@@ -1059,8 +1069,8 @@ struct TriggerEntry {
 ///
 /// The model deliberately knows nothing about this: it is not persisted, not
 /// part of a reload, and cannot change a route. `allow` is the one place the
-/// sequence advances; a refused request does not. A probe that ends without
-/// `Slow` resets the next gap to the floor.
+/// sequence advances; a refused request does not. A probe that ends without a
+/// `Failed` family resets the next gap to the floor.
 #[derive(Debug, Default)]
 pub(crate) struct TriggerGate {
     entries: std::collections::HashMap<String, TriggerEntry>,
@@ -1090,11 +1100,11 @@ impl TriggerGate {
         }
     }
 
-    /// Feed back a completed probe. Only `Slow` keeps the doubled backoff;
-    /// anything else is evidence that the path works, so the next trigger is
-    /// allowed after the 60 s floor.
-    pub(crate) fn note_probe(&mut self, domain: &str, slow: bool) {
-        if slow {
+    /// Feed back a completed probe. Only a `Failed` family keeps the doubled
+    /// backoff; anything else is evidence that the path works, so the next
+    /// trigger is allowed after the 60 s floor.
+    pub(crate) fn note_probe(&mut self, domain: &str, failed: bool) {
+        if failed {
             return;
         }
         if let Some(entry) = self.entries.get_mut(domain) {
@@ -1173,9 +1183,10 @@ fn drain_prompts(smart: &Smart, in_flight: &HashSet<String>, slots: &mut usize) 
 
 /// Asks the scheduler for one passive probe of `domain`.
 ///
-/// Called from the relay's passive window on the flow's own task, so this only
-/// records the request and wakes the sleeping scheduler: it never resolves,
-/// dials or waits. Repeated requests before the scheduler runs are coalesced;
+/// Called from the relay's passive failure counter on the flow's own task, so
+/// this only records the request and wakes the sleeping scheduler: it never
+/// resolves, dials or waits. Repeated requests before the scheduler runs are
+/// coalesced;
 /// the scheduler still refuses one that arrives inside the [`TriggerGate`]
 /// backoff window. Nothing is queued for a domain the current snapshot does
 /// not manage, because [`crate::smart::observe`] is the only caller.
@@ -1215,14 +1226,15 @@ pub fn request_prompt(domain: &str) {
 }
 
 /// Passive-triggered probes the scheduler launched since process start. This
-/// is the live counter that distinguishes "the window saw Slow and asked" from
-/// "the scheduler honored the request"; refused/coalesced requests do not count.
+/// is the live counter that distinguishes "the failure streak asked for a probe"
+/// from "the scheduler honored the request"; refused/coalesced requests do not
+/// count.
 pub fn passive_probes() -> u64 {
     PASSIVE_SCHEDULED.load(Ordering::Relaxed)
 }
 
 /// Milliseconds since the Unix epoch: the clock the scheduler, persistence and
-/// the passive window share.
+/// the failure counter share.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1405,29 +1417,31 @@ mod imp {
     /// `None` therefore means "no pin for this state / no measurement this
     /// round", which must not erase a previous record.
     /// The probe picks the best address regardless of family; hosts is
-    /// written from this pin, so `free` must produce one too. Fast beats slow
-    /// even when the slow measurement happened to be quicker: a failed TLS
-    /// handshake can be fast and still useless.
+    /// written from this pin, so `free` must produce one too. One ordering
+    /// decides: the full method time, then the TCP time, then the stable
+    /// family order. Every candidate here completed the method inside the
+    /// budget, so the ranking question is "which path answers the request
+    /// fastest" and nothing else.
     fn free_pick<'a>(
         families: &[sv_smart::Family],
         v4: &'a ProbeFamily,
         v6: &'a ProbeFamily,
     ) -> Option<(sv_smart::Family, &'a str)> {
-        let rank = |p: &ProbeFamily| match p.sample {
-            Sample::Fast => 0u8,
-            Sample::Slow => 1,
-            _ => 2,
-        };
-        let mut candidates: Vec<(u8, u64, sv_smart::Family, &str)> = Vec::new();
+        let mut candidates: Vec<(u64, u64, sv_smart::Family, &str)> = Vec::new();
         for (family, probe) in [(sv_smart::Family::V4, v4), (sv_smart::Family::V6, v6)] {
             if !families.contains(&family) {
                 continue;
             }
             if let Some(addr) = probe.measured_addr() {
-                candidates.push((rank(probe), probe.ms.unwrap_or(u64::MAX), family, addr));
+                candidates.push((
+                    probe.method_ms.unwrap_or(u64::MAX),
+                    probe.tcp_ms.unwrap_or(u64::MAX),
+                    family,
+                    addr,
+                ));
             }
         }
-        candidates.sort_by_key(|(kind, ms, _, _)| (*kind, *ms));
+        candidates.sort_by_key(|(method_ms, tcp_ms, _, _)| (*method_ms, *tcp_ms));
         candidates
             .first()
             .map(|(_, _, family, addr)| (*family, *addr))
@@ -1475,7 +1489,10 @@ mod imp {
         dialed: Option<std::net::IpAddr>,
         /// The TCP dial and the method (TLS/HTTP) both succeeded.
         ok: bool,
-        connect_ms: Option<u64>,
+        /// The selected candidate's TCP connect time (tie-break/diagnostic).
+        tcp_ms: Option<u64>,
+        /// The selected candidate's full method time (the ranking key).
+        method_ms: Option<u64>,
         candidates: Vec<crate::resolve::Candidate>,
         attempts: Vec<MethodAttempt>,
         reason: Option<String>,
@@ -1490,7 +1507,8 @@ mod imp {
                 sample: Sample::NotMeasured,
                 dialed: None,
                 ok: false,
-                connect_ms: None,
+                tcp_ms: None,
+                method_ms: None,
                 candidates: Vec::new(),
                 attempts: Vec::new(),
                 reason: None,
@@ -1721,12 +1739,12 @@ mod imp {
         triggers: &mut TriggerGate,
     ) {
         match joined {
-            Ok((name, at, slow)) => {
+            Ok((name, at, failed)) => {
                 in_flight.remove(&name);
                 last_probe.insert(name.clone(), at);
                 // A triggered probe that found a working path earns a faster
-                // retry; a `Slow` result keeps the doubled gap.
-                triggers.note_probe(&name, slow);
+                // retry; a `Failed` round keeps the doubled gap.
+                triggers.note_probe(&name, failed);
             }
             Err(e) => {
                 // A panicking probe task must not keep its slot forever. The
@@ -1756,22 +1774,26 @@ mod imp {
             }
         );
         let (v4_sample, v6_sample) = (v4.sample, v6.sample);
-        // "The probe ended in Slow" is the family-level answer: either path
-        // measured slow. Inconclusive/Absent are not evidence of slowness and
-        // therefore do not keep the doubled trigger backoff.
-        let slow = v4_sample == Sample::Slow || v6_sample == Sample::Slow;
+        // "The probe did not find a working path" is the family-level answer:
+        // a `Failed` family is what keeps the trigger's doubled backoff and
+        // what stops a triggered retry from being treated as a recovery.
+        // `Slow` is a success, and Inconclusive/Absent are not evidence of a
+        // broken path, so none of them keep the gate closed.
+        let failed = v4_sample == Sample::Failed || v6_sample == Sample::Failed;
         let now = now_ms();
         let v4_probe = ProbeFamily {
             sample: v4_sample,
             addr: v4.dialed.map(|addr| addr.to_string()),
+            method_ms: v4.method_ms,
+            tcp_ms: v4.tcp_ms,
             ok: v4.ok,
-            ms: v4.connect_ms,
         };
         let v6_probe = ProbeFamily {
             sample: v6_sample,
             addr: v6.dialed.map(|addr| addr.to_string()),
+            method_ms: v6.method_ms,
+            tcp_ms: v6.tcp_ms,
             ok: v6.ok,
-            ms: v6.connect_ms,
         };
         record_last_probe(
             &spec.domain,
@@ -1790,6 +1812,9 @@ mod imp {
             now,
             jitter,
         ) {
+            // A committed round is fresh evidence: the next two failures are a
+            // new streak and may ask for another probe.
+            crate::smart::rearm_fail_streak(&spec.domain);
             tracing::info!(
                 "smart probe: {} -> {:?} (v4 {v4_sample:?}, v6 {v6_sample:?})",
                 spec.domain,
@@ -1816,7 +1841,7 @@ mod imp {
         // writer no-ops when the bytes already match, so this is cheap and it
         // is what makes address changes reach the hosts file immediately.
         let _ = tokio::task::spawn_blocking(crate::hosts_sync::sync_now).await;
-        (spec.domain, now, slow)
+        (spec.domain, now, failed)
     }
 
     /// One real [`evaluate`] round that measures nothing: an empty family set
@@ -2188,30 +2213,22 @@ mod imp {
     /// configured, otherwise the model default. Read-only: `smart_snapshot`
     /// hands out an `Arc` and nothing here applies a sample.
     fn configured_slow_ms(domain: &str) -> u32 {
-        let name = domain.trim().trim_end_matches('.');
-        crate::smart_snapshot()
-            .and_then(|snapshot| {
-                snapshot
-                    .domains
-                    .iter()
-                    .find(|entry| entry.domain.eq_ignore_ascii_case(name))
-                    .map(|entry| entry.thresholds.slow_ms)
-            })
-            .unwrap_or_else(|| sv_smart::Thresholds::default().slow_ms)
+        crate::smart::slow_ms_for(domain) as u32
     }
 
     fn frame_family(family: Family, outcome: FamilyOutcome) -> FamilyTest {
         let method_ms = outcome
             .attempts
             .iter()
-            .find(|attempt| attempt.accepted)
-            .and_then(|attempt| attempt.method_ms);
+            .find(|attempt| attempt.chosen)
+            .and_then(|attempt| attempt.method_ms)
+            .or(outcome.method_ms);
         super::family_test(
             family,
             outcome.sample,
             outcome.dialed,
             outcome.ok,
-            outcome.connect_ms,
+            outcome.tcp_ms,
             outcome.candidates,
             outcome.attempts,
             method_ms,
@@ -2268,7 +2285,8 @@ mod imp {
                 sample,
                 dialed: None,
                 ok: false,
-                connect_ms: None,
+                tcp_ms: None,
+                method_ms: None,
                 candidates: Vec::new(),
                 attempts: Vec::new(),
                 reason: precondition_reason(takeover, if_index).map(str::to_string),
@@ -2294,7 +2312,8 @@ mod imp {
                     sample: Sample::Inconclusive,
                     dialed: None,
                     ok: false,
-                    connect_ms: None,
+                    tcp_ms: None,
+                    method_ms: None,
                     candidates: Vec::new(),
                     attempts: Vec::new(),
                     reason: Some(format!("URL 无效：{why}")),
@@ -2325,7 +2344,8 @@ mod imp {
                             sample,
                             dialed: None,
                             ok: false,
-                            connect_ms: None,
+                            tcp_ms: None,
+                            method_ms: None,
                             candidates: Vec::new(),
                             attempts: Vec::new(),
                             reason: Some(err.to_string()),
@@ -2337,7 +2357,6 @@ mod imp {
             },
         };
         let port = spec.target.port;
-        let accept_ms = accept_ms_for(&spec.domain);
         let resolved_candidates = resolved.addrs;
         if resolved_candidates.is_empty() {
             let (sample, reason) = empty_outcome;
@@ -2346,7 +2365,8 @@ mod imp {
                     sample,
                     dialed: None,
                     ok: false,
-                    connect_ms: None,
+                    tcp_ms: None,
+                    method_ms: None,
                     candidates: Vec::new(),
                     attempts: Vec::new(),
                     reason: Some(reason.to_string()),
@@ -2362,16 +2382,16 @@ mod imp {
         let candidates: Vec<_> = round.iter().map(|idx| resolved_candidates[*idx].clone()).collect();
 
         // No TCP pre-ranking. Every DNS candidate runs the configured method
-        // concurrently; all of them finish before one is chosen, so a fast
-        // success cannot hide a better address or an address the live flow
-        // already proved bad.
+        // concurrently, each under the one method budget; all of them finish
+        // before one is chosen, so a fast success cannot hide a better address
+        // or an address the live flow already proved bad.
         let mut attempts: Vec<MethodAttempt> = candidates
             .iter()
             .map(|candidate| MethodAttempt {
                 addr: candidate.addr.to_string(),
                 source: candidate.source.clone(),
                 ok: false,
-                accepted: false,
+                chosen: false,
                 tested: false,
                 tcp_ms: None,
                 method_ms: None,
@@ -2384,16 +2404,16 @@ mod imp {
             let spec = std::sync::Arc::clone(&shared);
             set.spawn(async move {
                 let addr = SocketAddr::new(candidate.addr, port);
-                let started = Instant::now();
-                let (ok, tcp_ms) = probe_method(&spec, addr, if_index).await;
-                let total_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                (idx, ok, tcp_ms, total_ms)
+                let (ok, tcp_ms, method_ms) = probe_method(&spec, addr, if_index).await;
+                (idx, ok, tcp_ms, method_ms)
             });
         }
-        // The per-candidate method budget is 4 s; give the round a small grace
-        // so a timed-out task can return its already-measured tcp_ms instead of
-        // being aborted with both timings lost.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(4250);
+        // One candidate gets the method budget; the round gets that plus
+        // [`ROUND_GRACE_MS`] so a candidate that ran out of budget can still
+        // report the TCP time it already measured instead of being aborted
+        // with both timings lost.
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(method_budget_ms() + ROUND_GRACE_MS);
         let mut successes: Vec<(usize, u64, u64)> = Vec::new();
         let mut timed_out = false;
         while !set.is_empty() {
@@ -2405,7 +2425,7 @@ mod imp {
                     break;
                 }
             };
-            let Ok((idx, ok, tcp_ms, total_ms)) = joined else {
+            let Ok((idx, ok, tcp_ms, method_ms)) = joined else {
                 continue;
             };
             let Some(attempt) = attempts.get_mut(idx) else {
@@ -2414,11 +2434,15 @@ mod imp {
             attempt.tested = true;
             attempt.ok = ok;
             attempt.tcp_ms = tcp_ms;
-            attempt.method_ms = Some(total_ms);
+            attempt.method_ms = Some(method_ms);
             if ok {
-                successes.push((idx, tcp_ms.unwrap_or(u64::MAX), total_ms));
+                successes.push((idx, tcp_ms.unwrap_or(u64::MAX), method_ms));
             } else {
-                attempt.reason = Some("TLS/HTTP 方法失败".to_string());
+                attempt.reason = Some(if tcp_ms.is_none() {
+                    "TCP 建连失败".to_string()
+                } else {
+                    "TLS/HTTP 方法失败".to_string()
+                });
             }
         }
 
@@ -2440,15 +2464,14 @@ mod imp {
             );
         }
 
-        let mut accepted: Option<(std::net::IpAddr, u64, u64)> = None;
-        if let Some((best_idx, best_tcp, best_total)) = choose_success(&successes, accept_ms) {
-            attempts[best_idx].accepted = true;
-            accepted = Some((candidates[best_idx].addr, best_tcp, best_total));
-        } else if let Some((best_idx, best_tcp, _)) =
-            successes.iter().copied().min_by_key(|(_, tcp, _)| *tcp)
-        {
-            attempts[best_idx].reason =
-                accept_decision(Some(best_tcp), accept_ms).1;
+        // One selection per family: the success whose **method** completed
+        // fastest, `tcp_ms` only breaking a tie. There is no latency gate: a
+        // method that finished inside the budget is eligible whatever it
+        // cost, because the alternative to a slow answer is no answer.
+        let mut selected: Option<(std::net::IpAddr, u64, u64)> = None;
+        if let Some((best_idx, best_tcp, best_method)) = choose_success(&successes) {
+            attempts[best_idx].chosen = true;
+            selected = Some((candidates[best_idx].addr, best_tcp, best_method));
         }
 
         if crate::egress_if() != if_index
@@ -2459,7 +2482,8 @@ mod imp {
                     sample: Sample::Inconclusive,
                     dialed: None,
                     ok: false,
-                    connect_ms: None,
+                    tcp_ms: None,
+                    method_ms: None,
                     candidates: Vec::new(),
                     attempts,
                     reason: Some("探测途中接管或出口网卡变化，结果不可信".to_string()),
@@ -2468,17 +2492,26 @@ mod imp {
                 dial_ok: false,
             };
         }
-        if let Some((addr, tcp_ms, _total_ms)) = accepted {
+        if let Some((addr, tcp_ms, method_ms)) = selected {
             // The address answered the configured method, so any real-flow
             // verdict about it is over; this is what lets a quarantined row
             // recover instead of staying unpublished forever.
             clear_bad_address(&spec.profile, &spec.domain, addr);
+            // `slow_ms` is the user's latency line, not a routing gate: above
+            // it the sample is `Slow`, and `Slow` is still a success that
+            // keeps the row direct with this address published.
+            let sample = if method_ms <= spec.slow_ms as u64 {
+                Sample::Fast
+            } else {
+                Sample::Slow
+            };
             return FamilyAttempt {
                 outcome: FamilyOutcome {
-                    sample: Sample::Fast,
+                    sample,
                     dialed: Some(addr),
                     ok: true,
-                    connect_ms: Some(tcp_ms),
+                    tcp_ms: Some(tcp_ms),
+                    method_ms: Some(method_ms),
                     candidates: Vec::new(),
                     attempts,
                     reason: None,
@@ -2487,48 +2520,62 @@ mod imp {
                 dial_ok: true,
             };
         }
+        // Candidates existed and none of them completed the method inside the
+        // budget: the failure vote. The address is reported when TCP answered,
+        // which separates "the method broke" from "nothing is there" for the
+        // hosts plan and the panel. `attempts` and `candidates` share an index.
+        let answered = candidates
+            .iter()
+            .zip(attempts.iter())
+            .find(|(_, attempt)| attempt.tcp_ms.is_some())
+            .map(|(candidate, attempt)| (candidate.addr, attempt.tcp_ms.unwrap_or(0)));
+        let dial_failed = answered.is_none();
         FamilyAttempt {
             outcome: FamilyOutcome {
-                sample: Sample::Slow,
-                dialed: None,
+                sample: Sample::Failed,
+                dialed: answered.map(|(addr, _)| addr),
                 ok: false,
-                connect_ms: attempts.iter().filter_map(|a| a.tcp_ms).max(),
+                tcp_ms: answered.map(|(_, ms)| ms),
+                method_ms: None,
                 candidates: Vec::new(),
                 attempts,
-                reason: Some("没有候选在基线阈值内通过 TLS/HTTP".to_string()),
+                reason: Some(format!(
+                    "没有候选在 {}ms 预算内完成 TLS/HTTP",
+                    method_budget_ms()
+                )),
             },
-            dial_failed: false,
+            dial_failed,
             dial_ok: false,
         }
     }
 
-    fn accept_ms_for(domain: &str) -> u64 {
-        crate::smart::accept_ms_for(domain, crate::local_minute() as u16)
+    /// The one budget a direct candidate gets, shared by the connect, the TLS
+    /// handshake and the request/response head. `SMARTVPN_DIAL_MS` overrides it
+    /// for a diagnostic run; the floor keeps an env typo from turning every
+    /// probe into a failure.
+    fn method_budget_ms() -> u64 {
+        std::env::var("SMARTVPN_DIAL_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(sv_smart::METHOD_BUDGET_MS)
+            .max(500)
     }
 
-    /// The fastest success inside the budget. All candidates have already
-    /// finished by the time this runs, so the first success can no longer hide
-    /// a better address or one the live flow proved stale.
-    pub(super) fn choose_success(
-        successes: &[(usize, u64, u64)],
-        accept_ms: u64,
-    ) -> Option<(usize, u64, u64)> {
+    /// How long a candidate task may overrun the budget before the round stops
+    /// waiting for it. Small on purpose: the overrun still reports its TCP time,
+    /// and the round's own caller bounds the whole pass.
+    const ROUND_GRACE_MS: u64 = 250;
+
+    /// The round's single selection among the successes: fastest full method
+    /// time, `tcp_ms` as the tie-break, candidate order after that. All
+    /// candidates have already finished by the time this runs, so the first
+    /// success can no longer hide a better address or one the live flow proved
+    /// stale.
+    pub(super) fn choose_success(successes: &[(usize, u64, u64)]) -> Option<(usize, u64, u64)> {
         successes
             .iter()
             .copied()
-            .filter(|(_, tcp, _)| accept_decision(Some(*tcp), accept_ms).0)
-            .min_by_key(|(_, tcp, _)| *tcp)
-    }
-
-    pub(super) fn accept_decision(tcp_ms: Option<u64>, accept_ms: u64) -> (bool, Option<String>) {
-        match tcp_ms {
-            None => (false, Some("TCP 建连失败".to_string())),
-            Some(ms) if ms <= accept_ms => (true, None),
-            Some(ms) => (
-                false,
-                Some(format!("方法成功但 TCP {}ms 超过基线阈值 {}ms", ms, accept_ms)),
-            ),
-        }
+            .min_by_key(|(_, tcp_ms, method_ms)| (*method_ms, *tcp_ms))
     }
 
     pub(super) fn mark_unfinished(attempts: &mut [MethodAttempt], timed_out: bool) {
@@ -2594,22 +2641,31 @@ mod imp {
         (kept, retained)
     }
 
+    /// One candidate under one deadline: the TCP connect, the TLS handshake and
+    /// the request/response head all share [`method_budget_ms`]. It answers
+    /// whether the method completed, the TCP connect time (`None` when the
+    /// connect itself failed, which is the "nothing is there" case), and the
+    /// elapsed time of the whole attempt — the number the round ranks by.
     async fn probe_method(
         spec: &ProbeSpec,
         addr: SocketAddr,
         if_index: u32,
-    ) -> (bool, Option<u64>) {
-        let budget = dial_budget();
-        let connect_started = Instant::now();
+    ) -> (bool, Option<u64>, u64) {
+        let budget = Duration::from_millis(method_budget_ms());
+        let started = Instant::now();
+        let elapsed = |started: Instant| started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let tcp = match connect_pinned(if_index, addr, budget).await {
             Ok(tcp) => tcp,
-            Err(_) => return (false, None),
+            Err(_) => return (false, None, elapsed(started)),
         };
-        let tcp_ms = connect_started
-            .elapsed()
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
+        let tcp_ms = elapsed(started);
         let _ = tcp.set_nodelay(true);
+        let left = budget.saturating_sub(Duration::from_millis(tcp_ms));
+        if left.is_zero() {
+            // The connect alone spent the budget: there is no time left for the
+            // method, and an over-budget candidate is a failure, not a slow one.
+            return (false, Some(tcp_ms), elapsed(started));
+        }
         let attempt = async {
             match spec.method {
                 Method::Tls => {
@@ -2622,18 +2678,10 @@ mod imp {
                 }
             }
         };
-        let ok = tokio::time::timeout(budget, attempt)
+        let ok = tokio::time::timeout(left, attempt)
             .await
             .is_ok_and(|result| result.is_ok());
-        (ok, Some(tcp_ms))
-    }
-
-    fn dial_budget() -> Duration {
-        let ms = std::env::var("SMARTVPN_DIAL_MS")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(4000);
-        Duration::from_millis(ms.max(500))
+        (ok, Some(tcp_ms), elapsed(started))
     }
 
     async fn connect_pinned(
@@ -2749,14 +2797,15 @@ mod imp {
                 outcome: FamilyOutcome {
                     sample,
                     dialed: None,
-                    ok: sample == Sample::Fast,
-                    connect_ms: None,
+                    ok: matches!(sample, Sample::Fast | Sample::Slow),
+                    tcp_ms: None,
+                    method_ms: None,
                     candidates: Vec::new(),
                     attempts: Vec::new(),
                     reason: None,
                 },
-                dial_failed: sample == Sample::Slow,
-                dial_ok: sample == Sample::Fast,
+                dial_failed: sample == Sample::Failed,
+                dial_ok: matches!(sample, Sample::Fast | Sample::Slow),
             }
         }
 
@@ -2773,7 +2822,7 @@ mod imp {
                     if call == 3 || call == 6 {
                         attempt(Sample::Fast)
                     } else {
-                        attempt(Sample::Slow)
+                        attempt(Sample::Failed)
                     }
                 }
             };
@@ -2790,7 +2839,7 @@ mod imp {
                 &invalidate,
             )
             .await;
-            assert_eq!(round.sample, Sample::Slow);
+            assert_eq!(round.sample, Sample::Failed);
             assert_eq!(lookups.load(Ordering::SeqCst), 1, "no retry on strike one");
             assert_eq!(invalidations.load(Ordering::SeqCst), 0);
 
@@ -2826,7 +2875,7 @@ mod imp {
                 &invalidate,
             )
             .await;
-            assert_eq!(round.sample, Sample::Slow);
+            assert_eq!(round.sample, Sample::Failed);
             assert_eq!(lookups.load(Ordering::SeqCst), 4);
             assert_eq!(invalidations.load(Ordering::SeqCst), 1);
 
@@ -2947,10 +2996,17 @@ mod imp {
             let v4 = ProbeFamily {
                 sample: attempt.outcome.sample,
                 addr: attempt.outcome.dialed.map(|addr| addr.to_string()),
-                ms: attempt.outcome.connect_ms,
+                method_ms: attempt.outcome.method_ms,
+                tcp_ms: attempt.outcome.tcp_ms,
                 ok: attempt.outcome.ok,
             };
-            let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+            let v6 = ProbeFamily {
+                sample: Sample::NotMeasured,
+                addr: None,
+                method_ms: None,
+                tcp_ms: None,
+                ok: false,
+            };
             let updated = update_live(
                 &spec,
                 attempt.outcome.sample,
@@ -2995,7 +3051,7 @@ mod imp {
             crate::mark_takeover(false);
             crate::set_egress_if(0);
 
-            assert_eq!(attempt.outcome.sample, Sample::Slow);
+            assert_eq!(attempt.outcome.sample, Sample::Failed);
             assert_eq!(
                 attempt.outcome.attempts.len(),
                 1,
@@ -3007,9 +3063,9 @@ mod imp {
                 "a failed retest must not clear the quarantine"
             );
 
-            let v4 = ProbeFamily { sample: Sample::Slow, addr: None, ms: None, ok: false };
-            let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
-            let updated = update_live(&spec, Sample::Slow, Sample::NotMeasured, (v4, v6), 1_000, 0);
+            let v4 = ProbeFamily { sample: Sample::Failed, addr: None, method_ms: None, tcp_ms: None, ok: false };
+            let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+            let updated = update_live(&spec, Sample::Failed, Sample::NotMeasured, (v4, v6), 1_000, 0);
             assert!(
                 updated.and_then(|entry| entry.pin).is_none(),
                 "a failed fallback publishes no pin"
@@ -3307,8 +3363,8 @@ mod tests {
 
     #[test]
     fn only_selected_families_can_produce_a_pin() {
-        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(20), ok: true };
-        let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(10), ok: true };
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(20), tcp_ms: Some(20), ok: true };
+        let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), method_ms: Some(10), tcp_ms: Some(10), ok: true };
         let pin = super::imp::chosen_pin(State::Free, &[sv_smart::Family::V4], &v4, &v6, 1).unwrap();
         assert_eq!(pin.family, sv_smart::Family::V4);
         assert_eq!(pin.ips, vec!["203.0.113.9".to_string()]);
@@ -3349,7 +3405,7 @@ mod tests {
           "request": "",
           "auto_http": false,
           "interval_s": 300,
-          "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 5},
+          "thresholds": {"slow_ms": 900},
           "state": "tunnel",
           "manual": true,
           "generation": 3,
@@ -3384,7 +3440,7 @@ mod tests {
           "request": "",
           "auto_http": false,
           "interval_s": 300,
-          "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 5},
+          "thresholds": {"slow_ms": 900},
           "state": "tunnel",
           "manual": true,
           "generation": 3,
@@ -3667,24 +3723,31 @@ mod tests {
         }
     }
 
+    /// The selection ranks by the time the configured method took, not by the
+    /// TCP leg: a candidate that answers later wins over one that connects
+    /// faster and then stalls.
     #[test]
-    fn a_method_success_over_the_tcp_budget_is_not_accepted() {
-        assert_eq!(super::imp::accept_decision(Some(80), 193), (true, None));
-        let (take, reason) = super::imp::accept_decision(Some(200), 193);
-        assert!(!take);
-        assert!(reason.as_deref().unwrap_or("").contains("超过基线阈值"));
-        assert!(!super::imp::accept_decision(None, 193).0);
-    }
-
-    #[test]
-    fn choice_uses_the_fastest_success_after_all_candidates() {
-        let successes = [(0usize, 120u64, 300u64), (1, 40, 200), (2, 500, 600)];
-        assert_eq!(super::imp::choose_success(&successes, 150), Some((1, 40, 200)));
+    fn choice_ranks_by_the_full_method_not_the_tcp_leg() {
+        // (index, tcp_ms, method_ms): the 172 ms dial answered in 2091 ms, the
+        // 104 ms dial in 1378 ms.
         assert_eq!(
-            super::imp::choose_success(&[(0, 200, 300)], 150),
-            None,
-            "a success over budget is not accepted"
+            super::imp::choose_success(&[(0usize, 172u64, 2091u64), (1, 104, 1378)]),
+            Some((1, 104, 1378)),
+            "the faster dial must not win the selection"
         );
+        // 4227 ms of dial plus 14 ms of TLS/HTTP still beats a 37 ms dial that
+        // spent 4251 ms on the method: the budget decides together with the
+        // method time, not the connect leg alone.
+        assert_eq!(
+            super::imp::choose_success(&[(0, 4227, 4241), (1, 37, 4251)]),
+            Some((0, 4227, 4241))
+        );
+        assert_eq!(
+            super::imp::choose_success(&[(0, 300, 400), (1, 120, 400)]),
+            Some((1, 120, 400)),
+            "a tie on the method falls back to the TCP leg"
+        );
+        assert_eq!(super::imp::choose_success(&[]), None);
     }
 
     #[test]
@@ -3693,7 +3756,7 @@ mod tests {
             addr: "203.0.113.9".into(),
             source: "223.5.5.5".into(),
             ok: false,
-            accepted: false,
+            chosen: false,
             tested: false,
             tcp_ms: None,
             method_ms: None,
@@ -3705,12 +3768,31 @@ mod tests {
         assert_eq!(timed_out[0].reason.as_deref(), Some("方法超时"));
     }
 
-
+    /// One budget, one boundary: the row's `slow_ms` splits a success into
+    /// `Fast`/`Slow`, and the method budget is the outer edge past which a
+    /// method is a failure rather than a slow answer.
     #[test]
-    fn sample_mapping_is_strict_at_the_threshold() {
+    fn sample_mapping_is_strict_at_the_threshold_and_the_budget() {
         assert_eq!(timed_sample(true, 800, 800), Sample::Fast);
         assert_eq!(timed_sample(true, 801, 800), Sample::Slow);
-        assert_eq!(timed_sample(false, 5, 800), Sample::Slow);
+        assert_eq!(timed_sample(false, 5, 800), Sample::Failed);
+        // 4.2 s is never `Slow`: an over-budget method did not answer.
+        assert_eq!(sv_smart::METHOD_BUDGET_MS, 4_000);
+        assert_eq!(
+            timed_sample(true, sv_smart::METHOD_BUDGET_MS + 1, 800),
+            Sample::Failed
+        );
+        assert_eq!(
+            timed_sample(true, 4_200, 800),
+            Sample::Failed,
+            "a 4.2 s answer is a failure, not a slow success"
+        );
+        assert_eq!(
+            timed_sample(false, 4_200, 800),
+            Sample::Failed,
+            "and a failed method is a failure at any time"
+        );
+        assert_eq!(timed_sample(true, sv_smart::METHOD_BUDGET_MS, 800), Sample::Slow);
     }
 
     #[test]
@@ -3747,7 +3829,7 @@ mod tests {
     }
 
     #[test]
-    fn test_report_maps_fast_slow_and_absent_with_the_candidate_table() {
+    fn test_report_maps_fast_failed_and_absent_with_the_candidate_table() {
         use crate::resolve::{Candidate, Family};
         let addr: std::net::IpAddr = "203.0.113.7".parse().expect("v4");
         let candidate = Candidate {
@@ -3765,7 +3847,7 @@ mod tests {
             Some(12),
             vec![candidate.clone()],
             Vec::new(),
-            None,
+            Some(12),
             None,
         ))
         .expect("serialize");
@@ -3773,7 +3855,8 @@ mod tests {
         assert_eq!(fast["sample"], "fast");
         assert_eq!(fast["chosen"], "203.0.113.7");
         assert_eq!(fast["method_ok"], true);
-        assert_eq!(fast["connect_ms"], 12);
+        assert_eq!(fast["tcp_ms"], 12);
+        assert_eq!(fast["method_ms"], 12);
         assert_eq!(
             fast["candidates"][0],
             serde_json::json!({
@@ -3785,21 +3868,28 @@ mod tests {
         );
         assert!(fast.get("reason").is_none(), "no reason on a good dial");
 
-        let slow = serde_json::to_value(family_test(
+        // Over the budget there is no slow answer: the dial is reported, the
+        // method is not.
+        let failed = serde_json::to_value(family_test(
             Family::V4,
             timed_sample(true, 4_001, 800),
             Some(addr),
-            true,
+            false,
             Some(4_001),
             vec![candidate],
             Vec::new(),
             None,
-            None,
+            Some("没有候选在 4000ms 预算内完成 TLS/HTTP".into()),
         ))
         .expect("serialize");
-        assert_eq!(slow["sample"], "slow");
-        assert_eq!(slow["method_ok"], true);
-        assert_eq!(slow["connect_ms"], 4_001);
+        assert_eq!(failed["sample"], "failed");
+        assert_eq!(failed["method_ok"], false);
+        assert_eq!(failed["tcp_ms"], 4_001);
+        assert!(
+            failed["method_ms"].is_null(),
+            "an over-budget method has no time to show"
+        );
+        assert_eq!(failed["chosen"], "203.0.113.7", "the dial is still shown");
 
         let absent = serde_json::to_value(family_test(
             Family::V6,
@@ -4059,6 +4149,12 @@ mod tests {
             raw["profiles"][1], before["profiles"][1],
             "the inactive profile keeps its bytes"
         );
+        // The commit writes the store and nothing else: the dead curve file a
+        // pre-removal build used to keep beside it does not come back.
+        assert!(
+            !path.with_file_name("smart-baseline.json").exists(),
+            "a committed round recreates no legacy curve file"
+        );
         cleanup(&path);
     }
 
@@ -4183,13 +4279,15 @@ mod tests {
         let v4 = ProbeFamily {
             sample: Sample::Fast,
             addr: Some("203.0.113.9".into()),
-            ms: Some(9),
+            method_ms: Some(9),
+            tcp_ms: Some(9),
             ok: true,
         };
         let v6 = ProbeFamily {
             sample: Sample::NotMeasured,
             addr: None,
-            ms: None,
+            method_ms: None,
+            tcp_ms: None,
             ok: false,
         };
         let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
@@ -4292,29 +4390,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_profiles_curves_are_in_memory() {
-        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _smart = crate::smart::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        install_active("A", &["a.example.com"]);
-        let installed = crate::smart::install_baselines(vec![
-            sv_smart::Baseline::new("a.example.com", 7),
-            sv_smart::Baseline::new("b.example.com", 7),
-        ]);
-        assert_eq!(installed, 1, "another profile's curve stays on disk");
-        let views = crate::smart::baseline_views(0);
-        assert!(views.contains_key("a.example.com"));
-        assert!(!views.contains_key("b.example.com"));
-        assert_eq!(
-            crate::smart::baselines_snapshot()
-                .iter()
-                .map(|curve| curve.domain.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a.example.com"]
-        );
-        install_active("A", &[]);
-    }
-
-    #[test]
     fn persist_skips_an_unknown_domain_without_touching_the_bytes() {
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("unknown");
@@ -4372,8 +4447,8 @@ mod tests {
             epoch,
             families: vec![sv_smart::Family::V4],
         };
-        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true };
-        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
         let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
             .expect("a pin change must be returned for persistence");
         assert_eq!(updated.pin.as_ref().and_then(|p| p.ips.first()).map(String::as_str), Some("203.0.113.9"));
@@ -4381,8 +4456,8 @@ mod tests {
 
         // A later round that measures the same address must not rewrite the
         // file: the watcher would otherwise run a second hosts sync per round.
-        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true };
-        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
         assert!(
             super::imp::update_live(
                 &spec,
@@ -4425,8 +4500,8 @@ mod tests {
             epoch,
             families: vec![sv_smart::Family::V4],
         };
-        let failed = ProbeFamily { sample: Sample::Slow, addr: None, ms: None, ok: false };
-        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+        let failed = ProbeFamily { sample: Sample::Failed, addr: None, method_ms: None, tcp_ms: None, ok: false };
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
 
         // v4 dial failed and the tunnel is off: ForceV4 -> Free commits, but
         // there is no new address, so the old pin must survive.
@@ -4439,7 +4514,7 @@ mod tests {
         let epoch = install(model, "A");
         let updated = super::imp::update_live(
             &make_spec(epoch),
-            Sample::Slow,
+            Sample::Failed,
             Sample::NotMeasured,
             (failed.clone(), untouched.clone()),
             2_000,
@@ -4468,7 +4543,7 @@ mod tests {
         let epoch = install(model, "A");
         let updated = super::imp::update_live(
             &make_spec(epoch),
-            Sample::Slow,
+            Sample::Failed,
             Sample::NotMeasured,
             (failed, untouched),
             3_000,
@@ -4507,8 +4582,8 @@ mod tests {
             epoch,
             families: vec![sv_smart::Family::V4, sv_smart::Family::V6],
         };
-        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true };
-        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false };
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
         let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, v6), 1_000, 0)
             .expect("a fresh pin is a change worth committing");
         assert_eq!(
@@ -4528,8 +4603,8 @@ mod tests {
             LastProbe {
                 at_ms: 10,
                 target: String::new(),
-                v4: ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(9), ok: true },
-                v6: ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(9), ok: true },
+                v4: ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true },
+                v6: ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true },
             },
         );
         record_last_probe(
@@ -4537,8 +4612,8 @@ mod tests {
             LastProbe {
                 at_ms: 20,
                 target: String::new(),
-                v4: ProbeFamily { sample: Sample::Absent, addr: None, ms: None, ok: false },
-                v6: ProbeFamily { sample: Sample::NotMeasured, addr: None, ms: None, ok: false },
+                v4: ProbeFamily { sample: Sample::Absent, addr: None, method_ms: None, tcp_ms: None, ok: false },
+                v6: ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false },
             },
         );
         let last = last_probe(name).expect("recorded");
@@ -4549,20 +4624,23 @@ mod tests {
 
     #[test]
     fn the_pin_records_the_exit_each_state_would_use() {
-        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), ms: Some(40), ok: true };
-        let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), ms: Some(12), ok: true };
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(40), tcp_ms: Some(40), ok: true };
+        let v6 = ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), method_ms: Some(12), tcp_ms: Some(12), ok: true };
         let both = [sv_smart::Family::V4, sv_smart::Family::V6];
 
-        // Free: the probe picks the fastest measured family; hosts is written
-        // from this pin, so it must exist.
+        // Free: the probe picks the family that answered the method fastest;
+        // hosts is written from this pin, so it must exist.
         let free = super::imp::chosen_pin(sv_smart::State::Free, &both, &v4, &v6, 7).expect("free pin");
         assert_eq!(free.ips, vec!["2001:db8::9".to_string()]);
         assert_eq!(free.family, sv_smart::Family::V6);
 
-        // Fast beats a quicker slow measurement (a failed handshake is fast).
-        let slow_v4 = ProbeFamily { sample: Sample::Slow, addr: Some("203.0.113.9".into()), ms: Some(5), ok: true };
+        // The verdict label is not a preference: the full method time decides.
+        // A `Slow` exit that answered in 5 ms is the better exit, and pinning
+        // it is what keeps a slow-but-working address in the hosts block.
+        let slow_v4 = ProbeFamily { sample: Sample::Slow, addr: Some("203.0.113.9".into()), method_ms: Some(5), tcp_ms: Some(5), ok: true };
         let free = super::imp::chosen_pin(sv_smart::State::Free, &both, &slow_v4, &v6, 7).expect("free pin");
-        assert_eq!(free.family, sv_smart::Family::V6);
+        assert_eq!(free.family, sv_smart::Family::V4);
+        assert_eq!(free.ips, vec!["203.0.113.9".to_string()]);
 
         let forced = super::imp::chosen_pin(sv_smart::State::ForceV6, &both, &v4, &v6, 7).expect("forced pin");
         assert_eq!(forced.ips, vec!["2001:db8::9".to_string()]);
@@ -4570,7 +4648,7 @@ mod tests {
         assert_eq!(forced_v4.ips, vec!["203.0.113.9".to_string()]);
 
         assert!(super::imp::chosen_pin(sv_smart::State::Tunnel, &both, &v4, &v6, 7).is_none());
-        let absent = ProbeFamily { sample: Sample::Absent, addr: None, ms: None, ok: false };
+        let absent = ProbeFamily { sample: Sample::Absent, addr: None, method_ms: None, tcp_ms: None, ok: false };
         assert!(
             super::imp::chosen_pin(sv_smart::State::ForceV4, &both, &absent, &absent, 7).is_none(),
             "no measurement this round must not invent a pin"
@@ -4580,9 +4658,10 @@ mod tests {
     #[test]
     fn a_failed_method_has_no_usable_address() {
         let failed = ProbeFamily {
-            sample: Sample::Slow,
+            sample: Sample::Failed,
             addr: Some("203.0.113.9".into()),
-            ms: Some(5),
+            method_ms: None,
+            tcp_ms: Some(5),
             ok: false,
         };
         assert!(
@@ -4592,9 +4671,10 @@ mod tests {
         assert!(failed.method_failed(), "TCP answered but the method failed");
 
         let dead = ProbeFamily {
-            sample: Sample::Slow,
+            sample: Sample::Failed,
             addr: None,
-            ms: None,
+            method_ms: None,
+            tcp_ms: None,
             ok: false,
         };
         assert!(dead.measured_addr().is_none());
@@ -4604,7 +4684,8 @@ mod tests {
         let usable = ProbeFamily {
             sample: Sample::Slow,
             addr: Some("203.0.113.9".into()),
-            ms: Some(5),
+            method_ms: Some(5),
+            tcp_ms: Some(5),
             ok: true,
         };
         assert_eq!(usable.measured_addr(), Some("203.0.113.9"));
@@ -4680,7 +4761,7 @@ mod tests {
         let mut live = profile_of(&path, "A");
         let entry = &mut live.domains[0];
         assert_eq!(
-            entry.apply(Sample::Slow, Sample::Slow, 61_000),
+            entry.apply(Sample::Failed, Sample::Failed, 61_000),
             Some(State::Tunnel)
         );
         entry.generation = entry.generation.saturating_add(1);
