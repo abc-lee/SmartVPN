@@ -1360,15 +1360,27 @@ fn live_selection_rev(profile: &str, domain: &str) -> Option<u64> {
 /// unclaimed open slot therefore ages out and is capacity-evicted exactly like a
 /// published answer. If everything left is unevictable the cap simply waits; the
 /// next round end makes room.
-fn prune_rounds(map: &mut HashMap<(String, String), RoundOutcome>, now: u64) {
-    let reclaimable = |slot: &RoundOutcome| slot.outcome.is_some() || slot.join_set.is_empty();
-    map.retain(|_, slot| {
-        !reclaimable(slot) || now.saturating_sub(slot.at_ms) < ROUND_OUTCOME_TTL_MS
+///
+/// `keep` is the entry the caller is about to write. It is exempt from both
+/// passes: a round whose slot aged out before the round finished still owns that
+/// round's verdict, and reclaiming the slot here would let the caller recreate it
+/// at whatever rev is live now — stamping an answer measured against an older row
+/// as the one a joiner at the current rev is entitled to.
+fn prune_rounds(
+    map: &mut HashMap<(String, String), RoundOutcome>,
+    now: u64,
+    keep: Option<&(String, String)>,
+) {
+    let reclaimable = |slot_key: &(String, String), slot: &RoundOutcome| {
+        keep != Some(slot_key) && (slot.outcome.is_some() || slot.join_set.is_empty())
+    };
+    map.retain(|slot_key, slot| {
+        !reclaimable(slot_key, slot) || now.saturating_sub(slot.at_ms) < ROUND_OUTCOME_TTL_MS
     });
     while map.len() >= sv_smart::MAX_DOMAINS {
         let oldest = map
             .iter()
-            .filter(|(_, slot)| reclaimable(slot))
+            .filter(|(slot_key, slot)| reclaimable(slot_key, slot))
             .min_by_key(|(_, slot)| slot.at_ms)
             .map(|(key, _)| key.clone());
         match oldest {
@@ -1404,10 +1416,11 @@ pub fn begin_round(profile: &str, domain: &str) -> Option<RoundOutcome> {
     }
     let base_rev = live_selection_rev(profile, domain)?;
     let now = now_ms();
+    let key = (profile.to_string(), domain.to_string());
     let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
-    prune_rounds(&mut map, now);
+    prune_rounds(&mut map, now, Some(&key));
     let slot = map
-        .entry((profile.to_string(), domain.to_string()))
+        .entry(key)
         .or_insert_with(|| RoundOutcome {
             base_rev,
             validated_rev: 0,
@@ -1433,10 +1446,11 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
     }
     let base_rev = live_selection_rev(profile, domain)?;
     let now = now_ms();
+    let key = (profile.to_string(), domain.to_string());
     let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
-    prune_rounds(&mut map, now);
+    prune_rounds(&mut map, now, Some(&key));
     let slot = map
-        .entry((profile.to_string(), domain.to_string()))
+        .entry(key)
         .or_insert_with(|| RoundOutcome {
             base_rev,
             validated_rev: 0,
@@ -1463,10 +1477,14 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
 /// row. A flow that asks after the publication then joins a slot whose base rev
 /// is the current one, so §14.3's coverage and §15.2's `base_rev >= from_rev`
 /// hold for it instead of a late joiner reading a verdict as an answer to an
-/// older rev.
+/// older rev. A slot that already exists keeps its own `base_rev`: the round
+/// publishing into it owns the rev it started at, and the reclaim pass is told
+/// not to take this entry (`prune_rounds`' `keep`), even if the slot aged out
+/// while the round was still running.
 ///
-/// Callers must hold no routing lock: stamping an unclaimed slot reads the
-/// published snapshot, so a call from inside
+/// This function reads the published routing snapshot **unconditionally**, on
+/// every call and before the map lock — whether or not the slot exists. Callers
+/// must therefore hold no routing lock on any call: doing it from inside
 /// [`crate::routing::update_smart`]'s write region would nest a read in that
 /// write on the same thread (the same rule [`begin_round`] carries).
 pub fn publish_round_outcome(
@@ -1478,15 +1496,17 @@ pub fn publish_round_outcome(
     if domain.is_empty() {
         return None;
     }
-    // The routing read happens before the map lock, the same order every entry
-    // point keeps.
+    // The routing read happens **before** the map lock and on every call, so a
+    // caller must hold no routing lock here; the order is the same one every
+    // other entry point keeps.
     let live_rev = live_selection_rev(profile, domain);
     let now = now_ms();
+    let key = (profile.to_string(), domain.to_string());
     let published = {
         let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
-        prune_rounds(&mut map, now);
+        prune_rounds(&mut map, now, Some(&key));
         let slot = map
-            .entry((profile.to_string(), domain.to_string()))
+            .entry(key)
             .or_insert_with(|| RoundOutcome {
                 base_rev: live_rev.unwrap_or(validated_rev),
                 validated_rev: 0,
@@ -6161,7 +6181,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(("p".to_string(), "fresh.example".to_string()), slot(now - ROUND_OUTCOME_TTL_MS + 1));
         map.insert(("p".to_string(), "stale.example".to_string()), slot(now - ROUND_OUTCOME_TTL_MS));
-        prune_rounds(&mut map, now);
+        prune_rounds(&mut map, now, None);
         assert!(map.contains_key(&("p".to_string(), "fresh.example".to_string())));
         assert!(
             !map.contains_key(&("p".to_string(), "stale.example".to_string())),
@@ -6177,7 +6197,7 @@ mod tests {
                 slot(now - i as u64),
             );
         }
-        prune_rounds(&mut map, now);
+        prune_rounds(&mut map, now, None);
         assert_eq!(map.len(), sv_smart::MAX_DOMAINS - 1, "one slot's room for the write");
         assert!(
             !map.contains_key(&("p".to_string(), format!("cap-{}.example", sv_smart::MAX_DOMAINS - 1))),
@@ -6212,7 +6232,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(live.clone(), running());
         map.insert(("p".to_string(), "stale.example".to_string()), published(now - ROUND_OUTCOME_TTL_MS));
-        prune_rounds(&mut map, now);
+        prune_rounds(&mut map, now, None);
         assert!(map.contains_key(&live), "a running round outlives the TTL");
         assert!(
             !map.contains_key(&("p".to_string(), "stale.example".to_string())),
@@ -6225,7 +6245,7 @@ mod tests {
         for i in 0..sv_smart::MAX_DOMAINS {
             map.insert(("p".to_string(), format!("cap-{i}.example")), published(now - i as u64));
         }
-        prune_rounds(&mut map, now);
+        prune_rounds(&mut map, now, None);
         assert!(map.contains_key(&live), "capacity pressure does not cancel a round");
         assert_eq!(map.len(), sv_smart::MAX_DOMAINS - 1, "still one slot's room for the write");
         assert!(
@@ -6239,7 +6259,7 @@ mod tests {
         for i in 0..=sv_smart::MAX_DOMAINS {
             all.insert(("p".to_string(), format!("run-{i}.example")), running());
         }
-        prune_rounds(&mut all, now);
+        prune_rounds(&mut all, now, None);
         assert_eq!(all.len(), sv_smart::MAX_DOMAINS + 1, "a running slot is never a victim");
     }
 
@@ -6281,7 +6301,7 @@ mod tests {
                 at_ms: now - ROUND_OUTCOME_TTL_MS - 1,
             },
         );
-        prune_rounds(&mut map, now);
+        prune_rounds(&mut map, now, None);
         assert!(!map.contains_key(&empty), "an unclaimed open round ages out");
         assert!(map.contains_key(&joined), "a round with joiners does not");
         assert!(
@@ -6297,7 +6317,7 @@ mod tests {
             map.insert(("p".to_string(), format!("waited-{i}.example")), waited(now - i as u64 - 1));
         }
         assert_eq!(map.len(), sv_smart::MAX_DOMAINS);
-        prune_rounds(&mut map, now);
+        prune_rounds(&mut map, now, None);
         assert!(!map.contains_key(&empty), "the unclaimed round is the victim");
         assert_eq!(
             map.len(),
@@ -6310,6 +6330,90 @@ mod tests {
                 "waited-{i} survives capacity pressure"
             );
         }
+    }
+
+    #[test]
+    fn a_late_publication_keeps_the_round_it_belongs_to() {
+        // §14.2 with §14.3: a round whose slot TTL-expired before it finished
+        // still owns its verdict. If the reclaim ate the slot, the publication
+        // would recreate it at the rev that happens to be live *now* — stamping a
+        // verdict measured against an older row as the answer a joiner at the
+        // current rev is entitled to.
+        let profile = "round-late";
+        let name = "late-publish.example";
+        let key = (profile.to_string(), name.to_string());
+        let published = {
+            let map = round_outcomes();
+            let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+            // An open round that expired long ago: `at_ms` is 0, so any reclaim
+            // pass sees it as past the TTL. `base_rev` 3 is the rev it started at.
+            map.insert(
+                key.clone(),
+                RoundOutcome {
+                    base_rev: 3,
+                    validated_rev: 0,
+                    join_set: HashSet::new(),
+                    outcome: None,
+                    at_ms: 0,
+                },
+            );
+            drop(map);
+            // The pass that used to eat it, called with the caller's own key.
+            let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
+            prune_rounds(&mut map, now_ms(), Some(&key));
+            let kept = map.get(&key).expect("the publishing round is never reclaimed").clone();
+            drop(map);
+            assert_eq!(kept.base_rev, 3, "its own round survives the reclaim");
+
+            // No live row under this profile, so a recreated slot would have been
+            // stamped from the receipt rev the pass reports.
+            publish_round_outcome(profile, name, Outcome::NoAlternative, 5).expect("published")
+        };
+        assert_eq!(
+            published.base_rev,
+            3,
+            "a late verdict keeps the rev its round started at, not the receipt's"
+        );
+        assert_eq!(published.validated_rev, 5, "the receipt is still recorded");
+        assert_eq!(published.join_set, HashSet::new());
+
+        // A joiner at the current rev is not covered by that verdict — and would
+        // have been, had the slot been recreated at the rev it validated.
+        #[cfg(windows)]
+        {
+            let joiner = crate::watchdog::ProbeIdentity {
+                id: 91,
+                profile: profile.into(),
+                domain: name.into(),
+                selection_rev: 5,
+                ..crate::watchdog::ProbeIdentity::unmanaged(
+                    profile,
+                    "203.0.113.43:443".parse().unwrap(),
+                    None,
+                    0,
+                )
+            };
+            assert!(
+                !joiner.covered_by(&published),
+                "a rev-5 flow is not covered by a round that started at rev 3"
+            );
+            let recreated = RoundOutcome {
+                base_rev: 5,
+                validated_rev: 5,
+                join_set: HashSet::from([91u64]),
+                outcome: Some(Outcome::NoAlternative),
+                at_ms: published.at_ms,
+            };
+            assert!(
+                joiner.covered_by(&recreated),
+                "which is exactly the wrong answer the recreate used to hand it"
+            );
+        }
+
+        round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 }
 
