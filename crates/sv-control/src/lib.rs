@@ -1471,11 +1471,14 @@ async fn smart(
                     // and the planner would then refuse it. So does the round
                     // receipt (§7): it names whether the engine's last answer
                     // was a confirmed commit, and it never belongs in the file.
+                    // Neither does the `round` object — the slot facts behind
+                    // that word are the probe layer's, not editable model.
                     for key in [
                         "state",
                         "generation",
                         "selection_rev",
                         "receipt",
+                        "round",
                         "manual",
                         "next_check_at",
                         "last",
@@ -2561,6 +2564,13 @@ mod tests {
                     "generation": 1,
                     "selection_rev": 7,
                     "receipt": "verified",
+                    "round": {
+                        "outcome": "alternative",
+                        "base_rev": 4,
+                        "validated_rev": 7,
+                        "joined": 2,
+                        "age_ms": 120
+                    },
                     "manual": false,
                     "next_check_at": 1_234,
                     "last": {"v4": "fast", "v6": "absent"},
@@ -2594,6 +2604,14 @@ mod tests {
             "the row shows whether its last round's commit was confirmed: {card}"
         );
         assert_eq!(
+            card["domains"][0]["round"]["outcome"], "alternative",
+            "the row names the round that owns its slot: {card}"
+        );
+        assert_eq!(card["domains"][0]["round"]["base_rev"], 4u64, "{card}");
+        assert_eq!(card["domains"][0]["round"]["validated_rev"], 7u64, "{card}");
+        assert_eq!(card["domains"][0]["round"]["joined"], 2u64, "{card}");
+        assert_eq!(card["domains"][0]["round"]["age_ms"], 120u64, "{card}");
+        assert_eq!(
             card["diagnostics"]["superseded_pool"]["entries"], 3u64,
             "the pool size rides the card root: {card}"
         );
@@ -2611,6 +2629,10 @@ mod tests {
         assert!(
             card["smart"]["domains"][0].get("receipt").is_none(),
             "a receipt in the edit base would be saved back into smart.json: {card}"
+        );
+        assert!(
+            card["smart"]["domains"][0].get("round").is_none(),
+            "a round object in the edit base would be saved back too: {card}"
         );
         assert!(
             card["smart"].get("diagnostics").is_none(),
@@ -2636,6 +2658,13 @@ mod tests {
                     "manual": false,
                     "selection_rev": 7,
                     "receipt": "verified",
+                    "round": {
+                        "outcome": "alternative",
+                        "base_rev": 4,
+                        "validated_rev": 7,
+                        "joined": 2,
+                        "age_ms": 120
+                    },
                 }],
                 "diagnostics": {
                     "superseded_pool": {"entries": 99, "oldest_silence_ms": 9}
@@ -2648,8 +2677,12 @@ mod tests {
             out["smart"]["domains"][0].get("receipt").is_none(),
             "the PUT response's edit base omits the echoed keys: {out}"
         );
+        assert!(
+            out["smart"]["domains"][0].get("round").is_none(),
+            "the round object is dropped like the receipt: {out}"
+        );
         let on_disk = std::fs::read_to_string(&path).unwrap();
-        for forbidden in ["receipt", "diagnostics", "baseline", "suppression"] {
+        for forbidden in ["receipt", "round", "diagnostics", "baseline", "suppression"] {
             assert!(
                 !on_disk.contains(forbidden),
                 "the file never learned the echoed engine keys ({forbidden}): {on_disk}"
@@ -2660,6 +2693,10 @@ mod tests {
         assert_eq!(
             get["domains"][0]["receipt"], "verified",
             "the live row still carries the receipt after a save: {get}"
+        );
+        assert_eq!(
+            get["domains"][0]["round"]["outcome"], "alternative",
+            "and the round facts: {get}"
         );
         assert!(
             get["smart"]["domains"][0].get("receipt").is_none(),

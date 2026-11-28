@@ -920,20 +920,45 @@ fn flow_json(row: &mut Value, f: &sv_net::flows::FlowStat) {
     }
 }
 
-/// §7/§14.2: the commit-receipt state of the round that currently owns this
-/// name's slot, in one word the panel can show. A route-named outcome only
-/// ever publishes with its §7 rev — `round_publication` refuses every other
-/// pairing — so `verified` means a confirmed commit stands behind the row's
-/// last answer; `refused` means the round finished with a move whose receipt
-/// failed §7, which publishes no answer; `none` covers a running round, a
-/// finished round that promised nothing, and a name that never had a slot.
-/// The flow-level grace latch (§14.1) lives in the watchdog's per-flow
-/// registry and has no domain-keyed view; the row does not invent one.
+/// §14.2: the round that currently owns this name's slot, as the card shows
+/// it — the published outcome named exactly as the probe layer decided it
+/// (`alternative`/`tunnel`/`no-alternative`/`inconclusive`, `running` while the
+/// slot is still measuring), the rev it opened against, the §7 receipt rev it
+/// published with (`0` = none), how many flows its answer covers, and how old
+/// the slot is on the probe clock — the same clock §15.2 compares intent times
+/// against. `None`: no slot has ever opened for this name.
+fn round_json(profile: &str, domain: &str) -> Option<Value> {
+    let slot = sv_net::probe::round_outcome(profile, domain)?;
+    let outcome = match slot.outcome.as_ref() {
+        None => "running",
+        Some(sv_net::probe::Outcome::Alternative { .. }) => "alternative",
+        Some(sv_net::probe::Outcome::Tunnel { .. }) => "tunnel",
+        Some(sv_net::probe::Outcome::NoAlternative) => "no-alternative",
+        Some(sv_net::probe::Outcome::Inconclusive) => "inconclusive",
+    };
+    Some(json!({
+        "outcome": outcome,
+        "base_rev": slot.base_rev,
+        "validated_rev": slot.validated_rev,
+        "joined": slot.join_set.len(),
+        "age_ms": sv_net::probe::now_ms().saturating_sub(slot.at_ms),
+    }))
+}
+
+/// §7: the one-word summary of the slot. A route-named outcome only ever
+/// publishes with its §7 rev — `round_publication` refuses every other pairing
+/// — so `verified` is a fact. `round_publication` collapses three different
+/// finishes into one `Inconclusive` (a move whose receipt failed §7, a tunnel
+/// row without a validated verdict, a round that measured nothing), so the
+/// summary names that state `inconclusive` and claims no refusal it cannot
+/// see. `none`: a running round, or a name that never had a slot. The
+/// flow-level grace latch (§14.1) lives in the watchdog's per-flow registry
+/// and has no domain-keyed view; the row does not invent one.
 fn round_receipt(profile: &str, domain: &str) -> &'static str {
     match sv_net::probe::round_outcome(profile, domain).and_then(|slot| slot.outcome) {
         Some(sv_net::probe::Outcome::Alternative { .. })
         | Some(sv_net::probe::Outcome::Tunnel { .. }) => "verified",
-        Some(sv_net::probe::Outcome::Inconclusive) => "refused",
+        Some(sv_net::probe::Outcome::Inconclusive) => "inconclusive",
         _ => "none",
     }
 }
@@ -1571,8 +1596,11 @@ impl Dashboard for EngineState {
                         // tell the row's current choice from a stale round.
                         "selection_rev": d.selection_rev,
                         // §7: whether the last finished round for this domain
-                        // published with a confirmed commit receipt.
+                        // published with a confirmed commit receipt, and the
+                        // §14.2 facts behind that word — the slot's own outcome,
+                        // revs, coverage and age.
                         "receipt": round_receipt(profile, &d.domain),
+                        "round": round_json(profile, &d.domain),
                         "manual": d.manual,
                         "method": d.method,
                         "interval_s": d.interval_s,
@@ -5327,12 +5355,17 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// §7/§14.2: the live row's `receipt` is the answer of the round that owns
-    /// the name's slot. A route-named outcome only publishes with its §7 rev
-    /// ("verified"); a finished round that promised nothing answers "none"; and
-    /// a publication that refused a move's receipt is "refused".
+    /// §7/§14.2: the live row carries the facts of the round that owns the
+    /// name's slot. The `round` object names the published outcome as the probe
+    /// layer decided it — `alternative`/`tunnel`/`no-alternative`/`inconclusive`
+    /// — while `running` means the slot is still measuring. A route-named
+    /// outcome only publishes with its §7 rev, so the one-word `receipt` says
+    /// "verified" exactly then; `round_publication` collapses a refused
+    /// receipt, an unvalidated tunnel and a round that measured nothing into
+    /// one `Inconclusive`, so the summary names that state by what the layer
+    /// can actually see — "inconclusive" — never a refusal it cannot prove.
     #[test]
-    fn the_row_receipt_reads_the_slots_published_answer() {
+    fn the_row_carries_the_slots_round_facts() {
         let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut model = sv_smart::Smart::default();
         model.domains.push(sv_smart::Domain::new("receipt.example"));
@@ -5341,10 +5374,19 @@ mod tests {
             smart: Arc::new(model),
         });
 
-        // Nothing ever opened a slot for this name: no answer, no receipt.
+        // Nothing ever opened a slot for this name: no round, no receipt.
+        assert!(round_json("rcp", "receipt.example").is_none());
         assert_eq!(round_receipt("rcp", "receipt.example"), "none");
         let slot = sv_net::probe::begin_round("rcp", "receipt.example")
             .expect("the live row opens a slot");
+        // A round still measuring: running, opened against the live rev, with
+        // an age on the probe clock.
+        let running = round_json("rcp", "receipt.example").expect("the slot is there");
+        assert_eq!(running["outcome"], "running");
+        assert_eq!(running["base_rev"], slot.base_rev);
+        assert_eq!(running["validated_rev"], 0u64, "nothing has committed yet");
+        assert_eq!(running["joined"], 0u64, "nobody has joined this slot");
+        assert!(running["age_ms"].is_number(), "the age rides the probe clock: {running}");
         // A round still measuring has issued nothing yet.
         assert_eq!(round_receipt("rcp", "receipt.example"), "none");
         sv_net::probe::publish_round_outcome(
@@ -5353,6 +5395,11 @@ mod tests {
             sv_net::probe::Outcome::NoAlternative,
             0,
             slot.token(),
+        );
+        assert_eq!(
+            round_json("rcp", "receipt.example").unwrap()["outcome"],
+            "no-alternative",
+            "a measured answer is named, not guessed at"
         );
         assert_eq!(
             round_receipt("rcp", "receipt.example"),
@@ -5369,10 +5416,21 @@ mod tests {
             9,
             slot.token(),
         );
+        let verified = round_json("rcp", "receipt.example").unwrap();
+        assert_eq!(verified["outcome"], "alternative");
+        assert_eq!(verified["validated_rev"], 9u64, "the §7 rev the round committed at");
         assert_eq!(
             round_receipt("rcp", "receipt.example"),
             "verified",
             "a route-named outcome only ever publishes with its §7 rev"
+        );
+        // A flow joining the published slot shows in the coverage count.
+        sv_net::probe::join_round("rcp", "receipt.example", 123)
+            .expect("the published slot answers joiners too");
+        assert_eq!(
+            round_json("rcp", "receipt.example").unwrap()["joined"],
+            1u64,
+            "the join set is visible"
         );
 
         let slot = sv_net::probe::begin_round("rcp", "receipt.example").unwrap();
@@ -5384,9 +5442,14 @@ mod tests {
             slot.token(),
         );
         assert_eq!(
+            round_json("rcp", "receipt.example").unwrap()["outcome"],
+            "inconclusive",
+            "the collapsed finish is named honestly"
+        );
+        assert_eq!(
             round_receipt("rcp", "receipt.example"),
-            "refused",
-            "a move whose §7 receipt was refused publishes no answer"
+            "inconclusive",
+            "the summary claims no refusal the layer cannot see"
         );
 
         // Leave the process-wide routing without a profile for the other tests.
