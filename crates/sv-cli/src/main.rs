@@ -3047,6 +3047,81 @@ fn close_after_gate(
     Some(n)
 }
 
+/// What one Smart pass decided, so the verdict is testable apart from a live
+/// model and the coordinator only has to turn it into a log line.
+#[cfg(windows)]
+#[derive(Debug)]
+enum SmartPass {
+    /// Entitled to close, and `n` of the flows the watchdog blamed closed.
+    Closed(usize),
+    /// Entitled to close, but the scope is still inside its cooldown.
+    Cooldown,
+    /// The route identity never moved inside the confirm budget: nothing closed.
+    RouteUnchanged,
+}
+
+/// One Smart reset pass: reprobe, confirm, close through the gate.
+///
+/// `reprobe` is the probe-side half — quarantine the pin the flow failed on and
+/// ask the scheduler to choose again — and `published` is what the model
+/// publishes for the name now: the owning profile and its route identity. Both
+/// are arguments because the pass must be decided without a live model or a TUN.
+///
+/// The confirmation is what separates a route that is merely slow from one that
+/// is black-holed, and it only means anything for a flow that has an identity to
+/// watch: `pin_fp` is the address half of the route. A flow opened before its
+/// row published a pin carries `pin_fp` 0, where the row's state is the whole of
+/// its route, and a name the installed model stopped managing has no route at
+/// all. For such a flow "wait until this route moves" is not evidence of a
+/// blackhole — it is a condition the flow cannot observe, so the budget expires,
+/// the pass reports an unchanged route, and the stalled flow is left black-holed
+/// forever. The no-identity pass has nothing to confirm against, so it goes
+/// straight to the gate, exactly like B: the same gate, cap and scope match, so
+/// the cooldown ladder — not an unobservable route move — is what bounds it.
+#[cfg(windows)]
+async fn smart_reset_pass(
+    gate: &sv_net::watchdog::ResetGate,
+    scope: &sv_net::watchdog::ResetScope,
+    confirm_budget: Duration,
+    mut reprobe: impl FnMut(&str, &str, sv_net::smart::RouteId),
+    published: impl Fn() -> (String, Option<sv_net::smart::RouteId>),
+) -> SmartPass {
+    let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, route } = *scope else {
+        unreachable!("only a Smart intent reaches the smart pass");
+    };
+    reprobe(profile, domain, route);
+    // Profile + domain: the route identity moves every time the route does, so
+    // a gate keyed on it would restart the backoff ladder on every pin refresh.
+    let key = reset_gate_key(scope);
+    // Only a flow that carries a pin identity has a confirmation to satisfy. A
+    // row that never published a pin carries `pin_fp` 0 — its state is the whole
+    // of its route — and a name the installed model dropped has no route at all:
+    // for either, the loop below cannot ever report a move, so the budget buys
+    // nothing but a delayed log line that says "no reset", and the stalled flow
+    // stays black-holed for the next flow to report the same thing. The gate and
+    // the scope match are what bound this pass instead.
+    if route.pin_fp != 0 {
+        let deadline = Instant::now() + confirm_budget;
+        let moved = loop {
+            let (now_profile, now_route) = published();
+            if smart_route_confirmed(profile, route, &now_profile, now_route) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(SMART_CONFIRM_POLL).await;
+        };
+        if !moved {
+            return SmartPass::RouteUnchanged;
+        }
+    }
+    match close_after_gate(gate, &key, scope) {
+        None => SmartPass::Cooldown,
+        Some(n) => SmartPass::Closed(n),
+    }
+}
+
 /// B's pass. The flow reported the whole case itself — it sent a request and no
 /// upstream byte came back for a full [`NO_PROGRESS`](sv_net::watchdog::NO_PROGRESS)
 /// window — so there is nothing to confirm it against: another node working says
@@ -3072,11 +3147,12 @@ fn close_no_response_flows(
 /// measurement first (another node working, or the smart route having moved),
 /// then the gate read without consuming it, then only the flows the watchdog
 /// actually blamed, and the cooldown is spent only if something was really
-/// closed. B (`NoResponse`) is the exception: the flow is its own witness, so
-/// that pass skips the confirmation and goes straight to `ready` → cancel →
-/// `commit` on the same scope. Target intents are logged and never reset
-/// anything: no target canary exists, so an IP-only stall has nothing to confirm
-/// against.
+/// closed. Two passes skip the confirmation, because neither has an independent
+/// measurement to wait for: B (`NoResponse`), where the flow is its own witness,
+/// and a Smart intent whose scope carries no pin identity — see
+/// [`smart_reset_pass`]. Both still pay `ready` → cancel → `commit` on the same
+/// scope. Target intents are logged and never reset anything: no target canary
+/// exists, so an IP-only stall has nothing to confirm against.
 #[cfg(windows)]
 fn spawn_reset_coordinator(engine: Arc<EngineState>) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
@@ -3129,51 +3205,50 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
                 sv_net::watchdog::ResetIntent::Smart(scope) => {
                     let sv_net::watchdog::ResetScope::Smart {
                         ref domain,
-                        ref profile,
                         route,
+                        ..
                     } = scope
                     else {
                         continue;
                     };
-                    // Profile + domain: the route identity moves every time the
-                    // route does, so a gate keyed on it would restart the
-                    // backoff ladder on every pin refresh.
-                    let key = reset_gate_key(&scope);
-                    // The live flow is the authority: quarantine the pin it
-                    // failed on before asking the scheduler to choose again.
-                    sv_net::probe::mark_pin_bad_for_route(profile, domain, route.pin_fp);
-                    // The prompt channel, not `request_now`: a route change is
-                    // not a passive trigger and must not wait out the backoff.
-                    sv_net::probe::request_prompt(domain);
-                    let deadline = Instant::now() + SMART_CONFIRM_BUDGET;
-                    let moved = loop {
-                        let now_route = sv_net::route_id(domain);
-                        let routing = sv_net::routing_snapshot();
-                        if smart_route_confirmed(profile, route, &routing.profile, now_route) {
-                            break true;
-                        }
-                        if Instant::now() >= deadline {
-                            break false;
-                        }
-                        tokio::time::sleep(SMART_CONFIRM_POLL).await;
-                    };
-                    if !moved {
-                        tracing::info!(
+                    let pass = smart_reset_pass(
+                        &gate,
+                        &scope,
+                        SMART_CONFIRM_BUDGET,
+                        |profile, domain, route| {
+                            // The live flow is the authority: quarantine the pin
+                            // it failed on before asking the scheduler to choose
+                            // again.
+                            sv_net::probe::mark_pin_bad_for_route(
+                                profile, domain, route.pin_fp,
+                            );
+                            // The prompt channel, not `request_now`: a route
+                            // change is not a passive trigger and must not wait
+                            // out the backoff.
+                            sv_net::probe::request_prompt(domain);
+                        },
+                        || {
+                            let routing = sv_net::routing_snapshot();
+                            (routing.profile.clone(), sv_net::route_id(domain))
+                        },
+                    )
+                    .await;
+                    match pass {
+                        SmartPass::Closed(n) => tracing::info!(
+                            "watchdog: smart {domain} {}: closed {n} stalled flow(s)",
+                            if route.pin_fp == 0 {
+                                "has no route identity to confirm against"
+                            } else {
+                                "route moved"
+                            },
+                        ),
+                        SmartPass::Cooldown => tracing::info!(
+                            "watchdog: smart {domain} entitled to a reset, but it is still inside the cooldown"
+                        ),
+                        SmartPass::RouteUnchanged => tracing::info!(
                             "watchdog: smart {domain}: its route is unchanged in {}s; no reset",
                             SMART_CONFIRM_BUDGET.as_secs()
-                        );
-                        continue;
-                    }
-                    match close_after_gate(&gate, &key, &scope) {
-                        None => {
-                            tracing::info!(
-                                "watchdog: smart {domain} confirmed, but its reset is still inside the cooldown"
-                            );
-                            continue;
-                        }
-                        Some(n) => {
-                            tracing::info!("watchdog: smart {domain} route moved: closed {n} stalled flow(s)")
-                        }
+                        ),
                     }
                 }
                 sv_net::watchdog::ResetIntent::NoResponse(scope) => {
@@ -6407,6 +6482,221 @@ mod tests {
             !smart_route_confirmed("A", route, "A", None),
             "no route at all means the probe produced nothing to move to"
         );
+    }
+
+    /// A stalled flow on one scope, plus a healthy neighbour and a stalled flow
+    /// on another route, so a pass that closes has to close exactly the one.
+    #[cfg(windows)]
+    fn stalled_trio(
+        domain: &str,
+        addr: &str,
+        route: sv_net::smart::RouteId,
+        other: sv_net::smart::RouteId,
+    ) -> (Vec<sv_net::watchdog::FlowGuard>, Vec<std::sync::Arc<sv_net::watchdog::FlowControl>>) {
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{register_flow, FlowMeta};
+        let meta = |route: RouteId, unhealthy: bool| {
+            (
+                FlowMeta {
+                    id: 0, key: format!("{domain}:443"),
+                    domain: Some(domain.into()),
+                    state: Some(route.state),
+                    profile: "A".into(), route: Some(route),
+                    node: None, endpoint_fp: 0, peer: None,
+                    target: format!("{addr}:443").parse().unwrap(), via: "direct",
+                },
+                unhealthy,
+            )
+        };
+        let mut guards = Vec::new();
+        let mut ctls = Vec::new();
+        for (m, unhealthy) in [
+            meta(route, true),          // the flow the watchdog blamed
+            meta(route, false),         // healthy on the very same route
+            meta(other, true),          // blamed, but opened under another route
+        ] {
+            let (guard, ctl) = register_flow(m);
+            if unhealthy {
+                ctl.mark_unhealthy();
+            }
+            guards.push(guard);
+            ctls.push(ctl);
+        }
+        (guards, ctls)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stalled_flow_with_a_pin_identity_waits_for_that_route_to_move() {
+        // A named route may recover on its own: the prompted reprobe can publish
+        // a better address and the flow can start answering again without
+        // anything being closed. So the pass watches the identity for the whole
+        // budget, and a budget that shows no move closes nothing and spends no
+        // cooldown.
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{ResetGate, ResetScope};
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 11 };
+        let other = RouteId { state: sv_smart::State::Free, pin_fp: 12 };
+        let scope = ResetScope::Smart {
+            domain: "pin-wait.example".into(), profile: "A".into(), route,
+        };
+        let (_guards, ctls) = stalled_trio("pin-wait.example", "203.0.113.51", route, other);
+        let gate = ResetGate::default();
+        let asked = std::cell::Cell::new(0usize);
+        let budget = Duration::from_millis(200);
+        let started = Instant::now();
+        let pass = smart_reset_pass(
+            &gate, &scope, budget,
+            |_, _, _| asked.set(asked.get() + 1),
+            || ("A".to_string(), Some(route)),
+        ).await;
+        assert!(matches!(pass, SmartPass::RouteUnchanged), "a route that sat still: {pass:?}");
+        assert_eq!(asked.get(), 1, "the pin is quarantined and the reprobe asked for once");
+        assert!(
+            started.elapsed() >= budget,
+            "the pass watched the identity for the budget, not decided early: {:?}",
+            started.elapsed(),
+        );
+        for ctl in &ctls {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "no flow of any kind is closed while the route sits still"
+            );
+        }
+        assert!(
+            gate.ready(&reset_gate_key(&scope), Instant::now()),
+            "a pass that closed nothing leaves the cooldown ladder where it was"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stalled_flow_closes_once_its_pin_identity_has_moved() {
+        // The same scope, the same budget: this time the prompted reprobe
+        // published another address for the name, which is the confirmation the
+        // pass was waiting for. Only the blamed flow on that route closes.
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{ResetGate, ResetScope};
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 13 };
+        let other = RouteId { state: sv_smart::State::Free, pin_fp: 14 };
+        let scope = ResetScope::Smart {
+            domain: "pin-moved.example".into(), profile: "A".into(), route,
+        };
+        let (_guards, ctls) = stalled_trio("pin-moved.example", "203.0.113.52", route, other);
+        let gate = ResetGate::default();
+        let started = Instant::now();
+        let pass = smart_reset_pass(
+            &gate, &scope, Duration::from_secs(10),
+            |_, _, _| {},
+            || ("A".to_string(), Some(RouteId { state: sv_smart::State::Free, pin_fp: 15 })),
+        ).await;
+        assert!(matches!(pass, SmartPass::Closed(1)), "one blamed flow on the route: {pass:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the first tick that shows the move decides; it does not wait out the budget: {:?}",
+            started.elapsed(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), ctls[0].cancelled()).await.is_ok(),
+            "the blamed flow on the moved route closes"
+        );
+        for ctl in [&ctls[1], &ctls[2]] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "a healthy flow, or a flow on a route the scope does not name, survives"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stalled_flow_with_no_pin_identity_closes_without_the_route_move() {
+        // B2b: the flow was opened before its row ever published a pin, so its
+        // route identity is `pin_fp` 0, and this pass has no route to watch —
+        // the model publishes nothing for the name at all. Waiting the budget
+        // out is not a confirmation, it is the blackhole staying black-holed. So
+        // the pass re-probes and closes the blamed flow under the gate, inside
+        // the budget it did not spend.
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{ResetGate, ResetScope};
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 0 };
+        let other = RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 };
+        let scope = ResetScope::Smart {
+            domain: "no-pin.example".into(), profile: "A".into(), route,
+        };
+        let (_guards, ctls) = stalled_trio("no-pin.example", "203.0.113.53", route, other);
+        let gate = ResetGate::default();
+        let asked = std::cell::Cell::new(0usize);
+        let started = Instant::now();
+        let pass = smart_reset_pass(
+            &gate, &scope, SMART_CONFIRM_BUDGET,
+            |_, _, _| asked.set(asked.get() + 1),
+            || ("A".to_string(), None),
+        ).await;
+        assert!(matches!(pass, SmartPass::Closed(1)), "the no-identity pass closes the blamed flow: {pass:?}");
+        assert_eq!(asked.get(), 1, "the stalled route is still quarantined and re-probed first");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "no identity to watch means no {}s wait: {:?}",
+            SMART_CONFIRM_BUDGET.as_secs(),
+            started.elapsed(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), ctls[0].cancelled()).await.is_ok(),
+            "the stalled flow on the name's route closes, and the app redials"
+        );
+        for ctl in [&ctls[1], &ctls[2]] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "bypassing the wait must not widen the scope: a healthy flow and a \
+                 flow on another route survive"
+            );
+        }
+        assert!(!gate.ready(&reset_gate_key(&scope), Instant::now()), "the close spent one ladder step");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_no_identity_close_is_still_rate_limited_by_the_gate() {
+        // The no-identity pass has no confirmation, so the cooldown is the only
+        // thing bounding it. A second stall on the same name inside the cooldown
+        // re-probes and then leaves the flow alone: no cooldown-only loop, but
+        // no second close either.
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{ResetGate, ResetScope};
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 0 };
+        let other = RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 };
+        let scope = ResetScope::Smart {
+            domain: "no-pin-loop.example".into(), profile: "A".into(), route,
+        };
+        let gate = ResetGate::default();
+        let key = reset_gate_key(&scope);
+        let asked = std::cell::Cell::new(0usize);
+
+        let (_guards_a, _ctls_a) = stalled_trio("no-pin-loop.example", "203.0.113.54", route, other);
+        let first = smart_reset_pass(
+            &gate, &scope, SMART_CONFIRM_BUDGET,
+            |_, _, _| asked.set(asked.get() + 1),
+            || ("A".to_string(), None),
+        ).await;
+        assert!(matches!(first, SmartPass::Closed(1)), "the first pass closes: {first:?}");
+
+        let (_guards_b, ctls_b) = stalled_trio("no-pin-loop.example", "203.0.113.54", route, other);
+        let second = smart_reset_pass(
+            &gate, &scope, SMART_CONFIRM_BUDGET,
+            |_, _, _| asked.set(asked.get() + 1),
+            || ("A".to_string(), None),
+        ).await;
+        assert!(matches!(second, SmartPass::Cooldown), "the second pass is inside the cooldown: {second:?}");
+        assert_eq!(asked.get(), 2, "a refused pass still re-probes the name");
+        for ctl in ctls_b {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "the gate refuses, so the newly stalled flow is left alone"
+            );
+        }
+        assert!(!gate.ready(&key, Instant::now() + Duration::from_secs(59)), "and one step of the ladder was spent");
+        assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "the normal 60s ladder, not a permanent block");
     }
 
     #[cfg(windows)]
