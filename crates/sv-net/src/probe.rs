@@ -1279,9 +1279,16 @@ pub const PROBE_PASS_BUDGET_MS: u64 = 19_250;
 
 /// §25: the tunnel legs of a round. `NODE_DIAL_BUDGET_MS` +
 /// `TUNNEL_SETUP_BUDGET_MS` + [`sv_smart::METHOD_BUDGET_MS`] is exactly
-/// `TUNNEL_PROBE_CAP_MS`, and every inner deadline is strictly inside the one
-/// above it, so a leg that expires says which part of the tunnel broke instead of
-/// the whole probe timing out at the top.
+/// `TUNNEL_PROBE_CAP_MS`, and [`NODE_ADDR_CHECK_MS`] is counted **inside** that sum
+/// instead of in front of it: every leg is granted only what the cap still has left
+/// (see `leg_budget`), so a full 2.5 s exempt-address check still leaves the dial and
+/// handshake their 9 s and the method leg the remainder. Every inner deadline stays
+/// strictly inside the one above it, so a leg that expires says which part of the
+/// tunnel broke instead of the whole probe overrunning its outer deadline. The
+/// address check is a leg and not a preamble: it resolves the node and shells out to
+/// `route.exe`, and a cap that started after it was overridable by 2.5 s at the worst
+/// moment (a cold route table).
+pub const NODE_ADDR_CHECK_MS: u64 = 2_500;
 pub const NODE_DIAL_BUDGET_MS: u64 = 4_000;
 pub const TUNNEL_SETUP_BUDGET_MS: u64 = 5_000;
 /// §16: the ceiling on one tunnel measurement, the caller's outer deadline.
@@ -1299,9 +1306,12 @@ pub const MAX_NODE_CANDIDATES: usize = 2;
 /// shadow the pure model reads (§3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelVerdict {
-    /// A dial reached a node and the target's own method answered through it, and
-    /// that node is the head of the flow order. The only verdict that may move a
-    /// row to stage three.
+    /// A dial reached a node and the target's own method answered through it, and the
+    /// node is still the route the next flow would take: the head of the flow order,
+    /// for the probe that measured that route (§16). A §17 candidate is measured
+    /// behind the blamed head and is validated here on its own answer — the pass's
+    /// post-park [`node_order_fixed`] is what has to make it the head before the
+    /// switch. The only verdict that may move a row to stage three.
     Validated {
         group: u32,
         node: String,
@@ -1315,8 +1325,9 @@ pub enum TunnelVerdict {
     /// its group, or an address that could not be made exempt — so no socket was
     /// opened, and the round has no evidence about the tunnel either way.
     Unavailable,
-    /// The measurement could not be trusted: a helper died or aged out, or the
-    /// node that answered is not the one a flow would dial next.
+    /// The measurement could not be trusted: a helper died, the measurement passed
+    /// [`TUNNEL_PROBE_CAP_MS`] without answering, the cap left a leg no time to run
+    /// at all, or the node that answered is not the one a flow would dial next.
     Inconclusive,
 }
 
@@ -2455,22 +2466,14 @@ mod imp {
         let verdict = if sv_smart::direct_failure_vote(&exits, v4_sample, v6_sample) {
             match crate::watchdog::ProbeIdentity::live(&spec.domain) {
                 Some(identity) => {
-                    match tokio::time::timeout(
-                        Duration::from_millis(TUNNEL_PROBE_CAP_MS),
-                        tunnel_probe(&identity, None),
+                    Some(
+                        within_cap(
+                            Duration::from_millis(TUNNEL_PROBE_CAP_MS),
+                            &format!("{} tunnel leg", spec.domain),
+                            tunnel_probe(&identity, None),
+                        )
+                        .await,
                     )
-                    .await
-                    {
-                        Ok(verdict) => Some(verdict),
-                        Err(_) => {
-                            tracing::warn!(
-                                "smart probe: {} tunnel leg passed its {} ms cap",
-                                spec.domain,
-                                TUNNEL_PROBE_CAP_MS
-                            );
-                            Some(TunnelVerdict::Inconclusive)
-                        }
-                    }
                 }
                 None => {
                     // The row is gone (or the engine owns no profile): there is no
@@ -2683,12 +2686,15 @@ mod imp {
     /// falls to.
     ///
     /// The legs, each inside the one above it (§25, §3.1): the exempt-address
-    /// check off the runtime (2.5 s outer / 2 s inner, as the relay's node path
-    /// does), then the node dial and the tunnel handshake
-    /// ([`NODE_DIAL_BUDGET_MS`] + [`TUNNEL_SETUP_BUDGET_MS`]), then the method
-    /// ([`sv_smart::METHOD_BUDGET_MS`]). `forced` names the candidate instead of
-    /// taking the head of the flow order — §17's node pass uses it to try the
-    /// candidates behind the blamed node.
+    /// check off the runtime ([`NODE_ADDR_CHECK_MS`] outer, with a smaller inner
+    /// budget, as the relay's node path does), then the node dial and the tunnel
+    /// handshake ([`NODE_DIAL_BUDGET_MS`] + [`TUNNEL_SETUP_BUDGET_MS`]), then the
+    /// method ([`sv_smart::METHOD_BUDGET_MS`]) — each granted what the cap still
+    /// leaves by [`leg_budget`], never its nominal budget on top of what came
+    /// before. `forced` names the candidate instead of taking the head of the
+    /// flow order — §17's node pass uses it to try the candidates behind the
+    /// blamed node, and §17's post-park [`node_order_fixed`] is what validates such
+    /// a measurement; the head rule at the end of this function is not.
     ///
     /// Nothing here blames or closes anything: a verdict of `Failed` is evidence
     /// about this node, and only §15/§17 decide what to do with it.
@@ -2696,7 +2702,12 @@ mod imp {
         identity: &ProbeIdentity,
         forced: Option<&sv_model::Node>,
     ) -> TunnelVerdict {
-        let (group, node) = match (tunnel_route(identity), forced) {
+        // `forced` has to be read before the match consumes it: the answer below
+        // has to know whether this measurement was of the route the flow already
+        // dials (the head rule applies) or of a candidate the pass chose.
+        let candidate = forced;
+        let forced = forced.is_some();
+        let (group, node) = match (tunnel_route(identity), candidate) {
             (Some((group, _)), Some(node)) => (group, node.clone()),
             (Some((group, node)), None) => (group, node),
             (None, _) => {
@@ -2713,11 +2724,18 @@ mod imp {
         // dialled at all — dialling into our own TUN would "succeed" against our
         // netstack and tell us the tunnel is healthy. That is not evidence about
         // the tunnel, so it is `Unavailable`, and no socket is opened.
+        let measured = Instant::now();
+        let addr_ms = leg_budget(0, NODE_ADDR_CHECK_MS);
         let node_for_addr = node.clone();
         let checked = tokio::time::timeout(
-            Duration::from_millis(2_500),
+            Duration::from_millis(addr_ms),
             tokio::task::spawn_blocking(move || {
-                crate::ensure_node_addr(&node_for_addr, Duration::from_millis(2_000))
+                // The inner check keeps a 500 ms margin so this leg, not
+                // `route.exe`'s own deadline, is what says the check ran out.
+                crate::ensure_node_addr(
+                    &node_for_addr,
+                    Duration::from_millis(addr_ms.saturating_sub(500)),
+                )
             }),
         )
         .await;
@@ -2742,8 +2760,24 @@ mod imp {
         // tunnel handshake in one call, so the two budgets of §25 (node dial,
         // tunnel TLS/auth) are spent as one deadline here; the phase name cannot
         // separate them at this layer. What the split still buys is the cap
-        // arithmetic: 4 s + 5 s + the 4 s method leg is exactly
-        // [`TUNNEL_PROBE_CAP_MS`], and the caller caps the whole leg at that.
+        // arithmetic: each leg is granted only what [`TUNNEL_PROBE_CAP_MS`] still
+        // has left once the legs before it have spent time, so the address check, the
+        // dial, the handshake and the method leg run in sequence inside that cap —
+        // which the caller enforces on the whole measurement ([`within_cap`]).
+        let spent = measured.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let dial_ms = leg_budget(spent, NODE_DIAL_BUDGET_MS + TUNNEL_SETUP_BUDGET_MS);
+        if dial_ms == 0 {
+            // The cap is already gone — the address check ate it. Opening a socket
+            // that cannot finish says nothing about the tunnel, so this stays
+            // `Inconclusive` rather than a `Failed` the pass would blame the node
+            // for.
+            tracing::debug!(
+                "smart probe: the {} ms tunnel cap was spent on the address check for {}; not dialled",
+                TUNNEL_PROBE_CAP_MS,
+                node.name
+            );
+            return TunnelVerdict::Inconclusive;
+        }
         let endpoint = sv_out::Endpoint {
             server: &node.server,
             // The address the /32 host route was verified for, when there is one
@@ -2761,11 +2795,11 @@ mod imp {
             Err(_) => sv_out::Target::Domain(identity.target.clone(), identity.port),
         };
         let opened = tokio::time::timeout(
-            Duration::from_millis(NODE_DIAL_BUDGET_MS + TUNNEL_SETUP_BUDGET_MS),
+            Duration::from_millis(dial_ms),
             sv_out::open_tunnel(&endpoint, &target),
         )
         .await;
-        let mut tunnel = match opened {
+        let tunnel = match opened {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
                 return TunnelVerdict::Failed {
@@ -2778,32 +2812,21 @@ mod imp {
                     phase: "tunnel",
                     reason: format!(
                         "the node dial and tunnel handshake passed {} ms",
-                        NODE_DIAL_BUDGET_MS + TUNNEL_SETUP_BUDGET_MS
+                        dial_ms
                     ),
                 };
             }
         };
-        // Leg 3: the configured method, over the tunnel, with the same head-only
-        // rule the direct probe uses (§3.2: a `HEAD` never waits for a body, and
-        // a 5xx answer is a failure).
+        // Leg 3: the configured method, over the tunnel, with the same TLS-or-plain
+        // choice and the same head-only rule the direct probe uses (§3.2: a `HEAD`
+        // never waits for a body, and a 5xx answer is a failure), and with only the
+        // time the cap still leaves it.
         let spec_target = target_of(&identity.domain, &identity.request, identity.method);
+        let spent = measured.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let method_budget = leg_budget(spent, method_budget_ms());
         let started = Instant::now();
-        let method = async {
-            match identity.method {
-                Method::Tls => {
-                    let _tls = tls_handshake(tunnel, &spec_target.host).await?;
-                    Ok::<(), io::Error>(())
-                }
-                Method::Http => {
-                    let request = match spec_target.kind {
-                        Kind::Url => url_request(&spec_target),
-                        _ => http_request(&identity.domain, &identity.request),
-                    };
-                    exchange(&mut tunnel, &request).await
-                }
-            }
-        };
-        let method_ok = tokio::time::timeout(Duration::from_millis(method_budget_ms()), method)
+        let method = tunnel_method(tunnel, identity, &spec_target);
+        let method_ok = tokio::time::timeout(Duration::from_millis(method_budget), method)
             .await
             .is_ok_and(|result| result.is_ok());
         let method_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -2814,26 +2837,27 @@ mod imp {
                     "{} did not answer through {} inside {} ms",
                     identity.domain,
                     node.name,
-                    method_budget_ms()
+                    method_budget
                 ),
             };
         }
-        // The tunnel answered. Before this becomes a switch the node has to be the
-        // one a flow would actually dial next (§17): record the success, then
-        // re-read the order and require this node at the head. A node that is
-        // parked, deprioritised by cost, or missing from the refreshed list is not
-        // the route the flow would take, so a switch to it would be a switch to
-        // nothing.
+        // The tunnel answered. Before this becomes a switch, §16: record the
+        // success, then re-read the order and require this node at the head — a
+        // node that is parked, deprioritised by cost, or missing from the refreshed
+        // list is not the route the flow would take, so a switch to it would be a
+        // switch to nothing. §17's forced candidate is exempt: it was deliberately
+        // measured **behind** the blamed head, which is only parked after this
+        // answer, so requiring the head here could never validate it. Its check is
+        // the pass's post-park [`node_order_fixed`].
         let token = crate::health::endpoint_fp(&node);
         crate::health::note_ok(&node.name, token, method_ms as f64);
         let head = crate::select::flow_order_from(group as usize, &crate::live_nodes())
             .into_iter()
             .next();
-        if head.as_ref().map(|next| next.name.as_str()) != Some(node.name.as_str()) {
+        if let Some(head) = head_rule_gate(forced, &node.name, head.as_ref().map(|n| n.name.as_str())) {
             tracing::debug!(
-                "smart probe: tunnel answered on {} but the flow order starts at {:?}; no switch",
-                node.name,
-                head.map(|n| n.name)
+                "smart probe: tunnel answered on {} but the flow order starts at {head}; no switch",
+                node.name
             );
             return TunnelVerdict::Inconclusive;
         }
@@ -2842,6 +2866,103 @@ mod imp {
             node: node.name.clone(),
             endpoint_fp: token,
             method_ms,
+        }
+    }
+
+    /// §16's head rule as one decision the tests can reach without dialling: is the
+    /// node that just answered still the one the next flow would dial? `head` is the
+    /// name the flow order starts at now, `None` when the node left the order
+    /// entirely. `Some(head)` names the node that heads it instead, which is the
+    /// reason the answer cannot become a switch.
+    ///
+    /// `forced` is whether §17's node pass named this candidate, which exempts it:
+    /// the pass only tries nodes **behind** the blamed head, and it parks that head
+    /// after the answer, so the pre-park order can never have the candidate at its
+    /// head. Its authority is §17's post-park [`node_order_fixed`]; holding it to the
+    /// head here would reject every measurement the pass can make.
+    pub(super) fn head_rule_gate(
+        forced: bool,
+        measured: &str,
+        head: Option<&str>,
+    ) -> Option<String> {
+        if forced || head == Some(measured) {
+            None
+        } else {
+            Some(head.unwrap_or("<no node left in the order>").to_string())
+        }
+    }
+
+    /// §25: what one leg of a tunnel measurement may still spend. `spent_ms` is what
+    /// this measurement has already used, `nominal_ms` the §25 budget for the leg
+    /// being started: the leg gets its nominal budget only while the cap still holds
+    /// that much, otherwise the remainder — and a remainder of zero says the cap is
+    /// gone and the leg must not start at all.
+    ///
+    /// This is what makes the cap mean anything: each leg's own deadline is the one
+    /// this returns, so the legs run in sequence inside [`TUNNEL_PROBE_CAP_MS`]
+    /// instead of each adding its nominal budget on top of the previous. The
+    /// exempt-address check used to be a preamble outside the sum, so a measurement
+    /// could reach 2.5 + 4 + 5 + 4 = 15.5 s against a 13 s outer deadline; counting it
+    /// leaves the dial its full 9 s and gives the method leg the remainder.
+    pub(super) fn leg_budget(spent_ms: u64, nominal_ms: u64) -> u64 {
+        TUNNEL_PROBE_CAP_MS.saturating_sub(spent_ms).min(nominal_ms)
+    }
+
+    /// Leg 3's transport: the same TLS-or-plain decision the direct probe makes
+    /// ([`http_roundtrip`]), made on the same [`Target`], so an `https://` row and a
+    /// plain `http://` row are measured through the tunnel exactly as they are
+    /// through the direct families. The tunnel stream `sv_out::open_tunnel` hands
+    /// back is already TLS to the **node**; a TLS target needs a second session
+    /// inside it, and writing the request as cleartext is something the target never
+    /// parses — the leg would then report a node the flow cannot use.
+    pub(super) async fn tunnel_method<S>(
+        tunnel: S,
+        identity: &ProbeIdentity,
+        spec_target: &Target,
+    ) -> io::Result<()>
+    where
+        S: AsyncReadExt + AsyncWriteExt + Unpin,
+    {
+        match identity.method {
+            Method::Tls => {
+                let _tls = tls_handshake(tunnel, &spec_target.host).await?;
+                Ok(())
+            }
+            Method::Http => {
+                let request = match spec_target.kind {
+                    Kind::Url => url_request(spec_target),
+                    _ => http_request(&identity.domain, &identity.request),
+                };
+                if spec_target.tls {
+                    let mut tls = tls_handshake(tunnel, &spec_target.host).await?;
+                    exchange(&mut tls, &request).await
+                } else {
+                    let mut plain = tunnel;
+                    exchange(&mut plain, &request).await
+                }
+            }
+        }
+    }
+
+    /// §25: one tunnel measurement under the caller's outer deadline. Both entries
+    /// go through here — the scheduled round's tunnel leg (§16) and §17's node pass
+    /// — so the cap cannot be applied at one and forgotten at the other. An expired
+    /// measurement is `Inconclusive`: the clock ran out, which is not a fact about
+    /// the node and must not be recorded as one. `cap` is a parameter rather than
+    /// the constant so the expiry mapping is testable without waiting 13 s.
+    pub(super) async fn within_cap<F>(cap: Duration, what: &str, probe: F) -> TunnelVerdict
+    where
+        F: std::future::Future<Output = TunnelVerdict>,
+    {
+        match tokio::time::timeout(cap, probe).await {
+            Ok(verdict) => verdict,
+            Err(_) => {
+                tracing::warn!(
+                    "smart probe: {what} passed its {} ms cap; no verdict",
+                    cap.as_millis()
+                );
+                TunnelVerdict::Inconclusive
+            }
         }
     }
 
@@ -2903,7 +3024,19 @@ mod imp {
     /// and a borrow of either would not outlive the call.
     pub async fn node_probe(identity: ProbeIdentity, node: String) -> TunnelVerdict {
         match crate::live_nodes().into_iter().find(|n| n.name == node) {
-            Some(candidate) => tunnel_probe(&identity, Some(&candidate)).await,
+            // The cap belongs to the measurement, not to the scheduled round that
+            // used to be its only caller: a forced probe whose legs overran (a
+            // blocking address check on a saturated runtime, say) has to answer
+            // `Inconclusive` by `TUNNEL_PROBE_CAP_MS`, or §17's pass would inherit a
+            // hung socket and spend its own total budget on one candidate.
+            Some(candidate) => {
+                within_cap(
+                    Duration::from_millis(TUNNEL_PROBE_CAP_MS),
+                    &format!("node {node}"),
+                    tunnel_probe(&identity, Some(&candidate)),
+                )
+                .await
+            }
             None => {
                 tracing::debug!("smart probe: node {node} is no longer a live node; no measurement");
                 TunnelVerdict::Unavailable
@@ -3982,7 +4115,7 @@ mod imp {
     /// handshake and the request/response head. `SMARTVPN_DIAL_MS` overrides it
     /// for a diagnostic run; the floor keeps an env typo from turning every
     /// probe into a failure.
-    fn method_budget_ms() -> u64 {
+    pub(super) fn method_budget_ms() -> u64 {
         std::env::var("SMARTVPN_DIAL_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
@@ -7647,6 +7780,249 @@ mod tests {
             !super::imp::node_order_fixed_from(0, &nodes, "np-late-witness", "np-head"),
             "a validated node that is not the head does not satisfy the rule"
         );
+    }
+
+    /// §16 vs §17: the head rule belongs to the probe that measured the route the
+    /// flow already dials. §17's candidate is picked precisely because it sits
+    /// **behind** the blamed node, and the pass parks that node only *after* the
+    /// answer — so a head gate applied to a forced probe rejects every candidate it
+    /// has just measured, and the pass spends its budget with nothing to promote.
+    #[cfg(windows)]
+    #[test]
+    fn the_head_rule_gates_the_scheduled_probe_and_not_the_pass_candidate() {
+        // §16's own probe: the node it measured still heads the order, so the
+        // answer stands; an order that moved on (parked, cost-cut, refreshed away)
+        // must not switch to a node the next flow would not dial.
+        assert!(super::imp::head_rule_gate(false, "fg-hk", Some("fg-hk")).is_none());
+        assert_eq!(
+            super::imp::head_rule_gate(false, "fg-hk", Some("fg-jp")).as_deref(),
+            Some("fg-jp"),
+            "the next flow dials fg-jp, so a switch to fg-hk is a switch to nothing"
+        );
+        assert!(
+            super::imp::head_rule_gate(false, "fg-hk", None).is_some(),
+            "a node that left the order entirely is not the route either"
+        );
+
+        // §17: a candidate measured behind a blamed head that is still at the head —
+        // the state every forced probe is measured in. Rejecting it here is the
+        // defect: nothing has been parked yet, so this is not evidence about the
+        // candidate.
+        assert!(
+            super::imp::head_rule_gate(true, "fg-next", Some("fg-head")).is_none(),
+            "a forced candidate is never required to head the pre-park order"
+        );
+
+        // And the check that *is* authoritative for it stays strict: the switch only
+        // counts once the park is observable in the order.
+        let nodes = [("fg-head", 1), ("fg-next", 2)]
+            .iter()
+            .map(|(name, cost)| {
+                let mut n = node_named(name, "198.51.100.11", 443);
+                n.cost_multiplier = *cost;
+                n
+            })
+            .collect::<Vec<_>>();
+        crate::health::note_ok("fg-next", crate::health::endpoint_fp(&nodes[1]), 70.0);
+        assert!(
+            !super::imp::node_order_fixed_from(0, &nodes, "fg-next", "fg-head"),
+            "before the park this is not yet the route the next flow takes"
+        );
+        crate::health::park("fg-head");
+        assert!(
+            super::imp::node_order_fixed_from(0, &nodes, "fg-next", "fg-head"),
+            "after the park the pass validates through the order, not the head gate"
+        );
+    }
+
+    /// A row whose probe target is `https://` has to be measured over TLS **inside**
+    /// the tunnel. `sv_out::open_tunnel` already hands back a TLS session to the
+    /// node, so writing the request as cleartext on top of it is something no target
+    /// parses: the leg reports a node that works and the flow then cannot use it. The
+    /// direct probe makes that choice from the same [`Target`] (`http_roundtrip`).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_https_row_speaks_tls_inside_the_tunnel() {
+        use tokio::io::AsyncReadExt;
+        let (client, mut peer) = tokio::io::duplex(16 * 1024);
+        let witness = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 512];
+            while seen.len() < 5 {
+                match peer.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&chunk[..n]),
+                }
+            }
+            seen
+        });
+        let identity = http_identity("fg-tls-tunnel.example", "https://fg-tls-tunnel.example/health");
+        let target = super::target_of(&identity.domain, &identity.request, identity.method);
+        assert!(target.tls && identity.tls, "the row's own target is TLS");
+        let out = super::imp::tunnel_method(client, &identity, &target).await;
+        let seen = witness.await.expect("the witness reads the first bytes");
+        assert_eq!(
+            seen.first().copied(),
+            Some(0x16),
+            "a TLS handshake record on the tunnel, not cleartext: {seen:02x?}"
+        );
+        assert!(!seen.starts_with(b"GET "), "the request never leaves in the clear: {seen:02x?}");
+        assert!(out.is_err(), "a peer that never finishes the handshake is a failure: {out:?}");
+    }
+
+    /// The other half of the same rule: a plain `http://` row stays plain, or the
+    /// tunnel leg would fail the rows the tunnel is currently the only answer for.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_plain_http_row_stays_plain_through_the_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut peer) = tokio::io::duplex(16 * 1024);
+        let witness = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !seen.ends_with(b"\r\n\r\n") {
+                match peer.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&chunk[..n]),
+                }
+            }
+            peer.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .ok();
+            seen
+        });
+        let identity = http_identity("fg-plain-tunnel.example", "http://fg-plain-tunnel.example/health");
+        let target = super::target_of(&identity.domain, &identity.request, identity.method);
+        assert!(!target.tls && !identity.tls, "the row's own target is plain HTTP");
+        let out = super::imp::tunnel_method(client, &identity, &target).await;
+        let seen = witness.await.expect("the witness reads the request");
+        assert!(out.is_ok(), "the answer completes the method leg: {out:?}");
+        assert!(
+            seen.starts_with(b"GET /health HTTP/1.1"),
+            "cleartext, exactly as the direct probe sends it: {seen:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&seen).contains("Host: fg-plain-tunnel.example"),
+            "{seen:?}"
+        );
+    }
+
+    /// §25: the cap is the whole measurement's, so every leg is granted what the cap
+    /// still leaves rather than its nominal budget on top of the legs before it. The
+    /// exempt-address check (resolve, then `route.exe`) used to sit outside the sum,
+    /// which put the worst case at 2.5 + 4 + 5 + 4 = 15.5 s against a 13 s deadline.
+    #[cfg(windows)]
+    #[test]
+    fn the_tunnel_legs_are_granted_out_of_the_cap_not_on_top_of_it() {
+        // The §25 sum is the cap on its own, so the address check has to be absorbed
+        // inside it rather than added in front of it.
+        assert_eq!(
+            super::NODE_DIAL_BUDGET_MS + super::TUNNEL_SETUP_BUDGET_MS + sv_smart::METHOD_BUDGET_MS,
+            super::TUNNEL_PROBE_CAP_MS,
+            "the dial, the handshake and the method leg are the whole cap"
+        );
+        assert!(super::NODE_ADDR_CHECK_MS > 0, "and the address check is a leg with a budget of its own");
+
+        // The worst case, granted leg by leg: a full address check, then a full dial
+        // and handshake, and a method leg that takes only the remainder — not its
+        // nominal 4 s on top.
+        let addr = super::imp::leg_budget(0, super::NODE_ADDR_CHECK_MS);
+        let dial = super::imp::leg_budget(addr, super::NODE_DIAL_BUDGET_MS + super::TUNNEL_SETUP_BUDGET_MS);
+        let method = super::imp::leg_budget(addr + dial, super::imp::method_budget_ms());
+        assert_eq!(addr, super::NODE_ADDR_CHECK_MS);
+        assert_eq!(
+            dial,
+            super::NODE_DIAL_BUDGET_MS + super::TUNNEL_SETUP_BUDGET_MS,
+            "counting the address check must not starve the dial"
+        );
+        let left = super::TUNNEL_PROBE_CAP_MS - addr - dial;
+        assert!(
+            method <= left,
+            "the method leg asked for {method} ms with only {left} ms of cap left"
+        );
+        assert!(
+            addr + dial + method <= super::TUNNEL_PROBE_CAP_MS,
+            "the whole measurement fits the cap: {} ms",
+            addr + dial + method
+        );
+
+        // The same rule for any leg started at any point: never more than what the
+        // cap still has.
+        for spent in [0u64, 1_000, 2_500, 4_000, 7_777, 11_000, 12_999, 13_000, 60_000] {
+            for nominal in [
+                super::NODE_ADDR_CHECK_MS,
+                super::NODE_DIAL_BUDGET_MS + super::TUNNEL_SETUP_BUDGET_MS,
+                super::imp::method_budget_ms(),
+            ] {
+                let grant = super::imp::leg_budget(spent, nominal);
+                assert!(
+                    grant <= super::TUNNEL_PROBE_CAP_MS.saturating_sub(spent),
+                    "{spent} ms spent and a {nominal} ms leg granted {grant} ms: past the cap"
+                );
+            }
+        }
+
+        // A cap already spent grants nothing, which is the probe refusing to start a
+        // leg — or open a socket — it cannot finish.
+        assert_eq!(super::imp::leg_budget(super::TUNNEL_PROBE_CAP_MS, 9_000), 0);
+        assert_eq!(super::imp::leg_budget(60_000, super::NODE_ADDR_CHECK_MS), 0);
+    }
+
+    /// §25's outer cap: an expired measurement is `Inconclusive`, never a `Failed`
+    /// for §15/§17 to park a node on. The clock running out is not a fact about the
+    /// tunnel, and §17's node pass has no cap of its own on a single candidate
+    /// except this one.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_tunnel_measurement_that_outruns_the_cap_is_inconclusive() {
+        let slow = super::imp::within_cap(
+            std::time::Duration::from_millis(20),
+            "fg-late",
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                TunnelVerdict::Validated {
+                    group: 1,
+                    node: "fg-late".into(),
+                    endpoint_fp: 7,
+                    method_ms: 400,
+                }
+            },
+        )
+        .await;
+        assert_eq!(slow, TunnelVerdict::Inconclusive, "the cap expired; nothing is known about fg-late");
+
+        let fast = super::imp::within_cap(
+            std::time::Duration::from_millis(500),
+            "fg-early",
+            async { TunnelVerdict::Failed { phase: "tunnel", reason: "refused".into() } },
+        )
+        .await;
+        assert_eq!(
+            fast,
+            TunnelVerdict::Failed { phase: "tunnel", reason: "refused".into() },
+            "inside the cap the verdict passes through untouched"
+        );
+    }
+
+    /// A flow identity for a smart row with an `http(s)://` request: leg 3 only reads
+    /// the request shape, and `tls` is stamped the way `ProbeIdentity::for_row`
+    /// stamps it — from the same [`target_of`] the leg re-derives.
+    #[cfg(windows)]
+    fn http_identity(domain: &str, request: &str) -> crate::watchdog::ProbeIdentity {
+        let target = super::target_of(domain, request, sv_smart::Method::Http);
+        let mut identity = crate::watchdog::ProbeIdentity::unmanaged(
+            "fg-tunnel-leg",
+            std::net::SocketAddr::from(([203, 0, 113, 9], target.port)),
+            None,
+            0,
+        );
+        identity.domain = domain.into();
+        identity.request = request.into();
+        identity.method = sv_smart::Method::Http;
+        identity.target = target.host.clone();
+        identity.port = target.port;
+        identity.tls = target.tls;
+        identity
     }
 
     /// §3.3's narrowing: only a validated verdict is a vote. "Nothing to measure"
