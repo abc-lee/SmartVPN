@@ -76,6 +76,72 @@ fn the_first_join_opens_the_slot_at_the_live_row_rev() {
 }
 
 #[test]
+fn a_reclaimed_slot_is_reopened_at_the_live_rev_by_its_first_joiner() {
+    // §14.2's stamping rule needs the reclaim pass to be able to take the slot the
+    // caller is about to write. A round nobody joined owes nothing to anyone, so it
+    // ages out and is capacity-evicted exactly like a published answer — and that
+    // is what lets the flow that finally asks about the domain reopen the round
+    // against the row as it is now. The reclaim used to exempt the caller's own
+    // key, which is precisely the slot a joiner was about to reopen: the stale
+    // `base_rev` survived its own pass and covered the new flow at a rev no round
+    // is running at any more, and §14.3's coverage is decided by that stamp.
+    let _guard = guard();
+    let profile = "round-stale";
+    let stale = "stale-slot.example";
+    // The reclaim is capacity-driven here: the map holds at most `MAX_DOMAINS`
+    // slots and evicts the oldest reclaimable one, so the round under test has to
+    // be the oldest entry of a full map. Every filler is another row of the same
+    // profile, opened after the round under test.
+    let fillers: Vec<String> =
+        (1..sv_smart::MAX_DOMAINS).map(|i| format!("stale-filler-{i}.example")).collect();
+    let mut names: Vec<&str> = vec![stale];
+    names.extend(fillers.iter().map(String::as_str));
+    install_round_row(profile, &names, 3);
+
+    let opened = sv_net::probe::begin_round(profile, stale).expect("the round opens at rev 3");
+    assert_eq!(opened.base_rev, 3, "scheduled, and nobody has joined it yet");
+    assert!(opened.join_set.is_empty());
+    // Strictly the oldest `at_ms` in the map: the eviction picks the oldest
+    // reclaimable slot, and this clock measures milliseconds.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    for name in &fillers {
+        sv_net::probe::begin_round(profile, name).expect("a live row opens the filler");
+    }
+
+    // The row moved on while that round was in flight.
+    install_round_row(profile, &names, 9);
+    let joined = sv_net::probe::join_round(profile, stale, 81).expect("a live row opens a slot");
+    assert_eq!(joined.base_rev, 9, "the reclaimed slot is reopened against the row as it is now");
+    assert!(joined.running(), "and it is a round this flow is now waiting on");
+    assert_eq!(
+        joined.join_set,
+        std::collections::HashSet::from([81u64]),
+        "the reopened round owes only the flow that reopened it"
+    );
+    assert_eq!(
+        sv_net::probe::round_outcome(profile, stale).unwrap(),
+        joined,
+        "the stale slot was replaced, not stamped in place"
+    );
+
+    let joiner = sv_net::watchdog::ProbeIdentity {
+        id: 81,
+        profile: profile.into(),
+        domain: stale.into(),
+        selection_rev: 9,
+        ..sv_net::watchdog::ProbeIdentity::unmanaged(
+            profile,
+            "203.0.113.44:443".parse().unwrap(),
+            None,
+            0,
+        )
+    };
+    assert!(joiner.covered_by(&joined), "the round answers the rev the joiner was dialled under");
+    let stale_rev = sv_net::watchdog::ProbeIdentity { selection_rev: 3, ..joiner.clone() };
+    assert!(!stale_rev.covered_by(&joined), "and not the rev the reclaimed slot remembered");
+}
+
+#[test]
 fn publication_mutates_the_slot_in_place_and_keeps_the_join_set() {
     let _guard = guard();
     let (profile, name) = ("round-publish", "round-publish.example");
@@ -91,6 +157,7 @@ fn publication_mutates_the_slot_in_place_and_keeps_the_join_set() {
             route: sv_net::RouteId { state: sv_smart::State::Free, pin_fp: 4 },
         },
         3,
+        opened.base_rev,
     )
     .expect("published");
     assert!(published.published() && !published.running());
@@ -114,7 +181,13 @@ fn a_new_round_rewrites_the_slot_and_keeps_the_join_set() {
     let (profile, name) = ("round-restart", "round-restart.example");
     install_round_row(profile, &[name], 4);
     sv_net::probe::join_round(profile, name, 31);
-    sv_net::probe::publish_round_outcome(profile, name, sv_net::probe::Outcome::NoAlternative, 4);
+    sv_net::probe::publish_round_outcome(
+        profile,
+        name,
+        sv_net::probe::Outcome::NoAlternative,
+        4,
+        4,
+    );
     let finished = sv_net::probe::round_outcome(profile, name).unwrap();
     assert!(finished.published());
 
@@ -174,7 +247,13 @@ async fn the_await_needs_a_round_at_the_intent_rev_or_later() {
     let (profile, name) = ("round-rev", "round-rev.example");
     install_round_row(profile, &[name], 7);
     sv_net::probe::join_round(profile, name, 51);
-    sv_net::probe::publish_round_outcome(profile, name, sv_net::probe::Outcome::NoAlternative, 7);
+    sv_net::probe::publish_round_outcome(
+        profile,
+        name,
+        sv_net::probe::Outcome::NoAlternative,
+        7,
+        7,
+    );
     let slot = sv_net::probe::round_outcome(profile, name).unwrap();
     let before = slot.at_ms.saturating_sub(1);
     let zero = std::time::Duration::ZERO;
@@ -194,7 +273,13 @@ async fn the_await_refuses_a_publication_that_predates_the_intent() {
     let (profile, name) = ("round-await", "round-await.example");
     install_round_row(profile, &[name], 5);
     sv_net::probe::join_round(profile, name, 61);
-    sv_net::probe::publish_round_outcome(profile, name, sv_net::probe::Outcome::NoAlternative, 5);
+    sv_net::probe::publish_round_outcome(
+        profile,
+        name,
+        sv_net::probe::Outcome::NoAlternative,
+        5,
+        5,
+    );
 
     // An intent stamped *after* that publication is a new intent: what sits in
     // the map is another round's answer, and its remaining TTL does not make it
@@ -227,6 +312,7 @@ async fn the_await_refuses_a_publication_that_predates_the_intent() {
             sv_net::probe::Outcome::Alternative {
                 route: sv_net::RouteId { state: sv_smart::State::Free, pin_fp: 6 },
             },
+            5,
             5,
         );
     });
@@ -263,23 +349,27 @@ fn a_flow_leaving_prunes_every_join_set() {
 }
 
 #[tokio::test]
-async fn a_publication_with_no_joiners_is_stamped_at_the_live_rev() {
+async fn a_scheduled_round_publishes_the_rev_it_started_at() {
     let _guard = guard();
     let (profile, name) = ("round-seed", "round-seed.example");
     install_round_row(profile, &[name], 6);
 
-    // Task 13's scheduler publishes a round no flow asked about. That slot has to
-    // carry the live row's rev, not the rev the pass happened to validate: a flow
-    // that arrives afterwards is asking about **this** round, and §14.3's
-    // coverage and §15.2's `base_rev >= from_rev` are both decided by base_rev.
+    // Task 13's scheduler opens a round no flow asked about, then publishes it
+    // carrying that opening stamp. A flow that arrives afterwards is asking about
+    // **this** round, and §14.3's coverage and §15.2's `base_rev >= from_rev` are
+    // both decided by `base_rev` — so it has to be the rev the round started at,
+    // not the rev the pass happened to validate and not the row as it is now.
+    let opened = sv_net::probe::begin_round(profile, name).expect("a live row opens the round");
+    assert_eq!(opened.base_rev, 6, "the round starts against the live row");
     let published = sv_net::probe::publish_round_outcome(
         profile,
         name,
         sv_net::probe::Outcome::NoAlternative,
         0,
+        opened.base_rev,
     )
-    .expect("a live row seeds a slot even with no joiner");
-    assert_eq!(published.base_rev, 6, "the live row's rev, the stamp a joiner would set");
+    .expect("a round with no joiner still publishes");
+    assert_eq!(published.base_rev, 6, "the stamp a joiner would have set");
     assert_eq!(published.validated_rev, 0, "the §7 receipt stays the receipt");
 
     let joined = sv_net::probe::join_round(profile, name, 71).expect("the slot exists");
