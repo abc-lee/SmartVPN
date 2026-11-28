@@ -1311,3 +1311,37 @@ target\release\smartvpn.exe repair
 - 验证：`cargo test -p sv-net -p sv-cli` 与 `cargo test --workspace` 全绿。**未**重启/停止 live，**未**跑
   `repair`，**未**起第二个 boot，**未**改 policy/hosts/routes。本条只改代码与文档，线上进程要拿到它需要
   用户自己批准的重启。
+
+## 四十一、压缩前状态（2026-11-28）
+
+- live：PID `16956`，`0.2.7`，`tun:true`；构建自 `70ff61a`（B1+B2），
+  SHA256 `302c241946436223de4f507e161a8a171e959cefa3a65db682712976d687f80c`。
+  默认日志关闭；`run.log` 冻结在 1,384,744 字节。
+- 13:05 内存：private 52.8MB，WS 48.5MB，virtual 4.46GB，
+  resident_sockets 25，connections 54，handles 617，threads 52。
+- 分支 `fix/audit-blockers`：文档提交后的 HEAD（见 `git log`），远端分支 `70ff61a`；
+  后续提交未推送。工作区有 13 个 Task A（基线删除 + 方法延迟选路）未提交文件。
+  当前 `sv-smart` 测试通过、`sv-net` lib check 通过，但 `sv-net --all-targets`
+  仍有 41 个测试编译错误；sv-cli/workspace/UI 未迁移；**未提交**。
+- 已提交并复审：B1 无定时拆 relay（`98390b8`/`d5e228b`）、B2 隔离 TTL/
+  fallback（`67471d0`/`70ff61a`）、B2b pin_fp=0（`72b8f5f`）、
+  sv-cli 测试截断修复（`2c23487`）。
+- 设计 v9 已批准：自适应基线全删；完整请求 `method_ms` 选路；`Failed` 与
+  `Slow` 分离；4.2s=Failed；probe-first；全失败不切/reset/关闭；隧道用同一
+  请求验证；正常优选择不立即 reset；旧 direct flow 进 bounded
+  SupersededPool，独立 1s reaper 在静默 ≥20s 且 Established 时关闭；有应用
+  进展不关闭；tunnel-origin 永不因 direct 恢复关闭；pool 不碰 ResetGate；
+  每个 `rev_new` 最多一次 charge。共 81 个设计测试。
+- 当前 live 仍是旧 TCP-only 选路；opencode 五条 `.10.66` Established 无进展
+  连接需要 v9 的 pool/reaper，尚未实现。`timed_probe_suppressed` 仍会冻结
+  健康 flow 的定时轮询，v9 删除。
+- 控制台闪窗：live 生产 `Command::new` 均有 `no_window`；抓到的 conhost
+  父进程是 `gh.exe`/`git.exe`/`NETSTAT.EXE`/`Strata-LAN.bat`，不是
+  `smartvpn.exe`。Wintun 内部 `run_command` 未加标志，但当前未调用其
+  set_address/set_mtu/set_dns/set_name。
+- 文档：Skill/README 已更新为正向操作说明；Skill 源码 `0.6.19`，
+  安装目录仍为 `0.6.18`，构建/重启后才同步。
+- 下一步：完成 Task A 并复审 → 实现 v9 的
+  probe/tunnel/latch/selection_rev 与 SupersededPool/reaper → Task5 v6/AAAA、
+  Task4 watcher → 72h soak。未重启 live，未跑 repair。
+

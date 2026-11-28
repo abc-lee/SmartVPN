@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes, or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.18"
+  version: "0.6.19"
   draft: true
 ---
 
@@ -17,10 +17,10 @@ the IP layer and decided by an ordered rules pipeline; the pipeline's third stag
 address in the **hosts file**. Each row carries an **exit set** — which address
 families (`v4`/`v6`) and whether the tunnel it may use. Smart routing owns no
 node group: a row reaches stage 3 only when its exit set allows the tunnel —
-tunnel-only rows always; rows with selected families when the row's current
-state is `tunnel` (normally a failed probe round's verdict, but a stored state
-survives an exit-set edit or a legacy migration until the next probe
-re-derives it). Stage 3 answers direct / node group / block. Each **policy group** owns its own smart profile; exactly one group (the
+tunnel-only rows always; rows with selected families when the row's committed
+`state` is `tunnel`, which is the last probe round's verdict and keeps routing
+there until the next probe round re-derives it. Stage 3 answers direct / node
+group / block. Each **policy group** owns its own smart profile; exactly one group (the
 active one) is live, and only its profile is probed, published to hosts and
 consulted for decisions.
 
@@ -125,12 +125,12 @@ default: direct
 
 - A smart hit is evaluated before the gates and stage 3, so a leftover row
   shadows the new rule. Without the tunnel exit its flows always take the
-  blocked direct path. With the tunnel selected the row reaches stage 3 as
-  soon as its stored `state` is `tunnel` — a migrated automatic (`manual:false`)
-  row can already carry that state, so it may hit the new rule from the first
-  flow — otherwise it rides the direct path until some probe round moves it
-  there. Either way the exit is state/probe-driven, not deterministic: remove
-  the row so the `tunnel N` rule decides every matching flow.
+  blocked direct path. With the tunnel selected, the row reaches stage 3
+  whenever its committed `state` is `tunnel`, and that state is decided by the
+  probe schedule: a row already parked in `tunnel` hits the new rule from the
+  first flow, while a direct row waits for a probe round to move it there.
+  Either way the exit follows state and probing, not the rule text: remove the
+  row so the `tunnel N` rule decides every matching flow.
 - Remove the host (and any alias) from `domains[]`; check the active profile
   (`GET /api/smart`) and every profile that could be activated
   (`GET /api/smart?group=X`), then `PUT` the inner `smart` object back. Re-read
@@ -176,20 +176,18 @@ Expanded decision order for a new flow (same 0/1/2/3 scheme as above):
    - `state == "tunnel" && tunnel:true` → **stage 3**: the decide stage's own
      entries and `default:` answer direct / `tunnel N` /
      block. The gates and `miss:` are never consulted
-     (`crates/sv-rules/src/pipeline.rs:199-215`, `crates/sv-net/src/relay.rs:4048-4076`);
+     (`crates/sv-rules/src/pipeline.rs`, `crates/sv-net/src/relay.rs`);
    - otherwise → **direct**; no stage is evaluated at all (the family choice
      rides on the hosts pin). A row without `tunnel:true` stays direct even
      when every probe failed.
-   The `state` leg normally carries the last probe verdict (all selected
-   families failed), but `reconcile_state` keeps a stored `tunnel` state
-   whenever `tunnel:true` remains — a panel save or legacy migration can retain
-   `state:"tunnel"` across an exit-set edit, and it routes to stage 3 until a
-   probe round re-derives it. The exit-set edit itself prompts an immediate
-   probe, but a state that merely carried over (a migrated row, an older
-   verdict) waits for a timed round — and the timed round is skipped while the
-   domain carries healthy live flows (`timed_probe_suppressed`,
-   `crates/sv-net/src/probe.rs:129-137`). A stored tunnel state can therefore
-   keep routing to stage 3 well beyond the 60-second tunnel retry.
+   The `state` leg carries the last committed probe verdict. Writing a profile
+   reconciles it against the exit set (`Domain::reconcile_state`), so a
+   `tunnel` state holds while `tunnel:true` and keeps routing to stage 3 until
+   the next probe round replaces it. Editing the exit set queues an immediate
+   probe on the prompt channel; a state that no edit touched waits for that row's
+   timed round, which runs on the row's `interval_s` (`is_due`,
+   `crates/sv-net/src/probe.rs`). A row parked in `tunnel` can therefore keep
+   routing to stage 3 until its next round answers.
 1. **Stage 1 / gate 1** (whitelist or blacklist, first matching entry) — only for
    a smart miss.
 2. **Stage 2 / gate 2** (same).
@@ -220,18 +218,58 @@ Facts that explain most user questions:
   the order drops) sends the flow out **directly**. The trace gains
   `选定的组没有可拨节点 → 直连` and the flow is counted as direct, not tunnel
   (`crates/sv-net/src/relay.rs:4098-4141`, `crates/sv-net/src/select.rs:410-423`).
-- **Routing uses TCP latency; TLS/HTTP latency is only a service check.**
-  Routing chooses by network latency, so it compares `tcp_ms` (TCP connect) with
-  the direct baseline: `accept_ms = max(150ms, baseline × 1.5)`. The full TLS/HTTP
-  time (`method_ms`) includes handshake and server response — it is reference
-  only and never feeds the baseline. The exception this design must catch is the
-  firewall's content-filtering queue, which TCP cannot see: if the TLS/HTTP
-  method does not return within its 4s budget, the candidate is unusable even when
-  TCP connected quickly. A method success with `tcp_ms > accept_ms` is also not
-  selected. Do not compare `method_ms` with a direct row's `dial_ms`. A complete
-  HTTP response proves the path only for non-5xx status: 5xx is a failed service
-  and counts as probe failure; 401/403/404 still prove the path.
-
+- **Selection ranks by the full request time.** One round runs the row's
+  configured TLS/HTTP method on **every** address the resolvers returned, for
+  every selected family, concurrently, and waits for all of them before it
+  chooses: the lowest `method_ms` wins, the TCP connect time (`tcp_ms`) breaks a
+  tie, then the stable family order decides (`free_pick`,
+  `crates/sv-net/src/probe.rs`; the hosts block sorts by the same two numbers).
+  `tcp_ms` is a tie-break and a diagnostic — it never gates a candidate and
+  never decides a verdict. One method budget (`METHOD_BUDGET_MS` = 4000 ms)
+  separates an answer from no answer: a method that completes inside it is a
+  success, one that does not is `Failed`. Per-family verdicts are
+  `Fast`/`Slow`/`Failed`/`Absent`/`Inconclusive`/`NotMeasured`, and `Fast`/`Slow`
+  are the two shapes of **success** — the row's `thresholds.slow_ms` only says
+  which side of the user's latency line the answer landed on. So a 900 ms
+  success on a row with `slow_ms: 800` is still selected and still carries
+  traffic, while 4.2 s is `Failed`
+  (`crates/sv-smart/src/model.rs::classify`).
+  A complete HTTP response proves the path only for non-5xx status: 5xx counts
+  as a failed service; 401/403/404 still prove it. Do not compare a probe's
+  `method_ms` with a direct row's `dial_ms`; they measure different legs.
+- **A new address lands on new connections.** Every round writes the winning
+  address into the row's `pin` and the managed hosts block, so the next
+  connection the application opens resolves to it; a connection that is already
+  running keeps the path it dialled. When a row replaces its selection, the
+  direct flows still sitting on the superseded path are watched by a 1-second
+  reaper: a flow that has been silent for 20 seconds or more is closed so the
+  application reopens it on the new address, and a flow that is still carrying
+  data keeps running untouched.
+- **A path switch is proved before it is used.** A live flow's failure asks for
+  a probe, and a switch into the tunnel is validated with the same TLS/HTTP
+  request the row is configured with (`ResetIntent::Smart` + reprobe in
+  `crates/sv-cli/src/main.rs`; the reset gate backs off 60 s → 300 s for the
+  same scope). When every direct probe and the tunnel validation fail, the
+  running flow keeps its current path until the application or TCP times it
+  out, and the next new flow starts a fresh round. A new direct choice updates
+  new connections while existing tunnel connections continue for as long as
+  their tunnel keeps working.
+- **A real flow's failure quarantines the address it used.** The next round
+  excludes that address and measures the rest of the resolved set; publishing an
+  alternative address clears the verdict, and the quarantine lifts on its own
+  after `QUARANTINE_TTL_MS` = 10 minutes so an address is never banned for a bad
+  moment (`crates/sv-net/src/probe.rs`). Quarantine records the row's pin and
+  the actual peer of the failed flow, so a healthy IPv4 pin cannot mask a broken
+  IPv6 connection.
+- **The half-dead detector closes a stuck direct flow.** Cumulative retransmitted
+  bytes ≥ `RETRANS_STALL_BYTES` (1024) while no upstream application payload
+  arrives for `NO_PROGRESS` (60 s) closes the flow, quarantines its pin and
+  prompts a fresh round; the retransmit total may already be flat, the missing
+  upstream payload is what makes it a stall. The RTT line a smart-direct flow is
+  judged against is that row's own `thresholds.slow_ms`, floored at
+  `IP_ONLY_RTT_MS` (300 ms) — the same configured number that labels a probe
+  sample `Slow`, so a flow is never suspect by one rule and acceptable by
+  another (`direct_threshold`, `crates/sv-net/src/relay.rs`).
 - Smart entries match **exact hostnames**. `app.example.com` does not cover
   `api.app.example.com`; matching is exact for the row's `domain` and every
   `aliases` name; wildcards and implicit subdomains do not match. hosts has no
@@ -249,24 +287,30 @@ Facts that explain most user questions:
   is `slow`: never selected, but it sorts **right after the alive block** —
   ahead of unverified/dead/parked — and is the dial fallback (`next_to_try`)
   when nothing is selected (`crates/sv-net/src/select.rs:68-76,283-315`).
-- Each smart domain has a latency **baseline** (a small piecewise curve, starts
-  at 800 ms and converges). It is **global per domain**: the same domain in two
-  groups reuses one curve, there are no per-group baselines. Two consecutive
-  5-minute buckets above `max(150ms, baseline×1.5)`, or a failure, trigger one
-  real probe. This only decides *when to probe*; the probe result's `fast/slow`
-  label still uses `thresholds.slow_ms`.
-- Exits are configuration, state is normally a measurement — but state still
-  routes. `exits:{families,tunnel}` is the user's choice; `state`
-  (`free`/`force_v4`/`force_v6`/`tunnel`) is re-derived by probe rounds, yet a
-  stored `tunnel` state keeps the row on stage 3 while `tunnel:true` — only a
-  new probe verdict or an edit that drops the tunnel (`reconcile_state`)
-  replaces it.
-  `manual` is a legacy migration input — always written `false` — and never
-  locks anything or changes what is probed.
-- Diagnose with what exists: there is no `/api/dns` or `/api/hosts`. Pollution
-  is inferred from the probe (`ok`, `addr` inside the provider's announced
-  range) plus the managed `hosts` block reported by `/api/smart`, not from raw
-  resolver answers.
+- **Rounds are driven by the row's own clock and by real failures.** Each row is
+  re-measured on its `interval_s` (≥ 60 s, default 600). A row parked in
+  `tunnel` that still has probeable families re-tests the direct path every
+  `TUNNEL_RETRY_S` = 60 s; a tunnel-only row is measured by the flows that use
+  it. Two consecutive failed flows for the same domain inside
+  `FAILURE_STREAK_HORIZON_MS` = 300 s ask for one extra round
+  (`FAILURE_STREAK`, `crates/sv-net/src/smart.rs`), and a failed live flow
+  prompts one straight away. The scheduler looks at due rows every 500 ms, runs
+  at most `CONCURRENCY` = 4 rows at a time, and keeps at least `MIN_GAP_MS` = 60 s
+  between two rounds of one domain, so a busy moment delays a round by that gap.
+  Every successful round republishes its winner; a round that completes the
+  method on some address and fails on others publishes the fastest success it
+  measured.
+- Exits are configuration, state is a measurement — and state routes.
+  `exits:{families,tunnel}` is the user's choice; `state`
+  (`free`/`force_v4`/`force_v6`/`tunnel`) is committed by probe rounds
+  (`CONSECUTIVE_EVALS` = 1: one completed round moves it), and a `tunnel` state
+  keeps the row on stage 3 while `tunnel:true` — a new probe verdict or an edit
+  that drops the tunnel (`reconcile_state`) replaces it. Any family the row did
+  not select is never measured and never votes.
+- Diagnose pollution from the reported sources: the probe (`ok`, `addr` inside
+  the provider's announced range) plus the managed `hosts` block reported by
+  `/api/smart` are what a DNS-pollution claim rests on; the engine reads names
+  through the `resolvers` it reports, so compare against those.
 - Subscription cache is refetched when older than one hour; the manual refresh
   button is asynchronous and obeys that same one-hour gate
   (`crates/sv-sub/src/source.rs:20,144-150`; `crates/sv-cli/src/main.rs:2484-2488`).
@@ -291,8 +335,8 @@ it is not the accepted-flow count. The fork caps it at 1024 and reaps
 or half-open connection load, not that a restart is the first answer. Auto-update is staged only: the
 engine checks every 24 hours, verifies the signed manifest and zip, writes
 `updates/<version>/` plus `pending.json` next to the executable, and the **next
-start** swaps the files. There is no API to trigger or cancel an install; do not
-delete `pending.json` or `updates/` while diagnosing. `SMARTVPN_UPDATE=0` turns
+start** swaps the files on its own; leave `pending.json` and `updates/` alone
+while diagnosing. `SMARTVPN_UPDATE=0` turns
 the updater off. `v0.2.0+` installs `SKILL.md` into `~/.agents/skills/smartvpn`
 from the embedded copy when its `metadata.version` is newer.
 
@@ -313,14 +357,16 @@ so add separate rows (or deliberate aliases) rather than assuming a
 group X's profile — `live:true` with the full overlay when X **is** the group the
 engine routes, `live:false` (stored config only) for an inactive one. Root:
 `{version, resolvers, domains[] (live),
-smart:{version,resolvers,domains[]}, group, live, enabled, hits, passive, hosts}`.
-There is **no `group_id` anywhere**: smart routing owns no node group, the read
-never emits the key, and a PUT that carries one is accepted with the key dropped
-(`crates/sv-control/src/lib.rs:1393-1397`).
+`smart:{version,resolvers,domains[]}, group, live, enabled, hits, passive, hosts}`.
+A profile carries three fields — `group`, `resolvers`, `domains` — and names no
+node group: the group a tunneled domain dials comes from that policy group's
+stage-3 rules (`crates/sv-control/src/lib.rs`).
 `group` is the policy group this answer belongs to (`null` when nothing is active);
 `live` says whether the engine is routing it. Only when `live:true` do `domains[]`
-carry the engine's live `state/pin/last/baseline/probe` and do `hits`/`passive`
-mean anything — an inactive profile reads back as stored config, and the root
+carry the engine's live `state/pin/last/generation/next_check_at/probe`, `hits`
+counts smart hits by exit (`total`/`direct`/`tunnel`), and `passive` reports the
+consecutive-failure counter's work — failed flows counted and rounds they asked
+for. An inactive profile reads back as stored config, and the root
 `hosts` block always reports the last sync of the **active** profile, never a
 stored one.
 `smart_problem` (a string) appears **only** when `smart.json` cannot be read or the
@@ -339,12 +385,12 @@ Each smart entry:
 | --- | --- |
 | `aliases` | additional exact hostnames sharing this row's probe, state and pin; the first `domain` is the only name probed |
 | `exits` | `{families:["v4","v6"],tunnel:bool}` — the exits the user selected: only selected families are probed and pinned; `tunnel:true` allows stage 3 when no selected family is usable. At least one family or the tunnel must be selected (`families:[] + tunnel:false` is a 400) |
-| `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): normally the last classifier verdict, but **consulted at decision time** — a `tunnel` state with `tunnel:true` routes to stage 3, and a stored one can survive an exit-set edit or migration until the next probe; the write path only reconciles it against `exits` |
-| `manual` | legacy field, read only to migrate rows that predate `exits`; every new write stores `false` and it never locks the state |
-| `probe` | `{at_ms, v4:{addr,ms,ok,sample}, v6:{...}}`; `sample` ∈ `fast/slow/absent/inconclusive/not_measured`. The **last recorded round for that domain**, served from a cache that an exit-set change does **not** clear — it may predate the current exit set or profile. Check `at_ms`, `state` and `exits` before trusting it; a tunnel-only row is never re-probed, so its stale cache can be permanent |
-| `pin` | `{family, ips[], source, at_ms, target}` — what the managed hosts block writes; `target` is the resolution name the pin was measured for (empty = legacy pin measured for the row's own name) |
-| `baseline` | always `{value_ms, minute, initial, burst, degraded}`; `sample_ms`/`ratio` appear only when the latest round produced a sample (absence is not an error) |
-| `thresholds` | `{slow_ms, stall_pct, min_samples}`. `slow_ms` still labels a **probe sample** fast/slow (default 800); the `baseline` only decides when an extra probe is triggered. Do not mix the two in an explanation. |
+| `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): the last committed probe verdict, and it is **consulted at decision time** — a `tunnel` state with `tunnel:true` routes to stage 3 until the next probe round replaces it; the write path reconciles it against `exits` |
+| `generation` | counts the row's committed transitions: a state change moves it, a pin refresh does not, so a moved value marks a real change under you |
+| `next_check_at` | milliseconds on the model's clock when the next round is due; `0` means the row has not been scheduled yet |
+| `probe` | `{at_ms, target, v4:{sample, addr?, method_ms?, tcp_ms?, ok}, v6:{…}}`; `sample` ∈ `fast/slow/failed/absent/inconclusive/not_measured`. `method_ms` is the full TLS/HTTP request time of the address the round chose — the number it ranked by; `tcp_ms` is that address's TCP connect time, kept for the tie-break and for diagnosis. `addr` can be present with `ok:false`: TCP answered there and the method did not. The answer is the **last completed round for that domain**, served from a cache an exit-set change does not clear — it can predate the current exit set or profile, so check `at_ms`, `state` and `exits` before trusting it; a tunnel-only row is never re-probed, so its cache stays as it was |
+| `pin` | `{family, ips[], source, at_ms, target}` — what the managed hosts block writes; `target` is the exact resolution name the pin was measured for |
+| `thresholds` | `{slow_ms}` — the row's latency line. A method that completes inside the 4 s budget is a success; at or below `slow_ms` the sample is `fast`, above it `slow`, and both sides carry traffic. The same number is the RTT line a smart-direct flow's watchdog judges that row against, floored at 300 ms |
 
 Exit-set contract (this is the part an agent must get right before switching a
 domain):
@@ -352,43 +398,38 @@ domain):
 ```text
 exits.families = selected direct families (v4/v6)
 exits.tunnel   = allow stage 3 when no selected family is usable
-state          = probe-derived, but consulted at decision time (the tunnel leg)
-manual         = legacy field; new rows always false
+state          = committed by probe rounds, consulted at decision time (the tunnel leg)
 ```
 
 - Only `exits.families` are probed (`probe_scope`/`probing_enabled`,
-  `crates/sv-net/src/probe.rs:106-127`); the derived state never widens or
+  `crates/sv-net/src/probe.rs`); the committed state never widens or
   narrows the scope, and unselected families never vote. The 60-second tunnel
-  retry and the configured interval are **timed** rounds: while the domain has
-  a healthy active flow they are skipped, so recovery can be later than the
-  interval suggests.
+  retry and the configured interval are **timed** rounds, and two rounds of one
+  domain keep at least `MIN_GAP_MS` = 60 s between them, so a busy moment pushes
+  recovery back by that gap.
 - `families:[] + tunnel:true` is **tunnel-only**: not probed at all, every flow
   goes to stage 3.
-- No tunnel selection can never enter stage 3. When every selected family
-  fails, the row stays direct: no stage 3, no block, and **no new hosts pin**
-  — the keep-previous rule leaves an existing published pin alone
-  (`crates/sv-smart/src/model.rs:629-643`, `classify` at `model.rs:652-695`).
-- Classifier verdict from the selected families' samples only: any selected
-  family `Fast` → direct (`free` if both, else `force_v4`/`force_v6`); all
-  selected families `Slow`/`Absent` with none `Inconclusive` → `tunnel` when
-  `tunnel:true`, otherwise `free`. `Inconclusive`/`NotMeasured` never move the
-  state.
-- `state` is also **consulted**, not just displayed: while `tunnel:true`, a
-  stored `tunnel` state — kept by `reconcile_state` across an exit-set edit, or
-  carried in by legacy migration — sends flows to stage 3 until the next probe
-  verdict replaces it. The edit itself queues that probe
-  (`crates/sv-net/src/smart.rs:143-148`), so re-read `GET /api/smart` after a
-  probe round before concluding where the row routes.
-- Legacy rows without `exits` migrate on load keyed on `manual`: `manual:false`
-  → both families + tunnel regardless of their stored state; `manual:true` → by
-  state (`free`→both families, `force_v4`→v4, `force_v6`→v6, `tunnel`→tunnel-only)
-  (`crates/sv-smart/src/model.rs:187-197`).
-- Editing the exit set prompts an immediate probe on the prompt channel
-  (`crates/sv-net/src/smart.rs:143-148`), and a write never stores a state the
-  exit set disallows — `reconcile_state` fixes it and clears the matching pin
-  (`crates/sv-smart/src/validate.rs:214-223`).
+- A row without the tunnel exit can never enter stage 3. When every selected
+  family fails it stays direct: stage 3 and `block` stay out of the picture, and
+  the row keeps publishing the address it last confirmed — a failed round writes
+  a new pin only when it measured a better address
+  (`crates/sv-smart/src/model.rs::decide`, `classify`).
+- The classifier reads the selected families' samples only: any selected family
+  with a success (`Fast` or `Slow`) → direct, `free` when both answered and
+  `force_v4`/`force_v6` when only one did; every selected family `Failed` or
+  `Absent`, with nothing `Inconclusive`/`NotMeasured`, → `tunnel` when
+  `tunnel:true` and `free` otherwise.
+- `state` is **consulted**, not just displayed: while `tunnel:true`, a
+  `tunnel` state — kept by `reconcile_state` across an exit-set edit — sends
+  flows to stage 3 until the next probe verdict replaces it. The edit itself
+  queues that probe (`crates/sv-net::smart`, prompt channel), so re-read
+  `GET /api/smart` after a probe round before concluding where the row routes.
+- Editing the exit set prompts an immediate probe on the prompt channel, and a
+  write never stores a state the exit set disallows — `reconcile_state` fixes it
+  and clears the pin that pointed at a dropped family
+  (`crates/sv-smart/src/validate.rs`).
 
-So "make it use the tunnel" has two different meanings now:
+So "make it use the tunnel" means one of two things:
 `exits:{families:[],tunnel:true}` never probes and always hands flows to stage 3;
 `exits:{families:[...],tunnel:true}` keeps probing and falls back to stage 3 only
 when every selected family fails. Say which one you are applying. Either way the
@@ -427,15 +468,15 @@ This is the only place to read **exact node names** before writing
 `/api/runtime` (diagnostics): `kinds {direct,tunnel,block}`, `totals`,
 `unmatched`, `entries` (per rule hit counts), `stages`, `live` bytes,
 (`stages` is zero-based: 0 = gate 1, 1 = gate 2, 2 = decide; `entries` keys are
-`"<stage>:<entry>"` and `default:` has no key),
+`"<stage>:<entry>"`, and a flow left to `default:` counts in `unmatched`),
 `smart_hits {total,direct,tunnel,domain_unknown}`, and a 200-row `traces` ring
-(`at`, `app`, `dst`, `refs`, `steps`, `decision`, `smart`, and **`bytesIn`/`bytesOut`**
-— there is no `bytes` key, `crates/sv-cli/src/main.rs:933-945`). `domain_unknown` counts
+(`at`, `app`, `dst`, `refs`, `steps`, `decision`, `smart`, and **`bytesIn`/`bytesOut`**,
+`crates/sv-cli/src/main.rs:933-945`). `domain_unknown` counts
 flows where smart routing is active but **no name could be learned at all**:
 no entry in the learned domain→IP table and the ClientHello/Host peek produced
 nothing (IP literal, non-HTTP protocol). Ordinary unmanaged domains that do have
-a name are not counted. There is **no uptime field**: counters reset on restart, so a zero
-needs corroboration from `run.log` or `probe.at_ms`. The API is UTF-8; set the
+a name are not counted. Every counter starts at the process start, so corroborate
+a zero with `run.log` or `probe.at_ms`. The API is UTF-8; set the
 console encoding (`[Console]::OutputEncoding=[Text.Encoding]::UTF8`) before
 printing Chinese `steps`, or they look like mojibake.
 For a smart hit the first `steps` line is `智能路由: 命中 <domain> → 直连` (with
@@ -447,12 +488,15 @@ tunnel-exit hit then shows only stage 3 — `阶段三`, then
 tunnel ends with `选定的组没有可拨节点 → 直连` with `decision` and `smart` both
 reading Direct (`crates/sv-net/src/relay.rs:4098-4113`).
 
-Baseline history (breach windows, segments, `egress_fp`, `short.ewma_ms`) is not
-in the API; it lives in `%ProgramData%\SmartVPN\smart-baseline.json`, readable
-without the engine. The file is **global**: one curve per domain across every
-group, never pruned to the active profile (memory holds at most the active
-profile's ≤64 curves and merges on write). Use it only when a burst verdict needs
-the raw counters.
+The last completed round for each domain lives in the probe scheduler's own
+cache (`record_last_probe` / `last_probe`, `crates/sv-net/src/probe.rs`) and is
+what `GET /api/smart` overlays onto the live rows; `probe.at_ms` says when it
+ran. Use it to answer "what did the engine measure, and against which address".
+The raw per-address TCP_INFO samples behind a flow's RTT, retransmit and
+in-flight numbers (`crates/sv-net/src/tcpinfo.rs`, read by the watchdog) are not
+part of the API: quote the flow's own `rtt_ms`/`retrans`/`in_flight` chips from
+`/api/connections`, and ask for `info` logging when a case needs the samples
+themselves.
 
 ## Diagnose first
 
@@ -460,11 +504,13 @@ the raw counters.
 | --- | --- | --- |
 | "VPN not working" | `/api/state` | `tun=false` + `tun_note` says why; `ipv6.up`; `next_refresh_s` |
 | "Wrong/current node" | `/api/selection` | `selected`; compare with `rows[0]`; `state`, `usable`, `reason` |
-| "Slow site" | `/api/smart` + `/api/connections` | entry `exits`/`state`, probe **method**, `probe.v4/v6` (`ms`, `sample` — the cache may predate the current exits or profile; check `probe.at_ms` first), `baseline.value_ms`; the user's real path from `connections.dial_ms`/traces; `hosts.error/pending` |
+| "Slow site" | `/api/smart` + `/api/connections` | entry `exits`/`state`, the probe **method** actually configured (`tls` vs a `http` request), `probe.v4/v6` (`sample`, `method_ms`, `tcp_ms`, `addr` — the cache can predate the current exits or profile, so check `probe.at_ms` first), `thresholds.slow_ms`, `next_check_at`; the user's real path from `connections.dial_ms`/`ttfb_ms`/`rtt_ms`/`retrans` and the traces; `hosts.error/pending`. A `slow` sample with `ok:true` is a working path that still carries the traffic — say the request time, then name the alternative the next round published |
 | "I configured that domain, why is nothing pinned" | `GET /api/smart` | `group`/`live`: the domain may live in another group's profile — `GET /api/smart?group=X` for that inactive group answers `live:false` with no probes. A tunnel-only row, or a row currently in `tunnel` state, also never writes a pin: stage 3 owns its exit |
 | "Domain is `tunnel` but flows still go direct" | `/api/runtime` + `/api/selection` | the trace's stage-3 line and `选定的组没有可拨节点 → 直连`: no subscription nodes, a `tunnel N` index with no such group, every node in that group parked, or its `members`/`only` match no subscription node — the dial order drops only parked nodes, so slow/dead/unverified are still dialable; `selected`/`phase`/`basis` say why |
 | "Where is traffic going" | `/api/connections` | `process`, `name`, `via` (`direct`/`node`/`reject` **or absent = unknown**), `io` |
 | "Which rule caught it" | `/api/runtime` | `traces[].steps`, `decision`, `refs` |
+| "A flow looks dead and nothing closes it" | `/api/connections` | `state` (`open`/`stalled`/`stopped`/`closed`) and, for a closed flow, `reset_reason` (`no-response`, `in-flight-stall`, `rtt-sustained`, `retrans-stall`, `reset-requested`); `rtt_ms`/`retrans`/`in_flight` are absent until the watchdog has read a sample. A direct flow the row replaced keeps running while it carries data and is closed once it has been silent for 20 s |
+| "Only some connections moved to the new address" | `/api/smart` + `/api/connections` | expected behavior: each round republishes `pin`/`hosts.written_pins` and new connections dial it, existing ones keep their path. Check `probe.at_ms`, `hosts.written_pins`, then the flow's `age` and `io` |
 | "Quota/expiry" | `/api/state` + `/api/subscription` | `rx_dropped` (frames the capture path dropped), then `traffic.left/total/reset_day/expires_in_days` |
 | "New connections hang, existing ones work" | `/api/state` | `syn_dropped` (new-flow SYNs refused at the 512-flow gate **before** netstack, one log line/second); `rx_dropped` non-zero instead means the stack could not keep up; `resident_sockets` near 1024 means the netstack socket cap, not the 512 flow gate |
 | "Memory keeps growing" | `/api/state` | `resident_sockets` first; it includes half-open/draining sockets and is capped at 1024. The API does not expose private bytes; enable `%ProgramData%\SmartVPN\log.cfg` = `info` only for a bounded diagnostic run |
@@ -498,12 +544,11 @@ Read → show the exact diff to the user → write → read again.
 | Probe nodes now | `POST /api/probe` |
 | Quit | `POST /api/quit` — explicit user confirmation only |
 
-Every smart edit changes **`exits`** — `state` is normally probe-derived and
-`manual` is a legacy input; editing either of those is not how you route. A
-payload without `exits` still round-trips (the row migrates from
-`state`/`manual` once); the write only *reconciles* `state` — a `tunnel` state
-survives while `tunnel:true` and keeps routing to stage 3 until a probe
-verdict replaces it — and always stores `manual:false`.
+Every smart edit changes **`exits`**: `state` is committed by probe rounds, so
+editing it directly is not how you route. The write *reconciles* `state` against
+the exit set — a `tunnel` state holds while `tunnel:true` and keeps routing to
+stage 3 until a probe verdict replaces it — and clears a pin that pointed at a
+family the new exit set drops.
 
 `PUT /api/smart` replaces **one profile slot** (the scoped group's); every other
 profile in `smart.json` is copied through byte-for-value. Within the slot,
@@ -549,11 +594,12 @@ then writes (no reload step); `POST /api/reload {text,base_revision}` writes
 **and** installs atomically under the config lock; `POST /api/reload {}`
 re-applies the file. A stale revision is
 `409 Conflict` with the current `revision` and writes nothing: re-read the
-policy, reapply the intended change, then retry. Omitting `base_revision` is
-legacy behavior for non-panel clients; do not omit it in an agent write.
+policy, reapply the intended change, then retry. Omitting `base_revision`
+performs an unguarded write for non-panel clients, so always send it in an agent
+write.
 Neither endpoint may move `active:`: submitted text whose `active:` names a
-different group than the live one is a 400 that names `POST /api/activate`. The
-old name-only activation endpoint is retired — it answers **410** and points at
+different group than the live one is a 400 that names `POST /api/activate`. A
+name-only activation request answers **410** and points at
 `/api/activate`.
 
 `POST /api/activate {group}` is the only path that changes which group the engine
@@ -606,8 +652,8 @@ the only stage that picks direct/tunnel/block. Therefore:
   label boundary; it is not a glob. Do not write `*` or `?` in either rule:
   `DOMAIN-SUFFIX: example.com` already covers `example.com`, `a.example.com`
   and `a.b.example.com`, while `*.example.com` is not valid. Both the rule form
-  and the policy parser reject `*`/`?` with a line-numbered error; there is no
-  literal fallback. Both gate stages and the decide stage use the same parser.
+  and the policy parser reject `*`/`?` with a line-numbered error, so a wildcard
+  never reaches matching. Both gate stages and the decide stage use the same parser.
 - Decisions (`miss:`, `default:`, `-> ...`): `direct`, `block`, `tunnel N`
   (N is the **index** in `/api/nodegroups.groups`, not the group id — `tunnel A`
   is a 400 `bad tunnel group`, `pipeline.rs:209-222`, `policy.rs:141-151`).
@@ -649,9 +695,9 @@ creates both; `copy_from` omitted (or blank) builds an empty group.
   configuration, so it is copied, not reset — `crates/sv-control/src/lib.rs:877-892`).
   Runtime state is **reset and re-derived**, not copied: `pin:null`, `last`
   back to `absent/absent`, `generation:0`, `state_since_ms:0`, `next_check_ms:0`,
-  `manual:false`, and `state` reconciled to the copied exit set (a tunnel-only
-  source lands in `tunnel` at once).
-  Baselines are not copied — they are global per domain and shared anyway.
+  `state` reconciled to the copied exit set (a tunnel-only
+  source lands in `tunnel` at once). The copied row is measured on its own
+  clock: the next round publishes its address.
   Subscription and node groups are never copied.
 - **Empty group:** gates with no entries, a decide stage with no entries and
   `default: direct`, profile `{resolvers:[], domains:[]}` — no domains means no
@@ -701,7 +747,7 @@ creates both; `copy_from` omitted (or blank) builds an empty group.
 
 `smart.json` is **v2**: one profile per policy group, keyed by the exact group
 name. The `version:1` field in the `GET /api/smart` wrapper is the **API schema**
-version, not the file version; do not treat it as a v1 file or migrate it.
+version; the file's own shape is `{version:2, profiles:[…]}`.
 
 ```json
 {"version":2,"profiles":[
@@ -715,27 +761,19 @@ version, not the file version; do not treat it as a v1 file or migrate it.
 ```
 
 `exits` is the row's user-chosen exit set; the second row above is tunnel-only
-(never probed, always stage 3). A row without `exits` migrates on load keyed on
-`manual`: `manual:false` → both families + tunnel regardless of its stored
-state; `manual:true` → by state (`free`→both families, `force_v4`→v4,
-`force_v6`→v6, `tunnel`→tunnel-only). After migration `manual` is stored false.
+(never probed, always stage 3). Write `exits` on every row: a payload that omits
+it is filled in from the state the row carries (`Domain::ensure_exits`), so a
+hand-built body can end up with a narrower exit set than intended.
 
-A `group_id` key left over from a pre-stage-3 file is read, ignored, and dropped
-on the next write; the profile has no node-group field any more.
+A profile's fields are `group`, `resolvers` and `domains`; the node group a
+tunneled domain dials is chosen by that policy group's stage-3 rules, so the
+profile names none.
 
 - Only the profile named by `policy.cfg`'s `active:` is probed, published to hosts
   and consulted for decisions. The others are stored bytes: a hand-broken
   **inactive** profile is preserved and cannot disable routing or quarantine the
   file; only a broken **root** JSON moves the file to `smart.json.bad` (smart off),
   and an invalid **active** profile turns smart off while the file stays.
-- **v1 migration** happens once at startup: a `version:1` file becomes the profile
-  of the group `active:` names. A missing policy is seeded first (under the
-  seeded default group name) and the migration goes into that seeded name. A
-  policy that exists but cannot be read
-  (permissions, bad bytes) **or** reads but does not parse means **no group is
-  guessed** — the v1 file is left alone, nothing is quarantined, and smart routing
-  stays off until the policy is fixed. Every other group starts with no slot, which
-  means empty smart routing, not a missing file.
 - `GET /api/smart` (no query) reads the active profile; `?group=X` reads X's
   profile — `live:true` (with probe/hits overlay) when X is the routed group,
   `live:false` (stored config only) for an inactive one. A name in neither
@@ -748,11 +786,9 @@ on the next write; the profile has no node-group field any more.
   a stray `version` is ignored — the store's version is not the caller's business.
   Writing a stored profile never makes it live.
 
-**Write prerequisites** (`prepare_for_write`, `crates/sv-smart/src/validate.rs:188-242`):
-- There is no node-group field to get wrong: a stray `group_id` in the payload is
-  accepted and dropped, and the written slot omits it
-  (`crates/sv-control/src/lib.rs:1393-1397`). Which group a tunneled domain
-  dials is decided by that policy group's stage 3 at flow time.
+**Write prerequisites** (`prepare_for_write`, `crates/sv-smart/src/validate.rs`):
+- A profile carries `group`, `resolvers` and `domains`; the node group a tunneled
+  domain dials is decided by that policy group's stage 3 at flow time.
 - `resolvers` entries must be literal `IP` or `IP:port` (a hostname is a 400);
   empty means "use the system resolver".
 - `domain` is an **exact hostname**, written bare (not a URL, not `host:port`);
@@ -765,17 +801,20 @@ on the next write; the profile has no node-group field any more.
   `exits` follows the exit-set contract above: at least one family or the tunnel
   must be selected — `families:[] + tunnel:false` is a 400 whose message says
   `at least one of IPv4, IPv6 or tunnel must be selected`. Any `state` the
-  payload carries is reconciled against the exit set before writing, and
-  `manual` is ignored and stored `false`.
+  payload carries is reconciled against the exit set before writing.
+- `thresholds` carries `slow_ms` (default 800): the row's own latency line, which
+  labels a successful sample `fast`/`slow` and sets the RTT line that row's
+  direct flows are watched against. Raising it relaxes both at once; it never
+  turns a success into a failure — only the 4 s method budget does.
 - PUT replaces that one slot; every other profile keeps its bytes. Within the
   slot, read first and preserve `thresholds`, `pin`, `last`, `generation`,
   `state_since_ms`, `next_check_ms`. On a row whose **exit set you changed**,
-  drop the carried `pin` and stale forced `state`: the engine re-derives the
+  drop the carried `pin` and any forced `state`: the engine re-derives the
   state and queues an immediate probe.
 - `GET /api/smart` returns a wrapper `{smart, domains, hosts, group, live, …}`;
   **PUT the inner `smart` object**. The wrapper also deserializes (no
   `deny_unknown_fields`), but it drops the engine-owned
-  `probe`/`baseline`/`next_check_at` and discards `hits`/`passive`/`hosts`, so it
+  `probe`/`next_check_at` and discards `hits`/`passive`/`hosts`, so it
   is the lossy choice, not a 400.
 - `POST /api/smart/test {domain,method,request}` probes once (no write) through
   the **active** profile's resolvers — it takes no group — and runs the same
@@ -823,36 +862,36 @@ which the write path recomputes and ignores (`validate.rs:207-228`):
 4. After saving, confirm that `hosts.written_pins` from `GET /api/smart` covers
    every name, and that the relay hits the same state for an alias.
 
-### Baseline and resolvers
+### Latency line, rounds, and resolvers
 
-The baseline is **the measured direct-connect curve for that domain on this
-machine**, not a fixed threshold:
+A row's `thresholds.slow_ms` (default 800) is the engine's latency line for that
+domain, and it is one number used twice:
 
-- It starts as a flat 800 ms line; it learns only from direct-flow
-  `connect_ms`/`dial_ms`. Probe handshakes and tunnel handshakes never enter the
-  curve: a TLS/HTTP probe is a different quantity from a direct flow's TCP
-  connect.
-- The curve learns from every successful sample with α=0.05, clamped to
-  50–4000 ms; the current value = the curve's value at that moment.
-- One bucket every 5 minutes; inside a bucket a short EWMA (α=0.4) is compared
-  against the current curve; the slow verdict = `max(150ms, curve × 1.5)`.
-- Two consecutive buckets over the threshold, or a failure → one real probe is
-  triggered. One probe round moves the derived state immediately: a selected
-  family measured fast → direct (`free`/`force_v4`/`force_v6`); every selected
-  family failed → `tunnel` when the exit set allows it, otherwise the row stays
-  direct. A row parked in `tunnel` that still has probeable families re-probes
-  the direct path every 60 seconds (the timed round defers while the domain
-  carries healthy live flows); a tunnel-only row is never probed.
-- So "700 ms right from the start" is not hardcoded — it is that domain's
-  measured baseline on this line; a new domain starts from 800 ms.
-- **Baselines are shared globally per domain, not per group**:
-  `smart-baseline.json` keeps one curve per domain, and the same domain in
-  several group profiles reuses that one curve; the group only decides which
-  domains are loaded into memory (≤64 curves). The file keeps the curves of every
-  group, merges on write and is never pruned to the active group. Copying a group
-  does not copy baselines either. The cost: a bad curve learned on one egress is
-  reused by other groups — latency is a property of the domain/line, not of the
-  policy group.
+- A method that completes inside the 4 s budget succeeded; at or below `slow_ms`
+  the sample is `fast`, above it `slow`. Both sides win the round when they are
+  the fastest answer, and both carry traffic: a 900 ms success on a row with
+  `slow_ms: 800` keeps serving the domain, and a later round that measures a
+  faster address replaces it.
+- The same number, floored at `IP_ONLY_RTT_MS` (300 ms), is the RTT line the
+  watchdog watches that row's direct flows against (`direct_threshold`,
+  `crates/sv-net/src/relay.rs`). The flow's suspicion line and the probe's
+  latency line are one configured value, so a row the user allowed to answer in
+  900 ms never has its flows declared suspect at 300 ms.
+- The line is configuration: the panel column and `PUT /api/smart` set it per
+  row, and the row keeps it across a reload and across a group copy.
+
+One round per row runs on the row's `interval_s` (≥ 60 s, default 600). A row
+committed to `tunnel` that still has probeable families re-tests the direct path
+every 60 s; a tunnel-only row is judged by the flows it carries. Every finished
+flow feeds the domain's consecutive-failure counter, and the second consecutive
+failure inside 300 s asks for one round; a failed live flow prompts one straight
+away. The scheduler looks at due rows every 500 ms, runs at most
+`CONCURRENCY` = 4 rows at a time, and keeps at least `MIN_GAP_MS` = 60 s between
+two rounds of one domain, so a busy stretch delays a round by that gap. One
+completed round commits the state (`CONSECUTIVE_EVALS` = 1): any selected family
+answers → direct (`free`, or `force_v4`/`force_v6` when only one family
+answered); every selected family fails → `tunnel` when the exit set allows it,
+otherwise the row keeps serving direct on the address it last published.
 
 Configure 2–3 **IPv4** DNS servers from different providers (for example
 223.5.5.5, 1.1.1.1, 8.8.8.8); `resolvers` is **one set per group profile**, and
@@ -862,31 +901,46 @@ has a proven IPv4 source-address pin. This does **not** disable AAAA queries:
 an IPv4 resolver can return IPv6 addresses, and selected IPv6 destinations are
 still probed. Use IPv4 DNS server addresses in `resolvers`.
 
-How it works: the engine **queries every resolver in parallel**, merges unique
-candidates per selected address family, and **runs the configured TLS/HTTP
-method on every candidate concurrently**. Every candidate completes before a
-choice: among method successes whose **TCP connect time** (`tcp_ms`) is within
-`max(150ms, direct baseline × 1.5)`, the fastest is chosen. There is no fixed
-candidate cap and no “first success cancels the rest”. An address the live
-flow proved bad is quarantined and excluded from the next round; only a
-successful alternative clears it. A long-lived flow with cumulative retransmits >= 1024 bytes while no upstream
-application payload arrives for 60 s is treated as half-dead: the flow is
-closed, its pin quarantined, and a new probe prompted. A smart-direct row also rejects a destination family it did not select
-(a v4-only row rejects an IPv6 direct flow), and quarantine includes the
-actual peer, not only the persisted pin. The cumulative count may
-be flat; the missing upstream payload is what makes it a stall. The full TLS/HTTP time
-(`method_ms`) only proves the method succeeded; it never feeds the direct
-baseline. A fast TCP connect that drops TLS is not "available"; the report's
-`method_ok`, `ok`, `chosen` and `attempts` show every tested address, the
-accepted one, and any over-budget/method failure. The manual `/api/smart/test`
-is read-only and probes only the matching row's selected families; an
-unconfigured ad-hoc name is the only case that probes both families.
+How one round measures: the engine **queries every resolver in parallel**, merges
+unique candidates per selected address family, and **runs the configured TLS/HTTP
+method on every candidate concurrently** — no candidate cap, and the round waits
+for all of them before it ranks, so a fast answer cannot hide a better address.
+Each candidate carries two numbers: `method_ms`, the full TLS/HTTP request time,
+is the ranking key, and `tcp_ms`, the TCP connect time, is the tie-break and the
+diagnostic. The lowest `method_ms` wins, then `tcp_ms`, then family order, and
+only a method that completes inside the 4 s budget is a candidate at all — a fast
+TCP connect that drops TLS never wins. That winner goes into the row's `pin` and
+the managed hosts block, so the next connection the application opens dials it.
+A connection already running keeps the path it dialled; the direct flows left on
+the superseded path are closed once they have been silent for 20 s, while any
+flow still carrying data keeps running.
+
+An address a live flow proved bad is quarantined and excluded from the next
+round; publishing an alternative clears that verdict, and the quarantine lifts on
+its own after 10 minutes, so the address is measured again. A long-lived flow
+with cumulative retransmits ≥ 1024 bytes while no upstream application payload
+arrives for 60 s is half-dead: it is closed, its pin quarantined, and a fresh
+round prompted — the cumulative count may already be flat, the missing upstream
+payload is what makes it a stall. A smart-direct row also rejects a destination
+family it did not select (a v4-only row rejects an IPv6 direct flow), and
+quarantine records the actual peer together with the persisted pin.
+
+A manual `POST /api/smart/test` answers
+`{ok, domain, host, port, tls, kind, v4, v6, elapsed_ms}`; each family side
+carries `{family, sample, chosen, method_ok, tcp_ms, method_ms, candidates[],
+attempts[]}` and each attempt `{addr, source, ok, chosen, tested, tcp_ms?,
+method_ms?, reason?}` — every address the round attempted, the one it chose, and
+why the others did not make it (`kind` plus `port`/`tls` say what the probe
+really aimed at). The manual test measures and reports: it leaves the row's
+`state`, `pin`, hosts records and counters exactly as they were. It probes only
+the matching row's selected families; an ad-hoc name that matches no row is the
+case that measures both families.
 Several independent providers reduce single-point failure and the impact of a
 single polluted DNS at the same time.
 
 ### Egress queueing / stalled full-size transfers
 
-The engine offers a **one-packet diagnostic**, not a throughput test: `POST /api/smart/packet-test {url, timeout_ms?}` resolves and dials the URL through the pinned direct path, sends the request, consumes the response head, then waits for the **first body data** and stops immediately (read buffer capped at 1500 bytes; fewer than 1500 still counts as success). The deadline starts before DNS and covers resolve + dial + TLS + request + head + first body; on timeout the report has `stalled: true` and names the phase (`resolve`/`dial`/`tls`/`head`/`body`). HEAD/204/304/`Content-Length: 0` or EOF before body is not a valid test (`reason: "no body"`). The diagnostic never writes smart state, pins, baselines, windows or hosts.
+The engine offers a **one-packet diagnostic**, not a throughput test: `POST /api/smart/packet-test {url, timeout_ms?}` resolves and dials the URL through the pinned direct path, sends the request, consumes the response head, then waits for the **first body data** and stops immediately (read buffer capped at 1500 bytes; fewer than 1500 still counts as success). The deadline starts before DNS and covers resolve + dial + TLS + request + head + first body; on timeout the report has `stalled: true` and names the phase (`resolve`/`dial`/`tls`/`head`/`body`). HEAD/204/304/`Content-Length: 0` or EOF before body is not a valid test (`reason: "no body"`). The diagnostic measures and reports; it writes nothing to smart state, pins or hosts.
 
 The engine does **not** measure sustained throughput and does not fix gateway filtering. The Agent must supply a free, long-response URL (for example a provider's `/v1/models`) or run its own large-transfer test. ICMP does not pass through content filtering, so a ping is not evidence. One returned packet means the queue is moving at that moment, not that sustained transfer is healthy.
 
@@ -925,7 +979,7 @@ The engine does **not** measure sustained throughput and does not fix gateway fi
   is `now + 1h`, so a click inside that window reports a cooling-down message and
   hits no network
   (`main.rs:2484-2488`, `crates/sv-sub/src/source.rs:144-150`, `http.rs:95-99`).
-  There is no 10-minute manual floor on this path. Poll `GET /api/subscription`
+  Poll `GET /api/subscription`
   `state` for the result; with no saved URL the call returns `{ok:false,error}`.
 
 ### Node probe
@@ -963,16 +1017,15 @@ Do not try to script these; they are view state.
   `"all":true` / omits `prefer` and silently wipes a member list or a tie-break.
 - `GET /api/smart` → append a domain → `PUT`: the body is **one profile**
   (`{group, resolvers, domains}`), not the file; a no-query save needs an
-  active group, `?group=X` needs X named by `policy.cfg` or `smart.json`, and a
-  stray `group_id` is accepted and dropped — it is not a node-group setting any
-  more.
+  active group, `?group=X` needs X named by `policy.cfg` or `smart.json`, and
+  every row you send carries its own `exits`.
 - Assuming a domain configured in another group is being probed or pinned: only the
   active group's profile runs. `GET /api/smart?group=X` answers `live:false` for an
   inactive X (no probe samples, hits, or hosts of its own); the same route answers
   `live:true` when X is the routed group.
 - Trying to switch groups by editing `active:` (`PUT /api/policy` / `POST
-  /api/reload` → 400) or by calling the retired name-only activation endpoint
-  (410); `POST /api/activate {group}` is the only path.
+  /api/reload` → 400) or by calling any activation endpoint other than
+  `POST /api/activate {group}`, which is the only path.
 - Deleting a group with `DELETE /api/groups?name=` while it is active (400), or
   expecting a rename to carry its profile (renaming is not supported).
 - Assuming a smart entry covers subdomains.
@@ -983,18 +1036,27 @@ Do not try to script these; they are view state.
 - Expecting a tunnel-only row, or a row currently in `tunnel` state, to show up
   in `hosts.written_pins`: it never writes a pin.
 - Expecting a row without `tunnel:true` to fall back to stage 3 when its direct
-  probes fail — it cannot; it stays direct, keeps the old published pin and
-  writes no new one.
-- Editing `state` or `manual` to change routing: `exits` is the user choice and
-  `manual` only feeds migration; `state` is normally probe-derived — a kept
-  `tunnel` state does route to stage 3 while `tunnel:true`, but the next probe
-  round overwrites it, so it is not a stable control.
+  probes fail — it stays direct and keeps serving on the address it last
+  published.
+- Editing `state` to change routing: `exits` is the user's choice and `state` is
+  committed by probe rounds. A `tunnel` state does route to stage 3 while
+  `tunnel:true`, but the next completed round replaces it, so it is not a stable
+  control.
 - Reporting five rows with the same `io` as five busy connections (it is one
   process counter).
 - Treating a missing `via` as "direct": it means the flow has no decision
   recorded yet; check `/api/runtime` traces before concluding.
-- Saying "baseline burst" from `sample: slow` alone; `slow` is the legacy 800 ms
-  label. Check `baseline.burst/degraded` and the baseline file.
+- Calling a `slow` sample a failure: `slow` with `ok:true` is a working path that
+  keeps serving the domain. Quote the measured `method_ms`, the row's `slow_ms`,
+  and the 4 s budget, then say what the next round published.
+- Reading `tcp_ms` as the routing score: a round ranks by `method_ms`, and the
+  TCP time only breaks a tie and explains a handshake that died later.
+- Promising an existing connection will move when the pin changes: new
+  connections dial the new address, a superseded direct flow closes after 20 s of
+  silence, and a flow still carrying data keeps its path until it ends.
+- Treating `probe` as the current round: it is the last completed one — check
+  `probe.at_ms` against `state`, `exits` and `next_check_at` before explaining
+  where a row routes.
 - Treating `process=null` rows as broken.
 - Changing `max_ms` expecting a re-sort only: it changes availability, so the
   selected node can move.
@@ -1019,5 +1081,5 @@ Do not try to script these; they are view state.
   `store=active`), so a reboot clears them by itself; the only persistent
   artifact is the managed hosts block, cleaned at the next engine start or by
   `repair`. `repair` is the manual emergency tool for a wedged engine when the
-  user does not want to reboot; there is no boot-time task and none should be
-  registered.
+  user does not want to reboot; the routes stay volatile, so nothing else has to
+  clean them up at boot.
