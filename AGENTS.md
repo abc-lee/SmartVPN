@@ -81,6 +81,8 @@ Never hand-edit `crates/sv-control/ui-dist/policy.html`.
   carry traffic; nothing adaptive gates acceptance.
 - Poll: every row that selects a family is measured on its own `interval_s`
   whatever its live traffic looks like; a healthy flow never holds the round back.
+  A row committed to `tunnel` that still selects a family re-tests the direct path
+  every `TUNNEL_RETRY_S` = 60 s, not on its interval alone.
 - Recovery pass (probe-first): the failed address is quarantined and a round is
   prompted, the pass awaits **that round's published answer** and verifies the
   commit against the live row, then pools superseded direct flows, then closes

@@ -1434,10 +1434,13 @@ target\release\smartvpn.exe repair
 - **换路先评测（probe-first）**：真实流失败 → 隔离它用的地址、走 prompt 通道开一轮 → 协调器等
   **那一轮自己发布的结论**（`PROBE_PASS_BUDGET_MS = 19250`）→ 用 `probe::round_commit` 核对
   （结论的 rev、它点名的路由与实时行三者一致）→ 才把被淘汰路由上的直连流放进池 → 才走闸门，
-  只关看门狗点名的流。一个 `rev_new` 最多消耗一级退避（60→300s，`RESET_CAP = 32`）。
-  全失败或闸门拒绝：不提交、不关流、不改 pin/hosts，覆盖到的流闩 `no-alternative`，现有连接照原
-  路径活到 TCP 或应用自己超时；预算内轮还没跑完：什么都不写、什么都不关，等这一轮的流回到发
-  意图前的闩；结论比实时行旧：`stale-generation`。（`aa6fd06`、`ef0ead3`、`e2ac74e`、`c305838`、
+  只关看门狗点名的流。一个 `rev_new` 最多消耗一级退避（60→300s，`RESET_CAP = 32`）。收尾分四种：
+  **全失败**（这一轮没有可用替代）——不提交、不改 pin/hosts、不关流，覆盖到的流闩 `no-alternative`，
+  现有连接照原路径活到 TCP 或应用自己超时；**提交已确认但闸门还在退避里**（`gate-refused`）——这轮
+  评测选出的路由已经落地（pin/hosts 已改、被淘汰路由上的直连流已经进池），只有这次的关闭被拒，
+  覆盖到的流闩 `gate-refused`，进池的连接仍由 20 秒静默扫描关闭而不是退回 300 秒清扫，这一分退避
+  也不消耗；**预算内轮还没跑完**——不写、不关、不下终闩，等这一轮的流回到发意图前的闩；
+  **结论比实时行旧**——`stale-generation`，同样一分不消耗。（`aa6fd06`、`ef0ead3`、`e2ac74e`、`c305838`、
   `a79af91`、`506455c`、`918984c`、`d0894b0`、`0427339`、`2ecd936`、`feb96b8`）
 - **隧道切换用该行自己的请求验证**：勾选族全部失败且该行允许隧道时，同一轮把该行的 TLS/HTTP 请求
   走隧道跑一遍（`https`/tls 行在隧道流上再套 TLS，plain http 保持明文），`TUNNEL_PROBE_CAP_MS =
@@ -1462,8 +1465,8 @@ target\release\smartvpn.exe repair
 - 文档：`skill/SKILL.md` `0.6.19` → `0.6.20`（新增「Reading one selection round」一节、行级
   `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics` 的字段说明、probe-first/隧道验证/全失败
   不关流/永不停轮的行为描述与对应误读纠正）；README 补「不会停轮」与面板选择诊断一段；AGENTS §5
-  补 poll/probe-first/隧道验证/reaper/诊断五条。历史章节里 `timed_probe_suppressed` 的三处提法已标
-  历史记录，正文一字未改写。
+  补 poll/probe-first/隧道验证/reaper/诊断五条。历史章节里 `timed_probe_suppressed` 的四处提法
+  （二十七、三十一、四十一，以及四十二那条「仍未实现」）已标历史记录，正文一字未改写。
 - 本条只改文档：未跑构建或测试、未重启或停止 live、未跑 `repair`、未起第二个 boot、未动
   policy/hosts/routes、未跑真机弱网验收。线上进程仍是 `70ff61a` 构建，上面这些行为要用户批准的
   重启或更新才生效；发布与 72 小时弱网/漫游数据积累仍未做。
