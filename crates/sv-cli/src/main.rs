@@ -3226,8 +3226,18 @@ async fn run_node_pass(
     };
     let Some(group) = identity.group else {
         // §17's candidates come from the flow's own group; a flow registered with no
-        // group has no order to look behind, so there is nothing to measure.
-        tracing::info!("watchdog: node {node} stalled, but the flow carries no group; no node pass");
+        // group has no order to look behind, so there is nothing to measure. That is
+        // a verdict, not a skipped pass: the flows resting on this scope latch
+        // `NoAlternative`, or they would sit `ProbePending` for the full 90 s and
+        // then be swept as though a round had simply been slow.
+        let latched = sv_net::watchdog::note_scope_outcome(
+            scope,
+            sv_net::watchdog::FlowLatch::NoAlternative,
+            Instant::now(),
+        );
+        tracing::info!(
+            "watchdog: node {node} stalled, but the flow carries no group; no node pass ({latched} flow(s) latched)"
+        );
         return NodePass::Unconfirmed { candidates: 0 };
     };
     let candidates = sv_net::probe::node_candidates(group, node);
@@ -3410,7 +3420,16 @@ fn no_response_pass(
     reprobe: impl FnOnce(),
 ) -> Option<usize> {
     reprobe();
-    close_after_gate(gate, &reset_gate_key(scope), scope)
+    match close_after_gate(gate, &reset_gate_key(scope), scope) {
+        // The cooldown refused the close, and the flows are still stalled: label
+        // them `GateRefused` like the smart and node arms do, so they stop
+        // re-emitting for a stall this scope has already been told not to reset.
+        None => {
+            sv_net::watchdog::note_scope_outcome(scope, sv_net::watchdog::FlowLatch::GateRefused, Instant::now());
+            None
+        }
+        Some(n) => Some(n),
+    }
 }
 
 /// The `NoResponse` / `NoResponsePeer` family, dispatched by what the scope can name
@@ -7029,6 +7048,89 @@ mod tests {
         assert_eq!(no_response_pass(&gate, &scope, || {}), Some(1));
         assert!(!gate.ready(&key, Instant::now()), "the pass that closed a flow spent one step");
         assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "and it is the normal ladder");
+    }
+
+    /// §17: the candidates come from the flow's **own** group. A flow registered with
+    /// no group has no order to look behind, and that is a verdict, not a skipped
+    /// pass — leaving its scope `ProbePending` would cost the full 90 s before §19.3
+    /// could sweep a flow that will never be answered.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_node_flow_with_no_group_latches_its_scope_instead_of_resting() {
+        use sv_net::watchdog::{register_flow, FlowLatch, FlowMeta, ResetGate, ResetScope, Trigger};
+        let peer: std::net::SocketAddr = "203.0.113.41:443".parse().unwrap();
+        let scope = ResetScope::Node {
+            node: "nogroup.example".into(), endpoint_fp: 4_401, peer, domain: None, state: None,
+        };
+        let meta = |fp: u64| FlowMeta {
+            id: 0, key: format!("{fp}"), domain: None, state: None,
+            profile: "A".into(), route: None,
+            node: Some("nogroup.example".into()), endpoint_fp: fp, peer: Some(peer),
+            target: peer, via: "node",
+            identity: sv_net::watchdog::ProbeIdentity::unmanaged(
+                "A",
+                peer,
+                Some("nogroup.example".into()),
+                fp,
+            ),
+        };
+        let (_guard_stalled, stalled) = register_flow(meta(4_401));
+        let (_guard_other, elsewhere) = register_flow(meta(4_402));
+        for ctl in [&stalled, &elsewhere] {
+            ctl.mark_breach(Trigger::NoResponse);
+            assert!(ctl.arm_probe(Instant::now()), "both reported the stall and are waiting on it");
+        }
+
+        let identity = stalled.meta.identity.clone();
+        assert_eq!(identity.group, None, "the flow carries no policy group");
+        let gate = ResetGate::default();
+        let pass = run_node_pass(&gate, &scope, &identity).await;
+        assert!(matches!(pass, NodePass::Unconfirmed { candidates: 0 }), "{pass:?}");
+        assert_eq!(stalled.grace().latch, FlowLatch::NoAlternative, "no round exists for this scope, so the refusal is the verdict");
+        assert!(!stalled.arm_probe(Instant::now()), "and it never asks again");
+        assert_eq!(elsewhere.grace().latch, FlowLatch::ProbePending, "another endpoint is another scope");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_err(),
+            "the flow is labelled, not closed: nothing was measured"
+        );
+        assert!(gate.ready(&reset_gate_key(&scope), Instant::now()), "and no ladder step is spent");
+    }
+
+    /// The target arm runs no probe and verifies nothing, so the cooldown is the only
+    /// thing between a stalled flow and a close. When the gate refuses, the flow has
+    /// to be told: a `ProbePending` flow re-asks for the reset this scope just
+    /// declined, exactly the retry the latch exists to stop (§14.6).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_refused_target_pass_latches_the_stalled_flow() {
+        use sv_net::watchdog::{register_flow, FlowLatch, FlowMeta, ResetGate, ResetScope, Trigger};
+        let addr: std::net::SocketAddr = "203.0.113.42:443".parse().unwrap();
+        let scope = ResetScope::Target(addr);
+        let key = reset_gate_key(&scope);
+        let meta = || FlowMeta {
+            id: 0, key: addr.to_string(), domain: None, state: None,
+            profile: "A".into(), route: None,
+            node: None, endpoint_fp: 0, peer: None,
+            target: addr, via: "direct",
+            identity: sv_net::watchdog::ProbeIdentity::unmanaged("A", addr, None, 0),
+        };
+        let (_guard, stalled) = register_flow(meta());
+        stalled.mark_breach(Trigger::NoResponse);
+        assert!(stalled.arm_probe(Instant::now()));
+
+        let gate = ResetGate::default();
+        gate.commit(&key, Instant::now()); // an earlier pass left this target in cooldown
+        assert_eq!(no_response_pass(&gate, &scope, || {}), None, "the gate refused");
+        assert_eq!(stalled.grace().latch, FlowLatch::GateRefused, "the refusal is labelled, not retried");
+        assert!(!stalled.arm_probe(Instant::now()), "and the flow stops asking for this stall");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_err(),
+            "a refused pass closes nothing"
+        );
+        assert!(
+            !gate.ready(&key, Instant::now()),
+            "and the refusal charges no rung on top of the pre-existing step"
+        );
     }
 }
 

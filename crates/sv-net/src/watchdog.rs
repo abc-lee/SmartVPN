@@ -470,10 +470,21 @@ impl FlowControl {
     /// `RESET_CAP`-bounded pass leaves open is labelled with the pass's verdict
     /// (§19.3), which is exactly the flow a sweep is allowed to attribute.
     ///
+    /// §14.6: an **already terminal** latch is untouched — not relabelled, not
+    /// re-stamped. A verdict already recorded for this flow is the answer it was
+    /// given, and a later pass that happens to name the same id may not rewrite
+    /// history: `Committed` over `Abandoned` would claim a close that never
+    /// happened, and a re-stamped `latched_at` would restart the 90 s residency
+    /// clock §19.3 measures. Only a verified commit (`mark_superseded`) or a
+    /// re-mark puts a terminal flow back on the grace path.
+    ///
     /// Like every other label here, this writes; it never closes and never touches
     /// the gate.
     pub fn note_outcome(&self, latch: FlowLatch, now: Instant) -> GraceState {
         let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        if g.latch.terminal() {
+            return g.clone();
+        }
         let next = if g.marked() && matches!(latch, FlowLatch::NoAlternative | FlowLatch::Normal) {
             FlowLatch::Superseded
         } else {
@@ -1738,20 +1749,28 @@ pub fn note_flow_outcome(id: u64, latch: FlowLatch, now: Instant) -> bool {
     }
 }
 
-/// §15.4: the pass's verdict for the flows it acted on — the join set of the
-/// round it waited on, which is exactly §14.3's coverage set. `Committed` after a
-/// verified close (including the flows a `RESET_CAP`-bounded pass left open, which
-/// §19.3 then sweeps), `NoAlternative` when the round finished with nothing
-/// usable. A flow that did not join this round is never labelled by its outcome,
-/// and a marked flow keeps its mark ([`FlowControl::note_outcome`]).
+/// §15.4: the pass's verdict for the flows it acted on, which is §14.3's coverage
+/// set: the join set of the round it waited on **and** `selection_rev == base_rev`,
+/// i.e. [`ProbeIdentity::covered_by`]. `Committed` after a verified close
+/// (including the flows a `RESET_CAP`-bounded pass left open, which §19.3 then
+/// sweeps), `NoAlternative` when the round finished with nothing usable. A flow
+/// that did not join this round is never labelled by its outcome, and neither is a
+/// joiner whose route was published under a different rev: that round answers
+/// another selection, and handing its verdict to a stale-rev flow invents a verdict
+/// for an intent it never made. A marked flow keeps its mark, and an already
+/// terminal flow keeps its verdict ([`FlowControl::note_outcome`]).
 ///
 /// This is a label, not a close: the pass closes through
 /// [`cancel_unhealthy_scope`], and the pool closes what it pooled. Returns how
-/// many of the joiners were still registered.
+/// many of the covered joiners were still registered.
 pub fn note_round_outcome(slot: &crate::probe::RoundOutcome, latch: FlowLatch, now: Instant) -> usize {
     let flows: Vec<Arc<FlowControl>> = {
         let r = registry().lock().unwrap_or_else(|e| e.into_inner());
-        slot.join_set.iter().filter_map(|id| r.get(id).cloned()).collect()
+        slot.join_set
+            .iter()
+            .filter_map(|id| r.get(id).cloned())
+            .filter(|c| c.meta.identity.covered_by(slot))
+            .collect()
     };
     for c in &flows {
         c.note_outcome(latch, now);
@@ -3463,12 +3482,103 @@ mod tests {
         assert_eq!(after.latch, FlowLatch::Superseded, "a marked flow returns to its mark, never NoAlternative");
         assert_eq!(after.superseded_at, marked_state.superseded_at, "with its clock intact");
 
-        // The same helper carries the commit's verdict: the flows the pass closed,
+        // The same helper carries the commit's verdict: the flows this pass closed,
         // and the ones `RESET_CAP` left open, become `Committed` (§19.3 sweeps the
-        // residual, never the pool).
+        // residual, never the pool). A flow the earlier arm already latched keeps
+        // that verdict: one flow, one answer (§14.6).
         assert_eq!(note_round_outcome(&slot, FlowLatch::Committed, t0), 2);
-        assert_eq!(joined.grace().latch, FlowLatch::Committed);
+        assert_eq!(joined.grace().latch, FlowLatch::NoAlternative, "the first verdict stands");
         assert_eq!(marked.grace().latch, FlowLatch::Committed, "a closed marked flow may take the pass's label");
+    }
+
+    /// §14.3: membership in the join set is only half of coverage. A flow whose
+    /// route was published under another `selection_rev` joined a round that answers
+    /// a different selection, so that round owns no verdict for it — it keeps the
+    /// latch it came with (`ProbePending`, its mark, or `Normal`) until a round at
+    /// its own rev, or the 90 s sweep, decides.
+    #[test]
+    fn a_round_outcome_never_reaches_a_stale_rev_joiner() {
+        let t0 = Instant::now();
+        let (_guard, covered) = register_flow(smart_meta("cover-rev.example"));
+        let stale = |latch: Option<FlowLatch>| {
+            let mut meta = smart_meta("cover-rev.example");
+            meta.identity.selection_rev = 5; // dialled under a superseded selection
+            let pair = register_flow(meta);
+            if latch == Some(FlowLatch::ProbePending) {
+                assert!(pair.1.arm_probe(t0));
+            }
+            pair
+        };
+        let (_guard, stale_pending) = stale(Some(FlowLatch::ProbePending));
+        let (_guard, stale_resting) = stale(None);
+        let (_guard, stale_marked) = stale(Some(FlowLatch::ProbePending));
+        let marked = stale_marked.mark_superseded(SupersedeReason::Failure, t0);
+
+        // One round, four ids in the join set — three of them at the wrong rev.
+        let slot = round_slot(
+            7,
+            &[covered.meta.id, stale_pending.meta.id, stale_resting.meta.id, stale_marked.meta.id],
+            Some(none()),
+        );
+        assert_eq!(
+            note_round_outcome(&slot, FlowLatch::NoAlternative, t0),
+            1,
+            "only the joiner at the round's base rev is covered"
+        );
+        assert_eq!(covered.grace().latch, FlowLatch::NoAlternative);
+        assert_eq!(stale_pending.grace().latch, FlowLatch::ProbePending, "its own round has not answered");
+        assert_eq!(stale_resting.grace().latch, FlowLatch::Normal, "and a flow that never asked is not labelled");
+        let after = stale_marked.grace();
+        assert_eq!(after.latch, FlowLatch::Superseded, "a marked flow is never handed another round's verdict");
+        assert_eq!(after.superseded_at, marked.superseded_at, "with its mark clock intact");
+
+        // `Committed` from the same round reaches the covered flow only.
+        assert_eq!(note_round_outcome(&slot, FlowLatch::Committed, t0), 1);
+        assert_eq!(stale_pending.grace().latch, FlowLatch::ProbePending, "no commit for an intent this rev did not make");
+    }
+
+    /// §14.6: a terminal latch is the answer a flow was given, and no later pass
+    /// that names the same id may rewrite it. `Committed` over `Abandoned` would
+    /// claim a close that never happened, and a re-stamped `latched_at` would
+    /// restart the 90 s residency clock §19.3 measures.
+    #[test]
+    fn a_terminal_latch_survives_every_later_verdict() {
+        // One binding, so the two sides of every comparison read the same clock.
+        let late = Instant::now() + Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000);
+        let terminal = [
+            FlowLatch::NoAlternative,
+            FlowLatch::Committed,
+            FlowLatch::GateRefused,
+            FlowLatch::HostsFailed,
+            FlowLatch::StaleGeneration,
+            FlowLatch::Abandoned,
+        ];
+        let later = [
+            FlowLatch::Committed,
+            FlowLatch::NoAlternative,
+            FlowLatch::GateRefused,
+            FlowLatch::Normal,
+            FlowLatch::Superseded,
+        ];
+        for existing in terminal {
+            for incoming in later {
+                let (_guard, control) = register_flow(smart_meta("terminal-hold.example"));
+                seed_grace(&control, fresh_grace(existing));
+                let before = control.grace();
+                assert!(before.latch.terminal());
+                let after = control.note_outcome(incoming, late);
+                assert_eq!(after, before, "a {existing:?} flow is not relabelled {incoming:?}, clock included");
+                assert!(!control.arm_probe(late), "and a terminal flow never re-arms");
+            }
+        }
+        // The same helper still labels a flow that has no verdict yet, and stamps
+        // its clock: the guard above is terminal-only, not a frozen latch.
+        let (_guard, control) = register_flow(smart_meta("terminal-hold.example"));
+        let t0 = Instant::now();
+        assert!(control.arm_probe(t0));
+        let after = control.note_outcome(FlowLatch::Committed, late);
+        assert_eq!(after.latch, FlowLatch::Committed);
+        assert_eq!(after.latched_at, Some(late), "a nonterminal flow's stamp moves");
     }
 
     /// §17 (test 52): the node pass runs no round, so it has no join set. Its
