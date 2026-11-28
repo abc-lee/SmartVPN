@@ -6361,15 +6361,59 @@ mod tests {
         assert!(matches!(decide_no_arg_start(None, false), StartAction::Elevate));
     }
 
+    /// `redirect_stderr_to_log` swaps the process's own std handles: a
+    /// process-global side effect. Run inside the harness process it sends
+    /// every later libtest line (and the final `test result:` summary) to the
+    /// replaced handles — the run prints `running 92 tests`, shows only its
+    /// head, never a summary, and still exits 0. The two bodies that call it
+    /// therefore re-run themselves as a filtered child of this same test
+    /// binary. Returns true when this process IS that child (so the caller
+    /// runs the body here); as the parent it asserts the child ran exactly
+    /// this one test and exited cleanly, then returns false. The child's
+    /// summary line is swallowed by its own swap, so the filter line and the
+    /// exit status are the oracle.
+    #[cfg(windows)]
+    fn std_handle_test_child(test_name: &str) -> bool {
+        const CHILD_ENV: &str = "SV_CLI_STD_HANDLE_TEST_CHILD";
+        if std::env::var(CHILD_ENV).ok().as_deref() == Some(test_name) {
+            return true;
+        }
+        let exe = std::env::current_exe().expect("the test binary can name itself");
+        let child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(format!("tests::{test_name}"))
+            .arg("--test-threads=1")
+            .env(CHILD_ENV, test_name)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the isolated child must start");
+        let out = String::from_utf8_lossy(&child.stdout).into_owned();
+        let err = String::from_utf8_lossy(&child.stderr).into_owned();
+        assert!(
+            out.contains("running 1 test"),
+            "the child filter must run exactly this test, saw:\n{out}{err}"
+        );
+        assert!(
+            child.status.success(),
+            "the body failed in its own process ({}), saw:\n{out}{err}",
+            child.status
+        );
+        false
+    }
+
     /// No parent console: stderr must be pointed at the log file instead of at
     /// a handle this process was never given. `main` installs this before
     /// anything prints, because std caches the handle it finds on first use, so
     /// the test asserts the mechanism: the directory appears, the standard
     /// error handle becomes a disk handle on that file, and a write through it
-    /// lands in the log.
+    /// lands in the log. The handle swap runs in an isolated child process —
+    /// see [`std_handle_test_child`].
     #[test]
     #[cfg(windows)]
     fn stderr_without_a_console_is_pointed_at_the_log_file() {
+        if !std_handle_test_child("stderr_without_a_console_is_pointed_at_the_log_file") {
+            return;
+        }
         use windows_sys::Win32::Storage::FileSystem::{GetFileType, WriteFile, FILE_TYPE_DISK};
         use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE};
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6392,9 +6436,15 @@ mod tests {
         assert!(text.contains("a panic before the first log line"), "{text:?}");
     }
 
+    /// The same handle swap as the test above, so the same isolated child
+    /// process; here the assertion is that `OPEN_ALWAYS` + `FILE_APPEND_DATA`
+    /// keeps an existing log and appends instead of truncating.
     #[test]
     #[cfg(windows)]
     fn the_stderr_log_handle_appends_to_an_existing_run_log() {
+        if !std_handle_test_child("the_stderr_log_handle_appends_to_an_existing_run_log") {
+            return;
+        }
         use windows_sys::Win32::Storage::FileSystem::WriteFile;
         use windows_sys::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE};
         let dir = tempfile::tempdir().expect("tempdir");
