@@ -1,14 +1,12 @@
 # Per-flow TCP watchdog — design
 
 > **Superseded 2026-11-28.** This draft assumes the adaptive direct baseline and
-> the TCP acceptance gate; both are removed. The current selection/reconnect
-> design is `.superpowers/sdd/smartvpn-audit/selection-reset-design-v9.md` —
-> design only: the superseded pool and its reaper, the per-flow latch and
-> `selection_rev` are **not implemented**. `docs/STATUS.md` section 四十二 records
-> the shipped selection numbers (budget, ranking, verdicts); it does not describe
-> a shipped reconnect contract. Read this file as history only.
+> the TCP acceptance gate; both are removed. The accepted selection/reconnect
+> contract is recorded in `docs/STATUS.md` section 四十三, including the
+> superseded pool/reaper, per-flow latch and `selection_rev`. Read this file as
+> history only.
 
-Status: draft for review. No implementation yet.
+Status: historical draft; superseded by `docs/STATUS.md` section 四十三.
 
 ## Goal
 
