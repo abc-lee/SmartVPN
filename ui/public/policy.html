@@ -123,8 +123,8 @@ h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font
 .smartcard .sright{margin-left:auto;justify-content:flex-end;text-align:right;overflow:hidden}
 .smartcard .sleft .pill{flex:none}
 /* min-width:0 才有省略号：默认 min-width:auto 会让 note 撑到整段文字宽，
-   一行不缩反而溢出。右栏只剩 hosts 结论一段，面板窄时它先让位，
-   名字和探测结论再省略。 */
+   一行不缩反而溢出。右栏只剩引擎结论一段（末尾接选择诊断），面板窄时它先让位，
+   名字和探测结论再省略；省略号吃的是文字尾巴，先掉的总是诊断。 */
 .smartcard .sleft .note,.smartcard .sright .note{min-width:0;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 .smartcard .sright .note{flex:0 1 auto}
@@ -997,6 +997,35 @@ const SMART_STATES=["free","force_v4","force_v6","tunnel"];
 const SMART_STATE={free:["直连","k-direct"],force_v4:["直连 v4","k-go"],
   force_v6:["直连 v6","k-go"],tunnel:["隧道","k-proxy"]};
 const SMART_METHOD={tls:"TLS 握手",http:"HTTP 请求"};
+/* 选择诊断：回执是 §7 那一轮有没有拿到确认提交的回执；round 是现在占着这个
+   名字槽位的那一轮自己说的话 —— 结论、开轮时的 rev、确认落地的 rev（0 = 没有）、
+   它覆盖了几条流、槽位在探测时钟上多老。全是引擎已经发布的字段：旧引擎没有
+   receipt/round 就整段不画，绝不替引擎猜一个状态。 */
+const SMART_RECEIPT_ZH={verified:"回执已确认",inconclusive:"回执不确定",none:"无回执"};
+const SMART_ROUND_ZH={alternative:"有更优",tunnel:"走隧道","no-alternative":"无更优",
+  inconclusive:"不确定",running:"测量中"};
+const smartAge=v=>v<1000?Math.trunc(v)+"ms":v<60000?(v/1000).toFixed(1)+"s"
+  :Math.floor(v/60000)+"m"+String(Math.floor(v%60000/1000)).padStart(2,"0")+"s";
+function smartDiag(d){
+  const bits=[];
+  const rc=SMART_RECEIPT_ZH[typeof d.receipt==="string"?d.receipt:""];
+  if(rc)bits.push(rc);
+  const r=(d.round&&typeof d.round==="object")?d.round:null;
+  if(r){
+    const base=Number(r.base_rev),val=Number(r.validated_rev);
+    // rev 是引擎的整数序号，缺任何一个就只说知道的那一半，不编造箭头另一端。
+    const rev=Number.isFinite(base)
+      ?` r${Math.trunc(base)}${Number.isFinite(val)&&val>0?`→r${Math.trunc(val)}`:"→未确认"}`:"";
+    const oc=SMART_ROUND_ZH[String(r.outcome)]||"";
+    // 「轮」开头标明这是占槽那一轮的结论，不是行首那个状态徽标。
+    if(oc||rev)bits.push(`轮${oc||""}${rev}`);
+    const joined=Number(r.joined);
+    if(Number.isFinite(joined)&&joined>0)bits.push(`${Math.trunc(joined)} 条流`);
+    const age=Number(r.age_ms);
+    if(Number.isFinite(age)&&age>=0)bits.push(`槽龄 ${smartAge(age)}`);
+  }
+  return bits.join(" · ");
+}
 function smartCard(){
   if(!SMART)return "";
   // 查看的不是激活组：这份答案只有已存配置（live:false），引擎的命中计数、
@@ -1086,14 +1115,21 @@ function smartCard(){
     if(d.state==="tunnel")hostBits.push("隧道（出口由阶段三决定）");
     else if(d.state==="free"&&probeBits.length&&!wrote&&!conflicted&&!skipped&&!hostsErr)
       hostBits.push("探测最快："+probeBits.join(" / "));
+    // 选择诊断只有实时行才有：非激活组的这份配置没有轮槽可查；旧引擎根本不发布
+    // receipt/round，那时 smartDiag 返回空串，一个字都不画，不替它编一个状态。
+    // 诊断接在同一句引擎结论的末尾，不另起一段：省略号吃的是文字尾巴，所以面板
+    // 窄时先掉的是诊断，「选中地址/hosts 结论」这些本来就在的字一个都不少。
+    const diag=live?smartDiag(d):"";
+    const rightBits=[...hostBits,...(diag?[diag]:[])];
+    const rightText=rightBits.join(" · ");
     // 一行放完：左边是「这条配置是什么」（名字、状态、方式、间隔、样本），
-    // 右边靠右对齐是「引擎现在把它放到哪」（选中地址/hosts 结论）。
+    // 右边靠右对齐是「引擎现在把它放到哪」（选中地址/hosts 结论 + 选择诊断）。
     return `<div class="srow">
       <span class="sleft"><span class="sname">${esc(d.domain)}</span>
         <span class="pill ${st[1]}">${esc(st[0])}</span>
         <span class="pill" title="这一行允许的出口">出口 ${esc(exitText)}</span>
         <span class="note">${esc(method)} · ${esc(when)} · ${esc(samples)}</span></span>
-      <span class="sright">${hostBits.length?`<span class="note mono">${esc(hostBits.join(" · "))}</span>`:""}</span></div>`;
+      <span class="sright">${rightText?`<span class="note mono" title="${esc(rightText)}">${esc(rightText)}</span>`:""}</span></div>`;
   }).join("");
   const body=ds.length?rows:`<div class="srow"><span class="note">尚未添加监测域名</span></div>`;
   // 命中计数是激活组的运行时账：非激活组没有这本账，只能说明这里只有配置。
