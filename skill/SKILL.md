@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes, or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.19"
+  version: "0.6.20"
   draft: true
 ---
 
@@ -244,16 +244,36 @@ Facts that explain most user questions:
   direct flows still sitting on the superseded path are watched by a 1-second
   reaper: a flow that has been silent for 20 seconds or more is closed so the
   application reopens it on the new address, and a flow that is still carrying
-  data keeps running untouched.
-- **A path switch is proved before it is used.** A live flow's failure asks for
-  a probe, and a switch into the tunnel is validated with the same TLS/HTTP
-  request the row is configured with (`ResetIntent::Smart` + reprobe in
-  `crates/sv-cli/src/main.rs`; the reset gate backs off 60 s → 300 s for the
-  same scope). When every direct probe and the tunnel validation fail, the
-  running flow keeps its current path until the application or TCP times it
-  out, and the next new flow starts a fresh round. A new direct choice updates
-  new connections while existing tunnel connections continue for as long as
-  their tunnel keeps working.
+  data keeps running untouched. Only flows whose route was replaced by a
+  **verified** commit enter that pool, and only flows that dialled direct; a
+  flow already running through a tunnel stays on its tunnel while it works. The
+  pool and the reaper publish their own counters on the smart card
+  (`diagnostics.superseded_pool` / `diagnostics.reaper`).
+- **A recovery pass probes first, then commits, then closes.** A live flow's
+  failure quarantines the address it used and opens a round on the prompt
+  channel; the pass then waits for **that round's published answer**
+  (`PROBE_PASS_BUDGET_MS` = 19.25 s, `crates/sv-net/src/probe.rs`) and confirms
+  it against the installed row before acting (`probe::round_commit` — the
+  answer's rev, the route it named and the live row have to agree). Only then
+  does it pool the superseded direct flows and ask the ladder to close the flows
+  the watchdog blamed; the gate backs off 60 s → 300 s per scope and one verified
+  move charges at most one rung (`smart_reset_pass`, `crates/sv-cli/src/main.rs`).
+- **A move into the tunnel is measured, not assumed.** When every selected
+  direct family failed and the row allows the tunnel, the same round dials the
+  tunnel with **the row's own configured request** — TLS on top for an `https`
+  or plain-TLS row, plain for an `http` row (`tunnel_method`) — inside
+  `TUNNEL_PROBE_CAP_MS` = 13 s with the exempt-address check counted as a leg
+  (`NODE_ADDR_CHECK_MS` = 2.5 s). Only a validated answer may move the row to
+  `tunnel`; a leg the cap left no time to start is `Inconclusive`, which votes
+  for nothing.
+- **No verified answer, no close.** When every direct probe and the tunnel
+  validation fail, the running flow keeps its current path until the application
+  or TCP times it out, and the next new flow starts a fresh round; the covered
+  flows latch `no-alternative`, which is what stops that same flow re-asking.
+  A round still running when the pass budget expires closes nothing, latches
+  nothing and charges nothing — the flows waiting on it go back to their
+  pre-emit latch. A new direct choice updates new connections while existing
+  tunnel connections continue for as long as their tunnel keeps working.
 - **A real flow's failure quarantines the address it used.** The next round
   excludes that address and measures the rest of the resolved set; publishing an
   alternative address clears the verdict, and the quarantine lifts on its own
@@ -297,9 +317,13 @@ Facts that explain most user questions:
   prompts one straight away. The scheduler looks at due rows every 500 ms, runs
   at most `CONCURRENCY` = 4 rows at a time, and keeps at least `MIN_GAP_MS` = 60 s
   between two rounds of one domain, so a busy moment delays a round by that gap.
-  Every successful round republishes its winner; a round that completes the
-  method on some address and fails on others publishes the fastest success it
-  measured.
+  Every row that selects a family is measured **on that schedule whatever its
+  traffic looks like**: a live, healthy flow never holds its row's turn back
+  (`due_domains`, `crates/sv-net/src/probe.rs`), which is what lets a verdict
+  that lands a second later label the flows a pass reset. Every successful round
+  republishes its winner; a round that completes the method on some address and
+  fails on others publishes the fastest success it measured; a round with no
+  winner keeps the pin and hosts record it already had.
 - Exits are configuration, state is a measurement — and state routes.
   `exits:{families,tunnel}` is the user's choice; `state`
   (`free`/`force_v4`/`force_v6`/`tunnel`) is committed by probe rounds
@@ -357,16 +381,20 @@ so add separate rows (or deliberate aliases) rather than assuming a
 group X's profile — `live:true` with the full overlay when X **is** the group the
 engine routes, `live:false` (stored config only) for an inactive one. Root:
 `{version, resolvers, domains[] (live),
-`smart:{version,resolvers,domains[]}, group, live, enabled, hits, passive, hosts}`.
+`smart:{version,resolvers,domains[]}, group, live, enabled, hits, passive, hosts,
+diagnostics (live only)}`.
 A profile carries three fields — `group`, `resolvers`, `domains` — and names no
 node group: the group a tunneled domain dials comes from that policy group's
 stage-3 rules (`crates/sv-control/src/lib.rs`).
 `group` is the policy group this answer belongs to (`null` when nothing is active);
 `live` says whether the engine is routing it. Only when `live:true` do `domains[]`
-carry the engine's live `state/pin/last/generation/next_check_at/probe`, `hits`
-counts smart hits by exit (`total`/`direct`/`tunnel`), and `passive` reports the
+carry the engine's live `state/pin/last/generation/next_check_at/probe/selection_rev/receipt/round`,
+the root carries `diagnostics` (the superseded-flow pool and the reaper counters),
+`hits` counts smart hits by exit (`total`/`direct`/`tunnel`), and `passive` reports the
 consecutive-failure counter's work — failed flows counted and rounds they asked
-for. An inactive profile reads back as stored config, and the root
+for. `diagnostics` and the per-row `receipt`/`round` are live engine state: they are
+never part of the `smart` edit base, and a `PUT` that echoes them back writes nothing
+(`crates/sv-control/src/lib.rs`). An inactive profile reads back as stored config, and the root
 `hosts` block always reports the last sync of the **active** profile, never a
 stored one.
 `smart_problem` (a string) appears **only** when `smart.json` cannot be read or the
@@ -387,6 +415,9 @@ Each smart entry:
 | `exits` | `{families:["v4","v6"],tunnel:bool}` — the exits the user selected: only selected families are probed and pinned; `tunnel:true` allows stage 3 when no selected family is usable. At least one family or the tunnel must be selected (`families:[] + tunnel:false` is a 400) |
 | `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): the last committed probe verdict, and it is **consulted at decision time** — a `tunnel` state with `tunnel:true` routes to stage 3 until the next probe round replaces it; the write path reconciles it against `exits` |
 | `generation` | counts the row's committed transitions: a state change moves it, a pin refresh does not, so a moved value marks a real change under you |
+| `selection_rev` | the row's selection identity: bumped once per real move (a state transition or a pin family/address change), never by a timestamp-only refresh. A published answer and a live flow both carry the rev they started against, so this is how you tell the row's current choice from a stale round |
+| `receipt` | one word for the last **finished** round of that domain: `verified` (it published a route with a confirmed commit), `inconclusive` (it finished with nothing it could confirm — a move whose commit failed verification, a tunnel answer without a validated verdict, or a round that measured nothing), `none` (a round is still running, or this name never had one). It never claims a refusal it cannot see |
+| `round` | the round that owns this name's slot; `null` when none ever opened. `{outcome ∈ running/alternative/tunnel/no-alternative/inconclusive, base_rev (the rev the round opened against), validated_rev (the rev it published a route under; 0 = none), joined (how many flows its answer covers), age_ms (how old the slot is on the probe clock)}` |
 | `next_check_at` | milliseconds on the model's clock when the next round is due; `0` means the row has not been scheduled yet |
 | `probe` | `{at_ms, target, v4:{sample, addr?, method_ms?, tcp_ms?, ok}, v6:{…}}`; `sample` ∈ `fast/slow/failed/absent/inconclusive/not_measured`. `method_ms` is the full TLS/HTTP request time of the address the round chose — the number it ranked by; `tcp_ms` is that address's TCP connect time, kept for the tie-break and for diagnosis. `addr` can be present with `ok:false`: TCP answered there and the method did not. The answer is the **last completed round for that domain**, served from a cache an exit-set change does not clear — it can predate the current exit set or profile, so check `at_ms`, `state` and `exits` before trusting it; a tunnel-only row is never re-probed, so its cache stays as it was |
 | `pin` | `{family, ips[], source, at_ms, target}` — what the managed hosts block writes; `target` is the exact resolution name the pin was measured for |
@@ -511,6 +542,8 @@ themselves.
 | "Which rule caught it" | `/api/runtime` | `traces[].steps`, `decision`, `refs` |
 | "A flow looks dead and nothing closes it" | `/api/connections` | `state` (`open`/`stalled`/`stopped`/`closed`) and, for a closed flow, `reset_reason` (`no-response`, `in-flight-stall`, `rtt-sustained`, `retrans-stall`, `reset-requested`); `rtt_ms`/`retrans`/`in_flight` are absent until the watchdog has read a sample. A direct flow the row replaced keeps running while it carries data and is closed once it has been silent for 20 s |
 | "Only some connections moved to the new address" | `/api/smart` + `/api/connections` | expected behavior: each round republishes `pin`/`hosts.written_pins` and new connections dial it, existing ones keep their path. Check `probe.at_ms`, `hosts.written_pins`, then the flow's `age` and `io` |
+| "Probe ran and nothing moved" | `/api/smart` row `receipt` + `round` | `running` (still measuring), `no-alternative` (finished, nothing usable — no pin, no hosts change, nothing closed, correct outcome), `inconclusive` (finished with nothing confirmable), or the row's `selection_rev` having moved past `round.base_rev` (another selection is live, so this answer changes nothing). See “Reading one selection round” before touching config |
+| "Old connections still on the retired address" | `/api/smart` root `diagnostics` | `superseded_pool.entries` / `oldest_silence_ms` plus `reaper.closed` / `deferred_by_cap`: a superseded direct flow carrying data is never closed, one silent for ≥ 20 s is closed by the next 1 s scan |
 | "Quota/expiry" | `/api/state` + `/api/subscription` | `rx_dropped` (frames the capture path dropped), then `traffic.left/total/reset_day/expires_in_days` |
 | "New connections hang, existing ones work" | `/api/state` | `syn_dropped` (new-flow SYNs refused at the 512-flow gate **before** netstack, one log line/second); `rx_dropped` non-zero instead means the stack could not keep up; `resident_sockets` near 1024 means the netstack socket cap, not the 512 flow gate |
 | "Memory keeps growing" | `/api/state` | `resident_sockets` first; it includes half-open/draining sockets and is capped at 1024. The API does not expose private bytes; enable `%ProgramData%\SmartVPN\log.cfg` = `info` only for a bounded diagnostic run |
@@ -938,6 +971,50 @@ case that measures both families.
 Several independent providers reduce single-point failure and the impact of a
 single polluted DNS at the same time.
 
+### Reading one selection round (receipt, round, pool, latch)
+
+"The probe ran — why did nothing move?" is answered by the row's `receipt` and
+`round`, not by another config write:
+
+- `round.outcome: "running"` with `receipt: "none"` — the round is still
+  measuring. A round runs the configured method on every resolved address and
+  waits for all of them inside the 4 s budget, so `age_ms` of a few seconds is
+  normal; re-read after it finishes.
+- `"no-alternative"` (with `receipt: "none"`) — the round finished and found
+  nothing usable: no pin written, no hosts change, nothing closed, no ladder
+  step. The row keeps serving on the address it already had, and the flows that
+  joined that round latch `no-alternative` instead of re-asking.
+- `"alternative"` with `receipt: "verified"` and `validated_rev != 0` — the new
+  route is committed and the row's `selection_rev` equals `validated_rev`. Flows
+  dialled after it use the new address; direct flows left on the old one are in
+  the pool and the reaper closes them once they have been silent for 20 s.
+- `"tunnel"` with `receipt: "verified"` — the row moved to stage three on a
+  measurement of its own configured request, so no direct pin is written for it.
+- `"inconclusive"` / `receipt: "inconclusive"` — the round finished with nothing
+  it could confirm, and that one word covers three different finishes (a move
+  whose commit failed verification, a tunnel answer that was never validated, a
+  round that measured nothing). Say which one the row's own samples support
+  before proposing a fix.
+- `base_rev` behind the row's `selection_rev` while `validated_rev` is `0` or a
+  different rev — the row moved on while this round was measuring, so its answer
+  is not the live selection: the flows it covered latch `stale-generation` and
+  nothing moves.
+
+The card root's `diagnostics` says what the recovery machinery is holding:
+`superseded_pool {entries, oldest_silence_ms}` counts the superseded direct
+flows waiting out their silence deadline, and `reaper {scans, closed,
+deferred_by_cap, dropped_ended, panics}` is that 1-second loop's own tally. A
+growing `entries` with a large `oldest_silence_ms` means flows are still
+carrying data on a retired route — expected while they are busy, not a defect;
+`deferred_by_cap` counts due flows the 32-per-scan bound pushed to the next
+second.
+
+The per-flow latch (`normal`, `probe-pending`, `superseded`, `no-alternative`,
+`committed`, `gate-refused`, `hosts-failed`, `stale-generation`, `abandoned`) is
+flow state with no API field: read it from `run.log` with
+`%ProgramData%\SmartVPN\log.cfg` = `info`, where the pass lines name how many
+flows they latched and why. Never infer it from a flow's `state` chip.
+
 ### Egress queueing / stalled full-size transfers
 
 The engine offers a **one-packet diagnostic**, not a throughput test: `POST /api/smart/packet-test {url, timeout_ms?}` resolves and dials the URL through the pinned direct path, sends the request, consumes the response head, then waits for the **first body data** and stops immediately (read buffer capped at 1500 bytes; fewer than 1500 still counts as success). The deadline starts before DNS and covers resolve + dial + TLS + request + head + first body; on timeout the report has `stalled: true` and names the phase (`resolve`/`dial`/`tls`/`head`/`body`). HEAD/204/304/`Content-Length: 0` or EOF before body is not a valid test (`reason: "no body"`). The diagnostic measures and reports; it writes nothing to smart state, pins or hosts.
@@ -1057,6 +1134,22 @@ Do not try to script these; they are view state.
 - Treating `probe` as the current round: it is the last completed one — check
   `probe.at_ms` against `state`, `exits` and `next_check_at` before explaining
   where a row routes.
+- Reading `receipt: "none"` as the engine refusing: it means a round is still
+  running or the name never had a slot. The measured “nothing better” answer is
+  `round.outcome: "no-alternative"`, and the engine deliberately closes nothing
+  in that case.
+- Promising a connection will move because `round.outcome` says `alternative`:
+  only a `verified` receipt with a non-zero `validated_rev` moved the route, and
+  even then new connections dial it while a superseded direct flow waits out 20
+  seconds of silence.
+- Expecting a row to stop being probed because it currently has healthy
+  traffic: every row that selects a family is measured on its own interval
+  whatever its flows look like.
+- Writing `receipt`, `round` or `diagnostics` back with `PUT /api/smart`: they
+  are live engine display fields and never belong in the edit base or the file.
+- Explaining a flow's recovery state from its `state` chip: the latch is
+  log-only (`log.cfg` = `info`), and `stalled`/`open` says what the watchdog saw
+  this second, not what a pass decided.
 - Treating `process=null` rows as broken.
 - Changing `max_ms` expecting a re-sort only: it changes availability, so the
   selected node can move.
