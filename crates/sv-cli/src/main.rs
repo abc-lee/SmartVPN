@@ -920,6 +920,46 @@ fn flow_json(row: &mut Value, f: &sv_net::flows::FlowStat) {
     }
 }
 
+/// §7/§14.2: the commit-receipt state of the round that currently owns this
+/// name's slot, in one word the panel can show. A route-named outcome only
+/// ever publishes with its §7 rev — `round_publication` refuses every other
+/// pairing — so `verified` means a confirmed commit stands behind the row's
+/// last answer; `refused` means the round finished with a move whose receipt
+/// failed §7, which publishes no answer; `none` covers a running round, a
+/// finished round that promised nothing, and a name that never had a slot.
+/// The flow-level grace latch (§14.1) lives in the watchdog's per-flow
+/// registry and has no domain-keyed view; the row does not invent one.
+fn round_receipt(profile: &str, domain: &str) -> &'static str {
+    match sv_net::probe::round_outcome(profile, domain).and_then(|slot| slot.outcome) {
+        Some(sv_net::probe::Outcome::Alternative { .. })
+        | Some(sv_net::probe::Outcome::Tunnel { .. }) => "verified",
+        Some(sv_net::probe::Outcome::Inconclusive) => "refused",
+        _ => "none",
+    }
+}
+
+/// §23: the watchdog counters the smart card carries — the pool of superseded
+/// flows waiting out their silence deadline and the reaper counters that walk
+/// it. They are read from the same getters the reaper pass itself reports, so
+/// the card cannot drift from the machinery's own numbers.
+fn selection_diagnostics() -> Value {
+    let pool = sv_net::watchdog::superseded_pool_stats(Instant::now());
+    let reaper = sv_net::watchdog::reaper_stats();
+    json!({
+        "superseded_pool": {
+            "entries": pool.entries,
+            "oldest_silence_ms": pool.oldest_silence_ms,
+        },
+        "reaper": {
+            "scans": reaper.scans,
+            "closed": reaper.closed,
+            "deferred_by_cap": reaper.deferred_by_cap,
+            "dropped_ended": reaper.dropped_ended,
+            "panics": reaper.panics,
+        },
+    })
+}
+
 fn conns(as_json: bool) -> Result<()> {
     let poller = sv_netinfo::Poller::default();
     let list = poller.snapshot();
@@ -1512,6 +1552,11 @@ impl Dashboard for EngineState {
         // (no entries), not "installed but quiet".
         let snapshot = sv_net::smart_snapshot();
         let enabled = snapshot.is_some();
+        // The round slots are keyed by (profile, domain); the card shows the
+        // active profile, so the receipt lookup runs under the name the engine
+        // actually routes.
+        let routing = sv_net::routing_snapshot();
+        let profile = &routing.profile;
         let domains = match snapshot.as_deref() {
             Some(smart) => smart
                 .domains
@@ -1525,6 +1570,9 @@ impl Dashboard for EngineState {
                         // is showing. A panel that cannot see the rev cannot
                         // tell the row's current choice from a stale round.
                         "selection_rev": d.selection_rev,
+                        // §7: whether the last finished round for this domain
+                        // published with a confirmed commit receipt.
+                        "receipt": round_receipt(profile, &d.domain),
                         "manual": d.manual,
                         "method": d.method,
                         "interval_s": d.interval_s,
@@ -1552,6 +1600,9 @@ impl Dashboard for EngineState {
                 "fail_events": sv_net::smart::fail_events(),
                 "triggers": sv_net::smart::fail_triggers(),
             },
+            // §23: the pool and reaper counters, live engine state — they ride
+            // the card root, never the `smart` edit base.
+            "diagnostics": selection_diagnostics(),
         })
     }
 
@@ -5274,6 +5325,117 @@ mod tests {
             smart: Arc::new(sv_smart::Smart::default()),
         });
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// §7/§14.2: the live row's `receipt` is the answer of the round that owns
+    /// the name's slot. A route-named outcome only publishes with its §7 rev
+    /// ("verified"); a finished round that promised nothing answers "none"; and
+    /// a publication that refused a move's receipt is "refused".
+    #[test]
+    fn the_row_receipt_reads_the_slots_published_answer() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = sv_smart::Smart::default();
+        model.domains.push(sv_smart::Domain::new("receipt.example"));
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "rcp",
+            smart: Arc::new(model),
+        });
+
+        // Nothing ever opened a slot for this name: no answer, no receipt.
+        assert_eq!(round_receipt("rcp", "receipt.example"), "none");
+        let slot = sv_net::probe::begin_round("rcp", "receipt.example")
+            .expect("the live row opens a slot");
+        // A round still measuring has issued nothing yet.
+        assert_eq!(round_receipt("rcp", "receipt.example"), "none");
+        sv_net::probe::publish_round_outcome(
+            "rcp",
+            "receipt.example",
+            sv_net::probe::Outcome::NoAlternative,
+            0,
+            slot.token(),
+        );
+        assert_eq!(
+            round_receipt("rcp", "receipt.example"),
+            "none",
+            "a measured `nothing better` is an answer with no receipt"
+        );
+
+        let slot = sv_net::probe::begin_round("rcp", "receipt.example").unwrap();
+        let route = sv_net::route_id("receipt.example").expect("the installed row has a route");
+        sv_net::probe::publish_round_outcome(
+            "rcp",
+            "receipt.example",
+            sv_net::probe::Outcome::Alternative { route },
+            9,
+            slot.token(),
+        );
+        assert_eq!(
+            round_receipt("rcp", "receipt.example"),
+            "verified",
+            "a route-named outcome only ever publishes with its §7 rev"
+        );
+
+        let slot = sv_net::probe::begin_round("rcp", "receipt.example").unwrap();
+        sv_net::probe::publish_round_outcome(
+            "rcp",
+            "receipt.example",
+            sv_net::probe::Outcome::Inconclusive,
+            0,
+            slot.token(),
+        );
+        assert_eq!(
+            round_receipt("rcp", "receipt.example"),
+            "refused",
+            "a move whose §7 receipt was refused publishes no answer"
+        );
+
+        // Leave the process-wide routing without a profile for the other tests.
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+    }
+
+    /// §23: the card's `diagnostics` is the live pool and reaper counters, not
+    /// a frozen shape: the moment a commit pools flows, the card counts them.
+    #[cfg(windows)]
+    #[test]
+    fn the_card_counters_follow_the_pool() {
+        use sv_net::smart::RouteId;
+        use sv_net::watchdog::{pool_superseded, superseded_pool_stats, SupersedeReason};
+        let _pool = pool_guard();
+        let route = RouteId { state: sv_smart::State::Free, pin_fp: 13 };
+        let other = RouteId { state: sv_smart::State::Free, pin_fp: 14 };
+        let published = RouteId { state: sv_smart::State::Free, pin_fp: 15 };
+        let (_guards, _ctls) =
+            stalled_trio("diagnostics.example", "203.0.113.61", route, other);
+        let before = selection_diagnostics();
+        assert_eq!(
+            before["superseded_pool"]["entries"],
+            superseded_pool_stats(Instant::now()).entries as u64,
+            "the card reads the same pool the engine decides on"
+        );
+        for key in ["scans", "closed", "deferred_by_cap", "dropped_ended", "panics"] {
+            assert!(
+                before["reaper"][key].is_number(),
+                "the reaper block carries {key}: {before}"
+            );
+        }
+        let pooled = pool_superseded(
+            "A",
+            "diagnostics.example",
+            9,
+            published,
+            SupersedeReason::Failure,
+            Instant::now(),
+        );
+        assert_eq!(pooled, 3, "every direct flow of that name rides the retired selection");
+        let after = selection_diagnostics();
+        assert_eq!(
+            after["superseded_pool"]["entries"].as_u64(),
+            Some(before["superseded_pool"]["entries"].as_u64().unwrap() + 3),
+            "the pooled flows show up in the card's count"
+        );
     }
 
     /// The cross-group guard: a hand-edit moved `active:` to B, but no

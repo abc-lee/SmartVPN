@@ -1468,11 +1468,14 @@ async fn smart(
                     // to carry them back rather than reset them. The selection
                     // rev (§6) belongs to the same set — a row that loses its
                     // rev on a save turns every live decision into a legacy one,
-                    // and the planner would then refuse it.
+                    // and the planner would then refuse it. So does the round
+                    // receipt (§7): it names whether the engine's last answer
+                    // was a confirmed commit, and it never belongs in the file.
                     for key in [
                         "state",
                         "generation",
                         "selection_rev",
+                        "receipt",
                         "manual",
                         "next_check_at",
                         "last",
@@ -1483,6 +1486,14 @@ async fn smart(
                         }
                     }
                 }
+            }
+            // §23: the pool/reaper counters are live engine state, and only
+            // meaningful for the profile the engine actually routes. They ride
+            // the card root for display — into the `smart` edit base they
+            // never go, or the next save would hand engine numbers back as
+            // user-editable fields.
+            if let Some(value) = runtime.get("diagnostics") {
+                out.insert("diagnostics".into(), value.clone());
             }
         }
     }
@@ -2376,6 +2387,7 @@ mod tests {
     /// is under test is the merge, not the engine.
     struct RevCard {
         rows: Value,
+        diagnostics: Value,
     }
 
     impl Dashboard for RevCard {
@@ -2395,6 +2407,7 @@ mod tests {
                 "live": true,
                 "hits": {"total": 0, "direct": 0, "tunnel": 0},
                 "domains": self.rows,
+                "diagnostics": self.diagnostics,
             })
         }
     }
@@ -2450,6 +2463,13 @@ mod tests {
                     "last": {"v4": "fast", "v6": "absent"},
                     "pin": null,
                 }]),
+                diagnostics: json!({
+                    "superseded_pool": {"entries": 0, "oldest_silence_ms": 0},
+                    "reaper": {
+                        "scans": 0, "closed": 0,
+                        "deferred_by_cap": 0, "dropped_ended": 0, "panics": 0
+                    },
+                }),
             }),
         )
         .unwrap();
@@ -2477,6 +2497,173 @@ mod tests {
             card["smart"]["domains"][0]["selection_rev"],
             0u64,
             "the edit base stays the file's bytes: {card}"
+        );
+
+        h.shutdown();
+        install(Arc::new(sv_smart::Smart::default()), "A");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// True when `key` appears nowhere in the value's object tree.
+    fn no_key(value: &Value, key: &str) -> bool {
+        match value {
+            Value::Object(map) => {
+                !map.contains_key(key) && map.values().all(|v| no_key(v, key))
+            }
+            Value::Array(items) => items.iter().all(|v| no_key(v, key)),
+            _ => true,
+        }
+    }
+
+    /// §7/§23: the row's round receipt and the pool/reaper counters ride the
+    /// live card so the panel can see which decision was confirmed and what the
+    /// grace machinery is holding. They never enter the edit base: a number the
+    /// engine owns must not come back as a field the panel can save, and a save
+    /// that echoes the live rows must still write only the file's own fields.
+    #[tokio::test]
+    async fn the_receipt_and_counters_ride_the_card_never_the_edit_base() {
+        let _serial = SMART_ENV.lock().await;
+        let dir = smart_temp_dir("receipt-diagnostics");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::env::set_var("SMARTVPN_SMART", &path);
+        std::env::set_var("SMARTVPN_POLICY", dir.join("policy.txt"));
+        std::fs::write(
+            dir.join("policy.txt"),
+            "# SmartVPN routing policy\nactive = \"A\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "version": 2,
+                "profiles": [{
+                    "group": "A",
+                    "resolvers": [],
+                    "domains": [{"domain": "example.com"}],
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        install(Arc::new(sv_smart::Smart::default()), "A");
+
+        let h = ControlHost::start(
+            ControlConfig {
+                token: "t0k".into(),
+                port: 0,
+                idle: Duration::from_secs(30),
+            },
+            Arc::new(RevCard {
+                rows: json!([{
+                    "domain": "example.com",
+                    "state": "force_v4",
+                    "generation": 1,
+                    "selection_rev": 7,
+                    "receipt": "verified",
+                    "manual": false,
+                    "next_check_at": 1_234,
+                    "last": {"v4": "fast", "v6": "absent"},
+                    "pin": null,
+                }]),
+                diagnostics: json!({
+                    "superseded_pool": {"entries": 3, "oldest_silence_ms": 1_500},
+                    "reaper": {
+                        "scans": 41, "closed": 3,
+                        "deferred_by_cap": 0, "dropped_ended": 1, "panics": 0
+                    },
+                }),
+            }),
+        )
+        .unwrap();
+        let base = format!("http://{}", h.addr);
+        let c = reqwest::Client::new();
+        let card: Value = c
+            .get(format!("{base}/api/smart"))
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // The live view carries the engine's numbers…
+        assert_eq!(
+            card["domains"][0]["receipt"], "verified",
+            "the row shows whether its last round's commit was confirmed: {card}"
+        );
+        assert_eq!(
+            card["diagnostics"]["superseded_pool"]["entries"], 3u64,
+            "the pool size rides the card root: {card}"
+        );
+        assert_eq!(
+            card["diagnostics"]["superseded_pool"]["oldest_silence_ms"],
+            1_500u64,
+            "{card}"
+        );
+        assert_eq!(
+            card["diagnostics"]["reaper"]["scans"], 41u64,
+            "the reaper counters too: {card}"
+        );
+        // …and the edit base stays exactly the file's model — no receipt, no
+        // counters, and no baseline/suppression state either.
+        assert!(
+            card["smart"]["domains"][0].get("receipt").is_none(),
+            "a receipt in the edit base would be saved back into smart.json: {card}"
+        );
+        assert!(
+            card["smart"].get("diagnostics").is_none(),
+            "counters in the edit base would be editable engine state: {card}"
+        );
+        for forbidden in ["baseline", "suppression", "suppressed"] {
+            assert!(
+                no_key(&card, forbidden),
+                "{forbidden} has no place on the card: {card}"
+            );
+        }
+
+        // A save that echoes the whole live row (a dumb panel, a copy-paste)
+        // still writes only the fields the model owns.
+        let (status, out) = put_smart(
+            &c,
+            &base,
+            None,
+            &json!({
+                "domains": [{
+                    "domain": "example.com",
+                    "state": "force_v4",
+                    "manual": false,
+                    "selection_rev": 7,
+                    "receipt": "verified",
+                }],
+                "diagnostics": {
+                    "superseded_pool": {"entries": 99, "oldest_silence_ms": 9}
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        assert!(
+            out["smart"]["domains"][0].get("receipt").is_none(),
+            "the PUT response's edit base omits the echoed keys: {out}"
+        );
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        for forbidden in ["receipt", "diagnostics", "baseline", "suppression"] {
+            assert!(
+                !on_disk.contains(forbidden),
+                "the file never learned the echoed engine keys ({forbidden}): {on_disk}"
+            );
+        }
+        // And the next GET keeps the live row whole while the file stays clean.
+        let get = get_smart(&c, &base, None).await;
+        assert_eq!(
+            get["domains"][0]["receipt"], "verified",
+            "the live row still carries the receipt after a save: {get}"
+        );
+        assert!(
+            get["smart"]["domains"][0].get("receipt").is_none(),
+            "the save preserved the edit base's purity: {get}"
         );
 
         h.shutdown();
