@@ -391,10 +391,11 @@ impl Domain {
     /// Records one evaluation and commits a transition when allowed.
     ///
     /// Returns `Some(new_state)` only on an actual commit. Only the selected
-    /// families vote: `Sample::Fast` on any selected family is direct,
-    /// `Slow`/`Failed`/`Absent` on every selected family is a failure, and
-    /// `NotMeasured`/`Inconclusive` are not evidence at all — they leave the
-    /// current state and the hysteresis streak alone.
+    /// families vote: a method success (`Fast` or `Slow`) on any selected family
+    /// is direct, `Failed`/`Absent` on every selected family is the failure vote,
+    /// and `NotMeasured`/`Inconclusive` are not evidence at all — they leave the
+    /// current state and the hysteresis streak alone. `Slow` is a success: a slow
+    /// address still serves the domain, and it never counts against itself.
     ///
     /// `now_ms` is measured on the caller's clock. Residency is a comparison of
     /// two values from that clock, which is why tests can advance 60 seconds

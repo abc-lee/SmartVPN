@@ -16,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use sv_smart::{Domain, Method, Sample, Smart};
 
@@ -1121,8 +1120,6 @@ static PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// not passive triggers: they bypass the trigger gate and are retried when the
 /// domain is already probing.
 static PROMPT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-/// Probes the scheduler actually started because of a passive trigger.
-static PASSIVE_SCHEDULED: AtomicU64 = AtomicU64::new(0);
 
 fn pending() -> &'static Mutex<HashSet<String>> {
     PENDING.get_or_init(|| Mutex::new(HashSet::new()))
@@ -1223,14 +1220,6 @@ pub fn request_prompt(domain: &str) {
     }
     drop(set);
     imp::wake();
-}
-
-/// Passive-triggered probes the scheduler launched since process start. This
-/// is the live counter that distinguishes "the failure streak asked for a probe"
-/// from "the scheduler honored the request"; refused/coalesced requests do not
-/// count.
-pub fn passive_probes() -> u64 {
-    PASSIVE_SCHEDULED.load(Ordering::Relaxed)
 }
 
 /// Milliseconds since the Unix epoch: the clock the scheduler, persistence and
@@ -1639,7 +1628,6 @@ mod imp {
                     tracing::debug!("smart probe: passive trigger {domain} refused by backoff");
                     continue;
                 }
-                super::PASSIVE_SCHEDULED.fetch_add(1, Ordering::Relaxed);
                 tracing::info!("smart probe: passive trigger -> probing {domain}");
                 round = round.wrapping_add(1);
                 schedule(
@@ -4803,6 +4791,7 @@ mod tests {
 #[cfg(test)]
 mod packet_tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt;
 
     const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x.example\r\nConnection: close\r\n\r\n";

@@ -1067,7 +1067,7 @@ function smartCard(){
     for(const fam of (live?["v4","v6"]:[])){
       const f=pr[fam];
       if(!f||typeof f!=="object")continue;
-      // absent/inconclusive/not_measured 都不是地址结论，绝不能显示 addr。
+      // absent/inconclusive/not_measured/failed 都不是可用地址结论，绝不能显示 addr。
       if(f.sample!=="fast"&&f.sample!=="slow")continue;
       // ok=false 表示方法探测失败：地址可能只是 TCP 可达，不是可用出口。
       if(f.ok!==true)continue;
@@ -1133,8 +1133,8 @@ async function pollSmart(){
 /* ---- 智能路由配置对话框：打开时读一次 /api/smart ---- */
 let SMART_SAVING=false;
 const smartPick=(v,d)=>typeof v==="number"&&Number.isFinite(v)?v:d;
-const SMART_SAMPLES=["fast","slow","absent","inconclusive","not_measured"];
-const SMART_SAMPLE_ZH={fast:"快",slow:"慢",absent:"无地址",inconclusive:"不可信",not_measured:"未测"};
+const SMART_SAMPLES=["fast","slow","failed","absent","inconclusive","not_measured"];
+const SMART_SAMPLE_ZH={fast:"快",slow:"慢",failed:"失败",absent:"无地址",inconclusive:"不可信",not_measured:"未测"};
 function smartNewDomain(){
   return {domain:"",aliases:[],method:"tls",request:"",auto_http:false,interval_s:600,
     thresholds:{slow_ms:800},
