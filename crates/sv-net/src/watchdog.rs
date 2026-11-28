@@ -847,6 +847,18 @@ pub fn disposition(
         && state
             .latched_at
             .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(PROBE_PENDING_MAX_MS));
+    // §14.6 first: the channel refused this flow's intent, so the probe was never
+    // told about it. Whatever sits in the join set, that flow owes its own next
+    // intent, and the publication is its one re-arm back to the pre-emit latch —
+    // letting a covering outcome swallow the re-arm would strand the flow in
+    // `ProbePending` until the sweep. A marked flow lands back on its mark.
+    if published && state.latch == FlowLatch::ProbePending && state.pending_dropped {
+        return if state.marked() {
+            LatchDisposition::Superseded
+        } else {
+            LatchDisposition::Normal
+        };
+    }
     // A marked flow is never covered: its identity rev predates the commit that
     // marked it while every round starts at the live rev, and no rule re-stamps
     // it. Checking `marked` first is what keeps that invariant true even for a
@@ -2658,6 +2670,73 @@ mod tests {
                 cell.latch, cell.marked, cell.joined, cell.base_rev, cell.outcome, cell.overdue,
             );
         }
+    }
+
+    #[test]
+    fn a_covering_publication_re_arms_a_dropped_intent_instead_of_covering_it() {
+        // §14.6 with §14.5: the channel refused this flow's intent, so the probe
+        // was never told about it. The next publication is that flow's one
+        // re-arm, and it wins even when the slot's join set names the flow at
+        // its own rev — which would otherwise read as `Covered` and leave the
+        // flow resting in `ProbePending` until the 90 s sweep.
+        let t0 = Instant::now();
+        let id = 42u64;
+        let identity =
+            ProbeIdentity { id, ..smart_meta("rearm.example").identity.clone() };
+        let slot = round_slot(7, &[id], Some(alt()));
+        let dropped = GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(t0),
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: true,
+        };
+        assert_eq!(
+            disposition(&dropped, &identity, Some(&slot), t0 + Duration::from_secs(1)),
+            LatchDisposition::Normal,
+            "the publication re-arms a dropped intent rather than covering it"
+        );
+        let marked = GraceState {
+            superseded_at: Some(t0),
+            supersede_reason: Some(SupersedeReason::Failure),
+            ..dropped.clone()
+        };
+        assert_eq!(
+            disposition(&marked, &identity, Some(&slot), t0 + Duration::from_secs(1)),
+            LatchDisposition::Superseded,
+            "and a marked flow lands back on its mark, not on the outcome"
+        );
+        // Only the dropped flag changes the answer: the same slot with an intent
+        // that reached the probe is coverage as usual.
+        let armed = GraceState { pending_dropped: false, ..dropped.clone() };
+        assert_eq!(
+            disposition(&armed, &identity, Some(&slot), t0 + Duration::from_secs(1)),
+            LatchDisposition::Covered,
+            "an intent that arrived is covered by the round it joined"
+        );
+
+        // The re-arm is spent by that publication, and the flow is back at
+        // `Normal` where its own tick may arm it again.
+        let (_guard, control) = register_flow(smart_meta("rearm.example"));
+        let slot = round_slot(7, &[control.meta.id], Some(alt()));
+        seed_grace(
+            &control,
+            GraceState {
+                latch: FlowLatch::ProbePending,
+                latched_at: Some(t0),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: true,
+            },
+        );
+        assert_eq!(
+            control.settle_after_round(Some(&slot), t0 + Duration::from_secs(1)),
+            LatchDisposition::Normal,
+            "the settle path takes the same branch as the pure table"
+        );
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::Normal, "re-armed, not left pending");
+        assert!(!after.pending_dropped, "the publication spends the one re-arm");
     }
 
     #[test]

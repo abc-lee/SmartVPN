@@ -261,3 +261,52 @@ fn a_flow_leaving_prunes_every_join_set() {
     assert!(a.join_set.contains(&62) && !a.join_set.contains(&61));
     assert_eq!(sv_net::probe::leave_rounds(61), 0, "a second leave is a no-op");
 }
+
+#[tokio::test]
+async fn a_publication_with_no_joiners_is_stamped_at_the_live_rev() {
+    let _guard = guard();
+    let (profile, name) = ("round-seed", "round-seed.example");
+    install_round_row(profile, &[name], 6);
+
+    // Task 13's scheduler publishes a round no flow asked about. That slot has to
+    // carry the live row's rev, not the rev the pass happened to validate: a flow
+    // that arrives afterwards is asking about **this** round, and §14.3's
+    // coverage and §15.2's `base_rev >= from_rev` are both decided by base_rev.
+    let published = sv_net::probe::publish_round_outcome(
+        profile,
+        name,
+        sv_net::probe::Outcome::NoAlternative,
+        0,
+    )
+    .expect("a live row seeds a slot even with no joiner");
+    assert_eq!(published.base_rev, 6, "the live row's rev, the stamp a joiner would set");
+    assert_eq!(published.validated_rev, 0, "the §7 receipt stays the receipt");
+
+    let joined = sv_net::probe::join_round(profile, name, 71).expect("the slot exists");
+    assert!(joined.join_set.contains(&71));
+    let identity = sv_net::watchdog::ProbeIdentity {
+        id: 71,
+        profile: profile.into(),
+        domain: name.into(),
+        selection_rev: 6,
+        ..sv_net::watchdog::ProbeIdentity::unmanaged(
+            profile,
+            "203.0.113.42:443".parse().unwrap(),
+            None,
+            0,
+        )
+    };
+    assert!(identity.covered_by(&joined), "a joiner after the publication is covered by it");
+    assert!(
+        sv_net::probe::await_round_outcome(
+            profile,
+            name,
+            6,
+            joined.at_ms.saturating_sub(1),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .is_some(),
+        "and the await takes it as the answer to a rev-6 intent (§15.2)"
+    );
+}

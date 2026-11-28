@@ -1347,14 +1347,22 @@ fn live_selection_rev(profile: &str, domain: &str) -> Option<u64> {
         .map(|entry| entry.selection_rev)
 }
 
-/// The TTL and capacity pass (§14.2): entries older than [`ROUND_OUTCOME_TTL_MS`]
-/// are dropped and the map never exceeds `MAX_DOMAINS`, oldest evicted. Runs with
-/// the map already locked.
+/// The TTL and capacity pass (§14.2): published entries older than
+/// [`ROUND_OUTCOME_TTL_MS`] are dropped and the map never exceeds `MAX_DOMAINS`,
+/// oldest evicted. Runs with the map already locked.
+///
+/// A **running** round is never dropped, by the TTL or by the cap: its joiners
+/// are still owed an outcome, and a slot that vanished mid-round would leave them
+/// `Waiting` with nothing to publish into. If every entry is running the cap
+/// simply waits — the round ends and its slot becomes evictable.
 fn prune_rounds(map: &mut HashMap<(String, String), RoundOutcome>, now: u64) {
-    map.retain(|_, slot| now.saturating_sub(slot.at_ms) < ROUND_OUTCOME_TTL_MS);
+    map.retain(|_, slot| {
+        slot.outcome.is_none() || now.saturating_sub(slot.at_ms) < ROUND_OUTCOME_TTL_MS
+    });
     while map.len() >= sv_smart::MAX_DOMAINS {
         let oldest = map
             .iter()
+            .filter(|(_, slot)| slot.outcome.is_some())
             .min_by_key(|(_, slot)| slot.at_ms)
             .map(|(key, _)| key.clone());
         match oldest {
@@ -1444,8 +1452,12 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
 /// fire: the registry walk (§3.1) and the coordinator's await.
 ///
 /// A slot nobody opened (a scheduled round no flow asked about) is created here
-/// with `base_rev` = the rev it validated: no flow joined, so no flow is covered
-/// by it either.
+/// with `base_rev` from the **live row**, the same stamp `begin_round` and
+/// `join_round` use, falling back to `validated_rev` when the name has no live
+/// row. A flow that asks after the publication then joins a slot whose base rev
+/// is the current one, so §14.3's coverage and §15.2's `base_rev >= from_rev`
+/// hold for it instead of a late joiner reading a verdict as an answer to an
+/// older rev.
 pub fn publish_round_outcome(
     profile: &str,
     domain: &str,
@@ -1455,6 +1467,9 @@ pub fn publish_round_outcome(
     if domain.is_empty() {
         return None;
     }
+    // The routing read happens before the map lock, the same order every entry
+    // point keeps.
+    let live_rev = live_selection_rev(profile, domain);
     let now = now_ms();
     let published = {
         let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
@@ -1462,7 +1477,7 @@ pub fn publish_round_outcome(
         let slot = map
             .entry((profile.to_string(), domain.to_string()))
             .or_insert_with(|| RoundOutcome {
-                base_rev: validated_rev,
+                base_rev: live_rev.unwrap_or(validated_rev),
                 validated_rev: 0,
                 join_set: std::collections::HashSet::new(),
                 outcome: None,
@@ -6157,6 +6172,62 @@ mod tests {
             !map.contains_key(&("p".to_string(), format!("cap-{}.example", sv_smart::MAX_DOMAINS - 1))),
             "the oldest published slot goes first"
         );
+    }
+
+    #[test]
+    fn a_running_round_is_never_pruned_or_evicted() {
+        let now = 1_000_000u64;
+        let running = || RoundOutcome {
+            base_rev: 1,
+            validated_rev: 0,
+            join_set: HashSet::new(),
+            outcome: None,
+            at_ms: now - ROUND_OUTCOME_TTL_MS - 60_000,
+        };
+        let published = |at_ms: u64| RoundOutcome {
+            base_rev: 1,
+            validated_rev: 1,
+            join_set: HashSet::new(),
+            outcome: Some(Outcome::NoAlternative),
+            at_ms,
+        };
+
+        // Older than the TTL and still present: a round in flight is owed an
+        // outcome by its joiners, and dropping the slot would leave them
+        // `Waiting` with nothing left to publish into.
+        let live = ("p".to_string(), "running.example".to_string());
+        let mut map = HashMap::new();
+        map.insert(live.clone(), running());
+        map.insert(("p".to_string(), "stale.example".to_string()), published(now - ROUND_OUTCOME_TTL_MS));
+        prune_rounds(&mut map, now);
+        assert!(map.contains_key(&live), "a running round outlives the TTL");
+        assert!(
+            !map.contains_key(&("p".to_string(), "stale.example".to_string())),
+            "a published answer still expires on its own clock"
+        );
+
+        // Under capacity pressure the eviction order skips running slots.
+        let mut map = HashMap::new();
+        map.insert(live.clone(), running());
+        for i in 0..sv_smart::MAX_DOMAINS {
+            map.insert(("p".to_string(), format!("cap-{i}.example")), published(now - i as u64));
+        }
+        prune_rounds(&mut map, now);
+        assert!(map.contains_key(&live), "capacity pressure does not cancel a round");
+        assert_eq!(map.len(), sv_smart::MAX_DOMAINS - 1, "still one slot's room for the write");
+        assert!(
+            !map.contains_key(&("p".to_string(), format!("cap-{}.example", sv_smart::MAX_DOMAINS - 1))),
+            "and the oldest published slot is the one that goes"
+        );
+
+        // Nothing is evictable while every round is running: the cap waits for
+        // the rounds to finish rather than silently dropping join sets.
+        let mut all = HashMap::new();
+        for i in 0..=sv_smart::MAX_DOMAINS {
+            all.insert(("p".to_string(), format!("run-{i}.example")), running());
+        }
+        prune_rounds(&mut all, now);
+        assert_eq!(all.len(), sv_smart::MAX_DOMAINS + 1, "a running slot is never a victim");
     }
 }
 
