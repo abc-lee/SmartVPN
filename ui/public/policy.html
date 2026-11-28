@@ -123,8 +123,9 @@ h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font
 .smartcard .sright{margin-left:auto;justify-content:flex-end;text-align:right;overflow:hidden}
 .smartcard .sleft .pill{flex:none}
 /* min-width:0 才有省略号：默认 min-width:auto 会让 note 撑到整段文字宽，
-   一行不缩反而溢出。右栏只剩引擎结论一段（末尾接选择诊断），面板窄时它先让位，
-   名字和探测结论再省略；省略号吃的是文字尾巴，先掉的总是诊断。 */
+   一行不缩反而溢出。右栏（引擎结论 + 选择诊断）的 flex-shrink 最大，面板窄时它先缩，
+   省略号又只吃文字尾巴，所以先没的是诊断尾巴。但收缩是按权重分摊的，不是只有右栏动：
+   headless 实测 1200px 最挤的一行连名字和左注也被削 4~7px。 */
 .smartcard .sleft .note,.smartcard .sright .note{min-width:0;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 .smartcard .sright .note{flex:0 1 auto}
@@ -987,7 +988,7 @@ function stageBlock(idx){
    /api/smart 在旧引擎上不存在（404）→ SMART=null → 一个字都不渲染。 */
 let SMART=null;
 let SMART_LIVE=false;                           // 这份 SMART 是不是引擎正在跑的那组（有实时状态可显示）
-let SMARTSIG="";                                 // 2s 轮询：内容没变就不动 DOM
+let SMARTSIG="";                                 // 2s 轮询：内容没变就不动 DOM（槽龄不算变，见 renderSmartCard）
 let SMART_DLG_OPEN=false;                        // 只影响卡片上的「只读」徽标
 let SMART_DLG_SEQ=0;                             // 取消/重开时作废还在路上的读取
 let SMART_EDIT=null;                             // 对话框里的草稿，取消即丢
@@ -1004,7 +1005,10 @@ const SMART_METHOD={tls:"TLS 握手",http:"HTTP 请求"};
 const SMART_RECEIPT_ZH={verified:"回执已确认",inconclusive:"回执不确定",none:"无回执"};
 const SMART_ROUND_ZH={alternative:"有更优",tunnel:"走隧道","no-alternative":"无更优",
   inconclusive:"不确定",running:"测量中"};
-const smartAge=v=>v<1000?Math.trunc(v)+"ms":v<60000?(v/1000).toFixed(1)+"s"
+// 引擎发的是整数：只有真的是数字才算有值。缺字段或 null 一律省掉那一段 ——
+// Number(null) 是 0，会把「不知道」画成「rev 0」「槽龄 0ms」这种引擎没说过的话。
+const smartNum=v=>typeof v==="number"&&Number.isFinite(v)?Math.trunc(v):null;
+const smartAge=v=>v<1000?v+"ms":v<60000?(v/1000).toFixed(1)+"s"
   :Math.floor(v/60000)+"m"+String(Math.floor(v%60000/1000)).padStart(2,"0")+"s";
 function smartDiag(d){
   const bits=[];
@@ -1012,19 +1016,20 @@ function smartDiag(d){
   if(rc)bits.push(rc);
   const r=(d.round&&typeof d.round==="object")?d.round:null;
   if(r){
-    const base=Number(r.base_rev),val=Number(r.validated_rev);
-    // rev 是引擎的整数序号，缺任何一个就只说知道的那一半，不编造箭头另一端。
-    const rev=Number.isFinite(base)
-      ?` r${Math.trunc(base)}${Number.isFinite(val)&&val>0?`→r${Math.trunc(val)}`:"→未确认"}`:"";
+    const base=smartNum(r.base_rev),val=smartNum(r.validated_rev);
+    // rev 是引擎的整数序号：缺哪一半就只说知道的那一半，不编造箭头另一端。
+    const rev=base===null?"":` r${base}${val===null?"":val>0?`→r${val}`:"→未确认"}`;
     const oc=SMART_ROUND_ZH[String(r.outcome)]||"";
     // 「轮」开头标明这是占槽那一轮的结论，不是行首那个状态徽标。
-    if(oc||rev)bits.push(`轮${oc||""}${rev}`);
-    const joined=Number(r.joined);
-    if(Number.isFinite(joined)&&joined>0)bits.push(`${Math.trunc(joined)} 条流`);
-    const age=Number(r.age_ms);
-    if(Number.isFinite(age)&&age>=0)bits.push(`槽龄 ${smartAge(age)}`);
+    if(oc||rev)bits.push(`轮${oc}${rev}`);
+    const joined=smartNum(r.joined);
+    if(joined!==null&&joined>0)bits.push(`${joined} 条流`);
   }
-  return bits.join(" · ");
+  // 槽龄单独交出去：它每个轮询周期都在涨，重画整张卡片不值得（见 renderSmartCard）。
+  const age=r?smartNum(r.age_ms):null;
+  const ageText=age!==null&&age>=0?`槽龄 ${smartAge(age)}`:"";
+  const text=bits.join(" · ");
+  return text||ageText?{text,age:ageText}:null;
 }
 function smartCard(){
   if(!SMART)return "";
@@ -1115,13 +1120,19 @@ function smartCard(){
     if(d.state==="tunnel")hostBits.push("隧道（出口由阶段三决定）");
     else if(d.state==="free"&&probeBits.length&&!wrote&&!conflicted&&!skipped&&!hostsErr)
       hostBits.push("探测最快："+probeBits.join(" / "));
-    // 选择诊断只有实时行才有：非激活组的这份配置没有轮槽可查；旧引擎根本不发布
-    // receipt/round，那时 smartDiag 返回空串，一个字都不画，不替它编一个状态。
-    // 诊断接在同一句引擎结论的末尾，不另起一段：省略号吃的是文字尾巴，所以面板
-    // 窄时先掉的是诊断，「选中地址/hosts 结论」这些本来就在的字一个都不少。
-    const diag=live?smartDiag(d):"";
-    const rightBits=[...hostBits,...(diag?[diag]:[])];
-    const rightText=rightBits.join(" · ");
+    // 选择诊断只有实时行才有：非激活组没有轮槽可查；旧引擎不发布 receipt/round 时
+    // smartDiag 返回 null，一个字都不画，不替它编一个状态。诊断接在同一句引擎结论的
+    // 末尾，不另起一段也不加卡片。实测（headless 逐段量 scrollWidth）：面板窄时 flex 把
+    // 整行按权重分摊收缩，1200px 最挤的一行连名字和左注也被削 4~7px，只是省略落在尾巴上，
+    // 先掉的是诊断；整段全文挂在 title 上，省略后悬停仍读得到。
+    const dg=live?smartDiag(d):null;
+    const rightBits=hostBits.map(t=>esc(t));
+    if(dg){
+      // 槽龄是自己的一个 <span>：轮询时只换它的文字，不重排整张卡片。
+      const dt=esc(dg.text)+(dg.age?`${dg.text?" · ":""}<span class="sage">${esc(dg.age)}</span>`:"");
+      if(dt)rightBits.push(dt);
+    }
+    const rightHtml=rightBits.join(" · ");
     // 一行放完：左边是「这条配置是什么」（名字、状态、方式、间隔、样本），
     // 右边靠右对齐是「引擎现在把它放到哪」（选中地址/hosts 结论 + 选择诊断）。
     return `<div class="srow">
@@ -1129,7 +1140,7 @@ function smartCard(){
         <span class="pill ${st[1]}">${esc(st[0])}</span>
         <span class="pill" title="这一行允许的出口">出口 ${esc(exitText)}</span>
         <span class="note">${esc(method)} · ${esc(when)} · ${esc(samples)}</span></span>
-      <span class="sright">${rightText?`<span class="note mono" title="${esc(rightText)}">${esc(rightText)}</span>`:""}</span></div>`;
+      <span class="sright">${rightHtml?`<span class="note mono">${rightHtml}</span>`:""}</span></div>`;
   }).join("");
   const body=ds.length?rows:`<div class="srow"><span class="note">尚未添加监测域名</span></div>`;
   // 命中计数是激活组的运行时账：非激活组没有这本账，只能说明这里只有配置。
@@ -1142,12 +1153,22 @@ function smartCard(){
       :"这个组不是当前激活组：这里的域名只是存好的配置，正在跑的仍是激活组那份。"}</div></div>`;
 }
 /* 轮询只换这一张卡片：下面的阶段里可能有正在输入的名字/条目，不能整条通道重画。 */
+const SMART_AGE_SPAN=/<span class="sage">([^<]*)<\/span>/g;
 function renderSmartCard(){
   const el=document.getElementById("smartCard");
   if(!el)return;
   const html=smartCard();
-  if(html===SMARTSIG)return;
-  SMARTSIG=html;el.innerHTML=html;
+  // 签名里抹掉槽龄：槽龄每个周期都在涨，只有它变了就不重排整张卡片（按钮和读者的
+  // 选区都留在原地），只换那几个文字节点。sage 里只有数字和「槽龄」，没有需要反转义的字符。
+  const sig=html.replace(SMART_AGE_SPAN,'<span class="sage"></span>');
+  if(sig===SMARTSIG){
+    const ages=[...html.matchAll(SMART_AGE_SPAN)].map(m=>m[1]);
+    [...el.querySelectorAll(".sage")].forEach((n,i)=>{
+      if(ages[i]!==undefined&&n.textContent!==ages[i])n.textContent=ages[i];
+    });
+  }else{ SMARTSIG=sig;el.innerHTML=html; }
+  // 这一段被省略号截短时，title 给全文（含刚换上的槽龄）。
+  for(const n of el.querySelectorAll(".sright .note"))n.title=n.textContent;
 }
 /* 卡片和对话框都跟着「查看中」的组走：读写一律带 ?group=VIEW。策略里有这个组但
    smart.json 里还没槽位，服务端就答一份空 profile（live:false），第一次保存建槽位；
