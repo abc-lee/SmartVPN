@@ -1402,6 +1402,16 @@ pub fn round_outcome(profile: &str, domain: &str) -> Option<RoundOutcome> {
 /// the join set stays, because an id whose recorded route no longer matches the
 /// new `base_rev` is uncovered by §14.3's rule rather than by being forgotten.
 ///
+/// That preservation is conditional on the slot still being there: the reclaim pass
+/// runs first and exempts nothing, this key included, so a slot it may take — a
+/// published answer, or an open slot nobody joined, past the TTL or the oldest under
+/// the capacity cap — is dropped here and re-opened with an **empty** join set.
+/// Nothing is owed to the ids that lost their place: a published slot's joiners were
+/// settled by the §3.1 wake the moment that verdict landed, and an open slot with an
+/// empty join set has no one waiting in it. A slot that is still owed an outcome —
+/// running and joined — is never reclaimed, so that join set does survive the
+/// rewrite.
+///
 /// Callers must hold no routing lock: this reads the published snapshot to stamp
 /// `base_rev` from the live row, so it cannot run inside
 /// [`crate::routing::update_smart`]'s write region. Task 13's round start calls
@@ -1476,6 +1486,15 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
 /// exists keeps its own `base_rev`. Then the two wakes fire: the registry walk
 /// (§3.1) and the coordinator's await.
 ///
+/// A publication whose `base_rev` is **below** the slot's is refused: nothing is
+/// written, neither wake fires, and the result is `None`. That slot has been
+/// reopened by a round that started against a newer row, so the round which made
+/// this measurement was superseded, and its verdict must not settle the flows the
+/// newer round owes an answer to — §14.3's coverage compares `selection_rev` with
+/// `base_rev`, and §14.4 forbids a round nobody is waiting on becoming a verdict.
+/// `selection_rev` only moves forward, so an equal stamp is this round itself and a
+/// newer one is a caller starting a round against the row it saw; both publish.
+///
 /// `base_rev` is the rev **the round that made this measurement started at**: the
 /// stamp [`begin_round`] or [`join_round`] set when it opened, which the scheduler
 /// carries with the round. A slot that is gone — an unclaimed round that aged out,
@@ -1490,6 +1509,9 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
 /// so the read-before-the-map-lock step and the lock rule that comes with it
 /// ([`begin_round`] and [`join_round`] must be called holding no routing lock)
 /// are not this one's.
+///
+/// `None` means nothing was published: `domain` was empty, or the verdict was
+/// refused as a superseded round's.
 pub fn publish_round_outcome(
     profile: &str,
     domain: &str,
@@ -1505,6 +1527,12 @@ pub fn publish_round_outcome(
     let published = {
         let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
         prune_rounds(&mut map, now);
+        if map.get(&key).is_some_and(|slot| slot.base_rev > base_rev) {
+            // The slot is a newer round's, so this verdict is a superseded round's:
+            // writing it would answer the newer round's joiners with a measurement
+            // none of them waited for. No write, and no wake to pretend otherwise.
+            return None;
+        }
         let slot = map
             .entry(key)
             .or_insert_with(|| RoundOutcome {

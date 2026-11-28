@@ -191,8 +191,14 @@ fn a_new_round_rewrites_the_slot_and_keeps_the_join_set() {
     let finished = sv_net::probe::round_outcome(profile, name).unwrap();
     assert!(finished.published());
 
-    // The next prompt starts a round in the same slot: the verdict and the
-    // receipt are cleared, the joiners are not forgotten.
+    // The next prompt starts a round in the same slot: the verdict and the receipt
+    // are cleared and the joiners survive — because *this* slot is one the reclaim
+    // pass may not take. The preservation is conditional (`begin_round`'s doc
+    // contract): the same call runs the reclaim over the whole map first, and a
+    // published answer past its TTL or an open slot nobody joined — either of which
+    // is reclaimable — would be dropped here and re-opened with an empty join set.
+    // Nothing was owed to those ids: the §3.1 wake settled the flows that joined the
+    // published round when its verdict landed.
     install_round_row(profile, &[name], 6);
     sv_net::probe::begin_round(profile, name).expect("a live row");
     let slot = sv_net::probe::round_outcome(profile, name).unwrap();
@@ -215,6 +221,98 @@ fn a_new_round_rewrites_the_slot_and_keeps_the_join_set() {
         )
     }
     .covered_by(&slot));
+}
+
+#[tokio::test]
+async fn a_superseded_round_cannot_publish_into_a_newer_rounds_slot() {
+    // §14.2 with §14.3/§14.4: a round that is still measuring can lose the slot it
+    // opened. The scheduler starts a newer round against a reloaded row and
+    // `begin_round` rewrites the slot in place at the new `base_rev`; then the old
+    // round's verdict lands. Writing it into the newer round's slot would let §14.3's
+    // coverage rule settle flows that joined *that* round with a measurement none of
+    // them asked for, so the publication is refused instead.
+    let _guard = guard();
+    let (profile, name) = ("round-superseded", "superseded.example");
+    install_round_row(profile, &[name], 3);
+    let old = sv_net::probe::join_round(profile, name, 91).expect("opens at rev 3");
+    assert_eq!(old.base_rev, 3, "the round that will be superseded");
+
+    // The row moves, a newer round opens against it, and a second flow joins that one.
+    install_round_row(profile, &[name], 9);
+    sv_net::probe::begin_round(profile, name).expect("a live row opens the newer round");
+    let opened = sv_net::probe::join_round(profile, name, 92).expect("a live row opens a slot");
+    assert_eq!(opened.base_rev, 9, "the slot now belongs to the newer round");
+
+    // The old round's verdict arrives: refused, and nothing about the slot moves.
+    assert!(
+        sv_net::probe::publish_round_outcome(
+            profile,
+            name,
+            sv_net::probe::Outcome::NoAlternative,
+            3,
+            3,
+        )
+        .is_none(),
+        "a superseded round no longer owns the slot"
+    );
+    let slot = sv_net::probe::round_outcome(profile, name).unwrap();
+    assert_eq!(slot.base_rev, 9, "the refused publication did not re-stamp it");
+    assert_eq!(slot.outcome, None, "the old verdict never became the answer");
+    assert_eq!(slot.validated_rev, 0, "and its receipt was not recorded either");
+    assert!(slot.running(), "the newer round is still the round in flight");
+
+    // §15.2: the rev-9 intent still has nothing to take. Had the write gone through,
+    // this same wait would have returned `NoAlternative` to a flow that never asked
+    // the rev-3 round anything, and §14.3's `covered_by` would have handed it the
+    // latch.
+    let zero = std::time::Duration::ZERO;
+    let intent_at = slot.at_ms.saturating_sub(1);
+    assert!(
+        sv_net::probe::await_round_outcome(profile, name, 9, intent_at, zero).await.is_none(),
+        "a running round is not a verdict (§14.4)"
+    );
+    let joiner = sv_net::watchdog::ProbeIdentity {
+        id: 92,
+        profile: profile.into(),
+        domain: name.into(),
+        selection_rev: 9,
+        ..sv_net::watchdog::ProbeIdentity::unmanaged(
+            profile,
+            "203.0.113.45:443".parse().unwrap(),
+            None,
+            0,
+        )
+    };
+    let written = sv_net::probe::RoundOutcome {
+        outcome: Some(sv_net::probe::Outcome::NoAlternative),
+        ..slot.clone()
+    };
+    assert!(
+        joiner.covered_by(&written),
+        "the refused write is exactly the coverage the old verdict would have claimed"
+    );
+
+    // The refusal is not a wedge: the newer round still publishes into its own slot,
+    // and that is the answer the rev-9 intent takes.
+    let published = sv_net::probe::publish_round_outcome(
+        profile,
+        name,
+        sv_net::probe::Outcome::NoAlternative,
+        9,
+        9,
+    )
+    .expect("the current round publishes");
+    assert!(published.published(), "the slot is published at last");
+    assert!(published.join_set.contains(&92), "the newer round's joiner stays covered");
+    assert_eq!(
+        published.outcome,
+        Some(sv_net::probe::Outcome::NoAlternative),
+        "with this round's verdict, not the superseded one"
+    );
+    assert!(
+        sv_net::probe::await_round_outcome(profile, name, 9, intent_at, zero).await.is_some(),
+        "the rev-9 intent is answered by its own round"
+    );
 }
 
 #[tokio::test]
