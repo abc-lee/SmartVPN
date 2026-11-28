@@ -648,6 +648,7 @@ mod tests {
             source: source.into(),
             at_ms,
             target: target.into(),
+            rev_stamp: 0,
         });
         model.domains.push(entry);
         model
@@ -1113,6 +1114,7 @@ mod tests {
             source: "probe".into(),
             at_ms: 1,
             target: String::new(),
+            rev_stamp: 0,
         });
         install(Arc::new(first), "A");
 
@@ -1136,6 +1138,14 @@ mod tests {
                     tcp_ms: None,
                     ok: false,
                 },
+                selected: Some(crate::probe::Selected {
+                    family: sv_smart::Family::V4,
+                    addr: "203.0.113.9".into(),
+                    method_ms: Some(9),
+                    tcp_ms: Some(9),
+                }),
+                selection_rev: 0,
+                tunnel: sv_smart::TunnelSample::NotMeasured,
             },
         );
         assert!(crate::probe::last_probe(name).is_some());
@@ -1149,6 +1159,7 @@ mod tests {
             source: "probe".into(),
             at_ms: 1,
             target: String::new(),
+            rev_stamp: 0,
         });
         install(Arc::new(changed), "A");
 

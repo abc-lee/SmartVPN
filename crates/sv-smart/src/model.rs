@@ -252,6 +252,14 @@ pub struct Domain {
     pub manual: bool,
     #[serde(default)]
     pub generation: u64,
+    /// The identity of this row's **committed choice** (design §6). One real
+    /// move — a state transition, or a pin family/address change — bumps it; an
+    /// `at_ms`-only re-stamp does not. A hosts record, a pin and (later) a flow
+    /// carry this number so a decision that is no longer live can be refused
+    /// instead of acted on. It is persisted, and it is only ever derived from
+    /// the live entry being mutated, never from a caller's older copy.
+    #[serde(default)]
+    pub selection_rev: u64,
     #[serde(default)]
     pub state_since_ms: u64,
     #[serde(default)]
@@ -284,6 +292,7 @@ impl Domain {
             exits: Some(Exits::new(vec![Family::V4, Family::V6], false)),
             manual: false,
             generation: 0,
+            selection_rev: 0,
             state_since_ms: 0,
             next_check_ms: 0,
             pin: None,
@@ -512,6 +521,31 @@ pub enum Sample {
     NotMeasured,
 }
 
+/// What one round knows about the **tunnel** exit (§3.3). It lives here because
+/// `classify`/`Domain::apply` are the only place a tunnel verdict may move the
+/// state, and this crate owns the transition table; `sv-net`'s probe owns the
+/// richer verdict (group, node, method time) and maps it down to these four
+/// values at the `update_live` boundary.
+///
+/// The probe pass that produces `Validated` is the tunnel validation of §16, so
+/// until that pass lands every round reports `NotMeasured`: no direct-only round
+/// has any evidence about the tunnel, and `classify` keeps deciding on families
+/// alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelSample {
+    /// No tunnel measurement was taken this round. Not evidence, never a vote.
+    #[default]
+    NotMeasured,
+    /// A dial through the tunnel reached a node and the method answered: the
+    /// only evidence that may commit `State::Tunnel`.
+    Validated,
+    /// The tunnel was measured and did not answer inside its budget.
+    Failed,
+    /// The measurement is untrustworthy (no usable node, reload in flight).
+    Inconclusive,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thresholds {
@@ -548,6 +582,14 @@ pub struct Pin {
     /// means a legacy pin measured for the row's own name.
     #[serde(default)]
     pub target: String,
+    /// The row's [`Domain::selection_rev`] **at the moment this pin was
+    /// committed** (§6). A pin whose stamp no longer matches the live row is not
+    /// the current decision — the row moved without installing a new address —
+    /// so it must not override the client's own destination (§8 step 3). An old
+    /// pin left in place keeps its old stamp for exactly that reason, and an old
+    /// file loads with `0`.
+    #[serde(default)]
+    pub rev_stamp: u64,
 }
 
 impl Default for Pin {
@@ -558,6 +600,7 @@ impl Default for Pin {
             source: String::new(),
             at_ms: 0,
             target: String::new(),
+            rev_stamp: 0,
         }
     }
 }

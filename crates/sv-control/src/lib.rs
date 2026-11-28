@@ -1463,9 +1463,16 @@ async fn smart(
                     let Some(entry) = entry.as_object_mut() else {
                         continue;
                     };
+                    // The probe layer owns these: state, pin and the
+                    // hysteresis bookkeeping are engine values, and a save has
+                    // to carry them back rather than reset them. The selection
+                    // rev (§6) belongs to the same set — a row that loses its
+                    // rev on a save turns every live decision into a legacy one,
+                    // and the planner would then refuse it.
                     for key in [
                         "state",
                         "generation",
+                        "selection_rev",
                         "manual",
                         "next_check_at",
                         "last",
@@ -2303,6 +2310,14 @@ mod tests {
                     tcp_ms: None,
                     ok: false,
                 },
+                selected: Some(sv_net::probe::Selected {
+                    family: sv_smart::Family::V4,
+                    addr: "203.0.113.7".into(),
+                    method_ms: Some(23),
+                    tcp_ms: Some(9),
+                }),
+                selection_rev: 3,
+                tunnel: sv_smart::TunnelSample::NotMeasured,
             },
         );
 
@@ -2329,6 +2344,15 @@ mod tests {
                 && root["probe"]["v6"].get("tcp_ms").is_none(),
             "an absent family has no address and no measurement: {root}"
         );
+        // §4: the round the planner is allowed to use — the committed address,
+        // the rev it was published at, and what the round learned about the
+        // tunnel.
+        assert_eq!(root["probe"]["selection_rev"], 3u64, "{root}");
+        assert_eq!(root["probe"]["tunnel"], "not_measured", "{root}");
+        assert_eq!(root["probe"]["selected"]["family"], "v4", "{root}");
+        assert_eq!(root["probe"]["selected"]["addr"], "203.0.113.7", "{root}");
+        assert_eq!(root["probe"]["selected"]["method_ms"], 23, "{root}");
+        assert_eq!(root["probe"]["selected"]["tcp_ms"], 9, "{root}");
         // A probe in the edit base would be saved back into smart.json by the
         // panel's next PUT.
         assert!(
@@ -2342,6 +2366,120 @@ mod tests {
         // Leave the process-wide snapshot empty: an install with entries makes
         // the next `install` rebuild the Arc (hysteresis carry-over), and
         // another test's identity assertion would then depend on test order.
+        install(Arc::new(sv_smart::Smart::default()), "A");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A card whose live rows carry a selection rev. This is the shape
+    /// `EngineState::smart_json` sends (sv-cli builds it from the live snapshot);
+    /// the fixture keeps it to the one row and the keys the merge reads, so what
+    /// is under test is the merge, not the engine.
+    struct RevCard {
+        rows: Value,
+    }
+
+    impl Dashboard for RevCard {
+        fn state_json(&self) -> Value {
+            json!({"tun": false, "plan_rev": 1})
+        }
+        fn nodes_json(&self) -> Value {
+            json!([])
+        }
+        fn connections_json(&self) -> Value {
+            json!([])
+        }
+        fn smart_json(&self) -> Value {
+            json!({
+                "enabled": true,
+                "group": "A",
+                "live": true,
+                "hits": {"total": 0, "direct": 0, "tunnel": 0},
+                "domains": self.rows,
+            })
+        }
+    }
+
+    /// §6: the rev belongs to the live row, so the card's live view has to carry
+    /// it — a panel that cannot see a row's rev cannot tell its current decision
+    /// from a stale one. The edit base stays exactly what the file says: the
+    /// engine's number is never handed back as a user field.
+    #[tokio::test]
+    async fn the_live_view_carries_the_selection_rev_the_edit_base_does_not() {
+        let _serial = SMART_ENV.lock().await;
+        let dir = smart_temp_dir("selection-rev");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::env::set_var("SMARTVPN_SMART", &path);
+        std::env::set_var("SMARTVPN_POLICY", dir.join("policy.txt"));
+        std::fs::write(
+            dir.join("policy.txt"),
+            "# SmartVPN routing policy\nactive = \"A\"\n",
+        )
+        .unwrap();
+        // The stored row has no rev of its own: the file was written before the
+        // engine moved this row three times.
+        std::fs::write(
+            &path,
+            json!({
+                "version": 2,
+                "profiles": [{
+                    "group": "A",
+                    "resolvers": [],
+                    "domains": [{"domain": "example.com"}],
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        install(Arc::new(sv_smart::Smart::default()), "A");
+
+        let h = ControlHost::start(
+            ControlConfig {
+                token: "t0k".into(),
+                port: 0,
+                idle: Duration::from_secs(30),
+            },
+            Arc::new(RevCard {
+                rows: json!([{
+                    "domain": "example.com",
+                    "state": "force_v4",
+                    "generation": 1,
+                    "selection_rev": 7,
+                    "manual": false,
+                    "next_check_at": 1_234,
+                    "last": {"v4": "fast", "v6": "absent"},
+                    "pin": null,
+                }]),
+            }),
+        )
+        .unwrap();
+        let base = format!("http://{}", h.addr);
+        let c = reqwest::Client::new();
+        let card: Value = c
+            .get(format!("{base}/api/smart"))
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            card["domains"][0]["selection_rev"],
+            7u64,
+            "the live view follows the engine: {card}"
+        );
+        assert_eq!(
+            card["domains"][0]["state"], "force_v4",
+            "the rev joins the other engine-owned keys, it does not replace them: {card}"
+        );
+        assert_eq!(
+            card["smart"]["domains"][0]["selection_rev"],
+            0u64,
+            "the edit base stays the file's bytes: {card}"
+        );
+
+        h.shutdown();
         install(Arc::new(sv_smart::Smart::default()), "A");
         std::fs::remove_dir_all(&dir).ok();
     }

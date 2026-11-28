@@ -181,7 +181,25 @@ impl ProbeFamily {
     }
 }
 
-/// The last completed round for one domain, success or failure.
+/// The address one round **committed**, mirrored from the pin that commit
+/// installed (§4). It is not a second opinion about the round: `selected` and
+/// the published pin are the same decision, which is what makes pin == hosts
+/// true by construction instead of by two rankings agreeing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Selected {
+    pub family: sv_smart::Family,
+    pub addr: String,
+    /// The full method time of the chosen address (the ranking key), and its TCP
+    /// time. Kept for the panel and for the stale-rejection diagnostics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_ms: Option<u64>,
+}
+
+/// The last **committed** round for one domain. A round is stored only after its
+/// commit receipt (§7) verified, so what is cached here is exactly what the live
+/// row installed: a dropped or refused round cannot reach hosts through it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LastProbe {
     pub at_ms: u64,
@@ -192,6 +210,16 @@ pub struct LastProbe {
     pub target: String,
     pub v4: ProbeFamily,
     pub v6: ProbeFamily,
+    /// The direct address the commit installed, or `None` when the commit
+    /// published no direct address (a tunnel commit, or a transition that left
+    /// an older pin in place).
+    pub selected: Option<Selected>,
+    /// The row's [`sv_smart::Domain::selection_rev`] at that commit (§6). Hosts
+    /// may use `selected` only while this still equals the live row's rev; a
+    /// round that is not the live decision falls back to the persisted pin.
+    pub selection_rev: u64,
+    /// What this round learned about the tunnel exit (§3.3).
+    pub tunnel: sv_smart::TunnelSample,
 }
 
 static LAST_PROBES: OnceLock<Mutex<std::collections::HashMap<String, LastProbe>>> = OnceLock::new();
@@ -200,9 +228,11 @@ fn last_probes() -> &'static Mutex<std::collections::HashMap<String, LastProbe>>
     LAST_PROBES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Records the round that is about to be installed. Called for every round,
-/// including failures, so the planner can tell "this round found nothing" from
-/// "no round has run since startup".
+/// Stores the round whose commit just verified (design §4). Callers reach this
+/// only from a §7 receipt: a round that was dropped by an identity check, that
+/// changed nothing, or whose commit receipt failed records **nothing**, so the
+/// previously stored round — the one the live row still agrees with — stays
+/// available to the planner.
 pub fn record_last_probe(domain: &str, probe: LastProbe) {
     last_probes()
         .lock()
@@ -1019,6 +1049,10 @@ fn write_profile_row(path: &Path, profile: &str, domain: &str, updated: &Domain)
         // resurrect it on the next reload.
         "manual": false,
         "generation": updated.generation,
+        // The identity of the committed choice (§6). Without this key the rev
+        // resets to 0 on every write, and the ordering guard that refuses a
+        // stale round silently degrades.
+        "selection_rev": updated.selection_rev,
         "state_since_ms": updated.state_since_ms,
         "next_check_ms": updated.next_check_ms,
         "pin": &updated.pin,
@@ -1448,9 +1482,10 @@ mod imp {
             ips: vec![addr.to_string()],
             source: "probe".to_string(),
             at_ms: now_ms,
-            // `update_live` stamps the measured name; the chooser itself
-            // stays a pure function of the round.
+            // `update_live` stamps the measured name and the selection rev; the
+            // chooser itself stays a pure function of the round.
             target: String::new(),
+            rev_stamp: 0,
         };
         let allowed = |family: sv_smart::Family| families.contains(&family);
         match state {
@@ -1783,23 +1818,19 @@ mod imp {
             tcp_ms: v6.tcp_ms,
             ok: v6.ok,
         };
-        record_last_probe(
-            &spec.domain,
-            LastProbe {
-                at_ms: now,
-                target: resolve_name(&spec.domain, &spec.target),
-                v4: v4_probe.clone(),
-                v6: v6_probe.clone(),
-            },
-        );
-        if let Some(updated) = update_live(
+        // §4 (M4): the round is stored **after** its commit is verified, never
+        // before it. A round dropped by an identity check, or one whose hosts
+        // record did not land, therefore cannot publish its addresses.
+        let updated = update_live(
             &spec,
             v4_sample,
             v6_sample,
-            (v4_probe, v6_probe),
+            (v4_probe.clone(), v6_probe.clone()),
             now,
             jitter,
-        ) {
+        );
+        let mut persisted = false;
+        if let Some(updated) = updated.as_ref() {
             // A committed round is fresh evidence: the next two failures are a
             // new streak and may ask for another probe.
             crate::smart::rearm_fail_streak(&spec.domain);
@@ -1815,10 +1846,12 @@ mod imp {
             let path = path.clone();
             let profile = spec.profile.clone();
             let epoch = spec.epoch;
-            let _ = tokio::task::spawn_blocking(move || {
-                persist_transition(&path, &updated, &profile, epoch)
+            let committed = updated.clone();
+            persisted = tokio::task::spawn_blocking(move || {
+                persist_transition(&path, &committed, &profile, epoch)
             })
-            .await;
+            .await
+            .unwrap_or(false);
         } else {
             tracing::debug!(
                 "smart probe: {} v4 {v4_sample:?} v6 {v6_sample:?}",
@@ -1827,8 +1860,26 @@ mod imp {
         }
         // One sync per round, after the sample and the pin are recorded. The
         // writer no-ops when the bytes already match, so this is cheap and it
-        // is what makes address changes reach the hosts file immediately.
-        let _ = tokio::task::spawn_blocking(crate::hosts_sync::sync_now).await;
+        // is what makes address changes reach the hosts file immediately. The
+        // value is this call's outcome (§7): a receipt read back through
+        // `last_outcome()` could belong to a newer sync that raced this round.
+        let hosts = tokio::task::spawn_blocking(crate::hosts_sync::sync_now)
+            .await
+            .unwrap_or_else(|e| crate::hosts_file::Outcome {
+                applied: false,
+                error: Some(format!("hosts sync task failed: {e}")),
+                ..Default::default()
+            });
+        if let Some(updated) = updated.as_ref() {
+            record_committed_round(
+                &spec,
+                updated,
+                &(v4_probe, v6_probe),
+                now,
+                persisted,
+                &hosts,
+            );
+        }
         (spec.domain, now, failed)
     }
 
@@ -1941,6 +1992,10 @@ mod imp {
                 // record; only a tunnel state actively clears its pin.
                 let pin_before = entry.pin.clone();
                 let bad = bad_pin_ips(&spec.profile, &spec.domain);
+                // Whether *this* round installed the address, as opposed to
+                // leaving an older one in place. Only an installed pin gets a
+                // fresh stamp (§6).
+                let mut installed = false;
                 if let Some(mut pin) =
                     chosen_pin(entry.state, &entry.exit_set().families, &probes.0, &probes.1, now_ms)
                 {
@@ -1950,29 +2005,72 @@ mod imp {
                     pin.target = resolve_name(&spec.domain, &spec.target);
                     if !bad.iter().any(|ip| pin.ips.iter().any(|p| p == &ip.to_string())) {
                         entry.pin = Some(pin);
+                        installed = true;
                         if !bad.is_empty() {
                             clear_bad_pin(&spec.profile, &spec.domain);
                         }
                     } else {
-                        entry.pin = None;
+                        // §4: a winner the quarantine already covers is a
+                        // contradiction — the fallback round that re-tested it
+                        // cleared it — not a reason to unpublish. Keep the pin
+                        // that is actually serving the name.
+                        tracing::warn!(
+                            "smart probe: {} chose the quarantined {}; keeping the published pin",
+                            spec.domain,
+                            pin.ips.join(",")
+                        );
+                        entry.pin = published_pin
+                            .filter(|pin| entry.exit_set().family_enabled(pin.family));
                     }
-                } else if entry.state == sv_smart::State::Tunnel || !bad.is_empty() {
+                } else if entry.state == sv_smart::State::Tunnel {
                     entry.pin = None;
-                } else if entry.pin.is_none() {
-                    let restored = published_pin
-                        .filter(|pin| entry.exit_set().family_enabled(pin.family));
-                    entry.pin = restored;
+                } else {
+                    // §4: a quarantine with no alternative keeps pin and hosts.
+                    // Withdrawing the record here would hand the name back to
+                    // the poisoned system resolver on one failed round.
+                    if !bad.is_empty() {
+                        tracing::warn!(
+                            "smart probe: {} has {} quarantined address(es) and no alternative; keeping the published pin",
+                            spec.domain,
+                            bad.len()
+                        );
+                    }
+                    if entry.pin.is_none() {
+                        let restored = published_pin
+                            .filter(|pin| entry.exit_set().family_enabled(pin.family));
+                        entry.pin = restored;
+                    }
                 }
                 let changed = pin_changed(pin_before.as_ref(), entry.pin.as_ref());
                 if transitioned {
                     // The committed state is a new engine-owned generation;
                     // an in-flight probe started against the old one is stale.
                     entry.generation = entry.generation.saturating_add(1);
-                    committed = Some(entry.clone());
-                } else if changed {
-                    // Persist the refreshed address even when the state did
-                    // not move: startup rebuilds the hosts block from it, so an
-                    // in-memory-only pin would leave the next start empty.
+                }
+                if transitioned || changed {
+                    // §6: a real move — a state transition, or a family/address
+                    // change. An `at_ms`-only re-stamp reaches neither branch, so
+                    // a poll that re-measures the same address does not churn the
+                    // identity. The bump is taken from *this* entry, which the CAS
+                    // re-read on every attempt: a retry against a fresher snapshot
+                    // must never publish a duplicated or regressed rev.
+                    entry.selection_rev = entry.selection_rev.saturating_add(1);
+                }
+                // §6: the stamp comes from the same value, in the same closure, so
+                // a pin this round installed always satisfies
+                // `rev_stamp == selection_rev` — the address moved or was only
+                // re-measured. A pin left in place keeps its old stamp and is
+                // therefore refused as a stale decision (§8 step 3).
+                if installed {
+                    if let Some(pin) = entry.pin.as_mut() {
+                        pin.rev_stamp = entry.selection_rev;
+                    }
+                }
+                if transitioned || changed {
+                    // Persist whenever the state or the address moved: startup
+                    // rebuilds the hosts block from the file, so an in-memory-only
+                    // pin would leave the next start empty. The committed clone is
+                    // the token the receipt and the hosts guard are checked against.
                     committed = Some(entry.clone());
                 }
             });
@@ -1992,6 +2090,164 @@ mod imp {
             spec.domain
         );
         None
+    }
+
+    /// What a commit has to prove before anything downstream may act on it
+    /// (design §7): a close, a reset wave, a superseded marking and a pool
+    /// insert all require a receipt. `rev` is the published selection identity
+    /// (§6) — the number a later decision is compared against.
+    ///
+    /// `hosts` is the [`Outcome`] of the sync **this** commit ran, never
+    /// `last_outcome()`: a newer sync would report a record this round did not
+    /// write.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum CommitReceipt {
+        Direct {
+            rev: u64,
+            family: sv_smart::Family,
+            addr: String,
+            hosts: crate::hosts_file::Outcome,
+        },
+        Tunnel {
+            rev: u64,
+            hosts: crate::hosts_file::Outcome,
+        },
+    }
+
+    impl CommitReceipt {
+        /// The selection identity this commit published.
+        pub(crate) fn rev(&self) -> u64 {
+            match self {
+                CommitReceipt::Direct { rev, .. } | CommitReceipt::Tunnel { rev, .. } => *rev,
+            }
+        }
+    }
+
+    /// Checks the five §7 conditions against the row `update_smart` installed.
+    /// Condition 1 is what `updated` proves by existing: it is the clone the CAS
+    /// wrote, after the epoch/generation checks, with the state, the pin and the
+    /// bumped `selection_rev` it committed. Condition 2 is `persisted`; 3 and 5
+    /// are the sync outcome (a failed resolver-cache flush surfaces as its
+    /// `error`); 4 is the record itself.
+    ///
+    /// Returning `None` is not a rollback: the state and the pin stay installed
+    /// so a later poll or a hosts retry can finish the commit. What is refused is
+    /// the *consequence* — no close, no reset, no marking, and no round stored
+    /// for the planner to read.
+    pub(crate) fn commit_receipt(
+        domain: &str,
+        updated: &Domain,
+        persisted: bool,
+        hosts: &crate::hosts_file::Outcome,
+    ) -> Option<CommitReceipt> {
+        // 3 + 5: an unapplied write, or one whose flush failed, is not a commit.
+        if !hosts.applied || hosts.error.is_some() {
+            return None;
+        }
+        // 2: the row has to be on disk, or a restart loses the decision.
+        if !persisted {
+            return None;
+        }
+        let rev = updated.selection_rev;
+        if updated.state == sv_smart::State::Tunnel {
+            // 1: a tunnel commit installs the state and withdraws the pin.
+            if updated.pin.is_some() {
+                return None;
+            }
+            // 4, the difference: verified by **absence**. A record that survived
+            // keeps the client resolving the dead direct address, so the
+            // validated tunnel would never be reached.
+            if hosts
+                .written_pins
+                .iter()
+                .any(|pin| same_name(&pin.domain, domain))
+            {
+                return None;
+            }
+            return Some(CommitReceipt::Tunnel {
+                rev,
+                hosts: hosts.clone(),
+            });
+        }
+        // 1: a direct commit installed state **and** pin.
+        let addr = updated.pin.as_ref()?.ips.first()?.clone();
+        let family = updated.pin.as_ref()?.family;
+        // 4: the record for this row must name exactly this address.
+        if !hosts
+            .written_pins
+            .iter()
+            .any(|pin| same_name(&pin.domain, domain) && pin.ip == addr)
+        {
+            return None;
+        }
+        Some(CommitReceipt::Direct {
+            rev,
+            family,
+            addr,
+            hosts: hosts.clone(),
+        })
+    }
+
+    /// The address the commit installed, mirrored from the pin it wrote (§4).
+    /// `selected` and the published pin are the same decision, which is what
+    /// makes "pin == hosts" true by construction instead of by two rankings
+    /// happening to agree. The timings ride along only when they describe that
+    /// exact address: a pin left in place never borrows this round's numbers.
+    fn selected_exit(
+        updated: &Domain,
+        probes: &(ProbeFamily, ProbeFamily),
+    ) -> Option<Selected> {
+        let pin = updated.pin.as_ref()?;
+        let addr = pin.ips.first()?;
+        let side = match pin.family {
+            sv_smart::Family::V4 => &probes.0,
+            sv_smart::Family::V6 => &probes.1,
+        };
+        let measured = side.addr.as_deref() == Some(addr.as_str());
+        Some(Selected {
+            family: pin.family,
+            addr: addr.clone(),
+            method_ms: measured.then_some(side.method_ms).flatten(),
+            tcp_ms: measured.then_some(side.tcp_ms).flatten(),
+        })
+    }
+
+    /// The §4 ordering, in one place: verify the receipt, and only then publish
+    /// the round to `LAST_PROBES`. A round that was dropped by an identity check,
+    /// that changed nothing, or whose receipt failed records **nothing** — the
+    /// previously stored round, the one the live row still agrees with, stays
+    /// available, and hosts cannot pick up an address that never committed.
+    ///
+    /// `tunnel` is `NotMeasured` for now: §16's tunnel pass is the only source of
+    /// that evidence, and until it lands a direct round has none.
+    pub(crate) fn record_committed_round(
+        spec: &ProbeSpec,
+        updated: &Domain,
+        probes: &(ProbeFamily, ProbeFamily),
+        at_ms: u64,
+        persisted: bool,
+        hosts: &crate::hosts_file::Outcome,
+    ) -> Option<CommitReceipt> {
+        let Some(receipt) = commit_receipt(&spec.domain, updated, persisted, hosts) else {
+            tracing::warn!(
+                "smart probe: {} commit is not confirmed by the hosts record; the previous round stays",
+                spec.domain
+            );
+            return None;
+        };
+        record_last_probe(
+            &spec.domain,
+            LastProbe {
+                at_ms,
+                target: resolve_name(&spec.domain, &spec.target),
+                v4: probes.0.clone(),
+                v6: probes.1.clone(),
+                selected: selected_exit(updated, probes),
+                selection_rev: receipt.rev(),
+                tunnel: sv_smart::TunnelSample::NotMeasured,
+            },
+        );
+        Some(receipt)
     }
 
     /// One manual test: the same dual-stack probe the scheduler runs, with no
@@ -3176,6 +3432,7 @@ mod tests {
             source: "probe".into(),
             at_ms: 1,
             target: String::new(),
+            rev_stamp: 0,
         });
         let mut model = Smart::default();
         model.domains.push(row);
@@ -3207,6 +3464,7 @@ mod tests {
             source: "probe".into(),
             at_ms: 1,
             target: String::new(),
+            rev_stamp: 0,
         });
         let mut model = Smart::default();
         model.domains.push(row);
@@ -4084,6 +4342,7 @@ mod tests {
             source: "probe-direct".into(),
             at_ms: 1_700_000_000_000,
             target: String::new(),
+            rev_stamp: 0,
         });
         domain.last = LastSamples {
             v4: Sample::Fast,
@@ -4460,6 +4719,617 @@ mod tests {
         );
     }
 
+    /// §7 condition 4: a direct commit exists only once the hosts record for
+    /// the committed address is on disk. Every other condition passing is not
+    /// enough — that is the difference between a commit and a plan.
+    #[cfg(windows)]
+    #[test]
+    fn the_direct_receipt_requires_the_committed_address_in_the_written_records() {
+        let name = "receipt-direct.example";
+        let mut entry = Domain::new(name);
+        entry.state = State::ForceV4;
+        entry.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
+        entry.selection_rev = 3;
+        entry.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1_000,
+            target: String::new(),
+            rev_stamp: 3,
+        });
+        let hosts = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: name.into(),
+                ip: "203.0.113.9".into(),
+            }],
+            ..Default::default()
+        };
+        let receipt = super::imp::commit_receipt(name, &entry, true, &hosts)
+            .expect("state, pin, row, record and flush all line up");
+        assert_eq!(
+            receipt,
+            super::imp::CommitReceipt::Direct {
+                rev: 3,
+                family: sv_smart::Family::V4,
+                addr: "203.0.113.9".into(),
+                hosts: hosts.clone(),
+            },
+            "the receipt carries the published rev and the address it verified"
+        );
+
+        // A write that landed a different address is not this commit.
+        let missed = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: name.into(),
+                ip: "203.0.113.70".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            super::imp::commit_receipt(name, &entry, true, &missed).is_none(),
+            "a hosts write that misses the committed address yields no receipt"
+        );
+
+        // A row that was never persisted, an unapplied write, and a write whose
+        // resolver-cache flush failed each fail a mandatory condition.
+        assert!(
+            super::imp::commit_receipt(name, &entry, false, &hosts).is_none(),
+            "condition 2: the row must be on disk"
+        );
+        let unapplied = crate::hosts_file::Outcome { applied: false, ..hosts.clone() };
+        assert!(
+            super::imp::commit_receipt(name, &entry, true, &unapplied).is_none(),
+            "condition 3: nothing was applied"
+        );
+        let flush_failed = crate::hosts_file::Outcome {
+            error: Some("resolver cache flush failed".into()),
+            ..hosts
+        };
+        assert!(
+            super::imp::commit_receipt(name, &entry, true, &flush_failed).is_none(),
+            "condition 5: a flush failure surfaces in the outcome"
+        );
+    }
+
+    /// M2: the tunnel commit is verified by the **absence** of the record. A
+    /// surviving entry keeps the client resolving the dead direct address, so
+    /// the validated tunnel would never be used.
+    #[cfg(windows)]
+    #[test]
+    fn the_tunnel_receipt_is_verified_by_the_record_being_gone() {
+        let name = "receipt-tunnel.example";
+        let mut entry = Domain::new(name);
+        entry.state = State::Tunnel;
+        entry.exits = Some(Exits::new(vec![], true));
+        entry.selection_rev = 5;
+        entry.pin = None;
+        let hosts = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: "other.example".into(),
+                ip: "203.0.113.4".into(),
+            }],
+            ..Default::default()
+        };
+        let receipt = super::imp::commit_receipt(name, &entry, true, &hosts)
+            .expect("the tunnel state is installed and the record is gone");
+        assert_eq!(
+            receipt,
+            super::imp::CommitReceipt::Tunnel { rev: 5, hosts: hosts.clone() },
+            "the tunnel receipt carries the same published rev"
+        );
+        assert_eq!(receipt.rev(), 5);
+
+        // The old record survived the sync: no receipt, whatever else happened.
+        let survived = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: name.into(),
+                ip: "203.0.113.9".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(super::imp::commit_receipt(name, &entry, true, &survived).is_none());
+
+        // Condition 1: a tunnel commit withdraws the pin. One that left a
+        // direct address installed is not a tunnel commit.
+        let mut with_pin = entry.clone();
+        with_pin.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+            rev_stamp: 5,
+        });
+        assert!(super::imp::commit_receipt(name, &with_pin, true, &hosts).is_none());
+    }
+
+    /// §4 (M4): the stored round is published only after the receipt, and it
+    /// carries the rev the receipt published. An unverified commit records
+    /// nothing, so the previously stored round — the one the live row still
+    /// agrees with — stays available to the planner.
+    #[cfg(windows)]
+    #[test]
+    fn a_round_is_recorded_only_once_its_commit_verifies() {
+        let name = "record-order.example";
+        let spec = super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch: 0,
+            families: vec![sv_smart::Family::V4],
+        };
+        // The round the planner may still use, from the previous commit.
+        record_last_probe(
+            name,
+            LastProbe {
+                at_ms: 1,
+                target: String::new(),
+                v4: ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.1".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true },
+                v6: ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false },
+                selected: Some(Selected {
+                    family: sv_smart::Family::V4,
+                    addr: "203.0.113.1".into(),
+                    method_ms: Some(9),
+                    tcp_ms: Some(9),
+                }),
+                selection_rev: 1,
+                tunnel: sv_smart::TunnelSample::NotMeasured,
+            },
+        );
+
+        let mut updated = Domain::new(name);
+        updated.state = State::ForceV4;
+        updated.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
+        updated.selection_rev = 2;
+        updated.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 3_000,
+            target: String::new(),
+            rev_stamp: 2,
+        });
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(11), tcp_ms: Some(4), ok: true };
+        let probes = (
+            v4,
+            ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false },
+        );
+
+        // The hosts write missed the address: the commit is not verified.
+        let missed = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: name.into(),
+                ip: "203.0.113.70".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            super::imp::record_committed_round(&spec, &updated, &probes, 3_000, true, &missed)
+                .is_none(),
+            "an unverified commit owes no round"
+        );
+        let stored = last_probe(name).expect("the previous round is still there");
+        assert_eq!(stored.at_ms, 1, "a failed commit cannot replace the round");
+        assert_eq!(
+            stored.selected.as_ref().map(|s| s.addr.as_str()),
+            Some("203.0.113.1"),
+            "so hosts still sees the address the live row agrees with"
+        );
+
+        // The same commit, this time with the record on disk.
+        let landed = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: name.into(),
+                ip: "203.0.113.9".into(),
+            }],
+            ..Default::default()
+        };
+        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 3_000, true, &landed)
+            .expect("the record confirms the commit");
+        assert_eq!(receipt.rev(), 2);
+        let stored = last_probe(name).expect("the round is published");
+        assert_eq!(stored.at_ms, 3_000);
+        assert_eq!(
+            stored.selection_rev, 2,
+            "the stored round carries the rev the receipt published"
+        );
+        assert_eq!(
+            stored.selected.as_ref().map(|s| (s.addr.as_str(), s.family, s.method_ms, s.tcp_ms)),
+            Some(("203.0.113.9", sv_smart::Family::V4, Some(11), Some(4))),
+            "selected mirrors the pin the commit installed, with this round's timings"
+        );
+        assert_eq!(stored.tunnel, sv_smart::TunnelSample::NotMeasured);
+        assert_eq!(stored.target, resolve_name(name, &spec.target));
+    }
+
+    /// A pin this round did not install must not borrow this round's timings:
+    /// `selected` describes the committed address, and those numbers were
+    /// measured against a different one.
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_pin_carries_no_timings_from_the_round_that_kept_it() {
+        let name = "kept-pin-timings.example";
+        let spec = super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch: 0,
+            families: vec![sv_smart::Family::V4],
+        };
+        let mut updated = Domain::new(name);
+        updated.state = State::ForceV4;
+        updated.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
+        updated.selection_rev = 4;
+        updated.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+            rev_stamp: 1,
+        });
+        let probes = (
+            ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.10".into()), method_ms: Some(7), tcp_ms: Some(3), ok: true },
+            ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false },
+        );
+        let landed = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: name.into(),
+                ip: "203.0.113.9".into(),
+            }],
+            ..Default::default()
+        };
+        let receipt = super::imp::record_committed_round(&spec, &updated, &probes, 5_000, true, &landed)
+            .expect("the record matches the kept pin");
+        let stored = last_probe(name).expect("recorded");
+        assert_eq!(receipt.rev(), 4);
+        assert_eq!(
+            stored.selected.as_ref().map(|s| (s.addr.as_str(), s.method_ms, s.tcp_ms)),
+            Some(("203.0.113.9", None, None)),
+            "the address is the pin's, the timings are not"
+        );
+    }
+
+    /// A helper for the selection-identity tests: publish `row` as the live
+    /// profile and hand back the round identity that names it. The row's own
+    /// exit set decides what a single measurement means, so each test builds it.
+    #[cfg(windows)]
+    fn rev_setup(row: Domain, families: Vec<sv_smart::Family>) -> (super::imp::ProbeSpec, u64) {
+        let name = row.domain.clone();
+        let mut model = Smart::default();
+        model.domains = vec![row];
+        let epoch = install(model, "A");
+        (
+            super::imp::ProbeSpec {
+                domain: name.clone(),
+                method: Method::Tls,
+                request: String::new(),
+                auto_http: false,
+                target: target_of(&name, "", Method::Tls),
+                resolvers: Vec::new(),
+                slow_ms: 800,
+                generation: 0,
+                profile: "A".to_string(),
+                epoch,
+                families,
+            },
+            epoch,
+        )
+    }
+
+    /// A row that is already ForceV4 with v4 as its only exit, so measuring one
+    /// address is a pin move without a state change.
+    #[cfg(windows)]
+    fn force_v4_row(name: &str) -> Domain {
+        let mut row = Domain::new(name);
+        row.state = State::ForceV4;
+        row.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
+        row.pin = None;
+        row
+    }
+
+    /// Design §6: the rev is the identity of the committed choice, so it moves
+    /// exactly when the choice moves. A re-measurement of the same address is
+    /// not a new choice, and a pin committed in the same closure always carries
+    /// the rev it was committed at (§8 step 3 depends on that equality).
+    #[cfg(windows)]
+    #[test]
+    fn the_selection_rev_bumps_once_per_real_move() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "rev-move.example";
+        let (spec, _epoch) = rev_setup(force_v4_row(name), vec![sv_smart::Family::V4]);
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched.clone()), 1_000, 0)
+            .expect("the first address is a move");
+        assert_eq!(updated.selection_rev, 1, "installing an address is a move");
+        assert_eq!(
+            updated.pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(1),
+            "a freshly committed pin is stamped with the rev it was committed at"
+        );
+
+        // The next poll measures the same address: `at_ms` moves, the decision
+        // does not, so the rev must not churn (§6).
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        assert!(
+            super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched.clone()), 2_000, 0)
+                .is_none(),
+            "a re-stamp writes nothing"
+        );
+        let live = crate::routing_snapshot();
+        let row = &live.smart.domains[0];
+        assert_eq!(row.selection_rev, 1, "an at_ms-only re-stamp is not a move");
+        assert_eq!(
+            row.pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(row.selection_rev),
+            "a pin re-committed this round still matches the live rev"
+        );
+
+        // A different address is a move again.
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.10".into()), method_ms: Some(4), tcp_ms: Some(4), ok: true };
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 3_000, 0)
+            .expect("the new address is a move");
+        assert_eq!(updated.selection_rev, 2, "a family/address change bumps the rev");
+        assert_eq!(updated.pin.as_ref().map(|pin| pin.rev_stamp), Some(2));
+
+        install(sv_smart::Smart::default(), "A");
+    }
+
+    /// §6/§8: a row upgraded from before the rev carries a pin with no stamp.
+    /// The first round that re-measures that very address stamps it with the
+    /// row's rev — without calling the keep a move — so from then on the live
+    /// choice can be trusted. A pin this round did **not** install keeps its old
+    /// stamp and stays refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_legacy_pin_adopts_the_row_rev_only_when_this_round_installs_it() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "legacy-rev.example";
+        let mut row = force_v4_row(name);
+        row.selection_rev = 5;
+        row.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            // The name this pin was measured against, so the round below is a
+            // re-measurement of the same decision and not a move.
+            target: name.to_string(),
+            rev_stamp: 0,
+        });
+        let (spec, _epoch) = rev_setup(row, vec![sv_smart::Family::V4]);
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        assert!(
+            super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 2_000, 0)
+                .is_none(),
+            "the same address is not a move, so nothing is persisted"
+        );
+        let live = crate::routing_snapshot();
+        let row = &live.smart.domains[0];
+        assert_eq!(row.selection_rev, 5, "re-measuring the pin invents no move");
+        assert_eq!(
+            row.pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(5),
+            "the address this round installed is stamped with the live rev"
+        );
+
+        install(sv_smart::Smart::default(), "A");
+    }
+
+    /// B5: `update_live` retries against a fresh snapshot, so the live row may
+    /// already be ahead of the round that started earlier. The bump must come
+    /// from the entry being mutated — never `base + 1` — or two commits could
+    /// publish the same rev and a close could act on a superseded decision.
+    #[cfg(windows)]
+    #[test]
+    fn the_rev_is_derived_from_the_live_row_not_from_the_round() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "rev-ahead.example";
+        // The live row is already ahead of anything an older round could carry:
+        // it has moved four times since, and its pin was committed at 9.
+        let mut row = force_v4_row(name);
+        row.selection_rev = 9;
+        row.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.1".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+            rev_stamp: 9,
+        });
+        let (spec, _epoch) = rev_setup(row, vec![sv_smart::Family::V4]);
+
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 1_000, 0)
+            .expect("a new address over a row that already moved is still a move");
+        assert_eq!(
+            updated.selection_rev, 10,
+            "the bump comes from the live entry, not from a copy the round carried"
+        );
+        assert_eq!(
+            updated.pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(10),
+            "and the published token is that same number"
+        );
+
+        install(sv_smart::Smart::default(), "A");
+    }
+
+    /// M3: without the persistence half, the rev resets on every write and the
+    /// ordering guard silently degrades. The pin stamp rides inside the pin
+    /// object, so only one new key has to be whitelisted.
+    #[cfg(windows)]
+    #[test]
+    fn the_selection_rev_survives_a_write_and_a_reload() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "example.com";
+        let path = temp_path("selection-rev");
+        std::fs::write(&path, FIXTURE_V2).unwrap();
+        let epoch = install_active("A", &[name]);
+        let spec = super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch,
+            families: vec![sv_smart::Family::V4],
+        };
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 1_000, 0)
+            .expect("the round commits");
+        assert_eq!(updated.selection_rev, 1);
+        assert!(persist_transition(&path, &updated, "A", epoch), "the row is written");
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["profiles"][0]["domains"][0]["selection_rev"],
+            serde_json::json!(1),
+            "the writer must not drop the rev"
+        );
+        let reloaded = profile_of(&path, "A");
+        assert_eq!(reloaded.domains[0].selection_rev, 1, "and the loader reads it back");
+        assert_eq!(
+            reloaded.domains[0].pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(1),
+            "the pin stamp round-trips inside the pin object"
+        );
+
+        // A store written before this field existed is still readable, at 0.
+        let legacy = sv_smart::SmartFile::from_json(FIXTURE_V2)
+            .unwrap()
+            .profile_smart("A")
+            .expect("the fixture has an A profile");
+        assert_eq!(legacy.domains[0].selection_rev, 0, "an old row has no rev yet");
+        assert_eq!(
+            legacy.domains[0].pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(0),
+            "and an old pin has no stamp"
+        );
+
+        install(sv_smart::Smart::default(), "A");
+        cleanup(&path);
+    }
+
+    /// R5 site 1: the freshly chosen address is inside the quarantine, which a
+    /// fallback round has already cleared — a contradiction, not a reason to
+    /// unpublish. The previous pin stays, so the hosts record survives.
+    #[cfg(windows)]
+    #[test]
+    fn a_quarantined_winner_keeps_the_previous_pin() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "quarantine-winner.example";
+        let mut row = force_v4_row(name);
+        // The row has moved since this pin was installed: the stamp says the
+        // pin is a legacy decision, and keeping it must not launder that.
+        row.selection_rev = 3;
+        row.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+            rev_stamp: 1,
+        });
+        let (spec, _epoch) = rev_setup(row, vec![sv_smart::Family::V4]);
+        mark_address_bad("A", name, "203.0.113.10".parse::<std::net::IpAddr>().unwrap());
+
+        let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.10".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+        super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, (v4, untouched), 1_000, 0);
+
+        let live = crate::routing_snapshot();
+        let row = &live.smart.domains[0];
+        assert_eq!(
+            row.pin.as_ref().and_then(|pin| pin.ips.first()).map(String::as_str),
+            Some("203.0.113.9"),
+            "a winner the quarantine already covers must not unpublish the record"
+        );
+        assert_eq!(row.selection_rev, 3, "keeping the previous pin is not a move");
+        assert_eq!(
+            row.pin.as_ref().map(|pin| pin.rev_stamp),
+            Some(1),
+            "a pin left in place keeps its own stamp: it is a stale decision, and §8 refuses it"
+        );
+
+        clear_bad_pin("A", name);
+        install(sv_smart::Smart::default(), "A");
+    }
+
+    /// R5 site 2: quarantining the pinned address with no alternative keeps the
+    /// pin and therefore the hosts record; only a tunnel state withdraws it.
+    #[cfg(windows)]
+    #[test]
+    fn a_quarantine_with_no_alternative_keeps_pin_and_hosts() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "quarantine-none.example";
+        // Free with v4 as its only exit: a failed round has no alternative to
+        // move to, so it must leave the row exactly as it was.
+        let mut row = force_v4_row(name);
+        row.state = State::Free;
+        row.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.9".into()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+            rev_stamp: 0,
+        });
+        let (spec, _epoch) = rev_setup(row, vec![sv_smart::Family::V4]);
+        mark_address_bad("A", name, "203.0.113.9".parse::<std::net::IpAddr>().unwrap());
+
+        let failed = ProbeFamily { sample: Sample::Failed, addr: None, method_ms: None, tcp_ms: None, ok: false };
+        let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+        let updated = super::imp::update_live(&spec, Sample::Failed, Sample::NotMeasured, (failed, untouched), 1_000, 0);
+
+        let live = crate::routing_snapshot();
+        let row = &live.smart.domains[0];
+        assert_eq!(
+            row.pin.as_ref().and_then(|pin| pin.ips.first()).map(String::as_str),
+            Some("203.0.113.9"),
+            "a quarantine with no alternative keeps pin and hosts"
+        );
+        assert_eq!(row.selection_rev, 0, "and it is not a move");
+        assert!(
+            updated.is_none(),
+            "nothing moved, so nothing is rewritten and no receipt is owed"
+        );
+
+        clear_bad_pin("A", name);
+        install(sv_smart::Smart::default(), "A");
+    }
+
     /// A round that fails without finding a new address must keep the last
     /// published pin when the row stays out of the tunnel: dropping it would
     /// erase the managed hosts record on one transient failure.
@@ -4474,6 +5344,7 @@ mod tests {
             source: "probe".into(),
             at_ms: 1,
             target: String::new(),
+            rev_stamp: 0,
         };
         let make_spec = |epoch| super::imp::ProbeSpec {
             domain: name.to_string(),
@@ -4593,6 +5464,14 @@ mod tests {
                 target: String::new(),
                 v4: ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true },
                 v6: ProbeFamily { sample: Sample::Fast, addr: Some("2001:db8::9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true },
+                selected: Some(Selected {
+                    family: sv_smart::Family::V6,
+                    addr: "2001:db8::9".into(),
+                    method_ms: Some(9),
+                    tcp_ms: Some(9),
+                }),
+                selection_rev: 1,
+                tunnel: sv_smart::TunnelSample::NotMeasured,
             },
         );
         record_last_probe(
@@ -4602,6 +5481,9 @@ mod tests {
                 target: String::new(),
                 v4: ProbeFamily { sample: Sample::Absent, addr: None, method_ms: None, tcp_ms: None, ok: false },
                 v6: ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false },
+                selected: None,
+                selection_rev: 2,
+                tunnel: sv_smart::TunnelSample::NotMeasured,
             },
         );
         let last = last_probe(name).expect("recorded");
@@ -4682,6 +5564,7 @@ mod tests {
     #[test]
     fn a_refreshed_pin_with_the_same_address_is_not_a_change() {
         let pin = |at_ms| Pin {
+            rev_stamp: 0,
             family: sv_smart::Family::V4,
             ips: vec!["203.0.113.9".to_string()],
             source: "probe".to_string(),

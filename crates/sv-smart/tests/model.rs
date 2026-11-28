@@ -25,6 +25,7 @@ fn full_domain() -> Domain {
         source: "probe-direct".to_string(),
         at_ms: 1_700_000_000_000,
         target: String::new(),
+        rev_stamp: 0,
     });
     d.last = LastSamples {
         v4: Sample::Fast,
@@ -306,6 +307,7 @@ fn changing_the_probe_target_drops_the_old_pin() {
         source: "probe".into(),
         at_ms: 1,
         target: String::new(),
+        rev_stamp: 0,
     });
 
     let mut same = old.clone();
@@ -328,6 +330,7 @@ fn carry_hysteresis_drops_a_pin_for_a_deselected_family() {
         source: "probe".into(),
         at_ms: 1,
         target: String::new(),
+        rev_stamp: 0,
     });
 
     let mut narrowed = old.clone();
@@ -646,6 +649,43 @@ fn a_failed_sample_survives_a_json_round_trip() {
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["domains"][0]["last"]["v4"].as_str(), Some("failed"));
     assert_eq!(Smart::from_json(&text).unwrap(), smart);
+}
+
+/// §6: the selection identity has to survive a save. A row that lost its rev on
+/// a restart would turn every live decision into a legacy one, and the planner
+/// would stop trusting the rounds its own engine recorded.
+#[test]
+fn the_selection_identity_survives_a_save_and_a_reload() {
+    let mut smart = full_smart();
+    smart.domains[0].selection_rev = 4;
+    smart.domains[0].pin.as_mut().unwrap().rev_stamp = 3;
+    let text = serde_json::to_string_pretty(&smart).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["domains"][0]["selection_rev"].as_u64(), Some(4));
+    assert_eq!(
+        value["domains"][0]["pin"]["rev_stamp"].as_u64(),
+        Some(3),
+        "the pin carries which move installed it"
+    );
+    assert_eq!(Smart::from_json(&text).unwrap(), smart);
+}
+
+/// A file written before the rev exists still loads: both numbers default to 0,
+/// which is the legacy marker. The first move after an upgrade re-stamps the
+/// installed pin, and that is what lets the planner trust the row again (§8).
+#[test]
+fn a_row_written_before_the_selection_rev_loads_as_legacy() {
+    let text = r#"{"version":1,"domains":[{"domain":"old.example.com","pin":{"family":"v4","ips":["203.0.113.9"],"source":"probe-direct","at_ms":1700000000000}}]}"#;
+    let smart = Smart::from_json(text).expect("a pre-rev file still loads");
+    assert_eq!(smart.domains[0].selection_rev, 0);
+    assert_eq!(smart.domains[0].pin.as_ref().unwrap().rev_stamp, 0);
+    let written = serde_json::to_string(&smart).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(
+        value["domains"][0]["selection_rev"].as_u64(),
+        Some(0),
+        "the loader invents no number, and the writer records the legacy zero"
+    );
 }
 
 /// The passive thresholds are gone from the schema. A file written before their
@@ -1310,6 +1350,7 @@ fn write_reconciles_a_state_the_exit_set_no_longer_allows() {
         source: "probe".into(),
         at_ms: 5,
         target: String::new(),
+        rev_stamp: 0,
     });
     let saved = smart_with(vec![row]).prepare_for_write().unwrap();
     assert_eq!(saved.domains[0].state, State::Free, "no tunnel, no v6");

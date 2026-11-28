@@ -41,54 +41,40 @@ fn skip(plan: &mut Plan, domain: &str, reason: &str) {
     });
 }
 
-/// What one family contributes to the block, if anything.
-fn family_address<'a>(probe: &'a LastProbe, family: sv_smart::Family) -> Option<&'a str> {
-    let side = match family {
-        sv_smart::Family::V4 => &probe.v4,
-        sv_smart::Family::V6 => &probe.v6,
-    };
-    if side.ok {
-        match side.sample {
-            Sample::Fast | Sample::Slow => side.addr.as_deref(),
-            _ => None,
-        }
-    } else {
-        None
+/// The address this row's **live decision** committed (§4). The stored round is
+/// only evidence about what is installed now while both hold:
+///
+/// - it carries the row's current `selection_rev`. A round whose commit was
+///   refused, or that is simply older than the row, must not reach the hosts
+///   block: that is how a dropped round leaks an address onto a name;
+/// - its family is one the row may use. The exit set is the user's authority,
+///   and a forced-family state narrows it further.
+///
+/// The name check lives in [`plan`], which already drops a round measured
+/// against another target. With both guards on, hosts and the persisted pin are
+/// the same decision by construction — there is no second ranking here that
+/// could disagree with the probe.
+fn committed_address(domain: &Domain, probe: &LastProbe) -> Option<String> {
+    let selected = probe.selected.as_ref()?;
+    if probe.selection_rev != domain.selection_rev {
+        tracing::debug!(
+            "smart hosts: {} has a stored round at rev {}, the row is at {}; using the pin",
+            domain.domain,
+            probe.selection_rev,
+            domain.selection_rev
+        );
+        return None;
     }
-}
-
-/// The best address this round actually confirmed among the families the row
-/// may use. One ordering, the same one the probe ranked the round by: the full
-/// method time, then the TCP time. Every candidate here completed the method,
-/// so there is no verdict to prefer over a faster answer.
-fn best_address_for<'a>(
-    probe: &'a LastProbe,
-    families: &[sv_smart::Family],
-) -> Option<&'a str> {
-    let candidates = [
-        (sv_smart::Family::V4, &probe.v4),
-        (sv_smart::Family::V6, &probe.v6),
-    ];
-    let mut usable: Vec<(u64, u64, &str)> = candidates
-        .into_iter()
-        .filter_map(|(family, side)| {
-            if !families.contains(&family) {
-                return None;
-            }
-            side.addr
-                .as_deref()
-                .filter(|_| side.ok && matches!(side.sample, Sample::Fast | Sample::Slow))
-                .map(|addr| {
-                    (
-                        side.method_ms.unwrap_or(u64::MAX),
-                        side.tcp_ms.unwrap_or(u64::MAX),
-                        addr,
-                    )
-                })
-        })
-        .collect();
-    usable.sort_by_key(|(method_ms, tcp_ms, _)| (*method_ms, *tcp_ms));
-    usable.first().map(|(_, _, addr)| *addr)
+    let family_ok = domain.exit_set().family_enabled(selected.family)
+        && match domain.state {
+            State::ForceV4 => selected.family == sv_smart::Family::V4,
+            State::ForceV6 => selected.family == sv_smart::Family::V6,
+            _ => true,
+        };
+    if !family_ok {
+        return None;
+    }
+    Some(selected.addr.trim().to_string())
 }
 
 /// Builds the desired pin set.
@@ -227,12 +213,14 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
     };
     let families = domain.exit_set().families;
 
+    // §4: this round *is* the row's decision, so its address is the record.
+    if let Some(addr) = committed_address(domain, &probe) {
+        return Some(addr);
+    }
+
     match domain.state {
         State::Tunnel => None,
         State::Free => {
-            if let Some(addr) = best_address_for(&probe, &families) {
-                return Some(addr.to_string());
-            }
             // Only a selected family is evidence about this row.
             let sides: Vec<_> = [
                 (sv_smart::Family::V4, &probe.v4),
@@ -267,9 +255,6 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
             if !families.contains(&family) {
                 // The row does not allow the family its state forces.
                 return None;
-            }
-            if let Some(addr) = family_address(&probe, family) {
-                return Some(addr.to_string());
             }
             let side = if family == sv_smart::Family::V4 {
                 &probe.v4
@@ -496,25 +481,41 @@ fn schedule_retry() {
 
 /// Rebuilds the managed section from the live snapshot. Safe to call from any
 /// thread; the gate serializes it with probes and shutdown.
-pub fn sync_now() {
+///
+/// The returned [`Outcome`] is the result of **this** call, which is what makes
+/// it usable as a commit receipt (§7): a `last_outcome()` read could belong to a
+/// newer sync that raced this one, and a probe that acted on that would be
+/// closing flows on a record it never wrote. The two paths that never reach a
+/// writer say so instead of pretending to be idle, and they deliberately leave
+/// the stored outcome alone — nothing happened to report.
+pub fn sync_now() -> Outcome {
     let Ok(_gate) = gate().lock() else {
-        return;
+        return Outcome {
+            applied: false,
+            error: Some("hosts writer lock is poisoned; not syncing".into()),
+            ..Outcome::default()
+        };
     };
     if STOPPED.load(Ordering::Acquire) {
-        return;
+        return Outcome {
+            applied: false,
+            error: Some("hosts writer is stopped; not syncing".into()),
+            ..Outcome::default()
+        };
     }
-    sync_locked();
+    sync_locked()
 }
 
 /// One application of the live snapshot. Callers must hold the gate and have
 /// checked the shutdown latch.
-fn sync_locked() {
+fn sync_locked() -> Outcome {
     #[cfg(test)]
     SYNC_CALLS.fetch_add(1, Ordering::SeqCst);
     let snapshot = crate::smart_snapshot();
     let outcome = apply_locked(snapshot.as_deref());
     after(&outcome);
-    store(outcome);
+    store(outcome.clone());
+    outcome
 }
 
 /// Removes the managed section, bounded so a wedged writer cannot hang exit.
@@ -572,6 +573,7 @@ mod tests {
             source: "test".into(),
             at_ms: 1,
             target: String::new(),
+            rev_stamp: 0,
         });
         domain
     }
@@ -600,6 +602,37 @@ mod tests {
                 tcp_ms: None,
                 ok: matches!(v6.0, Sample::Fast | Sample::Slow) && v6.1.is_some(),
             },
+            selected: None,
+            selection_rev: 0,
+            tunnel: sv_smart::TunnelSample::NotMeasured,
+        }
+    }
+
+    /// A round whose **commit** installed `addr` for `family` (design §4): the
+    /// planner may only use `selected` when the round still carries the row's
+    /// live `selection_rev`, which both sides of these fixtures leave at 0.
+    fn committed(family: sv_smart::Family, addr: &str, method_ms: u64) -> LastProbe {
+        let side = |measured: bool| crate::probe::ProbeFamily {
+            sample: if measured { Sample::Fast } else { Sample::NotMeasured },
+            addr: if measured { Some(addr.to_string()) } else { None },
+            method_ms: if measured { Some(method_ms) } else { None },
+            tcp_ms: if measured { Some(method_ms) } else { None },
+            ok: measured,
+        };
+        let v4 = family == sv_smart::Family::V4;
+        LastProbe {
+            at_ms: 1,
+            target: String::new(),
+            v4: side(v4),
+            v6: side(!v4),
+            selected: Some(crate::probe::Selected {
+                family,
+                addr: addr.to_string(),
+                method_ms: Some(method_ms),
+                tcp_ms: Some(method_ms),
+            }),
+            selection_rev: 0,
+            tunnel: sv_smart::TunnelSample::NotMeasured,
         }
     }
 
@@ -659,6 +692,12 @@ mod tests {
             (Sample::Fast, Some("203.0.113.9"), Some(9)),
             (Sample::NotMeasured, None, None),
         );
+        round.selected = Some(crate::probe::Selected {
+            family: sv_smart::Family::V4,
+            addr: "203.0.113.9".into(),
+            method_ms: Some(9),
+            tcp_ms: Some(9),
+        });
         round.target = "old.example.net".into();
         let stale = plan(Some(&smart), |_| Some(round.clone()));
         assert!(
@@ -678,32 +717,6 @@ mod tests {
         assert!(fresh.prompts.is_empty());
     }
 
-    /// Hosts publishes the address the round ranked first, so the published
-    /// record and the probe's selection cannot disagree: the verdict label is
-    /// not a preference, the full method time is.
-    #[test]
-    fn free_publishes_the_round_s_fastest_method_not_the_fast_verdict() {
-        let smart = snapshot(vec![domain(State::Free, false, None)]);
-        let slow_but_first = plan(Some(&smart), |_| {
-            Some(probe(
-                (Sample::Slow, Some("203.0.113.9"), Some(120)),
-                (Sample::Fast, Some("2001:db8::9"), Some(500)),
-            ))
-        });
-        assert_eq!(slow_but_first.requests[0].ips, vec!["203.0.113.9".to_string()]);
-
-        let quick_method_wins = plan(Some(&smart), |_| {
-            Some(probe(
-                (Sample::Slow, Some("203.0.113.9"), Some(900)),
-                (Sample::Fast, Some("2001:db8::9"), Some(300)),
-            ))
-        });
-        assert_eq!(
-            quick_method_wins.requests[0].ips,
-            vec!["2001:db8::9".to_string()]
-        );
-    }
-
     #[test]
     fn a_v4_only_row_never_publishes_a_v6_pin() {
         let mut entry = domain(State::Free, false, Some("2001:db8::9"));
@@ -721,6 +734,118 @@ mod tests {
         let smart = snapshot(vec![entry]);
         let plan = plan(Some(&smart), |_| None);
         assert!(plan.requests.is_empty(), "{plan:?}");
+    }
+
+    /// §4/§14: hosts mirrors the commit. The published record, the persisted
+    /// pin and the round's `selected` are one decision, so they agree by
+    /// construction — for every family and every direct state.
+    #[test]
+    fn the_published_record_is_the_committed_address_itself() {
+        for (state, family, addr) in [
+            (State::Free, sv_smart::Family::V4, "203.0.113.9"),
+            (State::Free, sv_smart::Family::V6, "2001:db8::9"),
+            (State::ForceV4, sv_smart::Family::V4, "203.0.113.9"),
+            (State::ForceV6, sv_smart::Family::V6, "2001:db8::9"),
+        ] {
+            let mut entry = domain(state, false, Some(addr));
+            entry.pin.as_mut().unwrap().family = family;
+            entry.exits = Some(sv_smart::Exits::new(vec![family], false));
+            let smart = snapshot(vec![entry.clone()]);
+            let round = committed(family, addr, 20);
+            let plan = plan(Some(&smart), |_| Some(round.clone()));
+            assert_eq!(
+                plan.requests[0].ips,
+                vec![addr.to_string()],
+                "{state:?} {family:?}"
+            );
+            assert_eq!(
+                plan.requests[0].ips[0],
+                smart.domains[0].pin.as_ref().unwrap().ips[0],
+                "hosts and the pin are the same decision ({state:?} {family:?})"
+            );
+            assert_eq!(
+                plan.requests[0].ips[0],
+                round.selected.as_ref().unwrap().addr,
+                "and so is the round's selected address ({state:?} {family:?})"
+            );
+        }
+    }
+
+    /// §4: a round may speak for the row only while it *is* the row's live
+    /// decision. A stored round from before the row moved (a refused commit, a
+    /// dropped round, a poll that has not caught up) must not reach hosts; the
+    /// persisted pin does.
+    #[test]
+    fn a_round_with_a_stale_selection_rev_cannot_reach_hosts() {
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.selection_rev = 4;
+        entry.pin.as_mut().unwrap().rev_stamp = 4;
+        let smart = snapshot(vec![entry]);
+        let mut round = committed(sv_smart::Family::V4, "203.0.113.70", 5);
+        round.selection_rev = 3;
+        let stale = plan(Some(&smart), |_| Some(round.clone()));
+        assert_eq!(
+            stale.requests[0].ips,
+            vec!["203.0.113.9".to_string()],
+            "the row moved without this round, so its address is not the decision"
+        );
+
+        // The same round at the row's rev is the live decision, and then its
+        // address is what gets published.
+        round.selection_rev = 4;
+        let live = plan(Some(&smart), |_| Some(round.clone()));
+        assert_eq!(
+            live.requests[0].ips,
+            vec!["203.0.113.70".to_string()],
+            "a round carrying the live rev is the commit"
+        );
+    }
+
+    /// Deleting `best_address_for` is the point: the planner no longer ranks
+    /// the round's families, so it cannot publish an address the commit did not
+    /// install. A faster side of the same round is not a second choice.
+    #[test]
+    fn a_faster_side_of_the_round_never_overrides_the_committed_address() {
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(
+            vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            false,
+        ));
+        let smart = snapshot(vec![entry]);
+        // The v6 side answered the method faster, but the commit installed the
+        // v4 address: hosts follows the commit.
+        let mut round = probe(
+            (Sample::Fast, Some("203.0.113.9"), Some(90)),
+            (Sample::Fast, Some("2001:db8::9"), Some(9)),
+        );
+        round.selected = Some(crate::probe::Selected {
+            family: sv_smart::Family::V4,
+            addr: "203.0.113.9".into(),
+            method_ms: Some(90),
+            tcp_ms: Some(90),
+        });
+        let plan = plan(Some(&smart), |_| Some(round.clone()));
+        assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
+    }
+
+    /// The exit set stays the user's authority: a committed address whose
+    /// family the row no longer allows is refused exactly like a stale pin, and
+    /// the row falls back to the pin the family filter accepts.
+    #[test]
+    fn a_committed_address_for_a_deselected_family_is_refused() {
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        entry.selection_rev = 2;
+        entry.pin.as_mut().unwrap().rev_stamp = 2;
+        let smart = snapshot(vec![entry]);
+        let mut round = committed(sv_smart::Family::V6, "2001:db8::9", 5);
+        round.selection_rev = 2;
+        let plan = plan(Some(&smart), |_| Some(round.clone()));
+        assert_eq!(
+            plan.requests[0].ips,
+            vec!["203.0.113.9".to_string()],
+            "a v4-only row never publishes the v6 it used to have"
+        );
     }
 
     #[test]
@@ -1092,6 +1217,39 @@ mod tests {
 
         deschedule_retry();
         assert_eq!(pending_retry(), None, "idle must report None");
+    }
+
+    /// §7: the value a commit verifies must be the result of **its own** call.
+    /// `last_outcome()` is whatever the newest sync stored, so a probe that
+    /// trusted it could confirm a record another round wrote.
+    #[test]
+    fn sync_now_returns_the_outcome_of_its_own_call() {
+        let _serial = Serial::new("sync-return", "127.0.0.1 localhost\n");
+        set_writer(|_| Outcome {
+            applied: false,
+            error: Some("injected write failure".into()),
+            ..Outcome::default()
+        });
+        let first = sync_now();
+        assert!(!first.applied, "{first:?}");
+        assert_eq!(first.error.as_deref(), Some("injected write failure"));
+
+        set_writer(|_| Outcome {
+            applied: true,
+            written: 1,
+            ..Outcome::default()
+        });
+        let second = sync_now();
+        assert!(second.applied, "{second:?}");
+        assert!(second.error.is_none(), "{second:?}");
+        assert_ne!(
+            first, second,
+            "the receipt is this call's result, not a stored one"
+        );
+        assert_eq!(last_outcome().expect("stored").applied, true);
+
+        // The failed first attempt armed a retry; this test is not about it.
+        deschedule_retry();
     }
 
     #[cfg(windows)]

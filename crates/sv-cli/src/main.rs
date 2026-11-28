@@ -1521,6 +1521,10 @@ impl Dashboard for EngineState {
                         "domain": d.domain,
                         "state": d.state,
                         "generation": d.generation,
+                        // §6: the selection identity of the decision this row
+                        // is showing. A panel that cannot see the rev cannot
+                        // tell the row's current choice from a stale round.
+                        "selection_rev": d.selection_rev,
                         "manual": d.manual,
                         "method": d.method,
                         "interval_s": d.interval_s,
@@ -2033,7 +2037,11 @@ fn startup_hosts(
         |smart, group| {
             sv_net::install_routing(sv_net::RoutingUpdate::Smart { profile: group, smart })
         },
-        sv_net::hosts_sync::sync_now,
+        // The startup sync's outcome is not a commit receipt: no probe round
+        // is waiting on it. The writer reports it on the card either way.
+        || {
+            sv_net::hosts_sync::sync_now();
+        },
     )
 }
 
