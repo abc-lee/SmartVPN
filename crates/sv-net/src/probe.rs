@@ -1347,22 +1347,28 @@ fn live_selection_rev(profile: &str, domain: &str) -> Option<u64> {
         .map(|entry| entry.selection_rev)
 }
 
-/// The TTL and capacity pass (§14.2): published entries older than
-/// [`ROUND_OUTCOME_TTL_MS`] are dropped and the map never exceeds `MAX_DOMAINS`,
-/// oldest evicted. Runs with the map already locked.
+/// The TTL and capacity pass (§14.2): entries older than [`ROUND_OUTCOME_TTL_MS`]
+/// are dropped and the map never exceeds `MAX_DOMAINS`, oldest evicted. Runs with
+/// the map already locked.
 ///
-/// A **running** round is never dropped, by the TTL or by the cap: its joiners
-/// are still owed an outcome, and a slot that vanished mid-round would leave them
-/// `Waiting` with nothing to publish into. If every entry is running the cap
-/// simply waits — the round ends and its slot becomes evictable.
+/// A round someone is **waiting on** is never dropped, by the TTL or by the cap:
+/// its joiners are still owed an outcome, and a slot that vanished mid-round
+/// would leave them `Waiting` with nothing to publish into. That exemption needs
+/// a join set — an open slot nobody joined owes nothing to anyone, and
+/// [`join_round`] does not restamp an existing slot, so an unclaimed open round
+/// left in the map forever would cover a later joiner at a stale `base_rev`. An
+/// unclaimed open slot therefore ages out and is capacity-evicted exactly like a
+/// published answer. If everything left is unevictable the cap simply waits; the
+/// next round end makes room.
 fn prune_rounds(map: &mut HashMap<(String, String), RoundOutcome>, now: u64) {
+    let reclaimable = |slot: &RoundOutcome| slot.outcome.is_some() || slot.join_set.is_empty();
     map.retain(|_, slot| {
-        slot.outcome.is_none() || now.saturating_sub(slot.at_ms) < ROUND_OUTCOME_TTL_MS
+        !reclaimable(slot) || now.saturating_sub(slot.at_ms) < ROUND_OUTCOME_TTL_MS
     });
     while map.len() >= sv_smart::MAX_DOMAINS {
         let oldest = map
             .iter()
-            .filter(|(_, slot)| slot.outcome.is_some())
+            .filter(|(_, slot)| reclaimable(slot))
             .min_by_key(|(_, slot)| slot.at_ms)
             .map(|(key, _)| key.clone());
         match oldest {
@@ -1458,6 +1464,11 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
 /// is the current one, so §14.3's coverage and §15.2's `base_rev >= from_rev`
 /// hold for it instead of a late joiner reading a verdict as an answer to an
 /// older rev.
+///
+/// Callers must hold no routing lock: stamping an unclaimed slot reads the
+/// published snapshot, so a call from inside
+/// [`crate::routing::update_smart`]'s write region would nest a read in that
+/// write on the same thread (the same rule [`begin_round`] carries).
 pub fn publish_round_outcome(
     profile: &str,
     domain: &str,
@@ -6177,10 +6188,12 @@ mod tests {
     #[test]
     fn a_running_round_is_never_pruned_or_evicted() {
         let now = 1_000_000u64;
+        // A round somebody is waiting on: the join set is what earns the
+        // exemption (see `an_open_slot_nobody_joined_is_reclaimed_like_an_answer`).
         let running = || RoundOutcome {
             base_rev: 1,
             validated_rev: 0,
-            join_set: HashSet::new(),
+            join_set: HashSet::from([7u64]),
             outcome: None,
             at_ms: now - ROUND_OUTCOME_TTL_MS - 60_000,
         };
@@ -6228,6 +6241,75 @@ mod tests {
         }
         prune_rounds(&mut all, now);
         assert_eq!(all.len(), sv_smart::MAX_DOMAINS + 1, "a running slot is never a victim");
+    }
+
+    #[test]
+    fn an_open_slot_nobody_joined_is_reclaimed_like_an_answer() {
+        // The exemption is for a round someone is waiting on. A running slot with
+        // an empty join set owes nothing to anyone, and `join_round` does not
+        // restamp an existing slot — so if it were exempt it would squat in the
+        // map forever and a later joiner would be covered by a base rev that is
+        // no longer the live one.
+        let now = 1_000_000u64;
+        let open = |at_ms: u64| RoundOutcome {
+            base_rev: 1,
+            validated_rev: 0,
+            join_set: HashSet::new(),
+            outcome: None,
+            at_ms,
+        };
+        let waited = |at_ms: u64| RoundOutcome {
+            base_rev: 1,
+            validated_rev: 0,
+            join_set: HashSet::from([7u64]),
+            outcome: None,
+            at_ms,
+        };
+
+        let empty = ("p".to_string(), "open.example".to_string());
+        let joined = ("p".to_string(), "waited.example".to_string());
+        let mut map = HashMap::new();
+        map.insert(empty.clone(), open(now - ROUND_OUTCOME_TTL_MS - 1));
+        map.insert(joined.clone(), waited(now - ROUND_OUTCOME_TTL_MS - 1));
+        map.insert(
+            ("p".to_string(), "answer.example".to_string()),
+            RoundOutcome {
+                base_rev: 1,
+                validated_rev: 1,
+                join_set: HashSet::new(),
+                outcome: Some(Outcome::NoAlternative),
+                at_ms: now - ROUND_OUTCOME_TTL_MS - 1,
+            },
+        );
+        prune_rounds(&mut map, now);
+        assert!(!map.contains_key(&empty), "an unclaimed open round ages out");
+        assert!(map.contains_key(&joined), "a round with joiners does not");
+        assert!(
+            !map.contains_key(&("p".to_string(), "answer.example".to_string())),
+            "and neither does an expired answer"
+        );
+
+        // Under the cap, an unclaimed open round is evictable before any round
+        // someone is waiting on — and it is the only one that goes.
+        let mut map = HashMap::new();
+        map.insert(empty.clone(), open(now));
+        for i in 0..sv_smart::MAX_DOMAINS - 1 {
+            map.insert(("p".to_string(), format!("waited-{i}.example")), waited(now - i as u64 - 1));
+        }
+        assert_eq!(map.len(), sv_smart::MAX_DOMAINS);
+        prune_rounds(&mut map, now);
+        assert!(!map.contains_key(&empty), "the unclaimed round is the victim");
+        assert_eq!(
+            map.len(),
+            sv_smart::MAX_DOMAINS - 1,
+            "one slot's room for the write, and no waited round lost"
+        );
+        for i in 0..sv_smart::MAX_DOMAINS - 1 {
+            assert!(
+                map.contains_key(&("p".to_string(), format!("waited-{i}.example"))),
+                "waited-{i} survives capacity pressure"
+            );
+        }
     }
 }
 
