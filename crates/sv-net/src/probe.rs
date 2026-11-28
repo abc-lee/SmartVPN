@@ -2179,6 +2179,12 @@ mod imp {
         // §4 (M4): the round is stored **after** its commit is verified, never
         // before it. A round dropped by an identity check, or one whose hosts
         // record did not land, therefore cannot publish its addresses.
+        //
+        // §10.2: captured before the write, because the labelling needs the
+        // address the live flows were dialling under, its quarantine state, and
+        // whether the §11 streak asked for this round — all three of which
+        // `update_live` and the streak rearm below erase.
+        let ev = retired_evidence(&spec.profile, &spec.domain);
         let updated = update_live(
             &spec,
             v4_sample,
@@ -2228,14 +2234,34 @@ mod imp {
                 error: Some(format!("hosts sync task failed: {e}")),
                 ..Default::default()
             });
-        if let Some(updated) = updated.as_ref() {
+        let receipt = if let Some(updated) = updated.as_ref() {
             record_committed_round(
                 &spec,
                 updated,
-                &(v4_probe, v6_probe),
+                &(v4_probe.clone(), v6_probe.clone()),
                 now,
                 persisted,
                 &hosts,
+            )
+        } else {
+            None
+        };
+        // §10.2 + §10.3: the verified §7 receipt is the entry ticket for marking
+        // and pooling, and it is the only place either happens on this path.
+        // Nothing here closes a flow: the mark records that the routing table no
+        // longer uses this flow's address, and the pool's own timer decides
+        // whether the socket is still owed a close. `None` — no commit, or one
+        // the hosts record does not confirm — marks nothing at all.
+        if let Some(updated) = updated.as_ref() {
+            pool_after_commit(
+                receipt.as_ref(),
+                &spec.profile,
+                &spec.domain,
+                &ev,
+                updated,
+                &(v4_probe, v6_probe),
+                failed,
+                Instant::now(),
             );
         }
         (spec.domain, now, failed)
@@ -2622,6 +2648,106 @@ mod imp {
             },
         );
         Some(receipt)
+    }
+
+    /// What the row looked like **before** this round's commit rewrote it, plus
+    /// the two facts that only exist before the write: whether the address the
+    /// live flows were dialling had been quarantined, and whether the §11 failure
+    /// streak asked for this round. §10.2's labelling has to read them here,
+    /// because `update_live` replaces the pin and `evaluate`'s tail rearms the
+    /// streak.
+    ///
+    /// Reads the published routing snapshot, so the caller must hold no routing
+    /// lock.
+    pub(crate) struct RetiredEvidence {
+        pub prev_addr: Option<String>,
+        pub prev_state: Option<sv_smart::State>,
+        pub quarantined: bool,
+        pub streak_fired: bool,
+    }
+
+    fn retired_evidence(profile: &str, domain: &str) -> RetiredEvidence {
+        let routing = crate::routing::routing_snapshot();
+        let row = routing.smart.domains.iter().find(|e| e.domain.as_str() == domain);
+        let prev_addr = row
+            .and_then(|r| r.pin.as_ref())
+            .and_then(|p| p.ips.first())
+            .cloned();
+        RetiredEvidence {
+            quarantined: prev_addr.as_ref().map_or(false, |addr| {
+                bad_pin_ips(profile, domain).iter().any(|ip| &ip.to_string() == addr)
+            }),
+            prev_addr,
+            prev_state: row.map(|r| r.state),
+            // §11's streak prompt is failure evidence about the route that was
+            // live when the streak armed. §15's own blamed-flow prompt is not
+            // wired yet (Task 13), so that prompt is not counted here.
+            streak_fired: crate::smart::fail_streak(domain).is_some_and(|s| !s.armed),
+        }
+    }
+
+    /// §10.2's label for a commit: `Failure` when the route the flows were
+    /// dialling under had been discredited, `Preference` when a poll simply
+    /// ranked another address faster.
+    ///
+    /// The label gates nothing: the reaper's decision never reads it (§10.3). It
+    /// names the log line and orders eviction, so a flow whose address was
+    /// discredited is the first to go when a scan runs out of cap.
+    pub(crate) fn supersede_reason(
+        ev: &RetiredEvidence,
+        probes: &(ProbeFamily, ProbeFamily),
+        moved_to: sv_smart::State,
+        failed: bool,
+    ) -> crate::watchdog::SupersedeReason {
+        use crate::watchdog::SupersedeReason;
+        // How this round measured the address the flows were dialling, if it
+        // measured it at all.
+        let measured = [&probes.0, &probes.1]
+            .into_iter()
+            .find(|leg| leg.addr.as_deref().is_some_and(|a| ev.prev_addr.as_deref() == Some(a)))
+            .map(|leg| leg.sample);
+        let dead_address = measured.is_some_and(|s| matches!(s, Sample::Failed | Sample::Absent));
+        // The row's state moved, and the round's own verdict for the old route
+        // was `Failed`: a route that was replaced after failing, not re-ranked.
+        let state_move_failed = ev.prev_state.is_some_and(|prev| prev != moved_to) && failed;
+        if ev.quarantined || dead_address || state_move_failed || ev.streak_fired {
+            SupersedeReason::Failure
+        } else {
+            SupersedeReason::Preference
+        }
+    }
+
+    /// The §7 receipt is what admits a pool insert: a verified commit marks this
+    /// domain's superseded direct flows and puts them in the pool, closing
+    /// nothing (§10.2, owner rule 1). `None` — a round that committed nothing, or
+    /// a commit the hosts record does not confirm — marks nothing, and those
+    /// flows stay open to the application's own timeout, which is the
+    /// explicitly-not-built state of design test 41.
+    ///
+    /// It performs no `ResetGate` operation at any entry count (§10.3 step 0).
+    /// Returns the number of flows this commit pooled.
+    pub(crate) fn pool_after_commit(
+        receipt: Option<&CommitReceipt>,
+        profile: &str,
+        domain: &str,
+        ev: &RetiredEvidence,
+        updated: &Domain,
+        probes: &(ProbeFamily, ProbeFamily),
+        failed: bool,
+        now: Instant,
+    ) -> usize {
+        let Some(receipt) = receipt else { return 0 };
+        let reason = supersede_reason(ev, probes, updated.state, failed);
+        let published = crate::smart::route_id_for(updated);
+        let n = crate::watchdog::pool_superseded(profile, domain, receipt.rev(), published, reason, now);
+        if n > 0 {
+            tracing::info!(
+                "smart probe: superseded {n} direct flow(s) on {domain} reason={} rev={}",
+                reason.label(),
+                receipt.rev(),
+            );
+        }
+        n
     }
 
     /// One manual test: the same dual-stack probe the scheduler runs, with no
@@ -6448,6 +6574,206 @@ mod tests {
         let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&key);
         map.remove(&other_key);
+    }
+
+    // ---- Task 12: marking at the §7 receipt (§10.2, §10.3) ----
+
+    /// One family's leg of the round that just committed.
+    #[cfg(windows)]
+    fn round_leg(sample: Sample, addr: Option<&str>) -> ProbeFamily {
+        ProbeFamily {
+            sample,
+            addr: addr.map(str::to_string),
+            method_ms: Some(120),
+            tcp_ms: Some(40),
+            ok: matches!(sample, Sample::Fast | Sample::Slow),
+        }
+    }
+
+    #[cfg(windows)]
+    fn quiet_v6() -> ProbeFamily {
+        ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false }
+    }
+
+    #[cfg(windows)]
+    fn hosts_ok() -> crate::hosts_file::Outcome {
+        crate::hosts_file::Outcome { applied: true, ..Default::default() }
+    }
+
+    #[cfg(windows)]
+    fn direct_receipt(rev: u64, addr: &str) -> super::imp::CommitReceipt {
+        super::imp::CommitReceipt::Direct {
+            rev,
+            family: sv_smart::Family::V4,
+            addr: addr.into(),
+            hosts: hosts_ok(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn tunnel_receipt(rev: u64) -> super::imp::CommitReceipt {
+        super::imp::CommitReceipt::Tunnel { rev, hosts: hosts_ok() }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_round_that_reached_no_receipt_pools_nothing() {
+        // Owner rule 1 / design 41: an all-fail round produces no receipt, so it
+        // marks nothing, pools nothing and closes nothing — the flows stay open to
+        // the application's own timeout.
+        let _pool = crate::watchdog::pool_test_lock();
+        crate::watchdog::drain_superseded_pool();
+        let name = "receipt-none.example";
+        let (_guard, c) = crate::watchdog::register_flow(gate_meta(name));
+        let ev = super::imp::RetiredEvidence {
+            prev_addr: Some("203.0.113.9".into()),
+            prev_state: Some(State::Free),
+            quarantined: false,
+            streak_fired: false,
+        };
+        let probes = (round_leg(Sample::Failed, Some("203.0.113.9")), quiet_v6());
+        let n = super::imp::pool_after_commit(None, "A", name, &ev, &updated_domain(), &probes, true, std::time::Instant::now());
+        assert_eq!(n, 0, "no receipt, no pool");
+        assert!(!c.grace().marked(), "and no marking either");
+        assert_eq!(crate::watchdog::superseded_pool_stats(std::time::Instant::now()).entries, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verified_commit_marks_at_the_receipt_rev_and_closes_nothing() {
+        // design 39/44: the entry's rev is the receipt's, the label is the
+        // evidence's, and the commit site itself cancels nothing.
+        let _pool = crate::watchdog::pool_test_lock();
+        crate::watchdog::drain_superseded_pool();
+        let name = "receipt-direct.example";
+        // The row this round committed: rev 12, ForceV4, pinned to 203.0.113.9.
+        let row = updated_domain();
+        let published = crate::smart::route_id_for(&row);
+        let (_g_stale, stale) = crate::watchdog::register_flow(gate_meta(name));
+        // A flow dialled **at** this commit: its rev and its recorded route are
+        // the ones the round published, so §10.2's mismatch says it is current.
+        let fresh = crate::watchdog::FlowMeta {
+            route: Some(published),
+            identity: crate::watchdog::ProbeIdentity {
+                selection_rev: 12,
+                route: Some(published),
+                ..gate_meta(name).identity.clone()
+            },
+            ..gate_meta(name)
+        };
+        let (_g_fresh, fresh) = crate::watchdog::register_flow(fresh);
+        let now = std::time::Instant::now();
+        let ev = super::imp::RetiredEvidence {
+            prev_addr: Some("203.0.113.9".into()),
+            prev_state: Some(State::ForceV4),
+            quarantined: false,
+            streak_fired: false,
+        };
+        let probes = (round_leg(Sample::Fast, Some("203.0.113.10")), quiet_v6());
+        let receipt = direct_receipt(12, "203.0.113.10");
+        let n = super::imp::pool_after_commit(Some(&receipt), "A", name, &ev, &row, &probes, false, now);
+        assert_eq!(n, 1, "the flow on the retired rev, and not the one dialled at it");
+        assert_eq!(
+            stale.grace().supersede_reason,
+            Some(crate::watchdog::SupersedeReason::Preference),
+            "a re-rank that discredited nothing",
+        );
+        assert_eq!(stale.grace().superseded_at, Some(now));
+        for c in [&stale, &fresh] {
+            assert!(!c.cancel_issued(), "marking is not closing");
+        }
+        assert_eq!(crate::watchdog::superseded_pool_stats(now).entries, 1);
+        crate::watchdog::drain_superseded_pool();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_reason_label_reads_the_evidence_of_the_retired_route() {
+        // §10.2: `Failure` when the retired route was discredited, `Preference`
+        // when a poll simply ranked another address faster. The label orders
+        // eviction and names the log line; it never gates the close.
+        let ev = |quarantined: bool, streak_fired: bool, prev: Option<State>| super::imp::RetiredEvidence {
+            prev_addr: Some("203.0.113.9".into()),
+            prev_state: prev,
+            quarantined,
+            streak_fired,
+        };
+        let probes = |sample: Sample, addr: &str| (round_leg(sample, Some(addr)), quiet_v6());
+
+        let cell = |e: &super::imp::RetiredEvidence, p: (ProbeFamily, ProbeFamily), moved: State, failed: bool| {
+            super::imp::supersede_reason(e, &p, moved, failed)
+        };
+        assert_eq!(
+            cell(&ev(false, false, Some(State::Free)), probes(Sample::Slow, "203.0.113.9"), State::Free, false),
+            crate::watchdog::SupersedeReason::Preference,
+            "the retired address answered the configured request; a faster one won",
+        );
+        assert_eq!(
+            cell(&ev(false, false, Some(State::Free)), probes(Sample::Failed, "203.0.113.9"), State::Free, false),
+            crate::watchdog::SupersedeReason::Failure,
+            "a dead address cannot win a round, and the round's own sample says so",
+        );
+        assert_eq!(
+            cell(&ev(false, false, Some(State::Free)), probes(Sample::Absent, "203.0.113.9"), State::Free, false),
+            crate::watchdog::SupersedeReason::Failure,
+            "`Absent` is no method success either",
+        );
+        assert_eq!(
+            cell(&ev(true, false, Some(State::Free)), probes(Sample::Fast, "203.0.113.10"), State::Free, false),
+            crate::watchdog::SupersedeReason::Failure,
+            "the previous pin was quarantined by a live flow",
+        );
+        assert_eq!(
+            cell(&ev(false, true, Some(State::Free)), probes(Sample::Fast, "203.0.113.10"), State::Free, true),
+            crate::watchdog::SupersedeReason::Failure,
+            "the round was asked for by the §11 failure streak",
+        );
+        assert_eq!(
+            cell(&ev(false, false, Some(State::Free)), probes(Sample::Failed, "203.0.113.9"), State::Tunnel, true),
+            crate::watchdog::SupersedeReason::Failure,
+            "the state moved on a `Failed` verdict for the old route",
+        );
+        assert_eq!(
+            cell(&ev(false, false, Some(State::Tunnel)), probes(Sample::Fast, "203.0.113.9"), State::Free, false),
+            crate::watchdog::SupersedeReason::Preference,
+            "a tunnel -> direct recovery on a working answer is not a discredit",
+        );
+        assert_eq!(
+            cell(&ev(false, false, Some(State::Free)), probes(Sample::Fast, "203.0.113.10"), State::Free, false),
+            crate::watchdog::SupersedeReason::Preference,
+            "the retired address was not a candidate this round, so this round says nothing about it",
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tunnel_commit_pools_the_direct_flows_it_retired_and_never_a_tunnel_flow() {
+        // design 70 + §10.2's origin filter: the move to `Tunnel` retires the
+        // direct address, so direct-origin flows become superseded; the
+        // `via = "node"` flow on the other family is never marked at all.
+        let _pool = crate::watchdog::pool_test_lock();
+        crate::watchdog::drain_superseded_pool();
+        let name = "receipt-tunnel.example";
+        let (_g_direct, direct) = crate::watchdog::register_flow(gate_meta(name));
+        let node = crate::watchdog::FlowMeta { via: "node", ..gate_meta(name) };
+        let (_g_node, tunneled) = crate::watchdog::register_flow(node);
+        let mut row = updated_domain();
+        row.state = State::Tunnel;
+        row.pin = None;
+        let ev = super::imp::RetiredEvidence {
+            prev_addr: Some("203.0.113.9".into()),
+            prev_state: Some(State::Free),
+            quarantined: false,
+            streak_fired: false,
+        };
+        let probes = (round_leg(Sample::Fast, Some("203.0.113.9")), quiet_v6());
+        let now = std::time::Instant::now();
+        let n = super::imp::pool_after_commit(Some(&tunnel_receipt(12)), "A", name, &ev, &row, &probes, false, now);
+        assert_eq!(n, 1, "the direct-origin flow only");
+        assert!(direct.grace().marked());
+        assert!(!tunneled.grace().marked(), "a tunnel-origin flow is never marked by a commit on the other family");
+        assert_eq!(crate::watchdog::superseded_pool_stats(now).entries, 1);
+        crate::watchdog::drain_superseded_pool();
     }
 }
 

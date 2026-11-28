@@ -2,8 +2,8 @@
 // (in-flight bytes frozen), and sustained RTT above the mode threshold.
 
 use crate::live::LiveBytes;
-use crate::tcpinfo::{established, TcpSample};
-use std::collections::HashMap;
+use crate::tcpinfo::{established, tcp_established, TcpSample};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::os::windows::io::RawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,8 +20,25 @@ pub const IP_ONLY_RTT_MS: u32 = 300;
 pub const RETRANS_STALL_BYTES: u64 = 1024;
 
 /// One reset pass never closes more than this many flows: a stall that is
-/// really the peer's fault must not take the whole tunnel down at once.
+/// really the peer's fault must not take the whole tunnel down at once. The same
+/// bound is the only thing that can hold a due pool entry back (§10.3 step 4).
 pub const RESET_CAP: usize = 32;
+
+/// How long a superseded direct flow may stay silent before the reaper closes
+/// it (§25, §26 item 1). Below [`NO_PROGRESS`] on purpose: the route move is
+/// already validated evidence, so what is being waited for is only the
+/// application going quiet on a socket the routing table no longer uses.
+pub const SUPERSEDED_GRACE_MS: u64 = 20_000;
+
+/// How often the reaper loop scans the pool. One loop, one timer, and the scan
+/// being frequent is what makes `RESET_CAP` a safe bound rather than a delay
+/// (§10.3, owner rule 4).
+pub const REAPER_SCAN_MS: u64 = 1_000;
+
+/// How long a latched-but-open flow may sit before §19.3's residency sweep may
+/// close it. Distinct from the grace above: this is capacity housekeeping for
+/// flows the pool does not own, not a route-change verdict.
+pub const LATCHED_FLOW_MAX_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode { Node, SmartDirect, IpDirect }
@@ -274,6 +291,17 @@ pub struct FlowControl {
     /// commit site writes all three mark fields in a single acquisition; every
     /// reader takes one clone of the whole snapshot.
     grace: Mutex<GraceState>,
+    /// §10.3 (S1): the newest application-payload instant in **either**
+    /// direction, mirrored off [`crate::live::LiveBytes`] by this flow's own
+    /// 1 s tick. The payload clocks themselves are private to [`Watchdog`], which
+    /// the copy task owns and the registry never sees, so the reaper can only
+    /// read them through here.
+    payload_at: Mutex<Option<Instant>>,
+    /// The last readable TCP_INFO sample reported `TCPSTATE_ESTABLISHED` — state
+    /// only, no RTT term (§10.3, B1). It starts `true`: the copy loop only exists
+    /// once a socket is connected, so a leg that cannot answer TCP_INFO still
+    /// owes the client an answer and counts as live.
+    established: AtomicBool,
 }
 
 impl FlowControl {
@@ -342,6 +370,54 @@ impl FlowControl {
             g.latched_at = Some(now);
         }
         g.clone()
+    }
+
+    /// §10.3 (P4): the inverse of [`Self::mark_superseded`], used only by the
+    /// pool's defensive insert refusal. The mark goes back to `None` and the
+    /// latch to whatever it was before the mark, under the same lock, so the
+    /// pool can never leave a flow marked-and-unpooled where no decision looks
+    /// at it. Like the mark, this labels; it never closes.
+    pub fn clear_supersede_mark(&self, latch: FlowLatch) -> GraceState {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        g.supersede_reason = None;
+        g.superseded_at = None;
+        g.latch = latch;
+        g.clone()
+    }
+
+    /// The mirrored application-payload clock, either direction; `None` while
+    /// this flow has never carried payload, in which case the grace times from
+    /// the mark alone.
+    pub fn payload_at(&self) -> Option<Instant> {
+        *self.payload_at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The owning tick's write of that mirror (§10.3's write rule). Exactly one
+    /// writer per flow — the reaper and the sweep only ever read it.
+    pub fn note_payload_at(&self, at: Option<Instant>) {
+        *self.payload_at.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
+    /// Is this still a live established connection, as the last readable
+    /// TCP_INFO sample reported? State only (§10.3, B1): the grace pool asks
+    /// whether there is still a socket, which carries no RTT requirement — the
+    /// incident's five sockets had `rtt_us == 0` precisely because the app never
+    /// put a request on the wire.
+    pub fn established(&self) -> bool {
+        self.established.load(Ordering::Relaxed)
+    }
+
+    /// The owning tick's write, from [`crate::tcpinfo::tcp_established`]. A
+    /// sample that could not be read leaves the previous answer alone.
+    pub fn note_established(&self, on: bool) {
+        self.established.store(on, Ordering::Relaxed);
+    }
+
+    /// Has a cancel already been issued for this flow? §10.3's step 1 reads the
+    /// handle's own watch value: a flow that is on its way out is removed from
+    /// the pool, not closed again.
+    pub fn cancel_issued(&self) -> bool {
+        *self.cancel_tx.borrow()
     }
 
     /// §14.5's first two columns: may this flow emit an intent, and if so the
@@ -433,6 +509,27 @@ impl FlowControl {
 
     pub fn cancel(&self) {
         let _ = self.cancel_tx.send(true);
+    }
+}
+
+/// The pool and the panel print a flow, and a raw dump of two mutexes plus a
+/// watch channel would be noise: this is the routing-identity view §19's
+/// `smart-flows` output needs, which is also what a pool log line names.
+impl std::fmt::Debug for FlowControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("FlowControl")
+            .field("id", &self.meta.id)
+            .field("key", &self.meta.key)
+            .field("via", &self.meta.via)
+            .field("route", &self.meta.route)
+            .field("rev", &self.meta.identity.selection_rev)
+            .field("healthy", &self.healthy.load(Ordering::Relaxed))
+            .field("established", &self.established.load(Ordering::Relaxed))
+            .field("carried_payload", &self.payload_at().is_some())
+            .field("latch", &g.latch.label())
+            .field("supersede", &g.supersede_reason.map(|r| r.label()))
+            .finish()
     }
 }
 
@@ -559,6 +656,8 @@ pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
             supersede_reason: None,
             pending_dropped: false,
         }),
+        payload_at: Mutex::new(None),
+        established: AtomicBool::new(true),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (FlowGuard(id), c)
@@ -932,6 +1031,387 @@ pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
     n
 }
 
+// ---- Task 12: the superseded pool and the 1 s grace reaper (§10.3) ----
+
+/// One superseded flow waiting out its silence deadline.
+///
+/// Membership here — and nothing else — is what makes a flow a reaper candidate.
+/// The `healthy` flag, the latch label, the reason and the gate are never
+/// consulted by the decision: the incident's five sockets were healthy, so any
+/// decision that read a health flag would have reached none of them (§10.3).
+#[derive(Debug, Clone)]
+pub struct SupersededEntry {
+    /// The registry key this entry was taken under.
+    pub id: u64,
+    pub control: Arc<FlowControl>,
+    /// When the commit retired the address this flow was dialling.
+    pub superseded_at: Instant,
+    /// The `rev_new` of that commit, and the only rev the stamp rule compares
+    /// against (§10.2, P2): this design never reads the live row's rev.
+    pub rev: u64,
+    pub reason: SupersedeReason,
+    /// The newest application-payload mirror the reaper has seen. The silence
+    /// clock runs from the later of this and `superseded_at`.
+    pub payload_at: Option<Instant>,
+}
+
+fn pool() -> &'static Mutex<HashMap<u64, SupersededEntry>> {
+    static POOL: OnceLock<Mutex<HashMap<u64, SupersededEntry>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Default)]
+struct ReaperCounters {
+    scans: AtomicU64,
+    closed: AtomicU64,
+    deferred_by_cap: AtomicU64,
+    dropped_ended: AtomicU64,
+    panics: AtomicU64,
+}
+
+fn counters() -> &'static ReaperCounters {
+    static C: OnceLock<ReaperCounters> = OnceLock::new();
+    C.get_or_init(ReaperCounters::default)
+}
+
+/// The engine's reaper counters (§23's `reaper { scans, closed, deferred_by_cap,
+/// panics }`). They are counters, not a log line: a scan that died and a scan
+/// that found nothing must be distinguishable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaperStats {
+    pub scans: u64,
+    pub closed: u64,
+    pub deferred_by_cap: u64,
+    pub dropped_ended: u64,
+    pub panics: u64,
+}
+
+pub fn reaper_stats() -> ReaperStats {
+    let c = counters();
+    ReaperStats {
+        scans: c.scans.load(Ordering::Relaxed),
+        closed: c.closed.load(Ordering::Relaxed),
+        deferred_by_cap: c.deferred_by_cap.load(Ordering::Relaxed),
+        dropped_ended: c.dropped_ended.load(Ordering::Relaxed),
+        panics: c.panics.load(Ordering::Relaxed),
+    }
+}
+
+/// `superseded_pool { entries, oldest_silence_ms }` (§23): the pool's size
+/// against the flow cap, and how long the closest entry has been silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStats {
+    pub entries: usize,
+    pub oldest_silence_ms: u64,
+}
+
+pub fn superseded_pool_stats(now: Instant) -> PoolStats {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    PoolStats {
+        entries: p.len(),
+        oldest_silence_ms: p.values().map(|e| silence_ms(e, now)).max().unwrap_or(0),
+    }
+}
+
+/// How long this entry has carried no application payload, measured from the
+/// later of the mark and the last payload (§10.3's owner wording).
+fn silence_ms(entry: &SupersededEntry, now: Instant) -> u64 {
+    let anchor = entry.payload_at.unwrap_or(entry.superseded_at).max(entry.superseded_at);
+    now.saturating_duration_since(anchor).as_millis() as u64
+}
+
+/// Mark this domain's superseded direct-origin flows and put them in the pool.
+/// It performs **no** `ResetGate` operation — neither `ready()` nor `commit()` —
+/// at any entry count (§10.3 step 0, D32): the `smart:{profile}:{domain}` key
+/// belongs to the §15 emergency pass alone, and a close driven by a validated
+/// route move must never wait behind that pass's cooldown.
+///
+/// `rev_new` is the rev the calling commit published, per §10.2, and
+/// `published` is the route that commit wrote (`smart::route_id_for` of the row
+/// it committed). Both are the commit's own facts rather than a read of the live
+/// row: the netstack's install may not have landed yet, and a mismatch measured
+/// against the old route would call a retired flow current.
+///
+/// Returns the number of entries this commit now holds, which is also the
+/// marking count. Like marking itself, this closes nothing.
+pub fn pool_superseded(
+    profile: &str,
+    domain: &str,
+    rev_new: u64,
+    published: crate::smart::RouteId,
+    reason: SupersedeReason,
+    now: Instant,
+) -> usize {
+    // The pool is keyed by flow id and can only hold flows the registry holds,
+    // and the registry is bounded by the flow gate, so `MAX_CONCURRENT_FLOWS` is
+    // the pool's bound by construction. The bound is still checked on insert so
+    // the refusal path is a code path and not an assumption.
+    pool_superseded_bounded(profile, domain, rev_new, published, reason, now, crate::relay::MAX_CONCURRENT_FLOWS)
+}
+
+fn pool_superseded_bounded(
+    profile: &str,
+    domain: &str,
+    rev_new: u64,
+    published: crate::smart::RouteId,
+    reason: SupersedeReason,
+    now: Instant,
+    cap: usize,
+) -> usize {
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| {
+            c.meta.profile == profile
+                && c.meta.domain.as_deref() == Some(domain)
+                // §10.2: the origin filter is absolute. Only a direct-origin
+                // flow is marked here — never a tunnel flow, never a reject.
+                && c.meta.via == "direct"
+                // Superseded means the route or the rev this flow was dialled
+                // under is not the one the commit published (§10.2's filter, on
+                // `ProbeIdentity`, which is where the dial-time route and rev are
+                // recorded).
+                && (c.meta.identity.route != Some(published)
+                    || c.meta.identity.selection_rev != rev_new)
+        })
+        .cloned()
+        .collect();
+
+    let mut pooled = 0;
+    for c in hits {
+        let id = c.meta.id;
+        let seen = pool().lock().unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|e| (e.rev, e.superseded_at));
+        let before = c.grace().latch;
+        // §10.2's stamp rule, on the entry's rev and never the live row's: a
+        // receipt at the same rev re-labels without pushing the grace clock out,
+        // only a newer commit restarts it.
+        let stamp = match seen {
+            Some((entry_rev, entry_at)) if rev_new <= entry_rev => {
+                if rev_new < entry_rev {
+                    // A late receipt from an older round changes nothing.
+                    continue;
+                }
+                entry_at
+            }
+            _ => now,
+        };
+        // One lock writes mark + stamp + label (Task 11), and the stamp written
+        // is read back out of that same snapshot, so the field and the entry
+        // cannot disagree.
+        let marked = c.mark_superseded(reason, stamp);
+        let entry = SupersededEntry {
+            id,
+            control: c.clone(),
+            superseded_at: marked.superseded_at.unwrap_or(stamp),
+            rev: rev_new,
+            reason,
+            payload_at: c.payload_at(),
+        };
+        let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        if !p.contains_key(&id) && p.len() >= cap {
+            // P4: the refusal path is closed, not fatal. No entry is added, and
+            // the mark goes back where it was, so no marked-and-unpooled flow is
+            // ever left for a decision to trip over.
+            drop(p);
+            c.clear_supersede_mark(before);
+            tracing::warn!("watchdog: pool insert refused at bound ({cap}): {domain} flow {id}");
+            continue;
+        }
+        p.insert(id, entry);
+        pooled += 1;
+    }
+    pooled
+}
+
+/// One reaper pass: closes at most `cap` superseded flows and reports how many.
+///
+/// The decision order is §10.3's, and it reads exactly three facts about the
+/// flow: whether the registry still holds it, whether its payload mirror moved,
+/// and whether its TCP state is still ESTABLISHED. `healthy`, the latch label,
+/// the reason and the gate are deliberately not consulted.
+pub fn reap_superseded(now: Instant, cap: usize) -> usize {
+    let entries: Vec<SupersededEntry> = pool()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values().cloned().collect();
+    let alive: HashSet<u64> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .keys().copied().collect();
+
+    let mut gone: Vec<u64> = Vec::new();
+    let mut kept: Vec<(u64, Option<Instant>)> = Vec::new();
+    let mut due: Vec<SupersededEntry> = Vec::new();
+    for entry in entries {
+        // Step 1: the registry is the flow's lifetime. A flow the registry has
+        // lost, or whose cancel is already out, leaves the pool with nothing
+        // decided — the pool keeps no handle for a dead flow.
+        if !alive.contains(&entry.id) || entry.control.cancel_issued() {
+            gone.push(entry.id);
+            continue;
+        }
+        // Step 2: application payload in either direction restarts the silence
+        // clock, and the entry adopts the newest mirror the tick published.
+        let mirror = entry.control.payload_at();
+        if mirror.is_some_and(|p| entry.payload_at.map_or(true, |old| p > old)) {
+            kept.push((entry.id, mirror));
+            continue;
+        }
+        // Step 3: silence since the later of the mark and the last payload, on a
+        // socket that is still ESTABLISHED — state only, no RTT term (B1).
+        if silence_ms(&entry, now) >= SUPERSEDED_GRACE_MS && entry.control.established() {
+            due.push(entry);
+        }
+    }
+
+    // Step 4: the cap is the only thing that holds a due entry back, oldest
+    // supersession first; what it holds back stays pooled, clocks intact.
+    due.sort_by_key(|e| e.superseded_at);
+    let closed = due.len().min(cap);
+    let deferred = due.len() - closed;
+    let dropped = gone.len();
+
+    // Step 5: `cancel()` is the only close in this design and the only thing the
+    // pool ever does to a flow besides holding a handle. `ResetGate` appears
+    // nowhere on this path.
+    let mut close: Vec<u64> = Vec::new();
+    for e in due.into_iter().take(closed) {
+        e.control.cancel();
+        close.push(e.id);
+    }
+    {
+        let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        for id in gone.into_iter().chain(close) { p.remove(&id); }
+        for (id, at) in kept {
+            if let Some(e) = p.get_mut(&id) { e.payload_at = at; }
+        }
+    }
+
+    let c = counters();
+    c.closed.fetch_add(closed as u64, Ordering::Relaxed);
+    c.deferred_by_cap.fetch_add(deferred as u64, Ordering::Relaxed);
+    c.dropped_ended.fetch_add(dropped as u64, Ordering::Relaxed);
+    if closed > 0 {
+        tracing::info!("watchdog: superseded grace expired: closed {closed} stale flow(s)");
+    }
+    closed
+}
+
+/// Has `at` been behind us for at least `limit_ms`?
+fn overdue(at: Option<Instant>, now: Instant, limit_ms: u64) -> bool {
+    at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(limit_ms))
+}
+
+/// The pool's silence predicate read from the live mirror (§19.3, P5). A flow
+/// the pool refused, and a `ProbePending` row that was marked, share one clock
+/// with the pool: a flow that resumed carrying payload is not swept despite its
+/// latch.
+fn silence_expired(control: &FlowControl, superseded_at: Option<Instant>, now: Instant, limit_ms: u64) -> bool {
+    let Some(at) = superseded_at else { return false };
+    let anchor = control.payload_at().map_or(at, |p| at.max(p));
+    now.saturating_duration_since(anchor) >= Duration::from_millis(limit_ms)
+}
+
+/// §19.3's residency pass, run by the reaper's loop: one registry walk per scan
+/// that closes latched-but-open flows which have outstayed their bound.
+///
+/// The pool is exempt — a pooled flow's close is the pool pass's business, and
+/// this pass never reaps one or relabels it — as is `Normal`. A marked flow
+/// outside the pool is judged by the pool's own silence predicate, not by its
+/// latch's residence time.
+pub fn sweep_latched(now: Instant, cap: usize) -> usize {
+    let flows: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values().cloned().collect();
+    let pooled: HashSet<u64> = pool().lock().unwrap_or_else(|e| e.into_inner())
+        .keys().copied().collect();
+
+    let mut victims: Vec<Arc<FlowControl>> = Vec::new();
+    for c in flows {
+        if pooled.contains(&c.meta.id) {
+            continue;
+        }
+        let g = c.grace();
+        let due = match g.latch {
+            FlowLatch::Normal => false,
+            FlowLatch::ProbePending => {
+                if g.marked() {
+                    silence_expired(&c, g.superseded_at, now, LATCHED_FLOW_MAX_MS)
+                } else {
+                    overdue(g.latched_at, now, PROBE_PENDING_MAX_MS)
+                }
+            }
+            FlowLatch::Superseded => silence_expired(&c, g.superseded_at, now, LATCHED_FLOW_MAX_MS),
+            FlowLatch::NoAlternative
+            | FlowLatch::Committed
+            | FlowLatch::GateRefused
+            | FlowLatch::HostsFailed
+            | FlowLatch::StaleGeneration
+            | FlowLatch::Abandoned => overdue(g.latched_at, now, LATCHED_FLOW_MAX_MS),
+        };
+        if due { victims.push(c); }
+    }
+    let n = victims.len().min(cap);
+    for c in victims.into_iter().take(n) { c.cancel(); }
+    if n > 0 {
+        tracing::info!("watchdog: residency sweep closed {n} latched flow(s)");
+    }
+    n
+}
+
+/// One scan's synchronous body: the pool pass, then the residency pass. The
+/// reaper loop calls this; both passes are separately callable because a caller
+/// that wants to prove one of them must not have to arrange the other.
+pub fn reap_and_sweep(now: Instant) {
+    reap_superseded(now, RESET_CAP);
+    sweep_latched(now, RESET_CAP);
+}
+
+/// The reaper loop: one scan every [`REAPER_SCAN_MS`], the whole body inside
+/// `catch_unwind`, and no exit path but shutdown.
+///
+/// This loop is the only thing that closes a superseded socket, so a scan that
+/// unwinds is counted and followed by the next one — the loop is never itself the
+/// thing that dies (P6). A scan's panic may leave an entry in the pool; it does
+/// not corrupt it, and the next scan sees the same clocks.
+pub async fn reaper_loop<F>(body: F)
+where
+    F: Fn(Instant) + Send + 'static,
+{
+    let mut tick = tokio::time::interval(Duration::from_millis(REAPER_SCAN_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        counters().scans.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(now))).is_err() {
+            counters().panics.fetch_add(1, Ordering::Relaxed);
+            tracing::error!("watchdog: superseded scan panicked, continuing");
+        }
+    }
+}
+
+/// The engine's one reaper task, spawned at the same point as the other
+/// background tasks. One loop per process, no per-domain or per-round loop
+/// anywhere.
+pub fn spawn_reaper() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(reaper_loop(reap_and_sweep))
+}
+
+/// Test seam: the pool is one process-wide map with no scope, so every test that
+/// reads it owns one lock and starts from an empty pool. `probe`'s receipt tests
+/// take the same lock, being in the same binary.
+#[cfg(test)]
+pub(crate) fn pool_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn drain_superseded_pool() {
+    pool().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Which reset a trigger asks for. The route alone is not enough: B
 /// (`NoResponse`) means the node leg looked healthy and nothing came back, so
 /// it must never blame the node — a smart-managed flow recovers through a change
@@ -1055,16 +1535,35 @@ where
                 let (from_app, to_app) = live.app_totals();
                 let (client_at, upstream_at) = live.app_times();
                 watchdog.note_app_bytes(from_app, to_app, client_at, upstream_at);
+                // §10.3 (S1): the grace pool's payload clock is mirrored here,
+                // beside `healthy`. This is its only writer: the `Watchdog` and
+                // the socket belong to this task, so the reaper and the residency
+                // sweep can reach a flow's payload instants through this mirror
+                // and nothing else.
+                control.note_payload_at(client_at.max(upstream_at));
                 // B is payload-only, not sample-based: it is checked every tick,
                 // whatever the sample says. A socket whose TCP_INFO cannot be read
                 // (or whose RttUs is 0) still owes the client an answer.
                 let b = watchdog.check_no_response(now);
                 let mut trigger = b;
-                if let Ok(sample) = source.sample(socket) {
-                    let t = watchdog.observe(&sample, now);
-                    if b == Trigger::None {
-                        trigger = t;
+                match source.sample(socket) {
+                    Ok(sample) => {
+                        // The liveness mirror asks the state question and nothing
+                        // else (B1): an ESTABLISHED socket that never measured a
+                        // round trip is still a socket, which is exactly the shape
+                        // of the five stale ones. `observe` keeps its own stricter
+                        // test below, because that one is blaming a route.
+                        control.note_established(tcp_established(&sample));
+                        let t = watchdog.observe(&sample, now);
+                        if b == Trigger::None {
+                            trigger = t;
+                        }
                     }
+                    // A leg whose TCP_INFO cannot be read keeps the previous
+                    // answer, and that answer starts `true`: this loop only exists
+                    // once a socket is connected, so an unreadable leg still owes
+                    // the client an answer and stays closable.
+                    Err(_) => {}
                 }
                 if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall) {
                     // A breached flow stops counting towards the probe gate
@@ -1893,6 +2392,33 @@ mod tests {
                 Ok(self.second)
             } else {
                 Ok(self.first)
+            }
+        }
+    }
+
+    /// A source that answers for the first tick and cannot be read afterwards:
+    /// the mirror rule says a failed sample leaves the last answer alone.
+    struct LosingSource {
+        first: TcpSample,
+        calls: AtomicU64,
+    }
+
+    impl LosingSource {
+        fn new(first: TcpSample) -> Self {
+            Self { first, calls: AtomicU64::new(0) }
+        }
+        fn calls(&self) -> u64 {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl TcpInfoSource for LosingSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                Ok(self.first)
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no TCP_INFO"))
             }
         }
     }
@@ -2927,5 +3453,647 @@ mod tests {
         assert_eq!(w.observe(&stuck, t0 + Duration::from_secs(60)), Trigger::NoResponse);
         let s = w.last_sample().expect("the sample is kept for the caller");
         assert_eq!((s.rtt_us, s.bytes_in_flight, s.bytes_retrans), (12_345, 8192, 77));
+    }
+
+    // ---- Task 12: the superseded pool and the 1 s reaper (§10.3) ----
+
+    /// A smart-managed direct flow of profile `A` under `domain`, dialled at row
+    /// rev `rev`, with `via` as the origin filter's input.
+    fn pool_meta(domain: &str, via: &'static str, rev: u64) -> FlowMeta {
+        let mut m = smart_meta(domain);
+        m.via = via;
+        m.identity.selection_rev = rev;
+        m
+    }
+
+    /// The route these cells tell `pool_superseded` a commit published: the
+    /// fixture flow's own dialled identity route. So a flow dialled at the
+    /// commit's rev is current, and the rev half of §10.2's mismatch is what does
+    /// the work here; the route half is exercised by the probe-side cells, where
+    /// the route comes from the row the round committed.
+    fn published_route() -> RouteId {
+        smart_meta("published-route.example").identity.route.expect("the fixture carries its route")
+    }
+
+    /// The pool has no scope — it is one process-wide map keyed by flow id — so
+    /// every test that reads it owns one lock and starts from an empty pool.
+    fn pool_serial() -> std::sync::MutexGuard<'static, ()> {
+        pool_test_lock()
+    }
+
+    fn pool_entry(id: u64) -> Option<SupersededEntry> {
+        pool().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+    }
+
+    #[test]
+    fn a_verified_commit_pools_the_stale_direct_flows_and_closes_nothing() {
+        // §10.2 + design 39/44: marking is not closing, the origin filter is
+        // absolute, and nothing in the pool path touches the gate.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-mark.example";
+        let t0 = Instant::now();
+        let (g_stale, stale) = register_flow(pool_meta(domain, "direct", 7));
+        let (g_fresh, fresh) = register_flow(pool_meta(domain, "direct", 9));
+        let (g_tunnel, tunnel) = register_flow(pool_meta(domain, "node", 7));
+        let (g_reject, reject) = register_flow(pool_meta(domain, "reject", 7));
+        let (g_other, other) = register_flow(pool_meta("pool-mark-other.example", "direct", 7));
+
+        let gate = ResetGate::default();
+        let key = format!("smart:A:{domain}");
+        assert!(gate.ready(&key, t0), "the ladder starts untouched");
+
+        let n = pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0);
+        assert_eq!(n, 1, "only the stale direct-origin flow of this domain");
+        let grace = stale.grace();
+        assert_eq!(grace.latch, FlowLatch::Superseded);
+        assert_eq!(grace.supersede_reason, Some(SupersedeReason::Failure));
+        assert_eq!(grace.superseded_at, Some(t0), "the mark and its stamp are one snapshot");
+        for c in [&fresh, &tunnel, &reject, &other] {
+            assert!(
+                !c.grace().marked(),
+                "via={} rev={} is outside the marking rule",
+                c.meta.via,
+                c.meta.identity.selection_rev,
+            );
+        }
+
+        let entry = pool_entry(stale.meta.id).expect("the stale flow is pooled");
+        assert_eq!(
+            (entry.id, entry.rev, entry.reason),
+            (stale.meta.id, 9, SupersedeReason::Failure),
+        );
+        assert_eq!(entry.superseded_at, t0);
+        assert_eq!(entry.payload_at, stale.payload_at(), "the entry copies the mirror");
+
+        for c in [&stale, &fresh, &tunnel, &reject, &other] {
+            assert!(!c.cancel_issued(), "no commit site closes a flow");
+        }
+        // §10.3 step 0 (D32): neither `ready()` nor `commit()` is reachable from
+        // the pool, so the domain's cooldown is exactly what it was before.
+        assert!(gate.ready(&key, t0 + Duration::from_secs(1)), "pooling spent no ladder step");
+
+        drop((g_stale, g_fresh, g_tunnel, g_reject, g_other));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn five_stale_established_flows_close_on_one_scan_the_shipped_primitive_cannot() {
+        // §10.1 + design 40/68(c): the five `.10.66` sockets are healthy, idle and
+        // established. `cancel_unhealthy_scope` refuses them; the reaper never
+        // asks, and it needs neither the flow's tick nor a gate token.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-five.example";
+        let t0 = Instant::now();
+        let mut guards = Vec::new();
+        let mut flows = Vec::new();
+        for _ in 0..5 {
+            let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+            guards.push(g);
+            flows.push(c);
+        }
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), 5);
+        let scope = ResetScope::Smart {
+            domain: domain.into(),
+            profile: "A".into(),
+            route: RouteId { state: sv_smart::State::Free, pin_fp: 4 },
+        };
+        assert_eq!(
+            cancel_unhealthy_scope(&scope, RESET_CAP),
+            0,
+            "every one of them is still healthy, so the shipped primitive reaches none",
+        );
+        assert!(flows.iter().all(|c| c.is_healthy()));
+
+        let before = reaper_stats();
+        let closed = reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS), RESET_CAP);
+        assert_eq!(closed, 5, "one scan closes all five, and the cap is not reached");
+        assert!(flows.iter().all(|c| c.cancel_issued()));
+        assert!(pool().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        let after = reaper_stats();
+        assert_eq!(after.closed - before.closed, 5);
+        assert_eq!(after.deferred_by_cap - before.deferred_by_cap, 0);
+        drop(guards);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_stamp_rule_reads_the_entry_rev_not_the_live_row() {
+        // §10.2 (P2): a re-mark at the entry's own rev keeps the grace clock, a
+        // newer rev refreshes it, and an older receipt never overwrites a newer
+        // stamp. Nothing here reads `Domain::selection_rev`.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-rev.example";
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        let t0 = Instant::now();
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Preference, t0), 1);
+        let first = pool_entry(c.meta.id).expect("pooled").superseded_at;
+
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(
+            pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t1),
+            1,
+            "the same rev re-marks the same entry, it does not add a second",
+        );
+        let again = pool_entry(c.meta.id).expect("still one entry");
+        assert_eq!(again.superseded_at, first, "a same-rev re-mark cannot push the grace clock out");
+        assert_eq!(again.rev, 9);
+        assert_eq!(again.reason, SupersedeReason::Failure, "the newer commit names the route change");
+        assert_eq!(c.grace().superseded_at, Some(first), "and the field agrees with the entry");
+
+        let t2 = t0 + Duration::from_secs(12);
+        pool_superseded("A", domain, 11, published_route(), SupersedeReason::Failure, t2);
+        let bumped = pool_entry(c.meta.id).expect("still one entry");
+        assert_eq!((bumped.rev, bumped.superseded_at), (11, t2), "a newer commit restarts the grace");
+
+        let t3 = t0 + Duration::from_secs(20);
+        pool_superseded("A", domain, 10, published_route(), SupersedeReason::Failure, t3);
+        let late = pool_entry(c.meta.id).expect("still one entry");
+        assert_eq!((late.rev, late.superseded_at), (11, t2), "a receipt from an older round changes nothing");
+        assert_eq!(c.grace().superseded_at, Some(t2), "nor does it move the field");
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn payload_progress_keeps_a_pooled_flow_and_moves_its_clock() {
+        // §10.3 decision 2 + design 42/76: application bytes in either direction
+        // restart the silence clock, and the entry keeps the newest mirror.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-progress.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        pool_superseded("A", domain, 9, published_route(), SupersedeReason::Preference, t0);
+        let active_at = t0 + Duration::from_millis(19_000);
+        c.note_payload_at(Some(active_at));
+
+        let closed = reap_superseded(t0 + Duration::from_millis(21_000), RESET_CAP);
+        assert_eq!(closed, 0, "a flow that carried payload after the commit is not due");
+        assert!(!c.cancel_issued());
+        let entry = pool_entry(c.meta.id).expect("still pooled");
+        assert_eq!(entry.payload_at, Some(active_at), "the scan stored the newer mirror");
+
+        let closed = reap_superseded(active_at + Duration::from_millis(SUPERSEDED_GRACE_MS + 1_000), RESET_CAP);
+        assert_eq!(closed, 1, "silence for grace plus one scan closes it, ~t0+40 s");
+        assert!(c.cancel_issued());
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_cap_defers_a_due_flow_to_the_next_scan_and_no_ladder_stands_in_front() {
+        // §10.3 steps 4-5 + design 43/75: the cap is the only thing that holds a
+        // due entry back, the deferred entry stays pooled with its clocks, and a
+        // `smart:` token the emergency pass already spent cannot delay a close.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let older = "pool-cap-a.example";
+        let newer = "pool-cap-b.example";
+        let t0 = Instant::now();
+        let (g_a, a) = register_flow(pool_meta(older, "direct", 7));
+        let (g_b, b) = register_flow(pool_meta(newer, "direct", 7));
+        pool_superseded("A", older, 9, published_route(), SupersedeReason::Failure, t0);
+        pool_superseded("A", newer, 9, published_route(), SupersedeReason::Failure, t0 + Duration::from_secs(3));
+
+        let gate = ResetGate::default();
+        let key = format!("smart:A:{older}");
+        let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 3_001);
+        gate.commit(&key, scan);
+        assert!(!gate.ready(&key, scan), "the §15 pass is inside its cooldown");
+
+        let before = reaper_stats();
+        assert_eq!(reap_superseded(scan, 1), 1, "one close per scan, oldest superseded_at first");
+        assert!(a.cancel_issued(), "the older supersession is the victim, on the domain whose cooldown is spent");
+        assert!(!b.cancel_issued(), "the cap holds this one back");
+        let held = pool_entry(b.meta.id).expect("a deferred entry stays pooled");
+        assert_eq!(held.superseded_at, t0 + Duration::from_secs(3), "with its clocks intact");
+        assert_eq!(reaper_stats().deferred_by_cap - before.deferred_by_cap, 1);
+
+        let next = scan + Duration::from_millis(REAPER_SCAN_MS);
+        assert_eq!(reap_superseded(next, 1), 1, "and it is examined again on the very next scan");
+        assert!(b.cancel_issued(), "a pooled close never waits on a cooldown");
+        assert!(!gate.ready(&key, next), "and the pool path spent nothing on it");
+        drop((g_a, g_b));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn an_ended_or_already_cancelled_flow_leaves_the_pool_without_a_decision() {
+        // §10.3 decision 1 + design 78: an entry leaves by ending or by an
+        // already-issued cancel, and the pool keeps no handle for a dead flow.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let (g_end, ended) = register_flow(pool_meta("pool-cancelled.example", "direct", 7));
+        let (g_gone, _gone) = register_flow(pool_meta("pool-ended.example", "direct", 7));
+        pool_superseded("A", "pool-cancelled.example", 9, published_route(), SupersedeReason::Failure, t0);
+        pool_superseded("A", "pool-ended.example", 9, published_route(), SupersedeReason::Failure, t0);
+        assert_eq!(superseded_pool_stats(t0).entries, 2);
+
+        // The flow's own scope ended: `FlowGuard`'s drop called `unregister_flow`.
+        drop(g_gone);
+        // And this one was closed by an earlier scan.
+        ended.cancel();
+
+        let before = reaper_stats();
+        let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1);
+        assert_eq!(reap_superseded(scan, RESET_CAP), 0, "a gone flow is removed, not decided");
+        assert_eq!(superseded_pool_stats(scan).entries, 0, "the pool holds no Arc for a dead flow");
+        assert!(reaper_stats().dropped_ended - before.dropped_ended >= 2);
+        drop(g_end);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_liveness_test_is_the_tcp_state_and_not_the_rtt() {
+        // §10.3 (B1) + design 68(d): ESTABLISHED with `rtt_us: 0` is the
+        // incident's own shape and is closable; a socket that is no longer
+        // ESTABLISHED is ended by its own copy loop, never by the reaper.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let (g_idle, idle) = register_flow(pool_meta("pool-state4.example", "direct", 7));
+        let (g_closing, closing) = register_flow(pool_meta("pool-state5.example", "direct", 7));
+        let no_rtt = TcpSample {
+            state: 4, rtt_us: 0, bytes_in_flight: 0,
+            bytes_retrans: 0, timeout_episodes: 0, bytes_in: 0, bytes_out: 0,
+        };
+        // `TcpSample::state` is a `TCPSTATE`: 4 = ESTABLISHED, 5 = FIN_WAIT_1.
+        // (`MIB_TCP_STATE`, which numbers ESTABLISHED as 5, is a different enum.)
+        let fin_wait = TcpSample { state: 5, rtt_us: 9_000, ..no_rtt };
+        idle.note_established(crate::tcpinfo::tcp_established(&no_rtt));
+        closing.note_established(crate::tcpinfo::tcp_established(&fin_wait));
+        assert!(
+            !crate::tcpinfo::established(&no_rtt),
+            "the blame path still refuses a sample that measured no RTT",
+        );
+        assert!(idle.established() && !closing.established());
+
+        pool_superseded("A", "pool-state4.example", 9, published_route(), SupersedeReason::Failure, t0);
+        pool_superseded("A", "pool-state5.example", 9, published_route(), SupersedeReason::Failure, t0);
+        let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1);
+        assert_eq!(reap_superseded(scan, RESET_CAP), 1);
+        assert!(
+            idle.cancel_issued(),
+            "state 4 with rtt_us 0 is still a live socket, which is the whole liveness test",
+        );
+        assert!(!closing.cancel_issued(), "FIN_WAIT_1 is not closed by the reaper");
+        assert!(pool_entry(closing.meta.id).is_some(), "a not-due entry stays pooled");
+        drop((g_idle, g_closing));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn a_mirror_that_advanced_since_the_stored_clock_is_kept() {
+        // §10.3 (P7) + design 77: the scan re-reads the mirror at the decision
+        // point, so a payload arrival the entry has not stored yet saves the flow.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-race.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0);
+        let active_at = t0 + Duration::from_millis(19_000);
+        c.note_payload_at(Some(active_at));
+        let scan = t0 + Duration::from_millis(21_000);
+        assert_eq!(
+            reap_superseded(scan, RESET_CAP),
+            0,
+            "no flow whose mirror advanced past the stored instant is closed",
+        );
+        assert_eq!(pool_entry(c.meta.id).expect("kept").payload_at, Some(active_at));
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn a_pool_insert_at_the_bound_clears_the_mark_instead_of_stranding_a_socket() {
+        // §10.3 (P4) + design 79: the refusal path is closed, not fatal. The flow
+        // goes back unmarked, so no decision ever looks at a marked-and-unpooled
+        // socket that nothing owns.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-bound.example";
+        let t0 = Instant::now();
+        let (g_a, a) = register_flow(pool_meta(domain, "direct", 7));
+        let (g_b, b) = register_flow(pool_meta(domain, "direct", 7));
+        let n = pool_superseded_bounded("A", domain, 9, published_route(), SupersedeReason::Failure, t0, 1);
+        assert_eq!(n, 1, "one entry fits");
+        assert_eq!(superseded_pool_stats(t0).entries, 1);
+        let refused = if a.grace().marked() { &b } else { &a };
+        assert_eq!(
+            [&a, &b].iter().filter(|c| c.grace().marked()).count(),
+            1,
+            "the refused flow's mark is cleared",
+        );
+        assert_eq!(refused.grace().latch, FlowLatch::Normal, "the pre-mark latch comes back");
+        assert_eq!(refused.grace().superseded_at, None);
+        assert!(pool_entry(refused.meta.id).is_none(), "and it is not in the pool");
+        drop((g_a, g_b));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn thirty_three_silent_entries_take_two_scans_and_the_residual_is_not_relabelled() {
+        // design 71: one scan closes `RESET_CAP` and leaves the 33rd pooled — same
+        // entry, same `superseded_at`, not `Committed`, not swept — and the very
+        // next scan, 1 s later in the real loop, closes that one too.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-cap33.example";
+        let t0 = Instant::now();
+        let mut guards = Vec::new();
+        let mut flows = Vec::new();
+        for _ in 0..RESET_CAP + 1 {
+            let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+            guards.push(g);
+            flows.push(c);
+        }
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Preference, t0), RESET_CAP + 1);
+
+        let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1);
+        let before = reaper_stats();
+        assert_eq!(reap_superseded(scan, RESET_CAP), RESET_CAP, "one scan closes the cap, no more");
+        let closed = flows.iter().filter(|c| c.cancel_issued()).count();
+        assert_eq!(closed, RESET_CAP);
+        let residual = flows.iter().find(|c| !c.cancel_issued()).expect("one flow is left pooled");
+        let held = pool_entry(residual.meta.id).expect("and it stays pooled");
+        assert_eq!(held.superseded_at, t0, "with its clocks intact");
+        assert_eq!(residual.grace().latch, FlowLatch::Superseded, "the cap residual is not relabelled Committed");
+        assert_eq!(reaper_stats().deferred_by_cap - before.deferred_by_cap, 1);
+
+        assert_eq!(reap_superseded(scan + Duration::from_millis(REAPER_SCAN_MS), RESET_CAP), 1);
+        assert!(residual.cancel_issued(), "the next scan closes it");
+        drop(guards);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_pool_stays_inside_the_flow_cap() {
+        // §10.3 / design 79: the pool is keyed by flow id and can only hold
+        // registry-resident flows, so 512 is its bound by construction — and the
+        // defensive refusal still leaves the mark cleared, not marked-and-unpooled.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-cap512.example";
+        let cap = crate::relay::MAX_CONCURRENT_FLOWS;
+        let t0 = Instant::now();
+        let mut guards = Vec::new();
+        let mut flows = Vec::new();
+        for _ in 0..cap + 1 {
+            let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+            guards.push(g);
+            flows.push(c);
+        }
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), cap);
+        assert_eq!(superseded_pool_stats(t0).entries, cap, "entries.len() <= MAX_CONCURRENT_FLOWS");
+        assert_eq!(flows.iter().filter(|c| !c.grace().marked()).count(), 1, "the extra insert was refused");
+        let pooled = pool().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            flows.iter().all(|c| !c.grace().marked() || pooled.contains_key(&c.meta.id)),
+            "no flow is left marked and unpooled",
+        );
+        drop(pooled);
+        drop(guards);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_residency_sweep_closes_latched_flows_and_never_touches_the_pool() {
+        // §19.3 + design 81: one pass per scan, one intent per latch, a cap on
+        // closes, and a pooled flow is the reaper's business only.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let resident = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let pending_old = t0 - Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000);
+        let mut guards = Vec::new();
+        let mut due = Vec::new();
+        for (i, latch) in [
+            FlowLatch::NoAlternative,
+            FlowLatch::Committed,
+            FlowLatch::GateRefused,
+            FlowLatch::HostsFailed,
+            FlowLatch::StaleGeneration,
+            FlowLatch::Abandoned,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (g, c) = register_flow(pool_meta(&format!("sweep-{i}.example"), "direct", 7));
+            seed_grace(&c, GraceState {
+                latch,
+                latched_at: Some(resident),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: false,
+            });
+            guards.push(g);
+            due.push(c);
+        }
+        // Both ProbePending rows: the dropped intent, and the N2 backstop.
+        for dropped in [true, false] {
+            let (g, c) = register_flow(pool_meta(&format!("sweep-pending-{dropped}.example"), "direct", 7));
+            seed_grace(&c, GraceState {
+                latch: FlowLatch::ProbePending,
+                latched_at: Some(pending_old),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: dropped,
+            });
+            guards.push(g);
+            due.push(c);
+        }
+        // Never swept: Normal, a fresh ProbePending, and the pooled flow whose
+        // residency clock is already overdue.
+        let (g_normal, normal) = register_flow(pool_meta("sweep-normal.example", "direct", 7));
+        let (g_young, young) = register_flow(pool_meta("sweep-young.example", "direct", 7));
+        seed_grace(&young, GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(t0 - Duration::from_millis(PROBE_PENDING_MAX_MS - 1_000)),
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: false,
+        });
+        let (g_pooled, pooled) = register_flow(pool_meta("sweep-pooled.example", "direct", 7));
+        pool_superseded("A", "sweep-pooled.example", 9, published_route(), SupersedeReason::Failure, t0);
+        seed_grace(&pooled, GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(pending_old),
+            superseded_at: Some(t0),
+            supersede_reason: Some(SupersedeReason::Failure),
+            pending_dropped: false,
+        });
+
+        let closed = sweep_latched(t0, RESET_CAP);
+        assert!(closed >= due.len(), "the six terminal latches plus both ProbePending rows close, got {closed}");
+        for c in &due {
+            assert!(c.cancel_issued(), "a {} latch past its bound is swept", c.grace().latch.label());
+        }
+        for c in [&normal, &young, &pooled] {
+            assert!(!c.cancel_issued(), "a {} latch is not swept", c.grace().latch.label());
+        }
+        assert_eq!(
+            pooled.grace().latch,
+            FlowLatch::ProbePending,
+            "the sweep never relabels a pooled flow, and never reaps it either",
+        );
+        assert!(pool_entry(pooled.meta.id).is_some(), "the pool still owns it");
+        drop(guards);
+        drop((g_normal, g_young, g_pooled));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn a_marked_but_unpooled_flow_is_swept_on_the_pool_s_silence_predicate() {
+        // §19.3 (P5): the refusal path's flow and the overdue `ProbePending` row
+        // share the pool's clock, so a flow that resumed carrying payload is not
+        // swept despite 90 s of `ProbePending`.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let mark = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let (g_busy, busy) = register_flow(pool_meta("sweep-busy.example", "direct", 7));
+        seed_grace(&busy, GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(t0 - Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000)),
+            superseded_at: Some(mark),
+            supersede_reason: Some(SupersedeReason::Failure),
+            pending_dropped: true,
+        });
+        busy.note_payload_at(Some(t0 - Duration::from_millis(1_000)));
+        let (g_quiet, quiet) = register_flow(pool_meta("sweep-quiet.example", "direct", 7));
+        seed_grace(&quiet, GraceState {
+            latch: FlowLatch::Superseded,
+            latched_at: Some(mark),
+            superseded_at: Some(mark),
+            supersede_reason: Some(SupersedeReason::Failure),
+            pending_dropped: false,
+        });
+        assert!(sweep_latched(t0, RESET_CAP) >= 1);
+        assert!(!busy.cancel_issued(), "payload after the mark restarts the silence clock");
+        assert!(quiet.cancel_issued(), "silent past LATCHED_FLOW_MAX_MS, the residency pass closes it");
+        drop((g_busy, g_quiet));
+        drain_superseded_pool();
+    }
+
+    #[tokio::test]
+    async fn one_reaper_loop_survives_a_panicking_scan_and_closes_on_the_next() {
+        // §10.3 (P6) + design 80: this loop is the only thing that closes a
+        // superseded socket, so a scan that unwinds is counted, the entry keeps
+        // its clocks, and the next scan does the close.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-loop.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0);
+
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = scans.clone();
+        let before = reaper_stats().scans;
+        let handle = tokio::spawn(reaper_loop(move |_: Instant| {
+            // The loop's own body, one call per tick: the first unwinds, the rest
+            // run the real pool pass against a synthetic instant past the grace.
+            if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic!("planted scan fault");
+            }
+            reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1), RESET_CAP);
+        }));
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!c.cancel_issued(), "a panicking scan decides nothing");
+        let held = pool_entry(c.meta.id).expect("the entry survives the panic");
+        assert_eq!((held.rev, held.superseded_at), (9, t0), "with its clocks intact");
+        assert!(reaper_stats().panics >= 1, "a dead scan is a counter, not a log line");
+
+        tokio::time::timeout(Duration::from_secs(5), c.cancelled())
+            .await
+            .expect("the following scan closes the flow");
+        let stats = reaper_stats();
+        assert_eq!(
+            stats.scans - before,
+            scans.load(Ordering::Relaxed) as u64,
+            "exactly one scan counter per tick, whatever the pool holds",
+        );
+        assert!(pool_entry(c.meta.id).is_none(), "a closed flow leaves the pool");
+        handle.abort();
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[tokio::test]
+    async fn the_tick_mirrors_the_payload_clock_and_the_tcp_state() {
+        // §10.3 (S1, B1) + design 68(a),(d): the two mirrors are written by the
+        // flow's own tick, from the values that tick already reads.
+        let live = Arc::new(LiveBytes::default());
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(node_meta(9040, "hk"));
+        assert!(control.established(), "the copy loop only exists after a connected socket");
+        assert_eq!(control.payload_at(), None, "a flow that never carried payload has no clock");
+
+        let no_rtt = TcpSample {
+            state: 4, rtt_us: 0, bytes_in_flight: 0,
+            bytes_retrans: 0, timeout_episodes: 0, bytes_in: 0, bytes_out: 0,
+        };
+        let fin_wait = TcpSample { state: 5, rtt_us: 9_000, ..no_rtt };
+        let source = SwitchSource { first: no_rtt, second: fin_wait, switched: AtomicBool::new(false) };
+        let mut w = Watchdog::new(Mode::Node, 500, Instant::now());
+        let client_at = Instant::now();
+        live.note_app_from_client(3, client_at);
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            live.clone(), &mut w, control.clone(), None,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1_200)) => {}
+        }
+        assert_eq!(control.payload_at(), Some(client_at), "the tick copied the payload clock");
+        assert_eq!(control.payload_at(), live.app_times().0);
+        assert!(control.established(), "state 4 with rtt_us 0 is still ESTABLISHED");
+        assert!(!crate::tcpinfo::established(&no_rtt), "and the blame path still says otherwise");
+
+        let upstream_at = Instant::now();
+        live.note_app_to_client(4, upstream_at);
+        source.switched.store(true, Ordering::Relaxed);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1_200)) => {}
+        }
+        assert_eq!(control.payload_at(), Some(upstream_at), "the newest instant of either direction");
+        assert!(!control.established(), "the tick that saw FIN_WAIT_1 cleared the liveness mirror");
+        control.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_tcp_info_keeps_the_last_liveness_answer() {
+        // §10.3's write rule: `Err` from the sampler leaves `established` alone,
+        // and it starts `true` because the copy loop only exists once a socket is
+        // connected.
+        let live = Arc::new(LiveBytes::default());
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(node_meta(9041, "hk"));
+        let source = LosingSource::new(sample(10_000, 0, 0, 0));
+        let mut w = Watchdog::new(Mode::Node, 500, Instant::now());
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            live, &mut w, control.clone(), None,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(2_200)) => {}
+        }
+        assert!(source.calls() >= 2, "the sampler was asked, and refused");
+        assert!(control.established(), "an unreadable TCP_INFO counts as established");
+        control.cancel();
     }
 }

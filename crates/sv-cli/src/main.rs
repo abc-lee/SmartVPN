@@ -3290,6 +3290,20 @@ fn spawn_reset_coordinator(engine: Arc<EngineState>) {
 #[cfg(not(windows))]
 fn spawn_reset_coordinator(_engine: Arc<EngineState>) {}
 
+/// The engine's one superseded-flow reaper: a 1 s loop that closes the direct
+/// flows a verified commit retired, once they have gone quiet for
+/// `SUPERSEDED_GRACE_MS`. It is neither the probe cadence (per-domain, minutes)
+/// nor the confirmation loop (which only exists while a round is in flight), and
+/// it must not become either: the grace window is sampled by this timer alone
+/// (§10.3). One task per engine, no per-domain or per-round loop anywhere.
+#[cfg(windows)]
+fn spawn_flow_reaper() {
+    sv_net::watchdog::spawn_reaper();
+}
+
+#[cfg(not(windows))]
+fn spawn_flow_reaper() {}
+
 /// A resident relay must report its own footprint: a memory spiral left
 /// unobserved is how a 39GB commit reaches the machine's limit. This is a log
 /// signal, not a kill switch; the hard bounds live in the RX queue, flow gate
@@ -3842,6 +3856,10 @@ async fn serve(
         // opens with no channel installed still runs its watchdog and still
         // reports itself unhealthy, but it has nobody to ask for a reset.
         spawn_reset_coordinator(engine.clone());
+        // The superseded-flow reaper starts with the engine and never stops: a
+        // flow whose address a verified commit retired is closed by this loop's
+        // grace timer, and nothing else in the design closes it.
+        spawn_flow_reaper();
         let running = engine.clone();
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Armed before the relay can even start: a takeover that hangs while
@@ -4540,6 +4558,24 @@ mod tests {
             None,
             "serve must pass 0 to run_relay: only quit, the traffic cap or a dead data \
              plane may end it, never a clock"
+        );
+    }
+
+    /// §10.3: the engine's boot starts the superseded-flow reaper, and that loop
+    /// keeps scanning on its own 1 s timer. The probe cadence is per-domain and
+    /// measured in minutes, and the confirmation loop only exists while a round is
+    /// in flight, so neither can sample a 20 s grace window: if this spawn is
+    /// dropped, a retired direct socket stays open forever.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_engine_starts_the_superseded_reaper() {
+        let before = sv_net::watchdog::reaper_stats().scans;
+        spawn_flow_reaper();
+        tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+        let scans = sv_net::watchdog::reaper_stats().scans - before;
+        assert!(
+            scans >= 2,
+            "the reaper must scan on `REAPER_SCAN_MS`, got {scans} scans in 2.2 s",
         );
     }
 
