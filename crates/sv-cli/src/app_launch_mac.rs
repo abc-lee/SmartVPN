@@ -398,7 +398,7 @@ fn engine_start_line(exe: &str, args: &str) -> String {
     let log = app_state::ENGINE_LOG;
     format!(
         "/bin/echo \"== smartvpn engine start $(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) ==\" >>{log}; \
-         nohup env SMARTVPN_LOG=info {exe} {args} >/dev/null 2>>{log} & \
+         env SMARTVPN_LOG=info {exe} {args} </dev/null >/dev/null 2>>{log} & \
          /bin/echo \"== smartvpn engine pid=$! ==\" >>{log}"
     )
 }
@@ -474,10 +474,10 @@ mod tests {
         assert_eq!(
             line,
             "/bin/echo \"== smartvpn engine start $(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) ==\" \
-             >>/var/log/smartvpn-engine.log; nohup env SMARTVPN_LOG=info \
+             >>/var/log/smartvpn-engine.log; env SMARTVPN_LOG=info \
              '/Applications/SmartVPN.app/Contents/MacOS/smartvpn' serve --tun --idle 0 \
              --publish '/Library/Application Support/SmartVPN/engine.json' --watch-parent 4242 \
-             >/dev/null 2>>/var/log/smartvpn-engine.log & /bin/echo \
+             </dev/null >/dev/null 2>>/var/log/smartvpn-engine.log & /bin/echo \
              \"== smartvpn engine pid=$! ==\" >>/var/log/smartvpn-engine.log"
         );
         // The engine is backgrounded, so the dialog's shell returns at once.
