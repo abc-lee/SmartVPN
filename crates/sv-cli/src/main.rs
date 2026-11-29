@@ -2570,6 +2570,7 @@ fn domain_rows_cannot_match(
 /// is not silently absent. Called after the startup hosts sync, because until a
 /// pin set exists the answer is not known yet.
 #[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
 fn warn_unmatchable_domains() {
     let routing = sv_net::routing::routing_snapshot();
     let pins = sv_net::hosts_sync::last_outcome()
@@ -3325,6 +3326,7 @@ fn repair_with_engine_check(
         // process had no permission to signal — is still capturing the machine:
         // sweeping its routes and hosts under it makes the box look clean while
         // traffic keeps flowing through a live takeover.
+        #[cfg(target_os = "macos")]
         if engine.token.is_none() && engine.is_alive() {
             return Err(format!(
                 "engine pid {} on 127.0.0.1:{} published no control token and is still running: \

@@ -2236,6 +2236,11 @@ default            192.168.3.1        UGScg                 en0       \n\
         );
 
         let (index, gateway) = egress_route(Ipv4Addr::new(203, 0, 113, 9)).unwrap();
+        // A live TUN capture owns that address; the default row still names the
+        // physical link, so the comparison is only meaningful uncaptured.
+        if name_of(index).map(|dev| dev.starts_with("utun")).unwrap_or(false) {
+            return;
+        }
         let default = default_route().expect("this machine has a default route");
         assert_eq!(
             index, default.index,

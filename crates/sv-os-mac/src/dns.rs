@@ -239,6 +239,12 @@ resolver #1\n\
         );
 
         let out = egress(Ipv4Addr::new(203, 0, 113, 9)).unwrap();
+        // With a TUN capture running, that address is routed into the tun and
+        // the default row still names the physical link: the two answers are
+        // both correct, so the comparison only holds on an uncaptured machine.
+        if out.dev.starts_with("utun") {
+            return;
+        }
         let default = crate::route::default_route().expect("this machine has a default route");
         assert_eq!(
             (out.index, out.dev.as_str()),

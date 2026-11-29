@@ -75,26 +75,26 @@ node build.mjs
 
 ### 想省掉密码（可选，有风险）
 
-把程序本身设为 setuid root，并限定只有管理员组能运行：
+App 包里有两个文件：`Contents/MacOS/smartvpn` 是界面，`Contents/Helpers/smartvpn-engine` 是引擎。macOS 不允许 setuid 进程使用界面（会直接退出，日志里是 `running setugid(), which is not allowed`），所以**权限只能给引擎文件**：
 
 ```sh
-sudo chown root:admin "/Applications/SmartVPN.app/Contents/MacOS/smartvpn"
-sudo chmod 4750 "/Applications/SmartVPN.app/Contents/MacOS/smartvpn"
+sudo chown root:admin "/Applications/SmartVPN.app/Contents/Helpers/smartvpn-engine"
+sudo chmod 4750 "/Applications/SmartVPN.app/Contents/Helpers/smartvpn-engine"
 ```
 
-之后双击直接运行，不再询问密码。
+之后双击 App 直接运行，不再询问密码；界面本身仍是你的身份，引擎以 root 运行，退出 App 时引擎一起停。
 
 **风险，请读完再决定：**
 
-- setuid 的含义是"这个程序一运行就是 root"。**本机任何 admin 组成员都能以 root 权限调用它提供的能力**——接管或停止流量、改写 `/etc/hosts`、启停引擎；管理员本来就能用 `sudo`，所以这相当于把授权固化到程序上。
-- 属组设为 `admin` 时，只有管理员账号能启动它；如果属组是 `staff`（每个用户的主组），则**本机所有账号都能启动**，请不要那样设。
-- 只在你自己一个人控制、且信任机器上所有管理员账号的机器上这样做。多人共用或来路不明的账号存在时，保持默认的每次授权。
+- setuid 的含义是"这个程序一运行就是 root"。**本机任何 admin 组成员都能以 root 权限运行这个引擎**——接管或停止流量、改写 `/etc/hosts`、启停服务；管理员本来就能用 `sudo`，所以这相当于把授权固化到程序上。
+- 属组设为 `admin` 时只有管理员账号能启动它；如果属组是 `staff`（每个用户的主组），则**本机所有账号都能启动**，请不要那样设。
+- 只在你自己一个人控制、且信任机器上所有管理员账号的机器上这样做。
 
 恢复默认（改回每次询问）：
 
 ```sh
-sudo chmod 755 "/Applications/SmartVPN.app/Contents/MacOS/smartvpn"
-sudo chown "$(whoami):admin" "/Applications/SmartVPN.app/Contents/MacOS/smartvpn"
+sudo chmod 0755 "/Applications/SmartVPN.app/Contents/Helpers/smartvpn-engine"
+sudo chown "$(whoami):admin" "/Applications/SmartVPN.app/Contents/Helpers/smartvpn-engine"
 ```
 
 ## 智能路由
