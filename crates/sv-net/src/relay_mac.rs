@@ -13,11 +13,17 @@
 //! so it cannot re-enter our own utun. [`install_takeover`] is where the order of
 //! operations lives, and that order is the safety property.
 //!
-//! A tunnel flow goes through the node the active list holds at the decision's
-//! index (`node_for`). When no node is there, or the node's dial fails, the flow
-//! ends with a closed connection and a counted failure — never a silent direct
-//! leg, because an unproxied flow that looked tunneled is a lie the report would
-//! repeat.
+//! Every flow is decided by the same sequence the Windows relay runs: the
+//! pipeline answers, `crate::decision::resolve_action` turns that answer into a
+//! `Direct` / `Proxy(group)` / `Reject` against the live node list and the
+//! installed groups, and a `Tunnel` the groups cannot serve degrades to
+//! `Direct` with the shared note in the trace. Nothing on this path has a rule
+//! of its own about nodes, groups or degradation — only the transports differ
+//! (a trojan dial here, the Windows node dial there).
+//!
+//! What can still end a flow is the transport: every node of the group's dial
+//! order may refuse or time out, and then the flow ends with a closed connection
+//! and a counted failure. That is a dial outcome, not a routing decision.
 //!
 //! The scoped direct leg keeps its honest limit: a destination inside the
 //! captured prefix would leave through our own utun, so TEST-NET-3 uses the
@@ -352,18 +358,24 @@ pub struct MacRelayReport {
     /// guard below). A tunnel decision has its own two counters.
     pub rejected: u64,
     /// Streams whose direct dial completed. The copy then runs for as long as
-    /// both sides stay open, so this is "carried", not "finished".
+    /// both sides stay open, so this is "carried", not "finished". A tunnel the
+    /// groups could not serve is counted here too: `resolve_action` turned it
+    /// into a direct flow before any leg ran.
     pub direct: u64,
     /// Streams a tunnel decision carried through its node. Like `direct`, this
     /// is "carried", not "finished".
     pub tunnel_ok: u64,
-    /// Streams a tunnel decision did not carry: no node at the decision's index
-    /// in the live list, or a dial (TLS + trojan header) that failed or timed
-    /// out. Never folded into `direct`: a failed tunnel is not a working flow.
+    /// Node dials a tunnel flow did not get through: a TLS + trojan header dial
+    /// that failed or timed out. One per attempt, so a flow whose first node was
+    /// dead and whose second carried is both this and `tunnel_ok`. Never folded
+    /// into `direct`: a failed tunnel is not a working flow. A group with no
+    /// usable node never reaches this counter — that is a policy answer, not a
+    /// failed dial, and the flow goes direct.
     pub tunnel_failed: u64,
     /// Distinct failures, capped at [`MAX_ERRORS`]. A tunnel flow that carried
-    /// nothing records the reason it could not: a missing node is named by its
-    /// index, a dead one by its own dial error.
+    /// nothing records the reason it could not, named by the node and its dial
+    /// error. An empty group is not one of these: the engine is healthy, and
+    /// the degradation is a log line instead.
     pub errors: Vec<String>,
 }
 
@@ -381,28 +393,6 @@ impl MacRelayReport {
         ];
         lines.extend(self.errors.iter().map(|e| format!("relay-mac: error: {e}")));
         lines
-    }
-}
-
-/// Where one accepted stream goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Egress {
-    /// Dial the destination and copy both ways.
-    Direct,
-    /// Close without writing a byte: policy said no.
-    Reject,
-    /// Carry the flow through the node at this index of the live list.
-    Tunnel(u16),
-}
-
-/// The decision adapter: the pipeline's three answers, and only those, become
-/// an egress. A tunnel decision stays a tunnel decision — degrading it to direct
-/// would report a proxied flow that nothing proxied.
-fn egress_for(decision: &sv_rules::pipeline::Decision) -> Egress {
-    match decision {
-        sv_rules::pipeline::Decision::Direct => Egress::Direct,
-        sv_rules::pipeline::Decision::Block => Egress::Reject,
-        sv_rules::pipeline::Decision::Tunnel(group) => Egress::Tunnel(*group),
     }
 }
 
@@ -425,6 +415,16 @@ struct Errors {
 }
 
 impl Shared {
+    /// Books a flow the direct leg carried.
+    ///
+    /// One call site, so a flow the policy sent direct and a flow whose tunnel
+    /// degraded to direct are the same row: the direct counter, never
+    /// `tunnel_failed`, and never an entry in the error list. The engine was
+    /// healthy — the policy's group was empty.
+    fn carried_direct(&self) {
+        self.direct.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records a distinct failure. Repeats are folded away (a thousand refused
     /// tunnel flows are one fact), and past the cap only the counter moves.
     fn note_error(&self, message: impl Into<String>) {
@@ -3223,10 +3223,27 @@ async fn handle_flow(
         // condition matches nothing here rather than matching the wrong file.
         app_path: None,
     };
-    let trace = routing.pipeline.eval(&flow);
-    let egress = egress_for(&trace.decision);
+    // The Windows relay's decision sequence, in its order and with its inputs:
+    // the pipeline answers, `resolve_action` reads that answer against the live
+    // node list and the installed groups, and a tunnel they cannot serve becomes
+    // a direct flow. This path has no rule of its own about nodes, groups or
+    // degradation; only the transports below differ.
+    let nodes = crate::live_nodes();
+    let groups = crate::select::installed_groups();
+    let mut trace = routing.pipeline.eval(&flow);
+    let action = crate::decision::resolve_action(&trace.decision, &nodes, &groups);
+    if action == sv_rules::Action::Direct
+        && matches!(trace.decision, sv_rules::pipeline::Decision::Tunnel(_))
+    {
+        if let sv_rules::pipeline::Decision::Tunnel(group) = trace.decision {
+            tracing::info!(
+                "relay-mac: tunnel {group} has no usable node: {client_src} -> {target} goes direct"
+            );
+        }
+        crate::decision::degrade_to_direct(&mut trace);
+    }
     tracing::info!(
-        "relay-mac: {client_src} -> {target} => {egress:?} app={} [{}]",
+        "relay-mac: {client_src} -> {target} => {action:?} app={} [{}]",
         // `-` is "not consulted": a policy with no process rule skips the table
         // read, and printing `unknown` for it would report a failed lookup that
         // never ran (`unknown` stays reserved for "read, and no row matched").
@@ -3234,17 +3251,19 @@ async fn handle_flow(
         trace.steps.join(" | ")
     );
 
-    match egress {
-        Egress::Reject => {
+    match action {
+        sv_rules::Action::Reject => {
             shared.rejected.fetch_add(1, Ordering::Relaxed);
             // No byte is written: the client sees the connection die, which is
             // what "blocked" means.
             close_without_answer(stream).await;
         }
-        // A tunnel decision is carried by the node it names or not carried at
-        // all: `tunnel_leg` owns the lookup, the dial and both counters.
-        Egress::Tunnel(tunnel) => tunnel_leg(stream, target, tunnel, capture, shared).await,
-        Egress::Direct => match direct_dial_target(capture, target) {
+        // The group's dial order, built from the list the action was decided
+        // against: `tunnel_leg` owns the dial and both counters.
+        sv_rules::Action::Proxy(group) => {
+            tunnel_leg(stream, target, group, &nodes, capture, shared).await
+        }
+        sv_rules::Action::Direct => match direct_dial_target(capture, target) {
             Ok(dial) => direct_leg(stream, target, dial, shared).await,
             // The one destination this leg cannot reach is refused instead of
             // dialled: the dial would enter our own utun and start the same
@@ -3302,57 +3321,6 @@ fn is_test_net_3(addr: Ipv4Addr) -> bool {
     addr.octets()[..3] == [203, 0, 113]
 }
 
-/// The node a `Tunnel(n)` decision means on this path: the first entry of group
-/// `n`'s dial order, against `nodes`.
-///
-/// A decision names a *policy group*, not a slot in the subscription. The
-/// Windows relay resolves the same number through `select::flow_order_from`
-/// (the list its `Action::Proxy(group)` dials in order) and takes the first
-/// candidate, so this path calls the same helper: one selection rule, group
-/// membership, parking and ranking included. A group the installed
-/// configuration does not have, or an order with nothing dialable in it, is an
-/// error — never a fallback node, because dialling a node nobody chose would
-/// report a tunnel the policy did not ask for.
-pub fn node_for(nodes: &[sv_model::Node], tunnel: u32) -> Result<sv_model::Node, String> {
-    let index = tunnel as usize;
-    let groups = crate::select::installed_groups();
-    if groups.get(index).is_none() {
-        return Err(format!(
-            "tunnel {tunnel} has no node (group {tunnel} is not installed; {} group(s) configured)",
-            groups.len()
-        ));
-    }
-    crate::select::flow_order_from(index, nodes)
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("tunnel {tunnel} has no node in the active group"))
-}
-
-/// Whether the installed pipeline can send a flow to `tunnel`'s node list: the
-/// miss decision, a decide row, or the decide default names that group. Gates
-/// carry no decision of their own (they answer with `miss`), so they need no
-/// separate look.
-///
-/// An engine started with `--fake-node` and a policy that never names the
-/// group captures the machine with nothing to dial; the caller says so instead
-/// of leaving that to a flow log nobody reads.
-pub fn policy_selects_tunnel(tunnel: u16) -> bool {
-    pipeline_selects_tunnel(&crate::routing::routing_snapshot().pipeline, tunnel)
-}
-
-fn pipeline_selects_tunnel(pipeline: &sv_rules::pipeline::Pipeline, tunnel: u16) -> bool {
-    let selects = |d: &sv_rules::pipeline::Decision| {
-        matches!(d, sv_rules::pipeline::Decision::Tunnel(n) if *n == tunnel)
-    };
-    selects(&pipeline.miss)
-        || selects(&pipeline.decide.default)
-        || pipeline
-            .decide
-            .entries
-            .iter()
-            .any(|(_, decision, _)| selects(decision))
-}
-
 /// Dials the client's destination and copies both ways until one side closes.
 async fn direct_leg(
     mut stream: netstack_smoltcp::tcp::TcpStream,
@@ -3400,7 +3368,7 @@ async fn direct_leg(
             return;
         }
     };
-    shared.direct.fetch_add(1, Ordering::Relaxed);
+    shared.carried_direct();
     tracing::debug!(
         "relay-mac: direct {target} via {dial} (egress ifindex {})",
         crate::egress_if()
@@ -3561,58 +3529,51 @@ async fn close_without_answer(mut stream: netstack_smoltcp::tcp::TcpStream) {
     // socket no longer sits in the stack until its two-hour timeout.
 }
 
-/// Carries one flow through the node policy named, and nothing else.
+/// Carries one flow through the dial order of the group the shared decision
+/// named, and nothing else.
 ///
-/// The node is read per flow from the live list, exactly as the Windows relay
-/// reads it: a subscription refresh changes the next flow without a restart.
-/// Every way this leg cannot carry the flow ends here. There is no direct
-/// fallback (an unproxied flow must not look tunneled) and no success without a
-/// node: [`close_without_answer`] ends the client's connection, and it never
-/// receives a byte of a response. The crate has no abort hook, so a RST cannot
-/// be forced; the close is a FIN once the handshake has settled.
+/// `nodes` is the live list the action was decided against, and `group` is a
+/// `Proxy(group)` answer: the shared rule only produces one when that group's
+/// dial order is non-empty, so "which node?" is not a policy question here. The
+/// order is the selector's, walked in order and bounded exactly as the Windows
+/// leg walks it.
+///
+/// Every way this leg cannot carry the flow ends here: a dial that fails moves
+/// on to the next candidate, and an order with nothing left ends the client's
+/// connection through [`close_without_answer`] — it never receives a byte of a
+/// response. The crate has no abort hook, so a RST cannot be forced; the close
+/// is a FIN once the handshake has settled.
 async fn tunnel_leg(
     mut stream: netstack_smoltcp::tcp::TcpStream,
     target: SocketAddr,
-    tunnel: u16,
+    group: u16,
+    nodes: &[sv_model::Node],
     capture: Capture,
     shared: Arc<Shared>,
 ) {
-    let nodes = crate::live_nodes();
-    let node = match node_for(&nodes, u32::from(tunnel)) {
-        Ok(node) => node,
-        Err(why) => {
-            shared.tunnel_failed.fetch_add(1, Ordering::Relaxed);
-            // The reason has to name the decision that asked for a node:
-            // "no node" alone leaves the reader guessing which tunnel index it
-            // was, and the count alone leaves them guessing why.
-            shared.note_error(format!("no node for tunnel {tunnel}: {why}"));
-            tracing::info!(
-                "relay-mac: tunnel_failed target={target} tunnel={tunnel}: no node for tunnel {tunnel}"
-            );
-            close_without_answer(stream).await;
-            return;
+    let picks = crate::select::flow_order_from(group as usize, nodes);
+    for node in picks
+        .iter()
+        .take(crate::decision::MAX_FLOW_NODE_ATTEMPTS)
+    {
+        let Ok(mut upstream) = tunnel_attempt(node, target, capture, &shared).await else {
+            // The real dial error is already logged and counted; the next
+            // candidate is this same flow's fallback, as on Windows.
+            continue;
+        };
+        match tokio::io::copy_bidirectional(&mut stream, &mut upstream).await {
+            Ok((from_client, to_client)) => tracing::debug!(
+                "relay-mac: tunnel {target} via {} done, in={from_client} out={to_client}",
+                node.name
+            ),
+            Err(e) => tracing::debug!(
+                "relay-mac: tunnel {target} via {} ended: {e}",
+                node.name
+            ),
         }
-    };
-    let mut upstream = match tunnel_attempt(&node, target, capture, &shared).await {
-        Ok(upstream) => upstream,
-        Err(_) => {
-            // The real error is already logged and counted; the flow ends with
-            // no byte of a response, and no direct retry behind the client's
-            // back.
-            close_without_answer(stream).await;
-            return;
-        }
-    };
-    match tokio::io::copy_bidirectional(&mut stream, &mut upstream).await {
-        Ok((from_client, to_client)) => tracing::debug!(
-            "relay-mac: tunnel {target} via {} done, in={from_client} out={to_client}",
-            node.name
-        ),
-        Err(e) => tracing::debug!(
-            "relay-mac: tunnel {target} via {} ended: {e}",
-            node.name
-        ),
+        return;
     }
+    close_without_answer(stream).await;
 }
 
 /// Publishes the pins the hosts writer just wrote.
@@ -3874,85 +3835,63 @@ mod tests {
         }
     }
 
-    /// A tunnel decision names a *policy group*, and the node is the first entry
-    /// of that group's dial order — the same resolution the Windows relay does
-    /// for `Action::Proxy(group)`. The members are crossed on purpose: a flat
-    /// index into the list, or a group expanded to "all nodes", cannot pass.
+    /// The two answers this path must get from the shared rule: a tunnel group
+    /// with nothing to dial is a direct flow (the machine keeps its internet),
+    /// and a group with a dialable node stays a tunnel. The booking half is the
+    /// point of the first case: the direct leg's counter takes it, and nothing
+    /// records an engine error — the engine is healthy, the policy's group is
+    /// empty.
     #[test]
-    fn a_tunnel_decision_names_its_groups_first_dialable_node() {
+    fn a_tunnel_group_with_no_usable_node_is_a_direct_flow() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = GroupsGuard::install(vec![
-            crate::groups::Cfg {
-                id: "A".into(),
-                members: vec!["group-second".into()],
-                ..Default::default()
-            },
-            crate::groups::Cfg {
-                id: "B".into(),
-                members: vec!["group-first".into()],
-                ..Default::default()
-            },
-        ]);
-        let nodes = [test_node("group-first", 1), test_node("group-second", 2)];
-        assert_eq!(node_for(&nodes, 0).expect("group A").name, "group-second");
-        assert_eq!(node_for(&nodes, 1).expect("group B").name, "group-first");
-        // A group the installed configuration does not have is no node either.
-        assert_eq!(
-            node_for(&nodes, 2).expect_err("no group 2"),
-            "tunnel 2 has no node (group 2 is not installed; 2 group(s) configured)"
-        );
-        // An installed group with nothing to dial says exactly that, whether the
-        // list is empty or every member is missing from it.
-        assert_eq!(
-            node_for(&[], 0).expect_err("no live node"),
-            "tunnel 0 has no node in the active group"
-        );
-        assert_eq!(
-            node_for(&[test_node("someone-else", 1)], 0).expect_err("no member"),
-            "tunnel 0 has no node in the active group"
-        );
-    }
+        let decision = sv_rules::pipeline::Decision::Tunnel(0);
 
-    /// The `--fake-node` pre-flight asks the same pipeline the relay evaluates:
-    /// a miss, a decide row or the decide default naming the group counts; a
-    /// pipeline that never names it does not.
-    #[test]
-    fn the_policy_check_reads_the_decide_stage_and_the_miss() {
-        use sv_rules::pipeline::{Decide, Decision, Gate, Mode, Pipeline};
+        let empty_group = GroupsGuard::install(vec![crate::groups::Cfg {
+            id: "A".into(),
+            members: Vec::new(),
+            ..Default::default()
+        }]);
+        let no_nodes = NodesGuard::install(Vec::new());
+        assert_eq!(
+            crate::decision::resolve_action(
+                &decision,
+                &crate::live_nodes(),
+                &crate::select::installed_groups()
+            ),
+            sv_rules::Action::Direct,
+            "an empty tunnel is a dead flow, not a safer route"
+        );
+        let shared = Shared::default();
+        shared.carried_direct();
+        let report = shared.report();
+        assert_eq!(
+            (report.direct, report.tunnel_ok, report.tunnel_failed),
+            (1, 0, 0),
+            "{report:?}"
+        );
+        assert!(
+            report.errors.is_empty(),
+            "an empty group is not an engine failure: {:?}",
+            report.errors
+        );
 
-        let gate = || Gate {
-            name: "gate".into(),
-            mode: Mode::Whitelist,
-            entries: Vec::new(),
-        };
-        let pipeline = |miss: Decision, default: Decision, row: Option<Decision>| Pipeline {
-            first: gate(),
-            second: gate(),
-            decide: Decide {
-                name: "分流".into(),
-                entries: row
-                    .map(|d| vec![(sv_rules::Conditions::default(), d, "ANY".into())])
-                    .unwrap_or_default(),
-                default,
-            },
-            miss,
-        };
-
-        let row = pipeline(Decision::Direct, Decision::Direct, Some(Decision::Tunnel(0)));
-        assert!(pipeline_selects_tunnel(&row, 0));
-        assert!(!pipeline_selects_tunnel(&row, 1), "another group is not it");
-        assert!(pipeline_selects_tunnel(
-            &pipeline(Decision::Tunnel(0), Decision::Direct, None),
-            0
-        ));
-        assert!(pipeline_selects_tunnel(
-            &pipeline(Decision::Direct, Decision::Tunnel(0), None),
-            0
-        ));
-        assert!(!pipeline_selects_tunnel(
-            &pipeline(Decision::Direct, Decision::Direct, None),
-            0
-        ));
+        drop(no_nodes);
+        drop(empty_group);
+        let _dialable = GroupsGuard::install(vec![crate::groups::Cfg {
+            id: "A".into(),
+            members: vec!["member".into()],
+            ..Default::default()
+        }]);
+        let _nodes = NodesGuard::install(vec![test_node("member", 1)]);
+        assert_eq!(
+            crate::decision::resolve_action(
+                &decision,
+                &crate::live_nodes(),
+                &crate::select::installed_groups()
+            ),
+            sv_rules::Action::Proxy(0),
+            "a group with a node is still a tunnel"
+        );
     }
 
     /// The whole node leg without root: TLS to `fake::spawn`, the trojan header
@@ -4367,7 +4306,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     }
 
     /// Empties the live node list however the test ends: the list is
-    /// process-wide, and another test asking `node_for` must not see this one's
+    /// process-wide, and another test deciding a flow must not see this one's
     /// node.
     struct NodesGuard;
 
@@ -4869,22 +4808,6 @@ default            192.168.3.1        UGScg                 en0       \n\
     fn an_unknown_destination_has_no_name() {
         let target: SocketAddr = "192.0.2.250:443".parse().unwrap();
         assert_eq!(domain_for(target), None);
-    }
-
-    #[test]
-    fn every_pipeline_decision_maps_to_exactly_one_egress() {
-        use sv_rules::pipeline::Decision;
-        let table = [
-            (Decision::Direct, Egress::Direct),
-            (Decision::Block, Egress::Reject),
-            // The index travels with the decision: a tunnel row is never
-            // degraded to direct, and never loses the group it names.
-            (Decision::Tunnel(0), Egress::Tunnel(0)),
-            (Decision::Tunnel(7), Egress::Tunnel(7)),
-        ];
-        for (decision, expected) in table {
-            assert_eq!(egress_for(&decision), expected, "{decision:?}");
-        }
     }
 
     /// A snapshot built from text, so the plan table reads like the network it

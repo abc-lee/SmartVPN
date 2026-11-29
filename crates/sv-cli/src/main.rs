@@ -5997,32 +5997,6 @@ fn run_scoped_relay(running: &Arc<EngineState>, fake_node: bool) -> bool {
                 Ok(port) => {
                     eprintln!("relay-mac: --fake-node: trojan node \"fake\" on 127.0.0.1:{port}");
                     sv_net::set_live_nodes(vec![sv_net::fake::node(port)]);
-                    // A node policy never names is never dialled: the run would
-                    // capture the machine and send every flow direct/rejected
-                    // while the fake node sat idle. Never rewrite the policy —
-                    // say what is wrong, and refuse only when the caller pinned
-                    // that policy (`SMARTVPN_POLICY`) and it provably cannot
-                    // select the group.
-                    if !sv_net::relay_mac::policy_selects_tunnel(0) {
-                        let why = "the installed policy never selects tunnel 0, so the fake node would never be dialled";
-                        if std::env::var_os("SMARTVPN_POLICY").is_some() {
-                            eprintln!(
-                                "relay-mac: --fake-node: {why}; refusing to start the data path"
-                            );
-                            // Not `process::exit`: the startup hosts sync is
-                            // already holding the managed block, and an exit
-                            // from this thread skips the `HostsExitGuard` that
-                            // unwinds it, leaving the pins behind. Same shape as
-                            // the node failure below: say why, mark the takeover
-                            // down for the panel, and let `serve` own the exit.
-                            *running.tun_note.lock().expect("tun_note poisoned") = why.to_string();
-                            running
-                                .running
-                                .store(false, std::sync::atomic::Ordering::Relaxed);
-                            return true;
-                        }
-                        eprintln!("relay-mac: --fake-node: warning: {why}");
-                    }
                 }
                 Err(e) => {
                     let why = format!("fake trojan node did not start: {e}");

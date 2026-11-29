@@ -9,6 +9,12 @@
 /// reconnect, not the machine.
 pub(crate) const MAX_CONCURRENT_FLOWS: usize = 512;
 
+/// How many nodes of a group's dial order one flow may try. The selected node
+/// is always the first candidate; this only bounds the fallbacks after a dial
+/// fails, so it can never hide the current node. Shared so the Windows relay and
+/// the macOS one give up after the same number of the same order.
+pub(crate) const MAX_FLOW_NODE_ATTEMPTS: usize = 6;
+
 /// Turns a decision into what the relay does with the flow. A proxy stays a
 /// proxy only while the group has a non-empty dial order in the list it is
 /// given: the list has to be non-empty, the group has to exist, and at least
@@ -38,5 +44,25 @@ pub(crate) fn resolve_action(
                 sv_rules::Action::Direct
             }
         }
+    }
+}
+
+/// The route asked for a tunnel and nothing could be dialled, so the flow goes
+/// out directly. The trace has to say the same thing: the note explains the
+/// surprise to whoever reads the panel, and the rewritten decision is what
+/// `Runtime::record` counts, so a flow that never opened a tunnel is not
+/// booked as one.
+///
+/// Every data path calls this the moment `resolve_action` answers `Direct` to a
+/// `Tunnel` decision — the Windows relay and the macOS one log and count the
+/// degradation with the same two lines, so the report of one machine cannot
+/// disagree with the report of the other.
+pub(crate) fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
+    trace
+        .steps
+        .push("选定的组没有可拨节点 → 直连".to_string());
+    trace.decision = sv_rules::pipeline::Decision::Direct;
+    if let Some(smart) = trace.smart.as_mut() {
+        smart.decision = sv_rules::pipeline::Decision::Direct;
     }
 }

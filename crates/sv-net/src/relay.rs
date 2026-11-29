@@ -50,7 +50,9 @@ pub const RX_QUEUE_CAPACITY: usize = 2048;
 /// run was dropping.
 static RX_DROPPED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) use crate::decision::{resolve_action, MAX_CONCURRENT_FLOWS};
+pub(crate) use crate::decision::{
+    degrade_to_direct, resolve_action, MAX_CONCURRENT_FLOWS, MAX_FLOW_NODE_ATTEMPTS,
+};
 
 /// What the panel reads through `/api/state`: how many captured frames never
 /// reached netstack.
@@ -539,7 +541,7 @@ fn takeover_may_start(direct_only: bool, usable: &[sv_model::Node]) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::RelayReport;
+    use super::{RelayReport, MAX_FLOW_NODE_ATTEMPTS};
     use futures_util::{SinkExt, StreamExt};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -561,9 +563,6 @@ mod imp {
     // 4 MiB per direction is plenty for a relay and keeps the resident
     // footprint near 20 MB instead of 150 MB with MAX_RING_CAPACITY.
     const RING_CAPACITY: u32 = 4 * 1024 * 1024;
-    /// The selected node is always the first candidate; this only bounds the
-    /// fallbacks after a dial fails, so it can never hide the current node.
-    const MAX_FLOW_NODE_ATTEMPTS: usize = 6;
 
     /// Owns the adapter and every route this run installed. Teardown is not
     /// tied to the end of `run_relay`: the tail calls `teardown` to fill the
@@ -4527,21 +4526,6 @@ fn dial_nodes<'a>(captured: &'a [sv_model::Node]) -> std::borrow::Cow<'a, [sv_mo
         std::borrow::Cow::Borrowed(captured)
     } else {
         std::borrow::Cow::Owned(fresh)
-    }
-}
-
-/// The route asked for a tunnel and nothing could be dialled, so the flow goes
-/// out directly. The trace has to say the same thing: the note explains the
-/// surprise to whoever reads the panel, and the rewritten decision is what
-/// `Runtime::record` counts, so a flow that never opened a tunnel is not
-/// booked as one.
-fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
-    trace
-        .steps
-        .push("选定的组没有可拨节点 → 直连".to_string());
-    trace.decision = sv_rules::pipeline::Decision::Direct;
-    if let Some(smart) = trace.smart.as_mut() {
-        smart.decision = sv_rules::pipeline::Decision::Direct;
     }
 }
 
