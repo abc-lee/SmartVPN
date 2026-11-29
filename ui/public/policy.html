@@ -1062,7 +1062,7 @@ function smartCard(){
       ${hostsErr?`<span class="pill bad" title="托管 hosts 写入失败：${esc(hostsErr)}">hosts 失败: ${esc(hostsErr)}</span>`:""}
       ${hostsPending!==null?'<span class="pill" title="失败的 hosts 写入已排期重试">hosts 待重试</span>':""}
       <span class="mini mono" style="margin-left:auto">${ds.length} 个域名</span>
-      <button class="btn sm" data-act="smartcfg" title="添加/修改监测域名与解析来源">配置</button></div>`;
+      <button class="btn sm pri" data-act="smartcfg" title="添加/修改监测域名与解析来源">配置</button></div>`;
   const nameEq=(v,name)=>typeof v==="string"&&v.toLowerCase()===name.toLowerCase();
   const rows=ds.map(d=>{
     const st=SMART_STATE[d.state]||[String(d.state||"未知"),""];
@@ -1789,7 +1789,7 @@ function renderLane(){
     stageBlock(0)+stageBlock(1)+`
     <div class="stage" style="border-top:2px solid #2c3b49">
       <div class="sthd"><span class="stix">阶段三</span>
-        <span class="stname" style="padding:0">访问列表（逐条 first-match）</span>
+        <span class="stname" style="padding:0">策略路由（逐条 first-match）</span>
         <span class="note">自上而下第一条命中决定去向；条目自带去向</span>
         <span class="mini mono" style="margin-left:auto">条目 ${g.s3.entries.length}</span></div>
       <div class="ents">${g.s3.entries.map((e,i)=>entRow(e,i,2)).join("")||
