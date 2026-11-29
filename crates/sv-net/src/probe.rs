@@ -8833,13 +8833,16 @@ mod packet_tests {
 
     #[tokio::test]
     async fn packet_test_records_nothing_and_syncs_nothing() {
+        // Same order as every routing installer (PROMPT then hosts): taking
+        // the hosts lock first here deadlocks against an install that syncs
+        // hosts while holding PROMPT_TEST_LOCK.
+        // This test installs routing and reads the snapshot back; every other
+        // test that installs routing holds this lock.
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Serialize against the hosts-sync tests: they reset SYNC_CALLS.
         let _hosts_serial = crate::hosts_sync::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // This test installs routing and reads the snapshot back; every other
-        // test that installs routing holds this lock.
-        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut model = Smart::default();
         model.domains = vec![Domain::new("packet-readonly.example")];
         crate::install_routing(crate::routing::RoutingUpdate::Smart {
