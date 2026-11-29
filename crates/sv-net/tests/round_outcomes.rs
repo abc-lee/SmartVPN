@@ -93,7 +93,7 @@ fn a_reclaimed_slot_is_reopened_at_the_live_rev_by_its_first_joiner() {
     // be the oldest entry of a full map. Every filler is another row of the same
     // profile, opened after the round under test.
     let fillers: Vec<String> =
-        (1..sv_smart::MAX_DOMAINS).map(|i| format!("stale-filler-{i}.example")).collect();
+        (1..=sv_smart::MAX_DOMAINS).map(|i| format!("stale-filler-{i}.example")).collect();
     let mut names: Vec<&str> = vec![stale];
     names.extend(fillers.iter().map(String::as_str));
     install_round_row(profile, &names, 3);
@@ -198,7 +198,7 @@ fn a_join_that_reopens_a_reclaimed_slot_leaves_its_round_the_owner() {
     let profile = "round-reclaim-token";
     let name = "reclaim-token.example";
     let fillers: Vec<String> =
-        (1..sv_smart::MAX_DOMAINS).map(|i| format!("reclaim-filler-{i}.example")).collect();
+        (1..=sv_smart::MAX_DOMAINS).map(|i| format!("reclaim-filler-{i}.example")).collect();
     let mut names: Vec<&str> = vec![name];
     names.extend(fillers.iter().map(String::as_str));
     install_round_row(profile, &names, 3);
@@ -251,7 +251,7 @@ fn a_lost_slot_is_recreated_at_the_token_and_rev_the_round_carried() {
     let profile = "round-lost-token";
     let name = "lost-token.example";
     let fillers: Vec<String> =
-        (1..sv_smart::MAX_DOMAINS).map(|i| format!("lost-filler-{i}.example")).collect();
+        (1..=sv_smart::MAX_DOMAINS).map(|i| format!("lost-filler-{i}.example")).collect();
     let mut names: Vec<&str> = vec![name];
     names.extend(fillers.iter().map(String::as_str));
     install_round_row(profile, &names, 4);
@@ -450,15 +450,6 @@ async fn a_superseded_round_cannot_publish_into_a_newer_rounds_slot() {
             0,
         )
     };
-    let written = sv_net::probe::RoundOutcome {
-        outcome: Some(sv_net::probe::Outcome::NoAlternative),
-        ..slot.clone()
-    };
-    assert!(
-        joiner.covered_by(&written),
-        "the refused write is exactly the coverage the old verdict would have claimed"
-    );
-
     // The refusal is not a wedge: the newer round still publishes into its own slot,
     // and that is the answer the rev-9 intent takes.
     let published = sv_net::probe::publish_round_outcome(
@@ -471,6 +462,10 @@ async fn a_superseded_round_cannot_publish_into_a_newer_rounds_slot() {
     .expect("the current round publishes");
     assert!(published.published(), "the slot is published at last");
     assert!(published.join_set.contains(&92), "the newer round's joiner stays covered");
+    assert!(
+        joiner.covered_by(&published),
+        "coverage is decided on the real published slot, not a synthetic refused write"
+    );
     assert_eq!(
         published.outcome,
         Some(sv_net::probe::Outcome::NoAlternative),
@@ -604,13 +599,16 @@ fn a_flow_leaving_prunes_every_join_set() {
     let _guard = guard();
     let profile = "round-leave";
     install_round_row(profile, &["round-leave-a.example", "round-leave-b.example"], 1);
-    sv_net::probe::join_round(profile, "round-leave-a.example", 61);
-    sv_net::probe::join_round(profile, "round-leave-b.example", 61);
-    sv_net::probe::join_round(profile, "round-leave-a.example", 62);
-    assert_eq!(sv_net::probe::leave_rounds(61), 2, "the closed flow held a join in each domain");
+    // Ids 161/162 and nothing else: `leave_rounds` sweeps every slot in the
+    // process-wide map, so a shared id would prune another test's join set and
+    // this count would depend on which cell ran first.
+    sv_net::probe::join_round(profile, "round-leave-a.example", 161);
+    sv_net::probe::join_round(profile, "round-leave-b.example", 161);
+    sv_net::probe::join_round(profile, "round-leave-a.example", 162);
+    assert_eq!(sv_net::probe::leave_rounds(161), 2, "the closed flow held a join in each domain");
     let a = sv_net::probe::round_outcome(profile, "round-leave-a.example").unwrap();
-    assert!(a.join_set.contains(&62) && !a.join_set.contains(&61));
-    assert_eq!(sv_net::probe::leave_rounds(61), 0, "a second leave is a no-op");
+    assert!(a.join_set.contains(&162) && !a.join_set.contains(&161));
+    assert_eq!(sv_net::probe::leave_rounds(161), 0, "a second leave is a no-op");
 }
 
 #[tokio::test]
@@ -775,6 +773,14 @@ fn a_tunnel_answer_verifies_against_the_published_tunnel_route() {
     // route-named outcome with no §7 receipt is not a promise (§7, test 13).
     let empty = published(profile, name, 0, sv_net::probe::Outcome::NoAlternative);
     assert_eq!(sv_net::probe::round_commit(profile, name, &empty), None);
+    // An inconclusive round finished with a receipt but no commit candidate: the
+    // rev is real, yet §15.4 closes on nothing (§3.1).
+    let inconclusive = published(profile, name, 12, sv_net::probe::Outcome::Inconclusive);
+    assert_eq!(
+        sv_net::probe::round_commit(profile, name, &inconclusive),
+        None,
+        "an Inconclusive verdict has no commit whatever the receipt says"
+    );
     let unreceipted = sv_net::probe::RoundOutcome {
         validated_rev: 0,
         ..slot.clone()

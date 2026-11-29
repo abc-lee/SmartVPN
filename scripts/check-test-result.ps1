@@ -19,6 +19,12 @@ if ($exit -ne 0) {
 $started = @($log | Where-Object { $_ -match '^running \d+ tests?$' })
 $summarized = @($log | Where-Object { $_ -match '^test result: ok\. \d+ passed' })
 
+if ($started.Count -eq 0) {
+    "test-runner integrity: cargo exited 0 but no test run started for package '$Package':"
+    $log | Select-Object -Last 30
+    exit 1
+}
+
 if ($started.Count -ne $summarized.Count) {
     "test-runner integrity: $($started.Count) test run(s) started but only $($summarized.Count) final summary line(s) printed; the run was truncated (cargo exited 0):"
     $log | Where-Object { $_ -match '^(running |test result:|     Running)' }
