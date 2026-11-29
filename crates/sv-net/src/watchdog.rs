@@ -441,10 +441,19 @@ impl FlowControl {
     /// live row: the user edited the request, port or method between the dial and
     /// the reset, so this flow's evidence is about a different connection. The
     /// pass is abandoned with **no gate step**.
+    ///
+    /// §14.6: an **already terminal** latch is untouched, the way
+    /// [`Self::note_outcome`] treats it. `Abandoned` over `Committed` would deny a
+    /// close that did happen, and a re-stamped `latched_at` would restart the
+    /// 300 s residency clock §19.3 measures on a flow that has been resting since
+    /// its first verdict — the guard is under the same lock, so the verdict and
+    /// its clock cannot be split by a concurrent label.
     pub fn abandon(&self, now: Instant) -> GraceState {
         let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
-        g.latch = FlowLatch::Abandoned;
-        g.latched_at = Some(now);
+        if !g.latch.terminal() {
+            g.latch = FlowLatch::Abandoned;
+            g.latched_at = Some(now);
+        }
         g.clone()
     }
 
@@ -1776,7 +1785,9 @@ pub fn rearm_waiting_flows(profile: &str, domain: &str, now: Instant) -> usize {
 /// §13: the coordinator's verdict that the live row no longer describes the
 /// request this flow was dialled under. The pass is abandoned with no gate step
 /// and no probe, and the flow is latched `Abandoned` so it stops asking. Returns
-/// whether the flow was still registered.
+/// whether the flow was still registered. A flow that already has a verdict keeps
+/// it ([`FlowControl::abandon`], §14.6): the return value says it was found, not
+/// that it was relabelled.
 pub fn abandon_flow(id: u64, now: Instant) -> bool {
     let found = registry()
         .lock().unwrap_or_else(|e| e.into_inner())
@@ -1857,7 +1868,13 @@ pub fn note_round_outcome(slot: &crate::probe::RoundOutcome, latch: FlowLatch, n
 ///
 /// Only a `ProbePending` flow is relabelled. A `Normal` flow in the same scope
 /// never asked for anything and is not this pass's to label, and a marked or
-/// terminal flow is left alone. Returns how many were labelled.
+/// terminal flow is left alone. A `ProbePending` flow whose intent the channel
+/// **refused** (`pending_dropped`) is skipped too: no pass ever received that
+/// intent, so this verdict answers nothing the flow asked, and a terminal label
+/// would take away the re-arm §14.6 reserves for a publication — the flow may
+/// never emit again — leaving it no way back except the residency sweep. Same
+/// filter [`disposition`] applies and [`rearm_waiting_flows`] uses. Returns how
+/// many were labelled.
 pub fn note_scope_outcome(scope: &ResetScope, latch: FlowLatch, now: Instant) -> usize {
     // Same discipline as [`publication_wake`]: the registry guard is released
     // before any latch is read or written, so the registry lock never nests
@@ -1870,7 +1887,10 @@ pub fn note_scope_outcome(scope: &ResetScope, latch: FlowLatch, now: Instant) ->
         .collect();
     let flows: Vec<Arc<FlowControl>> = scope_hits
         .into_iter()
-        .filter(|c| c.grace().latch == FlowLatch::ProbePending)
+        .filter(|c| {
+            let g = c.grace();
+            g.latch == FlowLatch::ProbePending && !g.pending_dropped
+        })
         .collect();
     for c in &flows {
         c.note_outcome(latch, now);
@@ -3747,6 +3767,82 @@ mod tests {
         assert_eq!(resting.grace().latch, FlowLatch::Committed);
         assert_eq!(normal.grace().latch, FlowLatch::Normal, "a flow that never asked is untouched");
         assert_eq!(elsewhere.grace().latch, FlowLatch::ProbePending, "another endpoint is another scope");
+    }
+
+    /// Review 08 P2: the label set is `ProbePending` **and not dropped**, exactly
+    /// as [`disposition`] filters and [`rearm_waiting_flows`] filters. A flow whose
+    /// intent the channel refused never reached this node pass, so the pass's
+    /// verdict is not an answer to anything it asked: labelling it `Committed`
+    /// claims a close that never happened, and a terminal latch may never re-arm
+    /// (§14.6), so the label would also take away the re-arm the flow keeps for the
+    /// next publication.
+    #[test]
+    fn a_scope_outcome_skips_a_flow_whose_intent_the_channel_refused() {
+        let scope = node_scope(7_702, "hk");
+        let (_guard, queued) = register_flow(node_meta(7_702, "hk"));
+        let (_guard, refused) = register_flow(node_meta(7_702, "hk"));
+        let t0 = Instant::now();
+        for c in [&queued, &refused] {
+            c.mark_breach(Trigger::NoResponse);
+            assert!(c.arm_probe(t0), "both flows asked for a reset");
+        }
+        // One of the two sends found no room in the channel (§14.6).
+        refused.note_dropped_intent();
+        assert!(refused.grace().pending_dropped);
+
+        assert_eq!(
+            note_scope_outcome(&scope, FlowLatch::Committed, t0),
+            1,
+            "only the flow whose intent arrived is this pass's to label"
+        );
+        assert_eq!(queued.grace().latch, FlowLatch::Committed, "the pass acted on that one");
+        let after = refused.grace();
+        assert_eq!(after.latch, FlowLatch::ProbePending, "a refused intent is not answered by a verdict");
+        assert!(after.pending_dropped, "and keeps the marker §14.6's re-arm is keyed on");
+    }
+
+    /// Review 08 P3: the terminal guard (§14.6) belongs to the abandon path as much
+    /// as to `note_outcome`. Rewriting an existing verdict to `Abandoned` denies a
+    /// close that did happen, and re-stamping `latched_at` restarts the residency
+    /// clock §19.3 ages a terminal latch on.
+    #[test]
+    fn abandon_flow_never_rewrites_a_verdict_or_its_clock() {
+        let late = Instant::now() + Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let terminal = [
+            FlowLatch::NoAlternative,
+            FlowLatch::Committed,
+            FlowLatch::GateRefused,
+            FlowLatch::HostsFailed,
+            FlowLatch::StaleGeneration,
+            FlowLatch::Abandoned,
+        ];
+        for existing in terminal {
+            let (_guard, control) = register_flow(smart_meta("abandon-hold.example"));
+            let at = Instant::now() - Duration::from_secs(1);
+            seed_grace(&control, GraceState {
+                latch: existing,
+                latched_at: Some(at),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: false,
+            });
+            let before = control.grace();
+            assert!(abandon_flow(control.meta.id, late), "the flow is still registered");
+            assert_eq!(
+                control.grace(),
+                before,
+                "a {existing:?} flow is not relabelled Abandoned, clock included",
+            );
+        }
+        // The same call still abandons a flow that has no verdict, and stamps its
+        // clock: the guard above is terminal-only, not a frozen latch.
+        let (_guard, waiting) = register_flow(smart_meta("abandon-hold.example"));
+        let t0 = Instant::now();
+        assert!(waiting.arm_probe(t0));
+        assert!(abandon_flow(waiting.meta.id, late));
+        let after = waiting.grace();
+        assert_eq!(after.latch, FlowLatch::Abandoned);
+        assert_eq!(after.latched_at, Some(late), "a nonterminal flow's stamp moves");
     }
 
     #[test]
