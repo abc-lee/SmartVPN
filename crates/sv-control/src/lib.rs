@@ -1574,6 +1574,55 @@ async fn smart(
     Json(Value::Object(out)).into_response()
 }
 
+/// Re-stamp one submitted row with the engine-owned numbers (§6): the row's
+/// `selection_rev`, and the `rev_stamp` of a pin it carries. The caller's
+/// values are never consulted — a panel echoing the live card, or a hand-built
+/// request, must not lower or invent a rev, because a live round, a hosts
+/// record and a flow are all only honored while they match the row's live
+/// number. The live row wins (it is what the engine's own comparisons read),
+/// then the stored slot's row of the same name, then 0 for a row neither has.
+fn keep_engine_revs(
+    row: &mut sv_smart::Domain,
+    live: Option<&sv_smart::Smart>,
+    stored_body: Option<&Value>,
+) {
+    let name = row.domain.trim_end_matches('.');
+    let same_name = |candidate: &str| candidate.trim_end_matches('.').eq_ignore_ascii_case(name);
+    let live_row =
+        live.and_then(|smart| smart.domains.iter().find(|entry| same_name(&entry.domain)));
+    let stored_row = stored_body
+        .and_then(|body| body.get("domains"))
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter().find(|entry| {
+                entry
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .is_some_and(|domain| same_name(domain))
+            })
+        });
+    row.selection_rev = live_row
+        .map(|entry| entry.selection_rev)
+        .or_else(|| {
+            stored_row
+                .and_then(|entry| entry.get("selection_rev"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    if let Some(pin) = row.pin.as_mut() {
+        pin.rev_stamp = live_row
+            .and_then(|entry| entry.pin.as_ref())
+            .map(|stored_pin| stored_pin.rev_stamp)
+            .or_else(|| {
+                stored_row
+                    .and_then(|entry| entry.get("pin"))
+                    .and_then(|pin| pin.get("rev_stamp"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(0);
+    }
+}
+
 /// `PUT /api/smart` takes one profile payload (`{group, resolvers, domains}`),
 /// validates it, and only then writes. A key this build no longer has (an old
 /// `group_id`) is accepted and dropped. No query upserts the active
@@ -1650,12 +1699,16 @@ async fn smart_put(
         Ok(model) => model,
         Err(problems) => return smart_problems(StatusCode::BAD_REQUEST, problems),
     };
-    let profile = sv_smart::Profile {
+    let mut profile = sv_smart::Profile {
         group: group.clone(),
         resolvers: model.resolvers,
         domains: model.domains,
     };
     let domains = profile.domains.len();
+    // The live rows this write could regress: only when this group is the one
+    // the engine actually runs, and then the snapshot is the same live state
+    // the probe layer compares its rounds against.
+    let live_smart = live.then(|| sv_net::routing::routing_snapshot().smart.clone());
     let written = sv_model::config_lock::with_config_lock(
         || -> Result<(), (StatusCode, Vec<String>)> {
             let mut file = match read_smart_file() {
@@ -1664,6 +1717,10 @@ async fn smart_put(
             };
             if scoped.is_some() && !known_group(&file, &group) {
                 return Err((StatusCode::BAD_REQUEST, vec![format!("没有名为 {group:?} 的组")]));
+            }
+            let stored_body = file.for_group(&group).map(|slot| slot.body.clone());
+            for row in &mut profile.domains {
+                keep_engine_revs(row, live_smart.as_deref(), stored_body.as_ref());
             }
             file.upsert(profile.clone());
             write_smart_file(&file)
@@ -2701,6 +2758,142 @@ mod tests {
         assert!(
             get["smart"]["domains"][0].get("receipt").is_none(),
             "the save preserved the edit base's purity: {get}"
+        );
+
+        h.shutdown();
+        install(Arc::new(sv_smart::Smart::default()), "A");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// §6: `selection_rev` (and the pin's `rev_stamp`) are the engine's. A PUT
+    /// that lowers or invents one turns every live round and hosts decision
+    /// into a stale one, so the write path must take the number from the live
+    /// row (active group) or the stored row (inactive group) — never from the
+    /// submitted body. A row neither side knows gets 0.
+    #[tokio::test]
+    async fn a_put_cannot_move_the_selection_rev_the_engine_owns() {
+        let _serial = SMART_ENV.lock().await;
+        let dir = smart_temp_dir("rev-ownership");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::env::set_var("SMARTVPN_SMART", &path);
+        std::env::set_var("SMARTVPN_POLICY", dir.join("policy.txt"));
+        std::fs::write(
+            dir.join("policy.txt"),
+            "# SmartVPN routing policy\nactive = \"A\"\n",
+        )
+        .unwrap();
+        // The file lags the engine: A's row moved to 7 in memory (installed
+        // below) while the last persisted rev is 3. B is not live, so its
+        // stored rev 4 is all any save may preserve.
+        std::fs::write(
+            &path,
+            json!({
+                "version": 2,
+                "profiles": [
+                    {"group": "A", "resolvers": [], "domains": [{
+                        "domain": "example.com",
+                        "selection_rev": 3,
+                        "pin": {"family": "v4", "ips": ["203.0.113.1"], "source": "x",
+                                "at_ms": 10, "target": "", "rev_stamp": 5},
+                    }]},
+                    {"group": "B", "resolvers": [], "domains": [
+                        {"domain": "b.example.com", "selection_rev": 4},
+                    ]},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The engine runs A with the row already at rev 7 and a pin stamped 6.
+        let mut live_row = sv_smart::Domain::new("example.com");
+        live_row.selection_rev = 7;
+        live_row.pin = Some(sv_smart::Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.1".into()],
+            source: "x".into(),
+            at_ms: 10,
+            target: String::new(),
+            rev_stamp: 6,
+        });
+        install(
+            Arc::new(sv_smart::Smart {
+                version: sv_smart::VERSION,
+                resolvers: Vec::new(),
+                domains: vec![live_row],
+            }),
+            "A",
+        );
+
+        let h = start(Duration::from_secs(30));
+        let base = format!("http://{}/api/smart", h.addr);
+        let c = reqwest::Client::new();
+
+        // A save for the live group invents a rev and restamps the pin.
+        let (status, out) = put_smart(
+            &c,
+            &format!("http://{}", h.addr),
+            None,
+            &json!({
+                "domains": [{
+                    "domain": "example.com",
+                    "selection_rev": 1,
+                    "pin": {"family": "v4", "ips": ["203.0.113.1"], "source": "x",
+                            "at_ms": 10, "target": "", "rev_stamp": 99},
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(
+            out["smart"]["domains"][0]["selection_rev"], 7u64,
+            "the accepted profile keeps the live row's rev: {out}"
+        );
+        assert_eq!(
+            out["smart"]["domains"][0]["pin"]["rev_stamp"], 6u64,
+            "and the live pin's stamp: {out}"
+        );
+
+        // A save for the inactive group tries to zero a stored rev and mint
+        // one for a brand-new row.
+        let (status, out) = put_smart(
+            &c,
+            &format!("http://{}", h.addr),
+            Some("B"),
+            &json!({
+                "domains": [
+                    {"domain": "b.example.com", "selection_rev": 0},
+                    {"domain": "new.example.com", "selection_rev": 42},
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        let b_domains = out["smart"]["domains"].as_array().cloned().unwrap();
+        assert_eq!(b_domains[0]["selection_rev"], 4u64, "{out}");
+        assert_eq!(b_domains[1]["selection_rev"], 0u64, "{out}");
+
+        // What lands on disk is what the next engine reload reads.
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let profiles = on_disk["profiles"].as_array().cloned().unwrap();
+        let a = profiles.iter().find(|p| p["group"] == "A").unwrap();
+        assert_eq!(
+            a["domains"][0]["selection_rev"], 7u64,
+            "the file keeps the live rev, not the submitted 1: {on_disk}"
+        );
+        assert_eq!(
+            a["domains"][0]["pin"]["rev_stamp"], 6u64,
+            "and the live pin's stamp, not the submitted 99: {on_disk}"
+        );
+        let b = profiles.iter().find(|p| p["group"] == "B").unwrap();
+        assert_eq!(
+            b["domains"][0]["selection_rev"], 4u64,
+            "a stored rev survives a save that zeroed it: {on_disk}"
+        );
+        assert_eq!(
+            b["domains"][1]["selection_rev"], 0u64,
+            "a row neither the file nor the engine knows starts at 0: {on_disk}"
         );
 
         h.shutdown();
