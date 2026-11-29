@@ -29,7 +29,11 @@
 //! IPv6 is taken over by the same takeover, on the machine's own terms: the v6
 //! capture ([`CAPTURE6`]) goes in only when the machine has an IPv6 default route
 //! on the egress interface, because that router is also what the v6 exemptions
-//! stand on. With it, `fe80::/10` and `ff00::/8` are pinned to the physical
+//! stand on — and that stays true across a network change: a rebind onto a network
+//! with an IPv6 default route moves the whole IPv6 half to it, one without such a
+//! route takes the whole half back out, so the capture and the routes under it
+//! never disagree about which family exists.
+//! With it, `fe80::/10` and `ff00::/8` are pinned to the physical
 //! interface before the capture, every v6 node and resolver address gets a
 //! `/128` through the v6 router, and an accepted v6 flow goes through the same
 //! policy, the same tunnel leg (whose trojan header carries the v6 destination)
@@ -50,7 +54,7 @@ use tokio::io::AsyncReadExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
-use sv_os_mac::tun::{family_of, Utun, HEADER_LEN};
+use sv_os_mac::tun::{family_of, ifconfig_args6, Utun, HEADER_LEN};
 
 use crate::tun::TunDevice;
 
@@ -499,7 +503,9 @@ struct RouteGuard {
     /// way out open. The takeover's *exemption* routes are not here: they
     /// belong to the [`GENERATION`] the network watcher owns, because a rebind
     /// replaces them in the middle of a run and the guard would otherwise
-    /// delete a set of routes it no longer describes.
+    /// delete a set of routes it no longer describes. Neither are the *IPv6
+    /// capture* rows: [`V6Capture`] owns those, because a rebind ends them or
+    /// restores them on the new network's terms.
     installed: Vec<Installed>,
 }
 
@@ -630,6 +636,12 @@ impl Drop for RouteGuard {
             // Nothing is left to report a failure to: the run is already over.
             let _ = self.delete();
         }
+        // The IPv6 capture rows are the run's too, and a rebind may have moved them
+        // since the guard last saw them: whoever ends the capture ends them, and
+        // with them the claim that IPv6 is carried.
+        for failure in remove_v6_capture("未接管") {
+            eprintln!("relay-mac: {failure}");
+        }
         // The physical path the capture stands on. A rebind may have replaced
         // this generation a dozen times; whichever one is current ends here,
         // after the capture that made it necessary is gone.
@@ -700,11 +712,12 @@ fn host_gateway(target: &ExemptTarget, addr: IpAddr) -> Option<IpAddr> {
 /// generation has no IPv6 router *and* this run installed no IPv6 capture" — the
 /// two are not the same fact.
 ///
-/// The v6 capture rows belong to the run's [`RouteGuard`], not to a generation:
-/// only [`install_capture`] and the guard's drop ever touch them. So a rebind onto
-/// a network that lost its IPv6 default route still has every v6 destination
-/// entering the utun, and an address with no v6 router to exempt it through is
-/// then a loop, not a free pass.
+/// The v6 capture rows belong to the run, not to a generation: they are the run's
+/// [`V6Capture`], and a swap either moves the whole IPv6 half onto the new network
+/// or takes it off. The window between the two answers is real, though: a swap has
+/// taken this network's v6 router away before the rows that capture every v6
+/// destination came out, and an address with no v6 router to exempt it through
+/// while the capture still carries it is a loop, not a free pass.
 fn covered_outside(target: &ExemptTarget, addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(addr) => {
@@ -1480,7 +1493,7 @@ fn install_takeover(guard: &mut RouteGuard, tun: &Utun) -> Result<Takeover, Stri
     install_capture(guard, tun, tun_index, v6_gateway.is_some())?;
     eprintln!(
         "relay-mac: takeover: {} capture route(s) via ifindex {tun_index} (IPv6 {}), {} exempt address(es)",
-        guard.installed.len(),
+        guard.installed.len() + v6_capture_routes(),
         if v6_gateway.is_some() { "included" } else { "left alone" },
         exempt.len()
     );
@@ -1528,9 +1541,76 @@ fn install_capture(
         crate::set_v6_status(false, "本机该出口没有 IPv6 默认路由，未接管 IPv6");
         return Ok(());
     }
-    tun.configure_v6(TAKEOVER_LOCAL6)
-        .map_err(|e| format!("takeover: ifconfig {TAKEOVER_LOCAL6} on {}: {e}", tun.name()))?;
-    eprintln!("relay-mac: takeover: {} carries {TAKEOVER_LOCAL6}", tun.name());
+    install_v6_capture(tun_index, &mut || {
+        tun.configure_v6(TAKEOVER_LOCAL6)
+            .map(|_| eprintln!("relay-mac: takeover: {} carries {TAKEOVER_LOCAL6}", tun.name()))
+            .map_err(|e| format!("takeover: ifconfig {TAKEOVER_LOCAL6} on {}: {e}", tun.name()))
+    })
+}
+
+/// The run's IPv6 capture: the rows on the utun, and whether this run's utun was
+/// given the IPv6 address those rows need.
+///
+/// They are not in the run's [`RouteGuard`], because this half has to move with the
+/// network: the machine can walk onto a link with an IPv6 default route, or onto one
+/// without, in the middle of a run, and then the rows go in or come out with it.
+/// Windows' relay holds the same half in one place (`fail_v6`); this is the macOS
+/// one. Whoever ends it — a rebind onto a network with no IPv6 router, the data
+/// path's tail, or the guard's drop — ends the rows and the claim
+/// ([`crate::set_v6_status`]) together, because the claim is a statement about these
+/// rows: a panel that says IPv6 is carried is saying every v6 destination enters the
+/// utun.
+#[derive(Default)]
+struct V6Capture {
+    /// Oldest row first, so the undo runs newest first like [`RouteGuard`]'s delete.
+    rows: Vec<Installed>,
+    /// This run's utun carries [`TAKEOVER_LOCAL6`]. macOS refuses every IPv6 route on
+    /// an interface with no `inet6` address (measured), so the address goes in before
+    /// the rows — and once per run, because `ifconfig … alias` for an address the
+    /// interface already has is not a no-op.
+    armed: bool,
+}
+
+static V6_CAPTURE: std::sync::LazyLock<Mutex<V6Capture>> =
+    std::sync::LazyLock::new(|| Mutex::new(V6Capture::default()));
+
+/// The IPv6 capture rows this run owns right now.
+fn v6_capture_routes() -> usize {
+    V6_CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .rows
+        .len()
+}
+
+/// Whether the run is capturing IPv6 at this instant — the rows, not the published
+/// claim, which is what the rows made.
+fn v6_capture_up() -> bool {
+    v6_capture_routes() > 0
+}
+
+/// Puts the IPv6 half of the capture on the utun, or puts nothing there: the rows go
+/// in one at a time, and a row the table refuses takes the ones that went in before
+/// it straight back out. Nine rows that became seven would leave some destinations
+/// outside the tunnel and some inside it, with the panel still claiming IPv6 is
+/// carried.
+///
+/// `arm` gives the interface its IPv6 address when this run has not asked for one:
+/// the takeover holds the [`Utun`], a rebind only has its name.
+fn install_v6_capture(
+    tun_index: u32,
+    arm: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut v6 = V6_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if v6.rows.is_empty() && !v6.armed {
+        if let Err(why) = arm() {
+            // No address, no IPv6 half: the claim stays off, and the caller's error
+            // says which interface refused it.
+            remove_v6_capture_locked(&mut v6, "IPv6 接管所需的接口地址未能配置，未接管 IPv6");
+            return Err(why);
+        }
+        v6.armed = true;
+    }
     for (dst, len) in CAPTURE6 {
         let route = Installed {
             dst: IpAddr::V6(dst),
@@ -1538,13 +1618,47 @@ fn install_capture(
             ifindex: tun_index,
             gateway: None,
         };
-        guard
-            .take(route)
-            .map_err(|e| format!("takeover: capture {route} failed: {e}"))?;
+        // Journaled as it goes in, so the start after a `kill -9` can still name the
+        // row — including the ones a later rollback takes back out again.
+        if let Err(e) = add_route(route) {
+            let rolled = v6.rows.len();
+            let left = remove_v6_capture_locked(&mut v6, "IPv6 接管没有装完，已回滚");
+            let mut why = format!(
+                "takeover: capture {route} failed: {e}; {rolled} IPv6 capture route(s) rolled back"
+            );
+            if !left.is_empty() {
+                why.push_str(&format!(
+                    "; {} could not be removed: {}",
+                    left.len(),
+                    left.join(", ")
+                ));
+            }
+            return Err(why);
+        }
+        v6.rows.push(route);
         eprintln!("relay-mac: takeover: capture {route} installed");
     }
+    drop(v6);
     crate::set_v6_status(true, "");
     Ok(())
+}
+
+/// Takes the IPv6 capture back out and ends the claim with `why`: the machine moved
+/// onto a link with no IPv6 default route, or this run ended. Idempotent — a run that
+/// never captured IPv6 has no rows to delete and still ends the claim — and newest
+/// row first, the reverse of the install.
+///
+/// The utun keeps its IPv6 address: the device is this run's, and it is the rows, not
+/// the address, that decide whether a v6 packet reaches it.
+fn remove_v6_capture(why: &str) -> Vec<String> {
+    let mut v6 = V6_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    remove_v6_capture_locked(&mut v6, why)
+}
+
+fn remove_v6_capture_locked(v6: &mut V6Capture, why: &str) -> Vec<String> {
+    let failures = delete_routes(std::mem::take(&mut v6.rows));
+    crate::set_v6_status(false, why);
+    failures
 }
 
 fn log_route(who: &str, tag: &str, route: &Installed, installed: bool) {
@@ -1565,10 +1679,20 @@ struct Watch {
 
 static WATCH: std::sync::LazyLock<Mutex<Watch>> = std::sync::LazyLock::new(Mutex::default);
 
+/// The utun the capture stands on, as a swap can name it: the data path owns the
+/// device, so a rebind is handed the name and index the run read off it before
+/// handing it over — enough to put a capture row on it, and to give it the IPv6
+/// address the IPv6 rows need when the machine moves onto a network that has IPv6.
+#[derive(Debug, Clone)]
+struct UtunRef {
+    name: String,
+    ifindex: u32,
+}
+
 /// Starts the tick that keeps the takeover's physical path on the network the
 /// machine is actually using. Only a takeover calls it: a scoped run captures one
 /// /24, and the machine's default route is not the whole of its way out there.
-fn start_net_watch(applied: NetSnapshot, shared: Arc<Shared>) {
+fn start_net_watch(applied: NetSnapshot, shared: Arc<Shared>, tun: UtunRef) {
     // One watcher per process: a data path that restarted inside a long-lived
     // engine must not leave a second tick installing routes.
     stop_net_watch();
@@ -1586,7 +1710,7 @@ fn start_net_watch(applied: NetSnapshot, shared: Arc<Shared>) {
     let running = shared.clone();
     match std::thread::Builder::new()
         .name("relay-mac-netwatch".to_string())
-        .spawn(move || watch_loop(applied, running, rx))
+        .spawn(move || watch_loop(applied, running, rx, tun))
     {
         Ok(handle) => {
             let mut ctl = WATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -1619,7 +1743,12 @@ fn stop_net_watch() {
 /// never decides to end one — a machine that is unplugged for a minute comes back
 /// on its own, and a relay that tore itself down at the first blip would take the
 /// user's connection with it.
-fn watch_loop(mut applied: NetSnapshot, shared: Arc<Shared>, stop: std::sync::mpsc::Receiver<()>) {
+fn watch_loop(
+    mut applied: NetSnapshot,
+    shared: Arc<Shared>,
+    stop: std::sync::mpsc::Receiver<()>,
+    tun: UtunRef,
+) {
     let mut offline_said = false;
     let mut forced_said: Option<String> = None;
     loop {
@@ -1673,7 +1802,7 @@ fn watch_loop(mut applied: NetSnapshot, shared: Arc<Shared>, stop: std::sync::mp
             }
             Plan::Rebind { old, new } => {
                 offline_said = false;
-                match rebind(&old, &new, &shared) {
+                match rebind(&old, &new, &shared, &tun) {
                     Ok(()) => applied = new,
                     // The previous generation is still in the table and the pin
                     // still points at it: say so once (repeats fold into the
@@ -2072,7 +2201,19 @@ fn parse_force(raw: &str) -> Result<NetSnapshot, String> {
 /// pin never moved and the live set keeps what it owned. The watcher keeps running and
 /// asks again next tick, which is what a transient blip needs — the machine may well
 /// have an answer two seconds later.
-fn rebind(old: &NetSnapshot, new: &NetSnapshot, shared: &Shared) -> Result<(), String> {
+///
+/// The IPv6 half of the capture moves with the network or comes off it: a network with
+/// an IPv6 default route gets the capture rows (its `fe80::/10` and `ff00::/8` came in
+/// with the physical path, before them), a network without one loses the rows as well
+/// as the prefixes, and a v4-only network replacing a v4-only network leaves the IPv6
+/// side of the table exactly as it was. As on Windows (`fail_v6`), trouble in that half
+/// is reported and never costs a working IPv4 capture.
+fn rebind(
+    old: &NetSnapshot,
+    new: &NetSnapshot,
+    shared: &Shared,
+    tun: &UtunRef,
+) -> Result<(), String> {
     let target = ExemptTarget {
         gateway: new.gateway,
         ifindex: new.ifindex,
@@ -2189,6 +2330,13 @@ fn rebind(old: &NetSnapshot, new: &NetSnapshot, shared: &Shared) -> Result<(), S
     }
     let installed = fresh.owned.len() - adopted.len();
     set_generation(fresh);
+    // The IPv6 capture rows go with the network before the retired path's routes do:
+    // if this network has no IPv6 default route, the two prefixes that keep `fe80::/10`
+    // and `ff00::/8` off the utun go with that generation, and the rows that capture
+    // every v6 destination have to be out *before* they are — otherwise the new link's
+    // neighbour discovery, MLD and router advertisements fall into the utun and the
+    // machine can never re-acquire IPv6, while the panel still says it is carried.
+    failures.extend(move_v6_capture(new, tun));
     let remaining = left_to_delete(&old_path, &replacing, &adopted);
     let removed = replacing.len() + remaining.len();
     failures.extend(delete_routes(remaining));
@@ -2210,6 +2358,53 @@ fn rebind(old: &NetSnapshot, new: &NetSnapshot, shared: &Shared) -> Result<(), S
         // it; the takeover itself stays up.
         shared.note_error(failure);
     }
+    Ok(())
+}
+
+/// Follows the machine's IPv6 with the capture's IPv6 half, all of it or none of it:
+/// rows in when this network has an IPv6 default route to exempt destinations through,
+/// rows out when it does not.
+///
+/// Nothing moves when the answer is the one already installed, which is what makes a
+/// v4-only link replacing another v4-only link a no-op for IPv6, and a network that
+/// keeps its IPv6 router keep its rows. A row the table refuses, or an `ifconfig` that
+/// will not arm the utun, is returned as a failure of the swap: the rows that went in
+/// came back out with [`install_v6_capture`]'s rollback, the IPv4 half of the new
+/// network stands, and the watcher is told in the report.
+fn move_v6_capture(new: &NetSnapshot, tun: &UtunRef) -> Vec<String> {
+    let want = new.v6_gateway.is_some();
+    if want == v6_capture_up() {
+        return Vec::new();
+    }
+    if !want {
+        eprintln!(
+            "relay-mac: rebind: {new} has no IPv6 default route; taking the IPv6 capture back out"
+        );
+        return remove_v6_capture("本机已换到一个没有 IPv6 默认路由的网络，未接管 IPv6");
+    }
+    if let Err(why) = install_v6_capture(tun.ifindex, &mut || configure_tun_v6(tun)) {
+        eprintln!("relay-mac: rebind: {why}; IPv4 capture keeps working");
+        return vec![format!("the new network's IPv6 capture: {why}")];
+    }
+    Vec::new()
+}
+
+/// Gives the utun its IPv6 address from outside the takeover, which is the only place
+/// that ever holds the device: by the time a rebind needs the address the data path has
+/// it. Same `ifconfig` line as [`Utun::configure_v6`] — that shape belongs to the OS
+/// module — and asked for at most once per run, because [`V6Capture::armed`] says so.
+fn configure_tun_v6(tun: &UtunRef) -> Result<(), String> {
+    let status = std::process::Command::new("/sbin/ifconfig")
+        .args(ifconfig_args6(&tun.name, &TAKEOVER_LOCAL6.to_string()))
+        .status()
+        .map_err(|e| format!("ifconfig {TAKEOVER_LOCAL6} on {}: {e}", tun.name))?;
+    if !status.success() {
+        return Err(format!(
+            "ifconfig {TAKEOVER_LOCAL6} on {}: ifconfig exited with {status}",
+            tun.name
+        ));
+    }
+    eprintln!("relay-mac: {} carries {TAKEOVER_LOCAL6}", tun.name);
     Ok(())
 }
 
@@ -2639,6 +2834,12 @@ pub fn run(args: MacRelayArgs) -> Result<MacRelayReport, String> {
                 for failure in route.delete() {
                     eprintln!("relay-mac: {failure}");
                 }
+                // The IPv6 capture rows are the run's as much as the guard's, and a
+                // takeover that stopped here must not leave them capturing v6 over a
+                // network it never finished arming.
+                for failure in remove_v6_capture("未接管") {
+                    eprintln!("relay-mac: {failure}");
+                }
                 for failure in close_generation() {
                     eprintln!("relay-mac: {failure}");
                 }
@@ -2667,7 +2868,14 @@ pub fn run(args: MacRelayArgs) -> Result<MacRelayReport, String> {
     // that pinned every dial to `en0` at 09:00 must not still be pinning them
     // there after the laptop walked over to the Ethernet dock.
     if let Some(applied) = applied {
-        start_net_watch(applied, shared.clone());
+        start_net_watch(
+            applied,
+            shared.clone(),
+            UtunRef {
+                name: name.clone(),
+                ifindex,
+            },
+        );
     }
     note_progress();
 
@@ -2682,6 +2890,12 @@ pub fn run(args: MacRelayArgs) -> Result<MacRelayReport, String> {
     // still alive. A run that ended before reaching that point leaves the guard
     // armed, and this is the only chance left to clean up after it.
     for failure in route.delete() {
+        shared.note_error(failure);
+    }
+    // The IPv6 capture rows with them: a rebind may have installed a different set of
+    // rows on a different network since the guard was last armed, and this run owns
+    // whatever is in there now.
+    for failure in remove_v6_capture("未接管") {
         shared.note_error(failure);
     }
     // The physical path the capture stood on, whatever network that was by the
@@ -2896,6 +3110,10 @@ async fn core(
     // that runs after the utun is gone can only confirm what the kernel did with
     // the interface, and reports "No such device" for a teardown that worked.
     for failure in route.delete() {
+        shared.note_error(failure);
+    }
+    // The IPv6 half of the capture goes with it, wherever a rebind left its rows.
+    for failure in remove_v6_capture("未接管") {
         shared.note_error(failure);
     }
     // The routes were the capture: a panel that still read `tun: true` would be
@@ -4410,12 +4628,13 @@ default            192.168.3.1        UGScg                 en0       \n\
         // already in the table. Index 0 is not an interface, which fails the first
         // capture route — and owns nothing.
         let mut failing = RouteGuard::default();
+        let rows_before = v6_capture_routes();
         let why = install_capture(&mut failing, &tun, 0, true)
             .expect_err("index 0 cannot carry a capture route");
         assert!(why.contains("capture"), "{why}");
         assert!(
-            failing.delete().is_empty(),
-            "the refused install owns nothing of its own"
+            failing.installed.is_empty() && v6_capture_routes() == rows_before,
+            "the refused install owns nothing of its own, in the guard or in the IPv6 half"
         );
         assert!(
             generation_has_routes(),
@@ -4424,6 +4643,9 @@ default            192.168.3.1        UGScg                 en0       \n\
 
         let failures = {
             let mut failures = route.delete();
+            // The IPv6 capture rows are owned apart from the guard, because a network
+            // change can replace them mid-run; the teardown ends them here too.
+            failures.extend(remove_v6_capture("未接管"));
             // The physical path belongs to the generation, not the guard: the
             // watcher may have replaced it several times during the run.
             failures.extend(close_generation());
@@ -5640,6 +5862,15 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// synthetic resolver has a route of its own, and rebinding back leaves the
     /// first network exactly as it was. Then the teardown, and the machine's own
     /// default route still answering.
+    ///
+    /// On a machine whose egress has an IPv6 default route, the same swap answers the
+    /// IPv6 question too: the synthetic snapshot has no IPv6 router, so after it no
+    /// `CAPTURE6` row resolves onto the utun, the panel's IPv6 claim is off, and the
+    /// physical interface has the `ff00::/8` and `fe80::/10` it came in with — nothing
+    /// of ours left on the link, nothing of the machine's taken off it. Rebinding back
+    /// onto the first network, and swapping to a snapshot that keeps its IPv6 router
+    /// and only moves a resolver, has both halves in the table together: the capture
+    /// rows on the utun, the two protecting prefixes on the physical interface.
     #[test]
     #[ignore]
     fn macos_takeover_rebind_moves_every_route() {
@@ -5664,6 +5895,34 @@ default            192.168.3.1        UGScg                 en0       \n\
         let tun = Utun::open().expect("open utun (run as root)");
         tun.configure(TAKEOVER_LOCAL, 32).expect("configure utun");
         let ifindex = tun.ifindex().expect("ifindex");
+        // The device as the watcher's swap knows it: the test hands it over by name
+        // and index, exactly as `run` does, because by the time a swap wants an IPv6
+        // row on the utun the data path owns the device.
+        let tun_ref = UtunRef {
+            name: tun.name().to_string(),
+            ifindex,
+        };
+        // A lookup the kernel could not answer is a failed test, not an answer about
+        // the table, so every query below propagates its error.
+        let present = |dst: IpAddr, len: u8, on: u32| {
+            crate::os::route_exists(dst, len, on)
+                .unwrap_or_else(|e| panic!("{dst}/{len} on ifindex {on}: {e}"))
+        };
+        // The machine's own IPv6 rows, read before anything of ours is in the table.
+        // `ff00::/8` is the kernel's (`UmCI`, one row per interface) and has to survive
+        // a swap that drops IPv6; `fe80::/10` is the one this run installs while the
+        // IPv6 half stands and takes back out when the capture goes with it, so the
+        // link ends exactly where it began.
+        let link_local6_was = present(IpAddr::V6(LINK_LOCAL6), LINK_LOCAL6_LEN, physical.index);
+        let multicast6_was = present(IpAddr::V6(MULTICAST6), MULTICAST6_LEN, physical.index);
+        // The v6 rows whose table this test reads off the kernel: with the IPv6 half
+        // up, after a swap that took it down, and after one that brought it back.
+        let mut logged: Vec<String> = CAPTURE6
+            .iter()
+            .map(|(dst, len)| format!("{dst}/{len}"))
+            .collect();
+        logged.push(format!("{LINK_LOCAL6}/{LINK_LOCAL6_LEN}"));
+        logged.push(format!("{MULTICAST6}/{MULTICAST6_LEN}"));
 
         let mut route = RouteGuard::default();
         let takeover = install_takeover(&mut route, &tun).expect("install the takeover");
@@ -5671,6 +5930,23 @@ default            192.168.3.1        UGScg                 en0       \n\
         // rebind can only move a live set that exists.
         publish_exempts(&takeover.exempt, takeover.target);
         let home = takeover.applied.clone();
+        // Where the IPv6 half stands before the first swap: the machine's call, and
+        // all nine rows in the table and in the books when it goes in.
+        if takeover.v6 {
+            assert_eq!(
+                v6_capture_routes(),
+                CAPTURE6.len(),
+                "the takeover owns every IPv6 capture row"
+            );
+            for (dst, len) in CAPTURE6 {
+                assert!(
+                    present(IpAddr::V6(dst), len, ifindex),
+                    "{dst}/{len} is on the utun before the first swap"
+                );
+            }
+        } else {
+            assert!(!v6_capture_up(), "no IPv6 default route, no IPv6 capture");
+        }
         let (network, len) = home.subnet.expect("a LAN with a subnet to move off");
         // A router address inside the same link that is not the real one: the
         // kernel takes a host route through an on-link router, and this is the
@@ -5714,7 +5990,39 @@ default            192.168.3.1        UGScg                 en0       \n\
             netstat_rows(&late_ip.to_string()).replace('\n', " | ")
         );
 
-        rebind(&home, &away, &shared).expect("the rebind must complete");
+        rebind(&home, &away, &shared, &tun_ref).expect("the rebind must complete");
+        // The IPv6 half came down with the network that lost its IPv6 default route:
+        // no capture row of ours reaches the utun any more, the claim is off, and the
+        // physical link still has the IPv6 it had before this run — the neighbour
+        // discovery, MLD and router advertisements a new link needs to re-acquire IPv6
+        // are not being swallowed.
+        assert!(!v6_capture_up(), "the swap owns no IPv6 capture row");
+        assert!(
+            !crate::v6_status().0,
+            "and the panel is not told IPv6 is carried"
+        );
+        for (dst, len) in CAPTURE6 {
+            assert!(
+                !present(IpAddr::V6(dst), len, ifindex),
+                "{dst}/{len} must not resolve onto the utun after a v4-only swap"
+            );
+        }
+        assert_eq!(
+            present(IpAddr::V6(MULTICAST6), MULTICAST6_LEN, physical.index),
+            multicast6_was,
+            "the kernel's own {MULTICAST6}/{MULTICAST6_LEN} row on {} is left in place",
+            physical.dev
+        );
+        assert_eq!(
+            present(IpAddr::V6(LINK_LOCAL6), LINK_LOCAL6_LEN, physical.index),
+            link_local6_was,
+            "{LINK_LOCAL6}/{LINK_LOCAL6_LEN} on {} is left exactly as the machine had it",
+            physical.dev
+        );
+        eprintln!(
+            "netstat -rn -f inet6 after the v4-only swap: {}",
+            inet6_rows(&logged).replace('\n', " | ")
+        );
         assert_eq!(
             crate::egress_if(),
             home.ifindex,
@@ -5762,7 +6070,15 @@ default            192.168.3.1        UGScg                 en0       \n\
             matches!(plan(&away, &resolver_only), Plan::Rebind { .. }),
             "a resolver change is a swap of its own"
         );
-        rebind(&away, &resolver_only, &shared).expect("a resolver-only swap must complete");
+        rebind(&away, &resolver_only, &shared, &tun_ref)
+            .expect("a resolver-only swap must complete");
+        // v4-only onto v4-only: the IPv6 side of the table did not move, because there
+        // is no IPv6 to capture on either network.
+        assert!(!v6_capture_up(), "a v4-only swap owns no IPv6 capture row");
+        assert!(
+            !crate::v6_status().0,
+            "and still does not claim IPv6 is carried"
+        );
         eprintln!(
             "netstat after the resolver-only swap: {}",
             netstat_rows(&node_ip.to_string()).replace('\n', " | ")
@@ -5812,7 +6128,76 @@ default            192.168.3.1        UGScg                 en0       \n\
 
         // And back again: the second network's routes come out, the first
         // network's go back in.
-        rebind(&away, &home, &shared).expect("rebinding back must complete");
+        rebind(&away, &home, &shared, &tun_ref).expect("rebinding back must complete");
+        // Back onto a network that does have an IPv6 default route: the IPv6 half went
+        // up again as one piece, so the rows the machine is dialling enter the utun and
+        // the two prefixes that keep the link's own IPv6 off it are back where they
+        // belong.
+        if home.v6_gateway.is_some() {
+            assert_eq!(
+                v6_capture_routes(),
+                CAPTURE6.len(),
+                "the swap that kept IPv6 moved every capture row"
+            );
+            assert!(crate::v6_status().0, "and it says so to the panel");
+            for (dst, len) in CAPTURE6 {
+                assert!(
+                    present(IpAddr::V6(dst), len, ifindex),
+                    "{dst}/{len} came back onto the utun"
+                );
+            }
+            for (prefix, len) in [
+                (LINK_LOCAL6, LINK_LOCAL6_LEN),
+                (MULTICAST6, MULTICAST6_LEN),
+            ] {
+                assert!(
+                    present(IpAddr::V6(prefix), len, physical.index),
+                    "{prefix}/{len} is on {} again with the new generation",
+                    physical.dev
+                );
+            }
+        }
+        // A swap that only moves a resolver, on a network that keeps its IPv6 router,
+        // changes nothing about the IPv6 half: the rows stay on the utun and the claim
+        // is never taken back and re-issued.
+        if home.v6_gateway.is_some() {
+            let keeping = NetSnapshot {
+                resolvers: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 63))],
+                ..home.clone()
+            };
+            assert!(
+                matches!(plan(&home, &keeping), Plan::Rebind { .. }),
+                "a resolver change is a swap even when the routers do not move"
+            );
+            rebind(&home, &keeping, &shared, &tun_ref)
+                .expect("a swap that keeps IPv6 must complete");
+            assert_eq!(
+                v6_capture_routes(),
+                CAPTURE6.len(),
+                "and it owns the same IPv6 capture rows afterwards"
+            );
+            assert!(crate::v6_status().0, "the claim never flickered");
+            for (dst, len) in CAPTURE6 {
+                assert!(
+                    present(IpAddr::V6(dst), len, ifindex),
+                    "{dst}/{len} never left the utun"
+                );
+            }
+            for (prefix, len) in [
+                (LINK_LOCAL6, LINK_LOCAL6_LEN),
+                (MULTICAST6, MULTICAST6_LEN),
+            ] {
+                assert!(
+                    present(IpAddr::V6(prefix), len, physical.index),
+                    "{prefix}/{len} is still on {}",
+                    physical.dev
+                );
+            }
+            eprintln!(
+                "netstat -rn -f inet6 after the swap that kept IPv6: {}",
+                inet6_rows(&logged).replace('\n', " | ")
+            );
+        }
         assert_eq!(
             gateway_of(&node_ip.to_string()).as_deref(),
             Some(physical.gateway.to_string().as_str()),
@@ -5846,7 +6231,14 @@ default            192.168.3.1        UGScg                 en0       \n\
             assert!(carried, "{addr} is exempt with no route under it");
         }
 
-        for failure in route.delete().into_iter().chain(close_generation()) {
+        for failure in route
+            .delete()
+            .into_iter()
+            // The IPv6 capture rows have their own owner: a swap can replace them in
+            // the middle of a run, so the teardown ends them the way `run` does.
+            .chain(remove_v6_capture("未接管"))
+            .chain(close_generation())
+        {
             panic!("teardown must remove every route: {failure}");
         }
         // The live set ends the way `run` ends it: nothing of this run's network
@@ -5855,6 +6247,18 @@ default            192.168.3.1        UGScg                 en0       \n\
             panic!("the live exemption set must end clean: {failure}");
         }
         assert!(!generation_has_routes(), "the books hold nothing");
+        assert!(!v6_capture_up(), "the IPv6 books hold nothing");
+        for (dst, len) in CAPTURE6 {
+            assert!(
+                !present(IpAddr::V6(dst), len, ifindex),
+                "{dst}/{len} must be gone from the utun after the teardown"
+            );
+        }
+        assert_eq!(
+            present(IpAddr::V6(LINK_LOCAL6), LINK_LOCAL6_LEN, physical.index),
+            link_local6_was,
+            "and the machine's IPv6 is the one it came in with"
+        );
         assert_eq!(
             crate::os::default_route().expect("default route").gateway,
             physical.gateway,
