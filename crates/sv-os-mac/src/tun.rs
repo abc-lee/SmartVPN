@@ -31,13 +31,16 @@ struct SockaddrCtl {
     sc_reserved: [u32; 5],
 }
 
-/// The one `ifconfig` line that arms the interface: an IPv4 address, the netmask
-/// it lives under, `up`, and the MTU. The netmask form (rather than repeating the
-/// address, which would pin every utun to `/32`) is what lets a wider prefix be
-/// configured, and it stays a single call: `ifconfig` rejects a line that chains
-/// more than one address family.
-pub fn ifconfig_args<'a>(name: &'a str, addr: &'a str, netmask: &'a str) -> Vec<&'a str> {
-    vec![name, "inet", addr, "netmask", netmask, "up", "mtu", MTU]
+/// The one `ifconfig` line that arms the interface: a utun is point-to-point, so
+/// it needs a *destination* address as well as its own, and the measured form
+/// repeats the address. Without it the kernel refuses the call with
+/// `ioctl (SIOCAIFADDR): Destination address required` — measured on macOS 15
+/// when this was written with a netmask instead.
+///
+/// The prefix is not carried by the interface: a utun owns no subnet, so every
+/// prefix that must reach it is installed separately with [`crate::route::add_net`].
+pub fn ifconfig_args<'a>(name: &'a str, addr: &'a str) -> Vec<&'a str> {
+    vec![name, "inet", addr, addr, "up", "mtu", MTU]
 }
 
 /// One utun interface, alive for as long as this process holds its control
@@ -171,14 +174,11 @@ impl Utun {
     /// leaves the interface owning no subnet, so every prefix that has to reach
     /// it is installed separately with [`crate::route::add_net`].
     pub fn configure(&self, addr: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
+        // The prefix still has to be a real one: the caller installs routes at
+        // that width next, and a bad length must fail here rather than there.
         route::valid_length(prefix_len)?;
-        let netmask = Ipv4Addr::from(route::mask_octets(prefix_len));
         let status = Command::new("/sbin/ifconfig")
-            .args(ifconfig_args(
-                &self.name,
-                &addr.to_string(),
-                &netmask.to_string(),
-            ))
+            .args(ifconfig_args(&self.name, &addr.to_string()))
             .status()?;
         if status.success() {
             Ok(())
@@ -446,13 +446,12 @@ mod tests {
     #[test]
     fn ifconfig_arguments_are_exact() {
         assert_eq!(
-            super::ifconfig_args("utun7", "203.0.113.1", "255.255.255.0"),
+            super::ifconfig_args("utun7", "203.0.113.1"),
             vec![
                 "utun7",
                 "inet",
                 "203.0.113.1",
-                "netmask",
-                "255.255.255.0",
+                "203.0.113.1",
                 "up",
                 "mtu",
                 "1280"
@@ -460,11 +459,11 @@ mod tests {
         );
     }
 
-    /// The netmask `configure` passes comes from the same mask the route messages
-    /// carry, so an interface's address and its routes cannot disagree about the
-    /// width.
+    /// The mask the route messages carry comes from one function, so a prefix
+    /// length cannot mean one width for the interface and another for its
+    /// routes. (The utun itself is point-to-point and carries no netmask.)
     #[test]
-    fn a_prefix_length_becomes_the_netmask_ifconfig_reads() {
+    fn a_prefix_length_becomes_the_netmask_the_routes_carry() {
         let netmask = |len: u8| Ipv4Addr::from(crate::route::mask_octets(len)).to_string();
         assert_eq!(netmask(32), "255.255.255.255");
         assert_eq!(netmask(24), "255.255.255.0");
