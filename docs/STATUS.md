@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：V9 选择/换路重构已上线；源码 `master`（已推送，HEAD 见 `git log`），live PID `12088`（`0.2.7`，构建自 `1b9abb1`），`tun:true`；未发布 Release。**
+> **当前：V9 选择/换路重构已上线；源码 `master`（已推送，HEAD 见 `git log`），live PID `21892`（`0.2.7`，构建自 `0677087`），`tun:true`；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -10,7 +10,7 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `12088`（`0.2.7`，构建自 `1b9abb1`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `21892`（`0.2.7`，构建自 `0677087`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
 > 最新状态见文末「四十四、压缩前状态（2026-11-29）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
@@ -1477,10 +1477,11 @@ target\release\smartvpn.exe repair
 ## 四十四、压缩前状态（2026-11-29）
 
 - 源码：`master`，`origin/master` 已同步；工作区干净（HEAD 见 `git log`）。
-- live：PID `12088`，`0.2.7`，构建自 `1b9abb1`，`tun:true`，IPv6 up；
-  `1b9abb1` 之后只有 Skill 文档提交，无需重建二进制。
-- 内存快照（重启后约 9 分钟）：Private 35.2 MB，Working Set 57.1 MB，
-  Handles 521，Threads 52；Virtual 约 4.45 GB 是保留地址空间。
+- live：PID `21892`，`0.2.7`，构建自 `0677087`（策略组激活按钮移到组卡片右上角），`tun:true`，IPv6 up。
+- 重启前（PID 12088，43.3 分钟）：Private 39.2 MB，Working Set 23.6 MB，
+  Handles 547，Threads 57。
+- 重启后（PID 21892，2.3 分钟）：Private 40.1 MB，Working Set 79.2 MB，
+  Handles 569，Threads 61；Virtual 约 4.45 GB 是保留地址空间。
 - Skill：源码/安装 `0.6.22`；第三阶段统一称“阶段三「策略路由」”，并记录首次
   运行 seed：`GEOIP: CN -> direct`、`ANY: -> tunnel 0`、`default: tunnel 0`。
 - 订阅：自动成功/失败重试均 ≥1h；手动刷新仍允许 10 分钟后重试。
