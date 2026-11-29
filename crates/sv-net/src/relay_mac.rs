@@ -415,7 +415,6 @@ struct Shared {
     direct: AtomicU64,
     tunnel_ok: AtomicU64,
     tunnel_failed: AtomicU64,
-    rx_dropped: AtomicU64,
     errors: Mutex<Errors>,
 }
 
@@ -451,7 +450,7 @@ impl Shared {
         if dropped > 0 {
             errors.push(format!("… {dropped} more distinct error(s) not shown"));
         }
-        let rx_dropped = self.rx_dropped.load(Ordering::Relaxed);
+        let rx_dropped = crate::relay_counters().0 as u64;
         if rx_dropped > 0 {
             errors.push(format!(
                 "{rx_dropped} captured frame(s) dropped: netstack could not keep up"
@@ -2738,6 +2737,7 @@ fn captured(capture: Capture, addr: IpAddr, exempt: &HashSet<IpAddr>) -> bool {
 /// The only caller is the CLI: `serve --tun` on macOS, which reaches this only
 /// when the dispatch accepted the scope.
 pub fn run(args: MacRelayArgs) -> Result<MacRelayReport, String> {
+    let _counters = crate::RelayCountersGuard::new();
     let capture = env_capture()?;
     // The managed block was rebuilt before this call, and on this platform it is
     // the only source of names: teach the tables here too, so a flow carries a
@@ -3003,7 +3003,7 @@ async fn core(
                             match tx.try_send(buf[..len].to_vec()) {
                                 Ok(()) => {}
                                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                    shared.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                                    crate::note_rx_dropped();
                                 }
                                 // The stack is gone: the run can no longer
                                 // forward, and the accept loop has to hear it.
@@ -3586,9 +3586,9 @@ async fn tunnel_leg(
 ///
 /// A pinned destination is a name the machine resolved through the managed
 /// block, so the reverse lookup is evidence, not a guess. `crate::set_pinned_names`
-/// owns the rules: only a round that actually wrote the block feeds, every
-/// address a name used to have is dropped before the new one goes in, and names
-/// the block no longer holds are taken back out of both tables.
+/// owns the rules: every address a name used to have is dropped before the new
+/// one goes in, and names the block no longer holds are taken back out of both
+/// tables. Both the startup seed and each successful sync feed through here.
 pub(crate) fn note_pins(pins: &[crate::hosts_file::WrittenPin]) {
     crate::set_pinned_names(pins);
 }
@@ -3603,9 +3603,7 @@ pub(crate) fn note_pins(pins: &[crate::hosts_file::WrittenPin]) {
 /// its names are fed like a clean round's.
 pub(crate) fn seed_pins() {
     if let Some(outcome) = crate::hosts_sync::last_outcome() {
-        if outcome.applied {
-            note_pins(&outcome.written_pins);
-        }
+        crate::hosts_sync::publish_pins(&outcome);
     }
 }
 

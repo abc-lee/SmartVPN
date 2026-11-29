@@ -50,9 +50,9 @@ pub fn kill_stalled_engine(pid: u32, wait: std::time::Duration) -> Result<(), St
     Err(format!("pid {pid} still alive after {}s", wait.as_secs()))
 }
 
-/// The bounded Wintun→netstack queue counters. The macOS engine reports its own
-/// queue pressure through its own counters; until it exists there is nothing to
-/// drop, so the panel reads zero rather than a made-up number.
+/// The live queue counters of the macOS engine in this process. `sv-net`
+/// updates them at the drop site and clears them when the run ends, so the
+/// panel reads pressure while it exists and zero once it stops.
 pub fn relay_counters() -> (u32, u32) {
-    (0, 0)
+    sv_net::relay_counters()
 }

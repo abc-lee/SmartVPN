@@ -378,6 +378,17 @@ pub fn last_outcome() -> Option<Outcome> {
     last_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Feeds one outcome's pins to the macOS name tables through the same path the
+/// startup seed uses. Only a round that actually wrote the block owns its
+/// names: a failed write leaves the tables describing the block still on disk,
+/// while an applied round with no pins takes back every name the block dropped.
+#[cfg(target_os = "macos")]
+pub(crate) fn publish_pins(outcome: &Outcome) {
+    if outcome.applied {
+        crate::relay_mac::note_pins(&outcome.written_pins);
+    }
+}
+
 /// Milliseconds until the next retry, or `None` when idle.
 pub fn pending_retry() -> Option<u64> {
     let at = RETRY_AT.load(Ordering::Acquire);
@@ -525,6 +536,8 @@ fn sync_locked() -> Outcome {
     let outcome = apply_locked(snapshot.as_deref());
     after(&outcome);
     store(outcome.clone());
+    #[cfg(target_os = "macos")]
+    publish_pins(&outcome);
     outcome
 }
 
@@ -1531,5 +1544,58 @@ mod tests {
         first.join().expect("the first sync panicked");
         second.join().expect("the second sync panicked");
         assert_eq!(SYNC_CALLS.load(Ordering::SeqCst), 2);
+    }
+    /// A pin changed while the relay is up must reach the tables the panel
+    /// reads, not just the block on disk and the end-of-run seed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_successful_sync_feeds_its_written_pins_to_the_name_tables() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = Serial::new("mid-run-re-pin", "127.0.0.1 localhost\n");
+        let name = "repinned.example";
+        let old = "1.2.3.4";
+        let new = "5.6.7.8";
+
+        let first = crate::hosts_file::WrittenPin {
+            domain: name.to_string(),
+            ip: old.to_string(),
+        };
+        set_writer(move |_| Outcome {
+            applied: true,
+            written_pins: vec![first.clone()],
+            ..Outcome::default()
+        });
+        let outcome = sync_now();
+        assert!(outcome.applied, "{outcome:?}");
+        assert_eq!(crate::learned_name(old).as_deref(), Some(name));
+        assert!(crate::names_for_ip(old).iter().any(|n| n == name));
+
+        // The next successful sync moves the same name to a new address. The
+        // address the block gave up must stop answering, in both tables.
+        let second = crate::hosts_file::WrittenPin {
+            domain: name.to_string(),
+            ip: new.to_string(),
+        };
+        set_writer(move |_| Outcome {
+            applied: true,
+            written_pins: vec![second.clone()],
+            ..Outcome::default()
+        });
+        let re_pinned = sync_now();
+        assert!(re_pinned.applied, "{re_pinned:?}");
+        assert_eq!(crate::learned_name(new).as_deref(), Some(name));
+        assert!(crate::names_for_ip(new).iter().any(|n| n == name));
+        assert_eq!(crate::learned_name(old), None, "the old address is forgotten");
+        assert!(crate::names_for_ip(old).is_empty(), "the reverse table forgot it too");
+
+        // A round that writes no pins takes back the names the block dropped.
+        set_writer(|_| Outcome {
+            applied: true,
+            ..Outcome::default()
+        });
+        let cleared = sync_now();
+        assert!(cleared.applied, "{cleared:?}");
+        assert_eq!(crate::learned_name(new), None);
+        assert!(crate::names_for_ip(new).is_empty());
     }
 }

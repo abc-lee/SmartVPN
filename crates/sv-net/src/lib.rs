@@ -57,6 +57,58 @@ use std::sync::{Arc, OnceLock};
 /// lock, which keeps one global lock order.
 #[cfg(test)]
 pub(crate) static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The macOS engine's live queue-pressure counters, published for the panel.
+/// The pair mirrors the shape the Windows relay exposes: `rx_dropped` is the
+/// bounded utun→netstack queue, and `syn_dropped` stays zero because this path
+/// has no pre-stack SYN gate (its admission cap is after accept, already part
+/// of the engine's `rejected` count).
+#[cfg(target_os = "macos")]
+static RELAY_RX_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static RELAY_SYN_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records one captured frame the bounded utun→netstack queue had to discard.
+/// Bumped where the drop happens, not sampled from the end-of-run report.
+#[cfg(target_os = "macos")]
+pub(crate) fn note_rx_dropped() {
+    RELAY_RX_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The counters the takeover half of `/api/state` shows. These are the
+/// engine's own atomics, so the panel sees pressure while the engine runs.
+#[cfg(target_os = "macos")]
+pub fn relay_counters() -> (u32, u32) {
+    (
+        RELAY_RX_DROPPED.load(std::sync::atomic::Ordering::Relaxed) as u32,
+        RELAY_SYN_DROPPED.load(std::sync::atomic::Ordering::Relaxed) as u32,
+    )
+}
+
+/// Owns the published counters for one engine run. Clears them on entry and on
+/// drop, so success, error and stop all leave the panel at zero rather than at
+/// the previous run's totals.
+#[cfg(target_os = "macos")]
+pub(crate) struct RelayCountersGuard;
+
+#[cfg(target_os = "macos")]
+impl RelayCountersGuard {
+    pub(crate) fn new() -> Self {
+        Self::clear();
+        Self
+    }
+
+    fn clear() {
+        RELAY_RX_DROPPED.store(0, std::sync::atomic::Ordering::Relaxed);
+        RELAY_SYN_DROPPED.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RelayCountersGuard {
+    fn drop(&mut self) {
+        Self::clear();
+    }
+}
 
 /// Spawn a console helper without a console window. A GUI-subsystem parent
 /// otherwise gives every `route`/`netsh`/`fltmc`/`ping` a fresh console.
@@ -1532,5 +1584,21 @@ mod learned_name_tests {
         let ips = NAME_IPS.get().expect("map exists").read().unwrap();
         assert!(names.len() <= LEARNED_CAP, "{}", names.len());
         assert!(ips.len() <= LEARNED_CAP, "{}", ips.len());
+    }
+}
+#[cfg(all(test, target_os = "macos"))]
+mod relay_counter_tests {
+    use super::*;
+
+    #[test]
+    fn live_drop_counters_clear_when_the_engine_stops() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = RelayCountersGuard::new();
+        assert_eq!(relay_counters(), (0, 0), "a new run starts at zero");
+        note_rx_dropped();
+        note_rx_dropped();
+        assert_eq!(relay_counters(), (2, 0), "the panel sees drops as they happen");
+        drop(run);
+        assert_eq!(relay_counters(), (0, 0), "a stopped engine reports no stale drops");
     }
 }
