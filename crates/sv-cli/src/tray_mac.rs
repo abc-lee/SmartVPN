@@ -1,23 +1,26 @@
-//! The macOS menu-bar item: `打开设置` and `退出`, nothing else. It exists in
-//! one binary and two shapes, decided by this process's privilege:
+//! The macOS menu-bar item: a status row, `打开设置`, `重试启动`, the engine log's
+//! path and `退出`.
+//!
+//! Two shapes, one implementation:
 //!
 //! * `serve --tray` — this process is the engine as well (a root or setuid
-//!   launch). `退出` sets the engine's own quit flag and stops the run loop;
-//!   `serve` then unwinds the routes, clears the managed hosts section and drops
-//!   the engine lock.
-//! * A user launch — this process is only the GUI, and the engine is the
-//!   elevated child the one authorization started. `退出` stops that child
-//!   through the verified stop path, waits for it to be gone, and only then
-//!   closes the item. A dismissed dialog starts nothing and closes nothing: the
-//!   launch simply exits.
+//!   launch). The status row says the engine is running; `退出` sets the
+//!   engine's own quit flag and `serve` unwinds the routes, the managed hosts
+//!   block and the engine lock.
+//! * The app — this process is the menu bar. The engine is either one that
+//!   already answers (attached) or the elevated child of the one authorization.
+//!   Every row is painted from [`crate::app_state::Menu`]: nothing here decides,
+//!   asks or waits on its own. The item closes only after the state machine says
+//!   the engine's pid and control port are gone.
 //!
-//! AppKit only answers on the main thread, so [`run`]/[`run_client`] take it for
-//! the life of the item. The authorization dialog and the wait for the engine
-//! to publish therefore live on other threads and report back through statics
-//! the main thread reads on its poll timer.
+//! The item used to own a second "ensure an engine" path of its own. That was
+//! the second dialog, and the reason the item could disappear by itself.
+//!
+//! AppKit answers on the main thread only, so the authorization, the startup
+//! watch and the endpoint poll run on other threads and report into the state
+//! machine; a 0.25 s timer paints what they decided.
 
 use std::cell::RefCell;
-use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
@@ -28,12 +31,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSSize, NSString, NSTimer};
 
-/// The two items the app holds, in the order it holds them — in both shapes.
-/// The test pins them so the wording the human accepts is the wording that
-/// ships, and so no build can quietly grow a row that starts something.
-fn menu_titles() -> [&'static str; 2] {
-    ["打开设置", "退出"]
-}
+use crate::app_launch_mac as app;
+use crate::app_state::{LaunchMode, Menu};
 
 /// The SF Symbol the menu bar shows. A symbol is a line glyph, so
 /// `setTemplate(true)` is honest: the bar paints it light or dark to match.
@@ -43,57 +42,58 @@ const TRAY_SYMBOL: &str = "network";
 /// vector symbol stays crisp at 2x.
 const TRAY_POINTS: f64 = 18.0;
 
-/// How often the item checks what another thread decided: the engine's quit
-/// flag in engine mode, the "stop finished, you may close" flag in client mode.
-/// Short enough that the icon never outlives its engine by more than a blink.
+/// How often the item paints what another thread decided, and how often engine
+/// mode checks the engine's quit flag. Short enough that a state change is never
+/// something the user has to hunt for.
 const POLL_SECONDS: f64 = 0.25;
 
-/// How often the client item re-reads the published endpoint. A few seconds: a
-/// dead engine must not leave a stale panel link, and a menu-bar item is not a
-/// busy waiter.
-const STATUS_POLL_SECONDS: f64 = 3.0;
-
-/// How long the client waits, after the authorization came back, for the engine
-/// to publish its endpoint. The elevated start is a process launch plus the
-/// adapter coming up; past this the launch says so instead of going quiet.
-const ENGINE_WAIT: Duration = Duration::from_secs(30);
-
-/// The pause between those endpoint looks. Half a second: the engine's publish
-/// is a file write, so this only has to be shorter than a blink.
-const ENGINE_POLL: Duration = Duration::from_millis(500);
-
-/// The item asks for the quit once, not on every tick of the poll timer: a
-/// second stop after the loop is already unwinding would only repeat the log
-/// line and post a second event nobody reads.
+/// One `退出` and one close: a second stop after the loop is already unwinding
+/// would only repeat the log line and post a second event nobody reads.
 static QUIT_HANDLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Set by the client's stop thread once the engine is really gone: the point
-/// at which closing the menu-bar item stops being a lie.
-static CLIENT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// What the item owns: the engine in this process, or a child it must stop.
+/// Which shape this item is. `Engine` owns the lifetime; `App` only paints and
+/// forwards.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Engine,
-    Client,
+    App,
 }
 
-/// What the client's launch does about the engine, from the one fact it can see
-/// before asking: is one already publishing?
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ClientStart {
-    /// An engine answers already — show its settings, start nothing.
-    Attach,
-    /// Nothing is running: the one authorization is the way in.
-    Ask,
+/// The five rows, in the order they are added.
+struct MenuItems {
+    status: Retained<NSMenuItem>,
+    open: Retained<NSMenuItem>,
+    retry: Retained<NSMenuItem>,
+    log: Retained<NSMenuItem>,
+    quit: Retained<NSMenuItem>,
 }
 
-fn decide_client_start(engine_live: bool) -> ClientStart {
-    if engine_live {
-        ClientStart::Attach
-    } else {
-        ClientStart::Ask
+impl MenuItems {
+    /// The rows and the state they paint, zipped once so no build can add a row
+    /// that the state machine does not fill.
+    fn pairs<'a>(&'a self, menu: &'a Menu) -> [(&'a NSMenuItem, &'a crate::app_state::Row); 5] {
+        [
+            (&self.status, &menu.status),
+            (&self.open, &menu.open),
+            (&self.retry, &menu.retry),
+            (&self.log, &menu.log),
+            (&self.quit, &menu.quit),
+        ]
     }
+}
+
+struct TrayIvars {
+    mode: Mode,
+    /// Set right after construction: the menu items need the action target,
+    /// which is this object, so they cannot exist before it does.
+    items: RefCell<Option<MenuItems>>,
+    /// The rows as last painted. Painting only on change keeps an idle menu bar
+    /// from rewriting five titles four times a second.
+    painted: RefCell<Option<Menu>>,
+    /// The strong self-reference the menu needs (it holds its target weakly).
+    target: RefCell<Option<Retained<AnyObject>>>,
+    /// The main-thread proof from `run_inner`: menu actions arrive there.
+    mtm: MainThreadMarker,
 }
 
 define_class!(
@@ -110,64 +110,59 @@ define_class!(
         /// renders it, so it never needs a webview or a window of its own.
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
-            let url = self.ivars().panel_url.borrow().clone();
-            let Some(url) = url else {
+            let state = app::snapshot();
+            let Some(url) = state.url() else {
                 eprintln!("tray: no live panel to open");
                 return;
             };
             eprintln!("tray: 打开设置 -> {url}");
-            crate::open_url(&url);
+            crate::open_url(url);
         }
 
-        /// `退出`: the one way out, and the two shapes answer it differently.
-        #[unsafe(method(quitEngine:))]
-        fn quit_engine(&self, _sender: Option<&AnyObject>) {
+        /// `重试启动`: the user's own next attempt. The controller raises at
+        /// most one authorization for it, and only if no engine answers.
+        #[unsafe(method(retryStart:))]
+        fn retry_start(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().mode != Mode::App {
+                return;
+            }
+            eprintln!("tray: 重试启动");
+            app::retry();
+        }
+
+        /// `退出`: the one way out. Engine mode stops its own run loop; app mode
+        /// hands the stop to the controller and lets the timer close the item
+        /// once the engine is really gone.
+        #[unsafe(method(quitApp:))]
+        fn quit_app(&self, _sender: Option<&AnyObject>) {
             match self.ivars().mode {
-                // The engine is this process: set the flag `/api/quit` sets and
-                // let `serve` run its own teardown.
                 Mode::Engine => self.stop_self("退出"),
-                // The engine is somebody else's process: stop it first, on a
-                // thread, and only close the item once it is really gone.
-                Mode::Client => self.stop_child_then_exit("退出"),
+                Mode::App => {
+                    eprintln!("tray: 退出 — stopping the engine before closing");
+                    app::quit();
+                }
             }
         }
 
-        /// `/api/quit` and SIGINT/SIGTERM set the engine's flag on whatever
-        /// thread heard them; a client has no such flag and instead waits for
-        /// its stop thread. AppKit refuses those threads, so the run loop asks
-        /// here, on the main thread, and takes the same way out the menu does.
-        #[unsafe(method(pollQuit:))]
-        fn poll_quit(&self, _sender: Option<&AnyObject>) {
+        /// The one timer: paint the decision, and act on the two facts that
+        /// end the item — the engine's quit flag in engine mode, a finished
+        /// verified stop in app mode.
+        #[unsafe(method(pollState:))]
+        fn poll_state(&self, _sender: Option<&AnyObject>) {
             match self.ivars().mode {
                 Mode::Engine if crate::quit_requested() => {
                     self.stop_self("the engine was asked to stop elsewhere")
                 }
-                Mode::Client if CLIENT_EXIT.load(std::sync::atomic::Ordering::Relaxed) => {
-                    self.exit_app("the engine is gone")
+                Mode::App => {
+                    let state = app::snapshot();
+                    self.paint(&state.menu());
+                    if state.is_finished()
+                        && !QUIT_HANDLED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        self.exit_app("the engine is gone");
+                    }
                 }
-                _ => {}
-            }
-        }
-
-        /// The client's status refresh: re-discover the endpoint and move
-        /// `打开设置` with it. Only transitions are logged, so an idling menu bar
-        /// stays quiet.
-        #[unsafe(method(pollStatus:))]
-        fn poll_status(&self, _sender: Option<&AnyObject>) {
-            if self.ivars().mode != Mode::Client {
-                return;
-            }
-            let found = crate::discover_panel_url();
-            {
-                let mut url = self.ivars().panel_url.borrow_mut();
-                if *url == found {
-                    return;
-                }
-                eprintln!("tray: engine discovery changed");
-                *url = found.clone();
-            }
-            if let Some(open) = self.ivars().open_item.borrow().as_deref() {
-                open.setEnabled(found.is_some());
+                Mode::Engine => {}
             }
         }
     }
@@ -175,34 +170,37 @@ define_class!(
     unsafe impl NSObjectProtocol for TrayActions {}
 );
 
-struct TrayIvars {
-    /// Which lifetime this item owns: its own engine, or a child.
-    mode: Mode,
-    /// `http://127.0.0.1:<port>/#t=<token>`, or `None` when no live engine is
-    /// published. Read on the main thread only.
-    panel_url: RefCell<Option<String>>,
-    /// Kept so the status poll can enable/disable `打开设置`.
-    open_item: RefCell<Option<Retained<NSMenuItem>>>,
-    /// The strong self-reference the menu needs (it holds its target weakly).
-    /// Set by [`run_inner`]; the cycle back is deliberate, the item lives as
-    /// long as the process.
-    target: RefCell<Option<Retained<AnyObject>>>,
-    /// The main-thread proof from `run`: menu actions are dispatched there.
-    mtm: MainThreadMarker,
-}
-
 impl TrayActions {
-    fn new(mtm: MainThreadMarker, mode: Mode, panel_url: Option<String>) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, mode: Mode) -> Retained<Self> {
         let this = Self::alloc().set_ivars(TrayIvars {
             mode,
-            panel_url: RefCell::new(panel_url),
-            open_item: RefCell::new(None),
+            items: RefCell::new(None),
+            painted: RefCell::new(None),
             target: RefCell::new(None),
             mtm,
         });
         // NSObject's `init`, which touches none of our ivars: writing them
         // first and initializing second is the whole handshake.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Paint the rows this state names. Only on change: an idle menu bar is not
+    /// a redraw loop.
+    fn paint(&self, menu: &Menu) {
+        let items = self.ivars().items.borrow();
+        let Some(items) = items.as_ref() else {
+            return;
+        };
+        let mut painted = self.ivars().painted.borrow_mut();
+        if painted.as_ref() == Some(menu) {
+            return;
+        }
+        for (item, row) in items.pairs(menu) {
+            item.setTitle(&NSString::from_str(&row.title));
+            item.setEnabled(row.enabled);
+            item.setHidden(row.hidden);
+        }
+        *painted = Some(menu.clone());
     }
 
     /// Engine mode's `退出`: set the engine's own quit flag, stop the run loop,
@@ -217,34 +215,6 @@ impl TrayActions {
         // `/api/quit` and the signal handler set.
         crate::request_quit();
         self.exit_app("the engine is stopping");
-    }
-
-    /// Client mode's `退出`: the engine is a child process, and it is stopped in
-    /// the order [`crate::APP_QUIT_ORDER`] pins — stop, confirm gone, then
-    /// close. The stopping itself runs on another thread because the bounded
-    /// wait is measured in seconds and a frozen menu bar mid-quit looks like a
-    /// hang; the poll timer closes the item when the thread is done.
-    fn stop_child_then_exit(&self, why: &str) {
-        if QUIT_HANDLED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        eprintln!("tray: {why} — stopping the engine before closing");
-        std::thread::spawn(|| {
-            for step in crate::APP_QUIT_ORDER {
-                match step {
-                    // One bounded call performs both: it posts the stop and
-                    // then waits for the port and the pid to go.
-                    crate::QuitStep::StopEngine | crate::QuitStep::WaitGone => {
-                        if let Err(e) = crate::stop_engine_now() {
-                            eprintln!("tray: the engine did not stop cleanly: {e}");
-                        }
-                    }
-                    crate::QuitStep::ExitApp => {
-                        CLIENT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-        });
     }
 
     /// Stops the run loop: one empty application-defined event because an idle
@@ -300,69 +270,10 @@ fn status_item_content() -> (Option<Retained<NSImage>>, Option<&'static str>) {
     (image, title)
 }
 
-/// Ask for the one authorization, then wait (bounded) for the engine to
-/// publish. On its own thread on purpose: the authorization dialog belongs to
-/// `osascript`, and a run loop blocked until it is answered would freeze the
-/// menu-bar item mid-dialog.
-///
-/// A dismissed dialog, a failed command, or an engine that never publishes all
-/// end the same way: nothing is running, nothing is owned, and the item closes
-/// itself. That is the whole "no half state" rule.
-fn start_engine_and_watch() {
-    // Whatever published before the dialog is not this launch's: a duplicate
-    // double-click must not be able to stop the engine the first one started.
-    let before = crate::published_engine_pid();
-    let Some(endpoint) = crate::app_endpoint() else {
-        eprintln!("tray: no machine-wide endpoint to publish; not asking for root");
-        CLIENT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
-        return;
-    };
-    // The app's own pid, so a killed app takes its engine with it.
-    let args = crate::engine_args(&endpoint, std::process::id());
-    eprintln!("tray: asking for the one authorization");
-    let answer = crate::platform_mac::start_engine_elevated(&args).map_err(|e| {
-        eprintln!("tray: the authorized start failed: {e}");
-    });
-    match crate::after_ask(answer.map_err(|_| ())) {
-        crate::AfterAsk::WatchEngine => {}
-        crate::AfterAsk::ExitQuietly => {
-            eprintln!("tray: authorization declined — nothing was started");
-            close_with_nothing_left("declined", before);
-            return;
-        }
-        crate::AfterAsk::ExitWithError => {
-            close_with_nothing_left("the authorized start failed", before);
-            return;
-        }
-    }
-    let deadline = Instant::now() + ENGINE_WAIT;
-    while Instant::now() < deadline {
-        if crate::discover_panel_url().is_some() {
-            eprintln!("tray: engine found — 打开设置 is enabled");
-            return;
-        }
-        std::thread::sleep(ENGINE_POLL);
-    }
-    eprintln!(
-        "tray: the engine published nothing within {}s — closing the item",
-        ENGINE_WAIT.as_secs()
-    );
-    close_with_nothing_left("the engine never published", before);
-}
-
-/// The item is about to close without an engine to own. Nothing should be
-/// running, but a start that failed after taking root is still a capture, so an
-/// engine that was not there before the dialog is stopped through the verified
-/// stop path first — a no-op when there is nothing new — and only then does the
-/// app exit.
-fn close_with_nothing_left(why: &str, before: Option<u32>) {
-    let now = crate::published_engine_pid();
-    if crate::stop_own_engine(before, now) {
-        if let Err(e) = crate::stop_engine_now() {
-            eprintln!("tray: {why}: a leftover engine did not stop cleanly: {e}");
-        }
-    }
-    CLIENT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+/// Add one sentence-only row: no action, no target, nothing to click. The two
+/// rows that say what is happening are labels, not controls.
+unsafe fn add_label(menu: &NSMenu) -> Retained<NSMenuItem> {
+    menu.addItemWithTitle_action_keyEquivalent(&NSString::new(), None, &NSString::new())
 }
 
 /// Add one item with our own target and selector; automatic enabling would only
@@ -387,18 +298,18 @@ unsafe fn add_item(
 /// `serve --tray`: the engine's own menu-bar item. The panel URL belongs to
 /// this process, so there is nothing to discover and nothing to wait for.
 pub fn run(panel_url: String) {
-    run_inner(Mode::Engine, Some(panel_url));
+    app::engine_running(panel_url);
+    run_inner(Mode::Engine, None);
 }
 
-/// The user launch: the GUI is this process and the engine is the elevated
-/// child. `found` is an engine already publishing (attach, start nothing);
-/// `None` means the one authorization is what starts it.
-pub fn run_client(found: Option<String>) {
-    run_inner(Mode::Client, found);
+/// The user launch. `mode` is what the launch decided before the item existed;
+/// the controller attaches or asks, and the item paints it.
+pub fn run_app(mode: LaunchMode) {
+    run_inner(Mode::App, Some(mode));
 }
 
-/// Build the item, its menu and its timers, then hand the thread to AppKit.
-fn run_inner(mode: Mode, panel_url: Option<String>) {
+/// Build the item, its menu and its timer, then hand the thread to AppKit.
+fn run_inner(mode: Mode, start: Option<LaunchMode>) {
     let mtm = MainThreadMarker::new().expect(
         "the menu-bar item must start on the main thread: NSStatusItem and \
          NSApplication are main-thread objects, and AppKit refuses them elsewhere",
@@ -407,12 +318,6 @@ fn run_inner(mode: Mode, panel_url: Option<String>) {
     // Accessory: menu-bar only. No Dock tile, no window, no main menu. The
     // bundle's `LSUIElement` says the same thing before this process exists.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-
-    let start = if mode == Mode::Client {
-        decide_client_start(panel_url.is_some())
-    } else {
-        ClientStart::Attach
-    };
 
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NSVariableStatusItemLength);
@@ -424,7 +329,7 @@ fn run_inner(mode: Mode, panel_url: Option<String>) {
         }
     }
 
-    let actions = TrayActions::new(mtm, mode, panel_url);
+    let actions = TrayActions::new(mtm, mode);
     // The menu keeps its target weakly, so this strong reference is what keeps
     // the actions alive; `app.run()` below does not return until the item is
     // finished, so it lives as long as the item does.
@@ -434,71 +339,49 @@ fn run_inner(mode: Mode, panel_url: Option<String>) {
     let menu = NSMenu::new(mtm);
     menu.setTitle(&NSString::from_str("SmartVPN"));
     menu.setAutoenablesItems(false);
+    let items = unsafe {
+        MenuItems {
+            status: add_label(&menu),
+            open: add_item(&menu, &target, crate::app_state::OPEN_TITLE, sel!(openSettings:)),
+            retry: add_item(&menu, &target, crate::app_state::RETRY_TITLE, sel!(retryStart:)),
+            log: add_label(&menu),
+            quit: add_item(&menu, &target, crate::app_state::QUIT_TITLE, sel!(quitApp:)),
+        }
+    };
+    *actions.ivars().items.borrow_mut() = Some(items);
     unsafe {
-        let [open_title, quit_title] = menu_titles();
-        let open = add_item(&menu, &target, open_title, sel!(openSettings:));
-        let _quit = add_item(&menu, &target, quit_title, sel!(quitEngine:));
-        // A panel link is only worth offering where there is a token behind it.
-        open.setEnabled(actions.ivars().panel_url.borrow().is_some());
-        *actions.ivars().open_item.borrow_mut() = Some(open);
-        // The 0.25 s poll: a stop asked for by `/api/quit` or a signal still
-        // has to reach the run loop from the main thread, and a finished child
-        // stop has to close the item.
+        // The 0.25 s poll: it paints what the controller decided and closes the
+        // item when the verified stop finished. Nothing else changes the item.
         let _poll = NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
             POLL_SECONDS,
             &target,
-            sel!(pollQuit:),
+            sel!(pollState:),
             None,
             true,
         );
-        // A foreign engine can disappear at any time; this keeps the panel link
-        // honest. Only the client item has anything to refresh.
-        let _status = (mode == Mode::Client).then(|| {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                STATUS_POLL_SECONDS,
-                &target,
-                sel!(pollStatus:),
-                None,
-                true,
-            )
-        });
     }
     // A menu on the item rather than a button action: a click opens it, and a
     // right-click does too, which is what the Windows tray does.
     item.setMenu(Some(&menu));
 
-    // The item is on screen now, so the authorization dialog that follows lands
-    // on a visible app. The panel page opens only when the user asks for it.
-    if start == ClientStart::Ask {
-        std::thread::spawn(start_engine_and_watch);
+    // The item is on screen from here on, in every state: before the dialog,
+    // while the engine comes up, after a failure, and after a refusal. Nothing
+    // below can close it except `退出`.
+    actions.paint(&app::snapshot().menu());
+    if let Some(mode) = start {
+        app::begin(mode);
+        // The launch decides `Asking` synchronously, so the row names what the
+        // user is about to be asked for before the dialog exists.
+        actions.paint(&app::snapshot().menu());
     }
 
     app.run();
-    // `退出` stops this loop. Engine mode leaves the teardown to `serve`; client
-    // mode has already stopped the child before it closes.
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_menu_is_exactly_open_and_quit_in_that_order() {
-        assert_eq!(menu_titles(), ["打开设置", "退出"]);
-    }
-
-    /// Nothing in this build starts, installs, supervises or watches another
-    /// process from a menu row: the launch does that, once, on its own. The list
-    /// is the whole surface, so the wording that ships is the wording pinned.
-    #[test]
-    fn no_menu_row_starts_or_watches_an_engine() {
-        for title in menu_titles() {
-            assert!(!title.contains("启动"), "{title}");
-            assert!(!title.contains("安装"), "{title}");
-            assert!(!title.contains("引擎"), "{title}");
-            assert!(!title.contains("重试"), "{title}");
-        }
-    }
+    use crate::app_state::{self, App, Event, Phase};
 
     /// A menu-bar slot the user cannot find is worse than a word: the symbol can
     /// be absent (no symbol catalog, or a symbol this system does not have), and
@@ -509,11 +392,48 @@ mod tests {
         assert_eq!(fallback_title(false), Some("SmartVPN"));
     }
 
-    /// An engine that already answers is attached to, never duplicated: a
-    /// second one would fight over the utun and the engine lock.
+    /// The item is never a dead end: `退出` is always there, a start is on offer
+    /// when nothing runs, and `打开设置` exists only once there is a panel.
     #[test]
-    fn a_launch_with_a_live_engine_attaches_instead_of_asking() {
-        assert_eq!(decide_client_start(true), ClientStart::Attach);
-        assert_eq!(decide_client_start(false), ClientStart::Ask);
+    fn the_item_is_never_a_dead_end() {
+        let menu = App::new().menu();
+        assert_eq!(menu.status.title, app_state::IDLE_TITLE);
+        assert!(menu.quit.enabled && !menu.quit.hidden);
+        assert!(menu.open.hidden, "nothing to open before an engine answers");
+        assert!(menu.retry.enabled && !menu.retry.hidden);
+        assert!(menu.log.hidden);
+    }
+
+    /// The rows a failure shows are the five the state machine names, painted
+    /// in one pass: a status sentence, no greyed-out settings, a retry, and the
+    /// log the reason came from.
+    #[test]
+    fn a_failure_paints_one_sentence_a_retry_and_the_log() {
+        let mut state = App::new();
+        state.apply(Event::Launch);
+        state.apply(Event::Authorized);
+        state.apply(Event::StartupFailed {
+            line: "relay-mac: utun0: Operation not permitted".into(),
+        });
+        assert_eq!(state.phase(), Phase::Failed);
+        let menu = state.menu();
+        assert!(menu.status.title.contains("Operation not permitted"));
+        assert!(menu.retry.enabled && !menu.retry.hidden);
+        assert_eq!(menu.retry.title, app_state::RETRY_TITLE);
+        assert!(menu.log.title.contains(app_state::ENGINE_LOG));
+        assert!(menu.open.hidden);
+        assert_eq!(menu.quit.title, app_state::QUIT_TITLE);
+    }
+
+    /// Attached to a live engine: settings work, and there is nothing to retry.
+    #[test]
+    fn an_attached_item_offers_settings_and_quit_only() {
+        let state = App::attached(Some("http://127.0.0.1:4000/#t=t0k".into()));
+        let menu = state.menu();
+        assert_eq!(menu.status.title, app_state::UP_TITLE);
+        assert!(menu.open.enabled && !menu.open.hidden);
+        assert!(menu.retry.hidden);
+        assert!(menu.log.hidden);
+        assert!(menu.quit.enabled);
     }
 }

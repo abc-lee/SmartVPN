@@ -15,7 +15,10 @@ const ELEVATION_PROMPT: &str = "SmartVPN 需要管理员权限来接管本机流
 
 /// The `osascript` program that runs `line` as root: escape once for the `sh -c`
 /// string AppleScript builds, then again for the AppleScript literal around it.
-fn elevation_script(line: &str) -> String {
+///
+/// The line belongs to the caller — the app's engine start, or a one-shot
+/// relaunch. This function's only job is that it arrives as one command.
+pub(crate) fn authorization_script(line: &str) -> String {
     let for_sh = line.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         "do shell script \"{}\" with administrator privileges with prompt \"{}\"",
@@ -24,12 +27,23 @@ fn elevation_script(line: &str) -> String {
     )
 }
 
-/// The three answers to one authorization. `Ok(true)` means the authorized
-/// command finished cleanly, `Ok(false)` that the human dismissed the dialog,
-/// `Err` that the dialog was answered and the command itself failed. They are
-/// different news and the caller must not treat a decline as a machine failure.
-fn run_privileged(line: &str) -> Result<bool, String> {
-    let script = elevation_script(line);
+/// The two answers a caller has to tell apart. A dismissed dialog is not a
+/// machine failure: nothing ran, and there is nothing to clean up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ask {
+    /// The line ran with administrator rights and finished cleanly.
+    Authorized,
+    /// The human dismissed the dialog. Nothing ran.
+    Dismissed,
+}
+
+/// The one authorization: run `line` as root, with the reason in the prompt.
+///
+/// Both the app's engine start and the operator's one-shot relaunch go through
+/// here, so the build has one dialog implementation and one place that decides
+/// what "declined" means.
+pub fn ask_for_admin(line: &str) -> Result<Ask, String> {
+    let script = authorization_script(line);
     let output = std::process::Command::new("osascript")
         .arg("-e")
         .arg(&script)
@@ -37,30 +51,39 @@ fn run_privileged(line: &str) -> Result<bool, String> {
         .stderr(std::process::Stdio::piped())
         .output()
         .map_err(|e| format!("osascript: {e}"))?;
-    if output.status.success() {
-        return Ok(true);
+    classify_answer(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stderr),
+        output.status.code(),
+    )
+}
+
+/// Which of the three answers the dialog gave, as a pure decision: "you said
+/// no" and "the machine refused" are different news, and the menu says
+/// different things about them.
+fn classify_answer(success: bool, said: &str, code: Option<i32>) -> Result<Ask, String> {
+    if success {
+        return Ok(Ask::Authorized);
     }
     // A dismissed dialog is AppleScript's own error -128, reported by
     // `osascript`; anything else is the elevated command refusing to finish.
-    let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let said = said.trim();
     if said.contains("-128") || said.to_ascii_lowercase().contains("cancel") {
-        return Ok(false);
+        return Ok(Ask::Dismissed);
     }
-    let first = said.lines().next().unwrap_or("").trim().to_string();
+    let first = said.lines().next().unwrap_or("").trim();
     Err(if first.is_empty() {
-        format!(
-            "the elevated command exited with {}",
-            output.status.code().unwrap_or(-1)
-        )
+        format!("the elevated command exited with {}", code.unwrap_or(-1))
     } else {
-        first
+        first.to_string()
     })
 }
 
 /// Starts this executable again with administrator rights and waits for the
-/// command to finish: the operator's one-shot elevation. macOS keeps it for the
-/// non-app paths in this module; a double-click never installs anything and
-/// never uses this — it uses [`start_engine_elevated`].
+/// command to finish: the operator's one-shot elevation, for the platforms
+/// whose no-argument start is exactly that relaunch. macOS never uses it — its
+/// app launch is [`crate::app_launch_mac`], which starts an engine and leaves
+/// it running.
 #[cfg(not(target_os = "macos"))]
 pub fn relaunch_elevated(args: &str) -> Result<bool, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -69,24 +92,7 @@ pub fn relaunch_elevated(args: &str) -> Result<bool, String> {
     } else {
         format!("{} {}", exe.display(), args)
     };
-    run_privileged(&line)
-}
-
-/// The app's one authorization: this same executable in engine mode, started as
-/// root and *left running*. `do shell script` waits for the command it runs, so
-/// the line is backgrounded and its output detached — otherwise the dialog's
-/// shell would never return and the launcher could never get out of the way.
-///
-/// The elevated copy is the engine, the panel and the menu-bar item in one
-/// process. No install, no daemon and no login item are involved: when `退出`
-/// ends that process, the routes, hosts block and engine lock go with it.
-#[cfg(target_os = "macos")]
-pub fn start_engine_elevated(args: &str) -> Result<bool, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    // Both halves are quoted: a bundle someone renamed to contain a space must
-    // still be one command, and the engine's own arguments carry a path with
-    // spaces in it.
-    run_privileged(&detached_line(&sh_quote(&exe.display().to_string()), args))
+    Ok(ask_for_admin(&line)? == Ask::Authorized)
 }
 
 /// The shell-quoted form of one argument, for the line `osascript` runs through
@@ -94,23 +100,6 @@ pub fn start_engine_elevated(args: &str) -> Result<bool, String> {
 /// always needs quoting; a quote inside it must not end the argument.
 pub fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r#"'\''"#))
-}
-
-/// The shell line an elevated app start runs: a detached group, with no pipe
-/// left open for `do shell script` to wait on. Pure so its exact shape is
-/// pinned without raising a dialog.
-fn detached_line(exe: &str, args: &str) -> String {
-    let line = if args.trim().is_empty() {
-        exe.to_string()
-    } else {
-        format!("{exe} {args}")
-    };
-    // `nohup` so the engine outlives the dialog's shell, and a real log instead
-    // of /dev/null: a start that dies has to leave the reason somewhere, or the
-    // only symptom is a greyed menu item.
-    format!(
-        "nohup env SMARTVPN_LOG=info {line} >>/var/log/smartvpn-engine.log 2>&1 &"
-    )
 }
 
 /// How this process came to be privileged. The effective uid alone cannot tell
@@ -198,7 +187,7 @@ mod tests {
     /// password is wanted has to ride the prompt.
     #[test]
     fn the_elevation_ask_states_why_root_is_needed() {
-        let script = elevation_script("/Applications/SmartVPN.app/Contents/MacOS/smartvpn --boot");
+        let script = authorization_script("/Applications/SmartVPN.app/Contents/MacOS/smartvpn --boot");
         assert!(
             script.starts_with(
                 "do shell script \"/Applications/SmartVPN.app/Contents/MacOS/smartvpn --boot\""
@@ -219,54 +208,32 @@ mod tests {
     /// pinned rather than assumed.
     #[test]
     fn an_odd_executable_path_survives_both_escape_layers() {
-        let script = elevation_script(r#"/tmp/Smart"VPN"X --boot"#);
+        let script = authorization_script(r#"/tmp/Smart"VPN"X --boot"#);
         assert!(
             script.contains(r#"do shell script "/tmp/Smart\\\"VPN\\\"X --boot""#),
             "{script}"
         );
     }
 
-    /// The authorized engine outlives the shell that started it, so the line
-    /// has to detach and close the pipe `do shell script` reads; otherwise the
-    /// launcher would block for the whole life of the engine.
+    /// "You said no" and "the machine refused" are different news. The app keeps
+    /// the menu-bar item up for both, but only the second is a failure with a
+    /// reason; reading a dismissed dialog as a failure is how a refusal gets
+    /// blamed on the engine.
     #[test]
-    fn the_app_elevation_leaves_the_engine_running() {
-        let exe = sh_quote("/Applications/SmartVPN.app/Contents/MacOS/smartvpn");
-        let args = format!(
-            "serve --tun --idle 0 --publish {} --watch-parent 4242",
-            sh_quote("/Library/Application Support/SmartVPN/engine.json")
+    fn a_dismissed_dialog_is_not_a_failure() {
+        assert_eq!(classify_answer(true, "", Some(0)), Ok(Ask::Authorized));
+        assert_eq!(
+            classify_answer(false, "execution error: User canceled. (-128)", Some(1)),
+            Ok(Ask::Dismissed)
         );
-        let line = detached_line(&exe, &args);
-        assert!(
-            line.starts_with(
-                "{ '/Applications/SmartVPN.app/Contents/MacOS/smartvpn' serve --tun --idle 0 --publish '/Library/Application Support/SmartVPN/engine.json' --watch-parent 4242 ; }"
-            ),
-            "{line}"
+        assert_eq!(
+            classify_answer(false, "0:25: execution error: The user name or password is incorrect. (-60007)", Some(1)),
+            Err("0:25: execution error: The user name or password is incorrect. (-60007)".to_string())
         );
-        assert!(line.ends_with(">/dev/null 2>&1 &"), "{line}");
-        assert!(!line.contains("--boot"), "{line}");
-        assert!(!line.contains("--tray"), "the menu bar stays in the user's process: {line}");
-        // The whole line survives both escaping layers, quotes included, so the
-        // path with a space reaches the engine as one argument.
-        let script = elevation_script(&line);
-        assert!(script.contains("--watch-parent 4242"), "{script}");
-        assert!(
-            script.contains("2>&1 &\" with administrator privileges"),
-            "the detach must be inside the authorized line: {script}"
+        assert_eq!(
+            classify_answer(false, "", Some(3)),
+            Err("the elevated command exited with 3".to_string())
         );
-    }
-
-    /// Two escapes stack here: `sh` sees the single-quoted path, and the
-    /// AppleScript literal sees the sh string.
-    #[test]
-    fn the_engine_command_survives_both_escape_layers() {
-        let line = detached_line(
-            &sh_quote("/tmp/Smart VPN.app/smartvpn"),
-            "serve --tun --idle 0",
-        );
-        assert_eq!(line, "{ '/tmp/Smart VPN.app/smartvpn' serve --tun --idle 0 ; } >/dev/null 2>&1 &");
-        let script = elevation_script(&line);
-        assert!(script.starts_with("do shell script \"{ '/tmp/Smart VPN.app/smartvpn'"), "{script}");
     }
 
     /// A setuid binary is privileged by its bit, not by its caller: confusing
