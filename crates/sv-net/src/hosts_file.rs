@@ -182,18 +182,26 @@ fn flush_resolver_cache() -> Result<(), String> {
 /// written, and `commit` leaves the flush pending so the next sync retries it.
 #[cfg(target_os = "macos")]
 fn flush_resolver_cache() -> Result<(), String> {
+    // `dscacheutil` is the flush that matters: it empties the Directory Service
+    // cache the machine answers from. The HUP only makes mDNSResponder re-read
+    // /etc/hosts, and on current macOS that process is not addressable by name -
+    // killall exits 1 with "no matching processes". Treating that as a failure
+    // armed a retry every few minutes for a write that had already landed, so
+    // only dscacheutil can fail this step.
     let mut failures: Vec<String> = Vec::new();
-    for (program, args) in [
-        ("/usr/bin/dscacheutil", &["-flushcache"][..]),
-        ("/usr/bin/killall", &["-HUP", "mDNSResponder"][..]),
-    ] {
-        match std::process::Command::new(program).args(args).status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                failures.push(format!("{program} {} exited {status}", args.join(" ")));
-            }
-            Err(err) => failures.push(format!("{program} could not run: {err}")),
-        }
+    match std::process::Command::new("/usr/bin/dscacheutil")
+        .args(["-flushcache"])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => failures.push(format!("/usr/bin/dscacheutil -flushcache exited {status}")),
+        Err(err) => failures.push(format!("/usr/bin/dscacheutil could not run: {err}")),
+    }
+    if let Err(err) = std::process::Command::new("/usr/bin/killall")
+        .args(["-HUP", "mDNSResponder"])
+        .status()
+    {
+        tracing::debug!("hosts: mDNSResponder HUP skipped: {err}");
     }
     if failures.is_empty() {
         Ok(())
