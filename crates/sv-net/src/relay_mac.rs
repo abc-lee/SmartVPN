@@ -641,6 +641,10 @@ impl Drop for RouteGuard {
         for failure in remove_v6_capture("未接管") {
             eprintln!("relay-mac: {failure}");
         }
+        // And the run's claim about its utun ends with the run: the next takeover in
+        // this process opens a different utun, which may well carry the same index back
+        // from the kernel and has no IPv6 address on it.
+        end_v6_run();
         // The physical path the capture stands on. A rebind may have replaced
         // this generation a dozen times; whichever one is current ends here,
         // after the capture that made it necessary is gone.
@@ -1563,15 +1567,43 @@ fn install_capture(
 struct V6Capture {
     /// Oldest row first, so the undo runs newest first like [`RouteGuard`]'s delete.
     rows: Vec<Installed>,
-    /// This run's utun carries [`TAKEOVER_LOCAL6`]. macOS refuses every IPv6 route on
-    /// an interface with no `inet6` address (measured), so the address goes in before
-    /// the rows — and once per run, because `ifconfig … alias` for an address the
-    /// interface already has is not a no-op.
-    armed: bool,
+    /// The interface this run gave [`TAKEOVER_LOCAL6`], if it has. macOS refuses every
+    /// IPv6 route on an interface with no `inet6` address (measured), so the address
+    /// goes in before the rows — and once per *interface*, because `ifconfig … alias`
+    /// for an address the interface already has is not a no-op.
+    ///
+    /// It is the interface that is armed, never the process: every takeover opens its
+    /// own utun, and a fresh one must be armed even when an earlier run in the same
+    /// process armed one and lost it.
+    armed_ifindex: Option<u32>,
+}
+
+/// Whether this capture still has to ask the utun for its IPv6 address: any interface
+/// other than the one already armed, including one that reuses a freed index.
+fn v6_needs_arming(armed_ifindex: Option<u32>, tun_index: u32) -> bool {
+    armed_ifindex != Some(tun_index)
 }
 
 static V6_CAPTURE: std::sync::LazyLock<Mutex<V6Capture>> =
     std::sync::LazyLock::new(|| Mutex::new(V6Capture::default()));
+
+/// Ends what the run claimed about its utun. Called once the device is gone: the armed
+/// flag names an interface, and the kernel hands a freed `utun<N>` index to the next
+/// interface it makes, so a later takeover in this process may not inherit it.
+fn end_v6_run() {
+    let mut v6 = V6_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    v6.armed_ifindex = None;
+}
+
+/// The interface this run armed. Tests only: they prove a new utun is armed again and
+/// that the flag does not outlive the run that set it.
+#[cfg(test)]
+fn v6_armed_ifindex() -> Option<u32> {
+    V6_CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .armed_ifindex
+}
 
 /// The IPv6 capture rows this run owns right now.
 fn v6_capture_routes() -> usize {
@@ -1601,14 +1633,14 @@ fn install_v6_capture(
     arm: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let mut v6 = V6_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
-    if v6.rows.is_empty() && !v6.armed {
+    if v6_needs_arming(v6.armed_ifindex, tun_index) {
         if let Err(why) = arm() {
             // No address, no IPv6 half: the claim stays off, and the caller's error
             // says which interface refused it.
             remove_v6_capture_locked(&mut v6, "IPv6 接管所需的接口地址未能配置，未接管 IPv6");
             return Err(why);
         }
-        v6.armed = true;
+        v6.armed_ifindex = Some(tun_index);
     }
     for (dst, len) in CAPTURE6 {
         let route = Installed {
@@ -2391,7 +2423,8 @@ fn move_v6_capture(new: &NetSnapshot, tun: &UtunRef) -> Vec<String> {
 /// Gives the utun its IPv6 address from outside the takeover, which is the only place
 /// that ever holds the device: by the time a rebind needs the address the data path has
 /// it. Same `ifconfig` line as [`Utun::configure_v6`] — that shape belongs to the OS
-/// module — and asked for at most once per run, because [`V6Capture::armed`] says so.
+/// module — and asked for once per interface, because [`V6Capture::armed_ifindex`] says
+/// so.
 fn configure_tun_v6(tun: &UtunRef) -> Result<(), String> {
     let status = std::process::Command::new("/sbin/ifconfig")
         .args(ifconfig_args6(&tun.name, &TAKEOVER_LOCAL6.to_string()))
@@ -5104,6 +5137,65 @@ default            192.168.3.1        UGScg                 en0       \n\
         TURN.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The IPv6 address a capture needs belongs to the interface it stands on, not to
+    /// the process: every takeover opens its own utun, so an interface that is not the
+    /// one already armed has to be armed, and a run that has ended leaves no flag for
+    /// the next one — the kernel hands a freed `utun<N>` index straight back to the next
+    /// interface it makes. Index 0 and `NO_INTERFACE` name no interface, so every row is
+    /// refused and the install rolls its own rows back; which interfaces it *armed* is
+    /// what this test reads.
+    #[test]
+    fn the_ipv6_capture_arms_the_utun_it_stands_on_not_the_last_one_it_saw() {
+        const NO_INTERFACE: u32 = u32::MAX;
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = v6_turn();
+        let _claim = V6CaptureGuard::install(false);
+        let armed: std::cell::RefCell<Vec<u32>> = std::cell::RefCell::new(Vec::new());
+        for index in [0, 0, NO_INTERFACE, NO_INTERFACE] {
+            let armed = &armed;
+            let mut arm = move || {
+                armed.borrow_mut().push(index);
+                Ok::<(), String>(())
+            };
+            install_v6_capture(index, &mut arm)
+                .expect_err("no capture route stands on an interface this test does not own");
+        }
+        assert_eq!(
+            *armed.borrow(),
+            vec![0, NO_INTERFACE],
+            "one arm per interface: the same utun is never asked twice, a new one is"
+        );
+        assert_eq!(
+            v6_armed_ifindex(),
+            Some(NO_INTERFACE),
+            "the flag names the interface that was armed last"
+        );
+        assert!(
+            !v6_capture_up(),
+            "and a refused row left no capture installed"
+        );
+        // The flag dies with the run that armed it, so a later takeover opening a
+        // utun that got the same index back arms it again.
+        end_v6_run();
+        assert_eq!(
+            v6_armed_ifindex(),
+            None,
+            "an ended run owns no armed interface"
+        );
+        let armed_ref = &armed;
+        let mut arm = move || {
+            armed_ref.borrow_mut().push(NO_INTERFACE);
+            Ok::<(), String>(())
+        };
+        install_v6_capture(NO_INTERFACE, &mut arm).expect_err("still no interface to carry a row");
+        assert_eq!(
+            *armed.borrow(),
+            vec![0, NO_INTERFACE, NO_INTERFACE],
+            "the next run arms its own utun, same index or not"
+        );
+        end_v6_run();
+    }
+
     /// Every capture key has to survive the kernel's masking: an all-zero key comes
     /// back as `::/8`, which is the shape that breaks a pinned dial. The eight wide
     /// rows tile everything outside `::/8` exactly once, the hole holds only the
@@ -5935,6 +6027,11 @@ default            192.168.3.1        UGScg                 en0       \n\
                 v6_capture_routes(),
                 CAPTURE6.len(),
                 "the takeover owns every IPv6 capture row"
+            );
+            assert_eq!(
+                v6_armed_ifindex(),
+                Some(ifindex),
+                "and it armed this utun for them, not one an earlier test had"
             );
             for (dst, len) in CAPTURE6 {
                 assert!(
