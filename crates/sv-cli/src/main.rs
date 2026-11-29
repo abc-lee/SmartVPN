@@ -3410,6 +3410,50 @@ fn abandon_if_identity_moved(identity: &sv_net::watchdog::ProbeIdentity) -> bool
 /// turns an accusation into a verdict. Must run before `run_relay`: a flow that
 /// starts first has no channel and can only report itself unhealthy.
 ///
+/// The channel is installed once, into [`sv_net::watchdog::intents`], and nothing
+/// replaces it: this task is the only reader it will ever have, so what it must never
+/// be is the thing that dies. See [`reset_coordinator`].
+#[cfg(windows)]
+fn spawn_reset_coordinator() {
+    let (tx, rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
+    sv_net::watchdog::set_intent_sender(tx);
+    tokio::spawn(reset_coordinator(rx));
+}
+
+/// The coordinator loop: take one intent, run its pass on a task of its own, then
+/// wait for that task's handle.
+///
+/// Still strictly serial — the next intent is not taken until this pass is over, so
+/// the ladder, the probes and the closes keep the order §15/§17 describe — but the
+/// pass no longer runs *inside* the consumer. Running it inline made every pass share
+/// the loop's fate: one unwind and the only reader of the installed sender was gone,
+/// each later intent sat unread in a channel nobody drained, and recovery ended
+/// without a word, leaving stalled flows to §19.3's residency sweep alone. On this
+/// boundary a panic comes back as a [`tokio::task::JoinError`]: it is counted, logged,
+/// and the loop goes on listening for the next intent — the same shape as
+/// [`sv_net::watchdog::reaper_loop`]'s per-scan catch. A dead pass leaves its own
+/// flows `ProbePending`, which is the documented resting state for an unanswered
+/// intent, not a leak.
+#[cfg(windows)]
+async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog::ResetIntent>) {
+    let gate = std::sync::Arc::new(sv_net::watchdog::ResetGate::default());
+    let mut lost = 0u64;
+    while let Some(intent) = rx.recv().await {
+        // Named before the pass starts: the pass is what may fail, and a log line
+        // about it has to come from the side that survived.
+        let label = intent_label(&intent);
+        let gate = std::sync::Arc::clone(&gate);
+        if let Err(err) = tokio::spawn(async move { run_reset_pass(&gate, intent).await }).await {
+            lost += 1;
+            tracing::error!(
+                "watchdog: the {label} panicked ({err}); the coordinator keeps listening ({lost} pass(es) lost so far)"
+            );
+        }
+    }
+}
+
+/// One intent, from the §13 identity check to the logged verdict.
+///
 /// Every intent that may close a flow runs one shape: the §13 identity check, then
 /// **probe first**, then verify that probe's own answer, and only then `ready` →
 /// cancel → `commit`, inside [`close_after_gate`]. The verification is never "the
@@ -3429,50 +3473,60 @@ fn abandon_if_identity_moved(identity: &sv_net::watchdog::ProbeIdentity) -> bool
 /// intent for a request the user has since edited abandons the pass, latches its flow
 /// `Abandoned` and spends nothing.
 #[cfg(windows)]
-fn spawn_reset_coordinator() {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
-    sv_net::watchdog::set_intent_sender(tx);
-    tokio::spawn(async move {
-        let gate = sv_net::watchdog::ResetGate::default();
-        while let Some(intent) = rx.recv().await {
-            match intent {
-                sv_net::watchdog::ResetIntent::Node(scope, identity) => {
-                    if abandon_if_identity_moved(&identity) {
-                        continue;
-                    }
-                    // The node name, not its fingerprint: the fingerprint moves when
-                    // the node's address does, and the cooldown exists to bound how
-                    // often one node may be reset.
-                    log_node_pass(&scope, run_node_pass(&gate, &scope, &identity).await);
-                }
-                sv_net::watchdog::ResetIntent::Smart(scope, identity) => {
-                    if abandon_if_identity_moved(&identity) {
-                        continue;
-                    }
-                    let pass = run_smart_pass(&gate, &scope, &identity, || {
-                        reprobe_scope(&scope, None);
-                    })
-                    .await;
-                    log_smart_pass(&scope, pass);
-                }
-                sv_net::watchdog::ResetIntent::NoResponse(scope, identity) => {
-                    if abandon_if_identity_moved(&identity) {
-                        continue;
-                    }
-                    run_no_response_pass(&gate, &scope, None, &identity).await;
-                }
-                sv_net::watchdog::ResetIntent::NoResponsePeer(scope, peer, identity) => {
-                    if abandon_if_identity_moved(&identity) {
-                        continue;
-                    }
-                    run_no_response_pass(&gate, &scope, peer, &identity).await;
-                }
-                sv_net::watchdog::ResetIntent::Target(scope, identity) => {
-                    target_stall(&scope, &identity);
-                }
+async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watchdog::ResetIntent) {
+    match intent {
+        sv_net::watchdog::ResetIntent::Node(scope, identity) => {
+            if abandon_if_identity_moved(&identity) {
+                return;
             }
+            // The node name, not its fingerprint: the fingerprint moves when
+            // the node's address does, and the cooldown exists to bound how
+            // often one node may be reset.
+            log_node_pass(&scope, run_node_pass(gate, &scope, &identity).await);
         }
-    });
+        sv_net::watchdog::ResetIntent::Smart(scope, identity) => {
+            if abandon_if_identity_moved(&identity) {
+                return;
+            }
+            let pass = run_smart_pass(gate, &scope, &identity, || {
+                reprobe_scope(&scope, None);
+            })
+            .await;
+            log_smart_pass(&scope, pass);
+        }
+        sv_net::watchdog::ResetIntent::NoResponse(scope, identity) => {
+            if abandon_if_identity_moved(&identity) {
+                return;
+            }
+            run_no_response_pass(gate, &scope, None, &identity).await;
+        }
+        sv_net::watchdog::ResetIntent::NoResponsePeer(scope, peer, identity) => {
+            if abandon_if_identity_moved(&identity) {
+                return;
+            }
+            run_no_response_pass(gate, &scope, peer, &identity).await;
+        }
+        sv_net::watchdog::ResetIntent::Target(scope, identity) => {
+            target_stall(&scope, &identity);
+        }
+    }
+}
+
+/// The arm and the scope of one intent, in the few words a panic log needs. The pass
+/// itself is the thing that died, so this has to be said without running it.
+#[cfg(windows)]
+fn intent_label(intent: &sv_net::watchdog::ResetIntent) -> String {
+    let (arm, scope) = match intent {
+        sv_net::watchdog::ResetIntent::Node(scope, _) => ("node", scope),
+        sv_net::watchdog::ResetIntent::Smart(scope, _) => ("smart", scope),
+        sv_net::watchdog::ResetIntent::NoResponse(scope, _) => ("no-response", scope),
+        sv_net::watchdog::ResetIntent::NoResponsePeer(scope, _, _) => ("no-response", scope),
+        sv_net::watchdog::ResetIntent::Target(scope, _) => ("target", scope),
+    };
+    match scope_domain(scope) {
+        Some(domain) => format!("{arm} pass for {domain}"),
+        None => format!("{arm} pass for {scope:?}"),
+    }
 }
 
 /// On a non-Windows build the relay never starts, so there is no flow registry to
@@ -3522,19 +3576,31 @@ fn scope_domain(scope: &sv_net::watchdog::ResetScope) -> Option<&str> {
 /// verify: the scope, `RESET_CAP` and the cooldown ladder are what bound the pass, and
 /// the flows it closes are still only the ones the watchdog blamed. This is **not**
 /// §18's target arm: that one is for a stall with no response evidence at all.
+///
+/// The refusal is the **emitting** flow's verdict, not the scope's. A `Target` scope
+/// is an ip:port, and [`sv_net::watchdog::FlowMeta::matches`] takes every flow dialled
+/// to that address — among them a smart-managed flow that happens to share the
+/// endpoint and is waiting on its own round. Labelling the scope here would answer
+/// that flow with a cooldown refusal belonging to somebody else's request and latch
+/// it terminal, and §14.6 gives it no way back. `emitter` is the registry id of the
+/// flow that emitted this intent (§13), the only flow this pass was told about. The
+/// **close** stays scope-wide: a reset that does run is a reaction to the breach on
+/// this endpoint, and every unhealthy flow sitting on it is inside the blast radius
+/// ([`sv_net::watchdog::cancel_unhealthy_scope`]).
 #[cfg(windows)]
 fn no_response_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
+    emitter: u64,
     reprobe: impl FnOnce(),
 ) -> Option<usize> {
     reprobe();
     match close_after_gate(gate, &reset_gate_key(scope), scope) {
-        // The cooldown refused the close, and the flows are still stalled: label
-        // them `GateRefused` like the smart and node arms do, so they stop
-        // re-emitting for a stall this scope has already been told not to reset.
+        // The cooldown refused the close, and the flow is still stalled: label it
+        // `GateRefused` like the smart and node arms do, so it stops re-emitting for
+        // a stall this scope has already been told not to reset.
         None => {
-            sv_net::watchdog::note_scope_outcome(scope, sv_net::watchdog::FlowLatch::GateRefused, Instant::now());
+            sv_net::watchdog::note_flow_outcome(emitter, sv_net::watchdog::FlowLatch::GateRefused, Instant::now());
             None
         }
         Some(n) => Some(n),
@@ -3561,7 +3627,7 @@ async fn run_no_response_pass(
             log_smart_pass(scope, pass)
         }
         sv_net::watchdog::ResetScope::Target { .. } => {
-            match no_response_pass(gate, scope, || reprobe_scope(scope, peer)) {
+            match no_response_pass(gate, scope, identity.id, || reprobe_scope(scope, peer)) {
                 None => tracing::info!(
                     "watchdog: no response on {scope:?}, but its reset is still inside the cooldown"
                 ),
@@ -7273,7 +7339,8 @@ mod tests {
         }
 
         let gate = ResetGate::default();
-        assert_eq!(no_response_pass(&gate, &scope, || {}), Some(1));
+        let emitter = stalled.meta.identity.id;
+        assert_eq!(no_response_pass(&gate, &scope, emitter, || {}), Some(1));
         assert!(tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_ok());
         for ctl in [&healthy, &elsewhere] {
             assert!(
@@ -7306,12 +7373,13 @@ mod tests {
             ),
         };
 
-        assert_eq!(no_response_pass(&gate, &scope, || {}), Some(0), "nothing stalled in scope");
+        assert_eq!(no_response_pass(&gate, &scope, 0, || {}), Some(0), "nothing stalled in scope");
         assert!(gate.ready(&key, Instant::now()), "a pass that closed nothing spent no cooldown");
 
         let (_guard, stalled) = register_flow(meta());
         stalled.mark_breach(Trigger::NoResponse);
-        assert_eq!(no_response_pass(&gate, &scope, || {}), Some(1));
+        let emitter = stalled.meta.identity.id;
+        assert_eq!(no_response_pass(&gate, &scope, emitter, || {}), Some(1));
         assert!(!gate.ready(&key, Instant::now()), "the pass that closed a flow spent one step");
         assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "and it is the normal ladder");
     }
@@ -7381,6 +7449,12 @@ mod tests {
     /// thing between a stalled flow and a close. When the gate refuses, the flow has
     /// to be told: a `ProbePending` flow re-asks for the reset this scope just
     /// declined, exactly the retry the latch exists to stop (§14.6).
+    ///
+    /// The refusal belongs to the flow that asked and to nobody else. A `Target` scope
+    /// is an ip:port, so a smart-managed flow dialled at the same endpoint shares it
+    /// while waiting on a round of its own: this target's cooldown says nothing about
+    /// that request, and `GateRefused` is terminal, so labelling the scope would end a
+    /// flow that still has a round to answer it.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_refused_target_pass_latches_the_stalled_flow() {
@@ -7388,30 +7462,135 @@ mod tests {
         let addr: std::net::SocketAddr = "203.0.113.42:443".parse().unwrap();
         let scope = ResetScope::Target(addr);
         let key = reset_gate_key(&scope);
-        let meta = || FlowMeta {
+        let meta = |managed: Option<(&str, sv_net::smart::RouteId)>| FlowMeta {
+            id: 0, key: addr.to_string(), domain: managed.map(|(d, _)| d.to_string()),
+            state: None,
+            profile: "A".into(), route: managed.map(|(_, r)| r),
+            node: None, endpoint_fp: 0, peer: None,
+            target: addr, via: "direct",
+            identity: sv_net::watchdog::ProbeIdentity::unmanaged("A", addr, None, 0),
+        };
+        let (_guard, stalled) = register_flow(meta(None));
+        stalled.mark_breach(Trigger::NoResponse);
+        assert!(stalled.arm_probe(Instant::now()));
+        // The neighbour: managed, with a row and a route of its own, dialled at the same
+        // ip:port, so this bare target wildcard-matches it.
+        let (_guard_managed, managed) = register_flow(meta(Some((
+            "shared-endpoint.example",
+            sv_net::smart::RouteId { state: sv_smart::State::Free, pin_fp: 9 },
+        ))));
+        managed.mark_breach(Trigger::NoResponse);
+        assert!(managed.arm_probe(Instant::now()), "and it is waiting on its own round");
+
+        let gate = ResetGate::default();
+        gate.commit(&key, Instant::now()); // an earlier pass left this target in cooldown
+        let emitter = stalled.meta.identity.id;
+        assert_eq!(no_response_pass(&gate, &scope, emitter, || {}), None, "the gate refused");
+        assert_eq!(stalled.grace().latch, FlowLatch::GateRefused, "the refusal is labelled, not retried");
+        assert!(!stalled.arm_probe(Instant::now()), "and the flow stops asking for this stall");
+        assert_eq!(
+            managed.grace().latch,
+            FlowLatch::ProbePending,
+            "a managed flow on the same endpoint is not somebody else's verdict: its own round still owns it"
+        );
+        assert!(!managed.grace().latch.terminal(), "and it keeps a way back");
+        for ctl in [&stalled, &managed] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "a refused pass closes nothing"
+            );
+        }
+        assert!(
+            !gate.ready(&key, Instant::now()),
+            "and the refusal charges no rung on top of the pre-existing step"
+        );
+    }
+
+    /// When that same target's cooldown has run out, the pass is allowed, and then the
+    /// blast radius **is** the scope: every unhealthy flow on the endpoint is inside the
+    /// breach, including the managed neighbour this pass never heard of. The label is
+    /// per-flow; the close is per-scope.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_allowed_target_pass_still_closes_every_unhealthy_flow_on_the_endpoint() {
+        use sv_net::watchdog::{register_flow, FlowMeta, ResetGate, ResetScope, Trigger};
+        let addr: std::net::SocketAddr = "203.0.113.44:443".parse().unwrap();
+        let scope = ResetScope::Target(addr);
+        let meta = |managed: bool| FlowMeta {
+            id: 0, key: addr.to_string(),
+            domain: managed.then(|| "shared-endpoint.example".to_string()),
+            state: None,
+            profile: "A".into(),
+            route: managed.then(|| sv_net::smart::RouteId { state: sv_smart::State::Free, pin_fp: 10 }),
+            node: None, endpoint_fp: 0, peer: None,
+            target: addr, via: "direct",
+            identity: sv_net::watchdog::ProbeIdentity::unmanaged("A", addr, None, 0),
+        };
+        let (_guard_stalled, stalled) = register_flow(meta(false));
+        let (_guard_managed, managed) = register_flow(meta(true));
+        for ctl in [&stalled, &managed] {
+            ctl.mark_breach(Trigger::NoResponse);
+        }
+
+        let gate = ResetGate::default();
+        let emitter = stalled.meta.identity.id;
+        assert_eq!(no_response_pass(&gate, &scope, emitter, || {}), Some(2), "one intent, the whole unhealthy endpoint");
+        for ctl in [&stalled, &managed] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_ok(),
+                "the reset that runs closes every flow the watchdog blamed here"
+            );
+        }
+    }
+
+    /// The channel the coordinator installs is installed once, so the consumer that
+    /// reads it is the only one there will ever be: a pass that unwinds inside the
+    /// loop used to take it down, leaving the sender installed, every later intent
+    /// unread and recovery over without a word. Here the pass is made to unwind by an
+    /// intent whose scope contradicts its arm — the shape §15/§17's `unreachable!`
+    /// guards exist for — and the thing under test is the intent **behind** it: only a
+    /// consumer that survived the panic can label its flow.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_coordinator_survives_a_pass_that_panics() {
+        use sv_net::watchdog::{register_flow, FlowLatch, FlowMeta, ResetIntent, ResetScope};
+        let addr: std::net::SocketAddr = "203.0.113.47:443".parse().unwrap();
+        let (_guard, stalled) = register_flow(FlowMeta {
             id: 0, key: addr.to_string(), domain: None, state: None,
             profile: "A".into(), route: None,
             node: None, endpoint_fp: 0, peer: None,
             target: addr, via: "direct",
             identity: sv_net::watchdog::ProbeIdentity::unmanaged("A", addr, None, 0),
-        };
-        let (_guard, stalled) = register_flow(meta());
-        stalled.mark_breach(Trigger::NoResponse);
-        assert!(stalled.arm_probe(Instant::now()));
+        });
+        let identity = stalled.meta.identity.clone();
 
-        let gate = ResetGate::default();
-        gate.commit(&key, Instant::now()); // an earlier pass left this target in cooldown
-        assert_eq!(no_response_pass(&gate, &scope, || {}), None, "the gate refused");
-        assert_eq!(stalled.grace().latch, FlowLatch::GateRefused, "the refusal is labelled, not retried");
-        assert!(!stalled.arm_probe(Instant::now()), "and the flow stops asking for this stall");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_err(),
-            "a refused pass closes nothing"
-        );
-        assert!(
-            !gate.ready(&key, Instant::now()),
-            "and the refusal charges no rung on top of the pre-existing step"
-        );
+        // The panic is the fixture, not a failure; keep the harness readable.
+        let quiet = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let (tx, rx) = tokio::sync::mpsc::channel::<ResetIntent>(8);
+        let loop_task = tokio::spawn(reset_coordinator(rx));
+        tx.send(ResetIntent::Node(
+            ResetScope::Smart {
+                domain: String::new(), profile: "A".into(),
+                route: sv_net::smart::RouteId { state: sv_smart::State::Free, pin_fp: 21 },
+            },
+            identity.clone(),
+        )).await.expect("the coordinator is listening");
+        tx.send(ResetIntent::Target(ResetScope::Target(addr), identity))
+            .await
+            .expect("the coordinator is still listening after the panic");
+        let reached = tokio::time::timeout(Duration::from_secs(5), async {
+            while stalled.grace().latch != FlowLatch::NoAlternative {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        drop(tx);
+        let survived = loop_task.await;
+        std::panic::set_hook(quiet);
+
+        assert!(reached.is_ok(), "the next intent is still taken: {survived:?}");
+        assert!(survived.is_ok(), "the consumer itself is not what died: {survived:?}");
     }
 }
 
