@@ -246,3 +246,26 @@ mod tests {
         assert_eq!(classify(501, 0), Privilege::Unprivileged);
     }
 }
+
+/// The engine helper shipped beside the app: the same binary, but the one file
+/// that may carry the setuid bit. macOS refuses AppKit inside a setugid process
+/// ("running setugid(), which is not allowed"), so the privilege cannot live on
+/// the app's own executable - only on this helper.
+pub fn engine_helper() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    // Contents/MacOS/smartvpn -> Contents/Helpers/smartvpn-engine
+    let contents = exe.parent()?.parent()?;
+    let helper = contents.join("Helpers").join("smartvpn-engine");
+    helper.is_file().then_some(helper)
+}
+
+/// Whether that helper is owned by root with the setuid bit: the one condition
+/// under which a launch needs no authorization dialog.
+pub fn helper_is_privileged() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(path) = engine_helper() else { return false; };
+    match std::fs::metadata(&path) {
+        Ok(meta) => meta.uid() == 0 && meta.mode() & 0o4000 != 0,
+        Err(_) => false,
+    }
+}

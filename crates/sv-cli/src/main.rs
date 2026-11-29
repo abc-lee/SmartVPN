@@ -390,7 +390,11 @@ fn open_url(url: &str) {
 ///   the dialog is, and it stays there whatever the answer.
 #[cfg(target_os = "macos")]
 async fn start_app() -> Result<()> {
-    let mode = app_state::decide(platform_mac::privilege(), app_launch_mac::engine_seen());
+    let mode = app_state::decide(
+        platform_mac::privilege(),
+        app_launch_mac::engine_seen(),
+        platform_mac::helper_is_privileged(),
+    );
     match mode {
         // The engine is this process: `serve` publishes, and its own exit path is
         // the only shutdown there is.
@@ -430,9 +434,27 @@ fn parent_watch_decision(alive: bool, same_image: bool) -> bool {
 /// the ordinary teardown (`/api/quit`, SIGTERM and the watchdog all reach the
 /// same flag) removes the routes and the hosts block.
 #[cfg(target_os = "macos")]
+/// The image the watched pid should be running: the app. When this process is
+/// the bundle's helper, that is the sibling `Contents/MacOS/smartvpn`.
+#[cfg(target_os = "macos")]
+fn app_image_for_parent_watch() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos = exe.parent()?;
+    if macos.file_name().and_then(|n| n.to_str()) == Some("Helpers") {
+        if let Some(contents) = macos.parent() {
+            let app = contents.join("MacOS").join("smartvpn");
+            return app.is_file().then_some(app);
+        }
+    }
+    Some(exe)
+}
+
 fn spawn_parent_watch(parent: u32) {
     tokio::spawn(async move {
-        let ours = std::env::current_exe().ok();
+        // The engine may be the bundled helper, whose own path differs from the
+        // app that started it: the pid we watch is the app, so compare against
+        // the app's image, not ours.
+        let ours = app_image_for_parent_watch();
         loop {
             let alive = pid_alive(parent);
             let same = match (&ours, process_image_path(parent)) {
@@ -490,6 +512,12 @@ fn guard_setuid_launch() -> platform_mac::Privilege {
             None => std::env::remove_var("HOME"),
         }
         eprintln!("setuid: caller's SMARTVPN_* environment cleared; machine-scoped paths only");
+    }
+    // A privileged engine logs at info by default: its log is the support
+    // artefact for a machine that loses its network, and the caller cannot be
+    // trusted to have set the level (the scrub above removed its opinion).
+    if privilege != platform_mac::Privilege::Unprivileged && std::env::var_os("SMARTVPN_LOG").is_none() {
+        std::env::set_var("SMARTVPN_LOG", "info");
     }
     privilege
 }

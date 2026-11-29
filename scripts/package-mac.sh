@@ -71,6 +71,13 @@ iconset="$root/assets/icons/smartvpn.iconset"
 if [ -d "$iconset" ]; then
     mkdir -p "$contents/Resources"
     iconutil -c icns "$iconset" -o "$contents/Resources/AppIcon.icns"
+
+# The engine helper: the same binary, one file, and the only file in the bundle
+# that may carry the setuid bit (macOS refuses AppKit inside a setugid process,
+# so the privilege cannot sit on the app's own executable).
+mkdir -p "$contents/Helpers"
+cp "$release_bin" "$contents/Helpers/smartvpn-engine"
+chmod 0755 "$contents/Helpers/smartvpn-engine"
 else
     echo "package-mac: missing $iconset" >&2
     exit 1
@@ -203,6 +210,9 @@ fi
 
 original_search_list=$(mktemp)
 add_keychain_to_search_list
+# Nested code first: a bundled helper is a separate code object, and the outer
+# signature is only accepted once it is signed itself.
+codesign --force --keychain "$keychain" --sign "$identity" "$contents/Helpers/smartvpn-engine"
 codesign --force --keychain "$keychain" --sign "$identity" "$app"
 restore_search_list
 

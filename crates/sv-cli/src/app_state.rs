@@ -20,18 +20,22 @@ pub const QUIT_TITLE: &str = "退出";
 pub enum LaunchMode { InProcess, Attach, Ask }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LaunchPlan { InProcess, Attach, Ask, DropAndSpawn }
-fn launch_plan(privilege: Privilege, live: bool) -> LaunchPlan {
+fn launch_plan(privilege: Privilege, live: bool, helper: bool) -> LaunchPlan {
     match privilege {
         Privilege::Root => LaunchPlan::InProcess,
+        // A setuid *app* binary cannot host AppKit; the privilege belongs to the
+        // bundled helper, so this case only means "spawn the helper".
         Privilege::Setuid => LaunchPlan::DropAndSpawn,
         Privilege::Unprivileged if live => LaunchPlan::Attach,
+        // The helper already carries root: start it directly, no dialog.
+        Privilege::Unprivileged if helper => LaunchPlan::DropAndSpawn,
         Privilege::Unprivileged => LaunchPlan::Ask,
     }
 }
 /// Drop setuid privilege before AppKit; `Attach` then tells the controller to
 /// spawn the privileged child instead of attaching or asking.
-pub fn decide(privilege: Privilege, live: bool) -> LaunchMode {
-    match launch_plan(privilege, live) {
+pub fn decide(privilege: Privilege, live: bool, helper: bool) -> LaunchMode {
+    match launch_plan(privilege, live, helper) {
         LaunchPlan::InProcess => LaunchMode::InProcess,
         LaunchPlan::Attach => LaunchMode::Attach,
         LaunchPlan::Ask => LaunchMode::Ask,

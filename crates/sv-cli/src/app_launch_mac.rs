@@ -19,9 +19,8 @@ const STATUS_POLL: Duration = Duration::from_secs(1);
 /// Called by the pure launch adapter before the first AppKit call. The same
 /// setuid executable is executed again as the engine, so that child is root.
 pub fn prepare_setuid() {
-    let opened = OpenOptions::new().create(true).append(true).open(app_state::ENGINE_LOG);
-    if let Err(e) = &opened { eprintln!("setuid: engine log: {e}"); }
-    *DETACHED_LOG.lock().unwrap_or_else(|e| e.into_inner()) = opened.ok();
+    // No log preopen: the engine log belongs to root, and the helper - which is
+    // root by its setuid bit - opens it itself. A user process only reads it.
     // SAFETY: both calls take no arguments and touch no memory we own.
     if unsafe { libc::seteuid(libc::getuid()) } != 0 { eprintln!("setuid: drop to caller failed: {}", std::io::Error::last_os_error()); }
     DETACHED.store(true, Ordering::Release);
@@ -88,42 +87,39 @@ fn attempt_worker() {
     match platform_mac::ask_for_admin(&line) {
         Ok(platform_mac::Ask::Dismissed) => { dispatch(Event::Dismissed); }
         Err(e) => { dispatch(Event::AskFailed { line: e }); }
-        Ok(platform_mac::Ask::Authorized) => { dispatch(Event::Authorized); watch_start(offset); }
+        Ok(platform_mac::Ask::Authorized) => { dispatch(Event::Authorized); watch_start(offset, None); }
     }
 }
 fn detached_worker() {
     let Some(endpoint) = app_endpoint() else {
         dispatch(Event::AskFailed { line: "this machine has no machine-wide state directory".into() }); return;
     };
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => { dispatch(Event::AskFailed { line: format!("current_exe: {e}") }); return; }
+    let exe = match engine_program() {
+        Some(exe) => exe,
+        None => { dispatch(Event::AskFailed { line: "no engine program in this bundle".into() }); return; }
     };
     let offset = log_len();
-    let saved = DETACHED_LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let mut log = match saved.as_ref().and_then(|file| file.try_clone().ok()) {
-        Some(log) => log,
-        None => { dispatch(Event::AskFailed { line: "engine log was not opened before privilege drop".into() }); return; }
-    };
-    if writeln!(log, "== smartvpn engine start ==").is_err() { return; }
     let mut command = engine_command(&exe, &endpoint, std::process::id());
-    command.stderr(Stdio::from(match log.try_clone() { Ok(log) => log, Err(e) => { dispatch(Event::AskFailed { line: format!("engine log: {e}") }); return; } }));
+    // The helper is root: it opens the engine log itself, so the user process
+    // never needs write access to a root file.
+    command.env("SMARTVPN_LOG", "info").env("SMARTVPN_LOG_FILE", app_state::ENGINE_LOG);
     match command.spawn() {
         Ok(mut child) => {
-            let pid = child.id(); let _ = writeln!(log, "== smartvpn engine pid={pid} ==");
-            std::thread::spawn(move || { let _ = child.wait(); }); watch_start(offset);
+            let pid = child.id();
+            std::thread::spawn(move || { let _ = child.wait(); });
+            watch_start(offset, Some(pid));
         }
-        Err(e) => { dispatch(Event::AskFailed { line: format!("setuid engine spawn: {e}") }); }
+        Err(e) => { dispatch(Event::AskFailed { line: format!("engine spawn: {e}") }); }
     }
 }
-fn watch_start(offset: u64) {
+fn watch_start(offset: u64, spawned: Option<u32>) {
     let deadline = Instant::now() + START_BUDGET;
     loop {
         if engine_seen() { let (url, gap) = probe(); dispatch(Event::EngineUp { url, gap }); return; }
         if snapshot().phase() == Phase::Stopping { return; }
         let log = read_log_since(offset);
         if let Some(line) = fatal_line(&log) { dispatch(Event::StartupFailed { line }); return; }
-        if let Some(pid) = attempt_pid(&log) {
+        if let Some(pid) = spawned.or_else(|| attempt_pid(&log)) {
             if !crate::pid_alive(pid) { dispatch(Event::StartupFailed { line: failure_line(&log) }); return; }
         }
         if Instant::now() >= deadline {
@@ -166,6 +162,12 @@ fn stop_endpoint(endpoint: &Path) -> Result<(), String> {
 fn engine_args(publish: &Path, parent: u32) -> String {
     format!("serve --tun --idle 0 --publish {} --watch-parent {parent}", platform_mac::sh_quote(&publish.display().to_string()))
 }
+/// The file to execute as the engine: the privileged helper when the bundle has
+/// one, otherwise this executable (which an operator may have elevated).
+fn engine_program() -> Option<PathBuf> {
+    platform_mac::engine_helper().or_else(|| std::env::current_exe().ok())
+}
+
 fn engine_command(exe: &Path, publish: &Path, parent: u32) -> Command {
     let mut command = Command::new(exe);
     command.args(["serve", "--tun", "--idle", "0", "--publish"]).arg(publish).arg("--watch-parent").arg(parent.to_string())
