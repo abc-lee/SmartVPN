@@ -144,11 +144,13 @@ mod tests {
     use super::*;
     #[test]
     fn launch_plan_drops_and_spawns_setuid_without_asking() {
-        assert_eq!(launch_plan(Privilege::Root, false), LaunchPlan::InProcess);
-        assert_eq!(launch_plan(Privilege::Setuid, false), LaunchPlan::DropAndSpawn);
-        assert_eq!(launch_plan(Privilege::Setuid, true), LaunchPlan::DropAndSpawn);
-        assert_eq!(launch_plan(Privilege::Unprivileged, true), LaunchPlan::Attach);
-        assert_eq!(launch_plan(Privilege::Unprivileged, false), LaunchPlan::Ask);
+        assert_eq!(launch_plan(Privilege::Root, false, false), LaunchPlan::InProcess);
+        assert_eq!(launch_plan(Privilege::Setuid, false, false), LaunchPlan::DropAndSpawn);
+        assert_eq!(launch_plan(Privilege::Setuid, true, false), LaunchPlan::DropAndSpawn);
+        assert_eq!(launch_plan(Privilege::Unprivileged, true, false), LaunchPlan::Attach);
+        // A privileged helper means the engine starts without a dialog.
+        assert_eq!(launch_plan(Privilege::Unprivileged, false, true), LaunchPlan::DropAndSpawn);
+        assert_eq!(launch_plan(Privilege::Unprivileged, false, false), LaunchPlan::Ask);
     }
     #[test]
     fn one_launch_asks_once_and_quit_stops_before_exit() {
