@@ -375,19 +375,6 @@ impl FlowControl {
         g.clone()
     }
 
-    /// §10.3 (P4): the inverse of [`Self::mark_superseded`], used only by the
-    /// pool's defensive insert refusal. The mark goes back to `None` and the
-    /// latch to whatever it was before the mark, under the same lock, so the
-    /// pool can never leave a flow marked-and-unpooled where no decision looks
-    /// at it. Like the mark, this labels; it never closes.
-    pub fn clear_supersede_mark(&self, latch: FlowLatch) -> GraceState {
-        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
-        g.supersede_reason = None;
-        g.superseded_at = None;
-        g.latch = latch;
-        g.clone()
-    }
-
     /// The mirrored application-payload clock, either direction; `None` while
     /// this flow has never carried payload, in which case the grace times from
     /// the mark alone.
@@ -1238,7 +1225,6 @@ fn pool_superseded_bounded(
         let seen = pool().lock().unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .map(|e| (e.rev, e.superseded_at));
-        let before = c.grace().latch;
         // §10.2's stamp rule, on the entry's rev and never the live row's: a
         // receipt at the same rev re-labels without pushing the grace clock out,
         // only a newer commit restarts it.
@@ -1267,10 +1253,10 @@ fn pool_superseded_bounded(
         let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
         if !p.contains_key(&id) && p.len() >= cap {
             // P4: the refusal path is closed, not fatal. No entry is added, and
-            // the mark goes back where it was, so no marked-and-unpooled flow is
-            // ever left for a decision to trip over.
+            // the mark stays: a marked-but-unpooled flow is exactly what §19.3's
+            // silence pass judges on the pool's clock, so a refused socket is
+            // owned by the residency sweep and never left stranded.
             drop(p);
-            c.clear_supersede_mark(before);
             tracing::warn!("watchdog: pool insert refused at bound ({cap}): {domain} flow {id}");
             continue;
         }
@@ -4382,28 +4368,37 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_insert_at_the_bound_clears_the_mark_instead_of_stranding_a_socket() {
-        // §10.3 (P4) + design 79: the refusal path is closed, not fatal. The flow
-        // goes back unmarked, so no decision ever looks at a marked-and-unpooled
-        // socket that nothing owns.
+    fn a_pool_insert_at_the_bound_keeps_the_mark_for_the_residency_sweep() {
+        // §10.3 (P4) + design 79 + §19.3 (P5): the refusal path is closed, not
+        // fatal. The mark stays, so the marked-but-unpooled flow is owned by the
+        // residency sweep's silence clock — swept at 300 s, never stranded.
         let _serial = pool_serial();
         drain_superseded_pool();
         let domain = "pool-bound.example";
-        let t0 = Instant::now();
+        // The mark is stamped 301 s behind the wall clock so the sweep calls
+        // below straddle LATCHED_FLOW_MAX_MS against real time, the same way
+        // §19.3's own sweep test does.
+        let t_mark = Instant::now() - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
         let (g_a, a) = register_flow(pool_meta(domain, "direct", 7));
         let (g_b, b) = register_flow(pool_meta(domain, "direct", 7));
-        let n = pool_superseded_bounded("A", domain, 9, published_route(), SupersedeReason::Failure, t0, 1);
+        let n = pool_superseded_bounded("A", domain, 9, published_route(), SupersedeReason::Failure, t_mark, 1);
         assert_eq!(n, 1, "one entry fits");
-        assert_eq!(superseded_pool_stats(t0).entries, 1);
-        let refused = if a.grace().marked() { &b } else { &a };
+        assert_eq!(superseded_pool_stats(t_mark).entries, 1);
+        let refused = if pool_entry(a.meta.id).is_some() { &b } else { &a };
         assert_eq!(
             [&a, &b].iter().filter(|c| c.grace().marked()).count(),
-            1,
-            "the refused flow's mark is cleared",
+            2,
+            "the refused flow keeps its mark",
         );
-        assert_eq!(refused.grace().latch, FlowLatch::Normal, "the pre-mark latch comes back");
-        assert_eq!(refused.grace().superseded_at, None);
+        let g = refused.grace();
+        assert_eq!(g.latch, FlowLatch::Superseded, "the label stays for the sweep to read");
+        assert_eq!(g.superseded_at, Some(t_mark), "the mark's stamp is the sweep's anchor");
         assert!(pool_entry(refused.meta.id).is_none(), "and it is not in the pool");
+        assert!(!refused.cancel_issued(), "the refusal itself closes nothing");
+        sweep_latched(t_mark + Duration::from_millis(LATCHED_FLOW_MAX_MS - 1_000), RESET_CAP);
+        assert!(!refused.cancel_issued(), "inside the bound the sweep leaves it open");
+        assert!(sweep_latched(t_mark + Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000), RESET_CAP) >= 1);
+        assert!(refused.cancel_issued(), "silent past LATCHED_FLOW_MAX_MS, the sweep closes it");
         drop((g_a, g_b));
         drain_superseded_pool();
     }
@@ -4447,7 +4442,8 @@ mod tests {
     fn the_pool_stays_inside_the_flow_cap() {
         // §10.3 / design 79: the pool is keyed by flow id and can only hold
         // registry-resident flows, so 512 is its bound by construction — and the
-        // defensive refusal still leaves the mark cleared, not marked-and-unpooled.
+        // defensive refusal keeps the mark, leaving exactly one marked-but-
+        // unpooled flow for §19.3's sweep to own.
         let _serial = pool_serial();
         drain_superseded_pool();
         let domain = "pool-cap512.example";
@@ -4462,11 +4458,11 @@ mod tests {
         }
         assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), cap);
         assert_eq!(superseded_pool_stats(t0).entries, cap, "entries.len() <= MAX_CONCURRENT_FLOWS");
-        assert_eq!(flows.iter().filter(|c| !c.grace().marked()).count(), 1, "the extra insert was refused");
         let pooled = pool().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(
-            flows.iter().all(|c| !c.grace().marked() || pooled.contains_key(&c.meta.id)),
-            "no flow is left marked and unpooled",
+        assert_eq!(
+            flows.iter().filter(|c| c.grace().marked() && !pooled.contains_key(&c.meta.id)).count(),
+            1,
+            "the refused insert keeps its mark, outside the pool",
         );
         drop(pooled);
         drop(guards);
