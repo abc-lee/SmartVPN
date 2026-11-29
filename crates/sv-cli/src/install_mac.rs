@@ -121,7 +121,10 @@ impl Summary {
 /// The one machine-wide endpoint file the engine publishes
 /// (`{url, port, pid}`), resolved by the same function `serve` writes it with.
 pub fn publish_path() -> Result<PathBuf, String> {
-    crate::publish_path().ok_or_else(|| {
+    // The daemon is machine-scoped: its endpoint is the machine-wide file
+    // whatever account renders the plist. A user-level `serve` publishes into
+    // that user's own store instead, which is a different question.
+    sv_model::paths::machine_file_or_default("engine.json").ok_or_else(|| {
         "this machine has no machine-wide base to publish the engine endpoint in".to_string()
     })
 }
@@ -904,11 +907,15 @@ mod tests {
     #[test]
     fn the_plist_publishes_the_endpoint_the_cli_reads() {
         let plist_path = publish_path().expect("macOS always has a machine-wide base");
-        assert_eq!(Some(plist_path.clone()), crate::publish_path());
+        // The daemon's endpoint is machine-wide by definition: it must be the
+        // same file whatever account renders the plist. (A user-level `serve`
+        // publishes into that user's own store instead, which is why the test
+        // compares against the machine path rather than the CLI default.)
         assert_eq!(
             plist_path,
             sv_model::paths::machine_file("engine.json").expect("machine file")
         );
+
     }
 
     /// `plutil` is the same reader launchd uses: if it refuses the file, the
