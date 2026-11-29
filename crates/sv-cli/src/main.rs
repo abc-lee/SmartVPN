@@ -20,8 +20,8 @@ mod update;
 #[cfg(target_os = "macos")]
 mod engine_lock;
 
-/// The macOS menu-bar item. `serve --tray` shows it in this process; see
-/// [`tray_mac`].
+/// The macOS menu-bar item. `serve --tray` shows it inside the engine; the
+/// `tray` verb and a no-argument user click show it as a client of one.
 #[cfg(target_os = "macos")]
 mod tray_mac;
 
@@ -107,6 +107,9 @@ enum Cmd {
     },
     /// Ask a running engine to stop (it removes its routes and adapter).
     Quit,
+    /// macOS only: a user-session menu-bar item for an engine owned by another process.
+    #[cfg(target_os = "macos")]
+    Tray,
     /// Register the single logon task that runs `--boot`, so nothing here ever
     /// needs UAC again.
     Install {
@@ -314,16 +317,24 @@ fn stderr_should_redirect(attach_ok: bool, log_path: &Option<std::path::PathBuf>
 }
 
 /// What a no-argument start does, decided from what the machine already has.
-/// The logon-task process owns the engine, the panel and the tray, so a
-/// double-click never starts a second tray and never stops an engine it did not
-/// start: it opens the panel and gets out of the way.
+/// On Windows the logon-task process owns the engine, panel and tray, so a
+/// double-click opens the panel and gets out of the way. On macOS the engine
+/// belongs to the root daemon and a user click owns the menu-bar item; a root
+/// start (the launchd install path or a hand run) keeps the open-panel/boot
+/// split.
 enum StartAction {
     OpenPanel(String),
     Boot,
     Elevate,
+    #[cfg(target_os = "macos")]
+    Tray,
 }
 
 fn decide_no_arg_start(published: Option<String>, admin: bool) -> StartAction {
+    #[cfg(target_os = "macos")]
+    if !admin {
+        return StartAction::Tray;
+    }
     match published {
         Some(url) => StartAction::OpenPanel(url),
         None if admin => StartAction::Boot,
@@ -355,6 +366,26 @@ fn open_panel(url: &str) {
 #[cfg(not(windows))]
 fn open_panel(url: &str) {
     println!("panel: {url}");
+}
+
+/// The user-session menu-bar item: no capture, no control host, no engine
+/// lock. The AppKit item lives on this process's main thread and discovers
+/// whichever engine is published; `退出` leaves that engine alone.
+#[cfg(target_os = "macos")]
+fn tray_client() -> Result<()> {
+    tray_mac::run_client();
+    Ok(())
+}
+
+/// The tray's `启动引擎`: the same one elevation the no-argument path asks
+/// for, reaching `platform_mac` through the shared `relaunch_elevated`.
+#[cfg(target_os = "macos")]
+fn tray_start_engine() {
+    match relaunch_elevated("--boot") {
+        Ok(true) => eprintln!("tray: elevation accepted — the LaunchDaemon is taking over"),
+        Ok(false) => eprintln!("tray: elevation declined — no engine was started"),
+        Err(e) => eprintln!("tray: cannot relaunch elevated: {e}"),
+    }
 }
 
 /// The wintun driver, compiled into the exe: a release is one executable, and
@@ -621,13 +652,19 @@ async fn main() -> Result<()> {
                 return boot().await;
             }
             skill::sync_current_user();
-            // The logon task fires 10s after logon and can still be bringing the
-            // adapter up when a click lands. Without this wait the click would
-            // see no endpoint, elevate, and leave a second engine behind.
+            let admin = running_as_admin();
+            // A root start keeps the old wait: the launchd job can still be
+            // bringing the adapter up. A user click owns the tray now, and
+            // that item's status poll picks the engine up whenever it appears.
+            #[cfg(not(target_os = "macos"))]
             if published_engine().is_none() {
                 let _ = wait_for_published_engine(Duration::from_secs(20));
             }
-            return match decide_no_arg_start(published_engine(), running_as_admin()) {
+            #[cfg(target_os = "macos")]
+            if admin && published_engine().is_none() {
+                let _ = wait_for_published_engine(Duration::from_secs(20));
+            }
+            return match decide_no_arg_start(published_engine(), admin) {
                 // The engine owns the tray, the routes and the panel already:
                 // show its page and get out of the way. A second tray would
                 // duplicate the icon, and a tray that quits must not stop an
@@ -654,6 +691,10 @@ async fn main() -> Result<()> {
                         std::process::exit(1);
                     }
                 },
+                // The installed macOS product: a menu-bar item in this
+                // session, a root daemon doing the capture.
+                #[cfg(target_os = "macos")]
+                StartAction::Tray => tray_client(),
             };
         }
     };
@@ -697,6 +738,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        Cmd::Tray => tray_client(),
         Cmd::Install { uninstall } => {
             // macOS has no scheduled task: the same verb reaches the
             // LaunchDaemon installer, and its `--uninstall` removes it.
@@ -3059,19 +3102,43 @@ fn published_engine() -> Option<String> {
 /// started) is not a panel this process can use: it has nothing to authorize a
 /// request with.
 #[cfg(target_os = "macos")]
-fn published_engine() -> Option<String> {
-    let endpoint = publish_path()?;
-    let text = std::fs::read_to_string(&endpoint).ok()?;
+fn panel_url_from_endpoint(endpoint: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(endpoint).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let pid = v["pid"].as_u64()? as u32;
     let port = v["port"].as_u64()? as u16;
-    let token = panel_token(&endpoint)?;
-    (engine_port_open(port) && pid_alive(pid))
+    let token = panel_token(endpoint)?;
+    // The pid first: it is free to check, and a port left open by some other
+    // process must not make a stale endpoint look live (or stall the menu
+    // bar's status poll on a 300ms connect timeout).
+    (pid_alive(pid) && engine_port_open(port))
         .then(|| format!("http://127.0.0.1:{port}/#t={token}"))
 }
 
+#[cfg(target_os = "macos")]
+fn published_engine() -> Option<String> {
+    panel_url_from_endpoint(&publish_path()?)
+}
+
+/// Every endpoint this session may legitimately read: the root daemon's
+/// machine-wide copy first, then the console user's own (a hand-run panel
+/// with `--publish "$HOME/..."`). A stale file yields no panel, so the next
+/// candidate gets its chance — the item must never link to a dead engine.
+#[cfg(target_os = "macos")]
+fn discover_panel_url() -> Option<String> {
+    let machine = sv_model::paths::machine_file("engine.json");
+    let user = sv_model::paths::user_file("engine.json");
+    machine
+        .iter()
+        .chain(user.iter())
+        .find_map(|path| panel_url_from_endpoint(path))
+}
+
 /// The one scheduled task: the user logon task that runs the engine, the
-/// control plane and the tray in a single process.
+/// control plane and the tray in a single process. macOS has no logon task —
+/// [`install_mac`] owns the LaunchDaemon — so the task name is only part of a
+/// non-macOS build.
+#[cfg(not(target_os = "macos"))]
 const ENGINE_TASK: &str = "SmartVPN Engine";
 
 /// `whoami /user /fo csv /nh` answers `"DOMAIN\\User","S-1-5-..."`, so the SID
@@ -3084,6 +3151,9 @@ fn parse_whoami_sid(output: &str) -> Option<String> {
     sid.starts_with("S-1-").then(|| sid.to_string())
 }
 
+/// The interactive user's SID, which only the task XML below needs: the task
+/// principal is named by SID, and macOS builds no task.
+#[cfg(not(target_os = "macos"))]
 fn current_user_sid() -> Result<String> {
     let mut command = std::process::Command::new("whoami");
     no_window(&mut command);
@@ -3145,7 +3215,9 @@ fn engine_task_xml(exe: &std::path::Path, sid: &str) -> String {
 
 /// The Startup shortcut the previous build wrote so its thin tray would come
 /// back at logon. The logon task carries the tray now, so install and uninstall
-/// only ever delete this name; nothing writes it again.
+/// only ever delete this name; nothing writes it again. A Windows/Startup
+/// concept: macOS has no such shortcut to clear.
+#[cfg(not(target_os = "macos"))]
 fn legacy_shortcut_path() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|base| {
         std::path::PathBuf::from(base)
@@ -3158,6 +3230,7 @@ fn legacy_shortcut_path() -> Option<std::path::PathBuf> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn remove_legacy_shortcut() {
     let Some(path) = legacy_shortcut_path() else {
         return;
@@ -3183,7 +3256,9 @@ fn wait_for_published_engine(timeout: Duration) -> bool {
 }
 
 /// One place to reach the scheduler: install and uninstall both end, delete and
-/// create the same task name.
+/// create the same task name. `schtasks` exists on no other platform, and the
+/// macOS installer owns its own lifecycle.
+#[cfg(not(target_os = "macos"))]
 fn schtasks(args: &[&str]) -> Result<std::process::Output> {
     let mut command = std::process::Command::new("schtasks");
     no_window(&mut command);
@@ -3193,6 +3268,7 @@ fn schtasks(args: &[&str]) -> Result<std::process::Output> {
 /// Delete the task the previous build registered — a SYSTEM principal running a
 /// `cmd.exe` action — so what is left on the machine is exactly the one logon
 /// task this build owns.
+#[cfg(not(target_os = "macos"))]
 fn delete_engine_task(task: &str) {
     let _ = schtasks(&["/End", "/TN", task]);
     match schtasks(&["/Delete", "/TN", task, "/F"]) {
@@ -3207,6 +3283,9 @@ fn delete_engine_task(task: &str) {
     }
 }
 
+/// The Windows/Linux logon task: register it, or remove it. macOS reaches the
+/// LaunchDaemon in [`install_mac`] instead, from the same `install` verb.
+#[cfg(not(target_os = "macos"))]
 fn install(uninstall: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
     let task = ENGINE_TASK;
@@ -7528,12 +7607,31 @@ mod tests {
     #[test]
     fn a_double_click_reuses_the_running_engine_or_asks_for_one_boot() {
         let url = "http://127.0.0.1:17890/#t=t";
-        assert!(
-            matches!(decide_no_arg_start(Some(url.into()), false), StartAction::OpenPanel(u) if u == url),
-            "the panel is opened, not re-hosted, and the engine stays up"
-        );
-        assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
-        assert!(matches!(decide_no_arg_start(None, false), StartAction::Elevate));
+        #[cfg(target_os = "macos")]
+        {
+            // The installed product is a menu-bar item plus a root daemon:
+            // a user click owns the item, never the capture. Root keeps the
+            // panel/boot split, including the wait for a published engine.
+            assert!(matches!(
+                decide_no_arg_start(Some(url.into()), false),
+                StartAction::Tray
+            ));
+            assert!(matches!(decide_no_arg_start(None, false), StartAction::Tray));
+            assert!(
+                matches!(decide_no_arg_start(Some(url.into()), true), StartAction::OpenPanel(u) if u == url),
+                "a root start still opens the panel"
+            );
+            assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(
+                matches!(decide_no_arg_start(Some(url.into()), false), StartAction::OpenPanel(u) if u == url),
+                "the panel is opened, not re-hosted, and the engine stays up"
+            );
+            assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
+            assert!(matches!(decide_no_arg_start(None, false), StartAction::Elevate));
+        }
     }
 
     /// `redirect_stderr_to_log` swaps the process's own std handles: a
@@ -7717,15 +7815,20 @@ mod tests {
     /// The superseded pool is one process-global table and these cells count its
     /// entries, so the cells that read it run one at a time. Flow registration is
     /// per-domain and needs no such guard; counting the pool does, because a count
-    /// says nothing about which name it came from.
+    /// says nothing about which name it came from. The pool itself is the
+    /// Windows watchdog's, so the cells that guard it are Windows tests too.
+    #[cfg(windows)]
     static PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[cfg(windows)]
     fn pool_guard() -> std::sync::MutexGuard<'static, ()> {
         PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The round outcome a pass waits on, built the way the scheduler publishes
     /// one: the join set is the flow ids that emitted an intent for it (§14.3).
+    /// Only the Windows supervision passes read one.
+    #[cfg(windows)]
     fn round_outcome(
         base_rev: u64,
         joined: &[u64],
