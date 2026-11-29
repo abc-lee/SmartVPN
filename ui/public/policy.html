@@ -101,6 +101,10 @@ h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font
 .gcard p{margin:3px 0 0;font-size:12px;color:var(--tx3);line-height:1.45}
 .gcard .tag{position:absolute;right:8px;top:8px;font-size:12px;letter-spacing:.1em;color:var(--px);display:none}
 .gcard.on .tag{display:block}
+.gcard .actbtn{position:absolute;right:7px;top:6px;font:inherit;font-size:12px;line-height:1.5;
+  padding:1px 8px;border:1px solid #2a5a52;background:#102522;color:#7fd0c0;border-radius:2px;cursor:pointer}
+.gcard .actbtn:hover{background:#16332e;border-color:#3b7d70}
+.gcard b{padding-right:52px}
 /* 激活但没在看的组也要标出来：高亮是「查看中」，不是「激活」。 */
 .gcard.act:not(.on) .tag{display:block;color:var(--tx3)}
 .gcard .num{display:flex;gap:9px;margin-top:6px;font-family:var(--mono);font-size:12px;color:var(--tx3)}
@@ -451,9 +455,7 @@ html{color-scheme:dark}
     <span class="tun" id="tunBadge"><i></i><span id="tunText">连接控制面…</span></span>
     <span class="tunwarn" id="v6Warn" hidden></span></div>
   <div class="grpchip"><span>查看中</span><b id="gname">—</b><span class="gdiv">/</span>
-    <span>当前激活</span><b id="gact">—</b>
-    <button class="btn sm pri" data-act="actgrp" id="actBtn" hidden
-      title="把查看中的组设为激活组：会同时切换策略与智能路由">激活</button></div>
+    <span>当前激活</span><b id="gact">—</b></div>
   <div class="hstats">
     <span class="hs"><i>连接</i><b data-stat="conns">0</b></span>
     <span class="hs"><i>包</i><b data-stat="pkts">0</b></span>
@@ -923,7 +925,9 @@ function renderRail(){
   document.getElementById("rail").innerHTML=`
   <h4 class="sect">判定策略组</h4>
   ${GROUPS.map(g=>`<div class="gcard ${g.id===VIEW?"on":""} ${g.id===ACTIVE?"act":""}" data-act="grp" data-id="${esc(g.id)}">
-    <span class="tag">${g.id===VIEW?(g.id===ACTIVE?"查看中 · 激活":"查看中"):"激活"}</span><b>${esc(g.name)}</b><p>${railNote(g)}</p>
+    ${g.id===ACTIVE?`<span class="tag">${g.id===VIEW?"查看中 · 激活":"当前激活"}</span>`
+      :`<button class="actbtn" data-act="actgrp" data-id="${esc(g.id)}"
+        title="把组「${esc(g.name)}」设为激活组：会同时切换策略与智能路由">激活</button>`}<b>${esc(g.name)}</b><p>${railNote(g)}</p>
     <div class="num"><span>条目 ${(g.s1.entries.length+g.s2.entries.length+g.s3.entries.length)}</span>
       <span>未命中走 ${esc(destLabel(MISS))}</span></div>
     <button class="del" data-act="delgrp" data-id="${esc(g.id)}" title="删除该组">删除</button></div>`).join("")}
@@ -937,8 +941,6 @@ function renderRail(){
   </div>`;
   document.getElementById("gname").textContent=group().name;
   document.getElementById("gact").textContent=activeGroup().name;
-  // 查看中的组不是激活组时，表头才出现「激活」：换组走确认弹窗，绝不静默切。
-  document.getElementById("actBtn").hidden=liveView();
 }
 
 /* ================= 渲染：通道 ================= */
@@ -2700,7 +2702,7 @@ document.addEventListener("click",ev=>{
       // 组已经落盘：读回失败不能谎称「创建被拒」——框留着，错误摆在眼前。
       try{
         await reloadPolicy();
-        // 新组只是草稿：ACTIVE 一个字都不动，把 VIEW 换过去，等用户按表头「激活」。
+        // 新组只是草稿：ACTIVE 一个字都不动，把 VIEW 换过去，等用户按组卡片右上角「激活」。
         if(GROUPS.some(g=>g.id===nm))VIEW=nm;
         renderAll();
         await pollSmart();
@@ -2714,6 +2716,11 @@ document.addEventListener("click",ev=>{
     }).finally(()=>{btn.disabled=false});
     return}
   if(a==="actgrp"){
+    const id=t.dataset.id;
+    if(id&&id!==VIEW){
+      if(!GROUPS.some(g=>g.id===id))return;
+      setView(id);
+    }
     if(liveView())return;
     document.getElementById("actName").textContent=group().name;
     document.getElementById("actModal").classList.remove("hidden");
