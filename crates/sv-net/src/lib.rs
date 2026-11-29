@@ -34,15 +34,8 @@ pub mod route_journal;
 /// argument is a Windows `SOCKET`. Nothing on another platform can call it.
 #[cfg(windows)]
 pub mod tcpinfo;
-/// The flow registry, the reset gate and the guarded copy all take that sample,
-/// so they are built where the sampler exists. Off Windows the relay still
-/// forwards; it just never watches a flow.
-#[cfg(windows)]
-pub mod watchdog;
-/// Without a TCP_INFO sampler there are no flows: the prober still links
-/// against these names, and they answer with the empty-registry result.
-#[cfg(not(windows))]
-#[path = "watchdog_mac.rs"]
+/// The flow registry, reset gate and guarded copy on Windows; off Windows the
+/// same module exposes the prober's truthful empty-registry answers.
 pub mod watchdog;
 pub use routing::{install_routing, routing_snapshot, RoutingSnapshot, RoutingUpdate};
 pub use smart::{route_id, smart_active, smart_snapshot, RouteId};

@@ -3395,32 +3395,17 @@ fn refused_flow(target: SocketAddr) {
 /// so it leaves through the physical NIC instead of entering the utun that is
 /// deciding it.
 fn direct_dial_target(capture: Capture, target: SocketAddr) -> Result<SocketAddr, String> {
-    let Capture::Prefix(scope) = capture else {
-        return Ok(target);
+    let inside_capture = match capture {
+        Capture::Prefix(scope) => {
+            matches!(target.ip(), IpAddr::V4(dst) if in_prefix(scope, dst))
+        }
+        Capture::All => false,
     };
-    let IpAddr::V4(dst) = target.ip() else {
-        // A v4 scope never routed an IPv6 destination here, and the v4 route
-        // cannot steal it: it leaves the way it came in.
-        return Ok(target);
-    };
-    if !in_prefix(scope, dst) {
-        return Ok(target);
-    }
-    if is_test_net_3(dst) {
-        return Ok(SocketAddr::from(([1, 1, 1, 1], 80)));
-    }
-    Err(format!(
-        "direct dial {target} would loop back into the captured {scope}: the scoped dial is unpinned, so the destination must stay outside the capture"
-    ))
+    crate::decision::direct_dial_target(target, inside_capture, capture)
 }
 
 fn in_prefix(scope: ScopedPrefix, addr: Ipv4Addr) -> bool {
     inside_prefix(scope.addr, scope.len, addr)
-}
-
-/// RFC 5737's TEST-NET-3: documentation only, so no listener can ever answer.
-fn is_test_net_3(addr: Ipv4Addr) -> bool {
-    addr.octets()[..3] == [203, 0, 113]
 }
 
 /// Dials the client's destination and copies both ways until one side closes.

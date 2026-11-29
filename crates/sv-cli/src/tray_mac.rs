@@ -420,7 +420,7 @@ mod tests {
         assert!(menu.status.title.contains("Operation not permitted"));
         assert!(menu.retry.enabled && !menu.retry.hidden);
         assert_eq!(menu.retry.title, app_state::RETRY_TITLE);
-        assert!(menu.log.title.contains(app_state::ENGINE_LOG));
+        assert!(menu.log.title.contains(sv_model::paths::engine_log()));
         assert!(menu.open.hidden);
         assert_eq!(menu.quit.title, app_state::QUIT_TITLE);
     }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use serde_json::Value;
-use crate::app_state::{self, Action, App, Event, LaunchMode, Phase};
+use crate::app_state::{Action, App, Event, LaunchMode, Phase};
 use crate::platform_mac;
 static STATE: Mutex<App> = Mutex::new(App::new());
 static DETACHED_LOG: Mutex<Option<File>> = Mutex::new(None);
@@ -102,7 +102,7 @@ fn detached_worker() {
     let mut command = engine_command(&exe, &endpoint, std::process::id());
     // The helper is root: it opens the engine log itself, so the user process
     // never needs write access to a root file.
-    command.env("SMARTVPN_LOG", "info").env("SMARTVPN_LOG_FILE", app_state::ENGINE_LOG);
+    command.env("SMARTVPN_LOG", "info").env("SMARTVPN_LOG_FILE", sv_model::paths::engine_log());
     match command.spawn() {
         Ok(mut child) => {
             let pid = child.id();
@@ -175,12 +175,12 @@ fn engine_command(exe: &Path, publish: &Path, parent: u32) -> Command {
     command
 }
 fn engine_start_line(exe: &str, args: &str) -> String {
-    let log = app_state::ENGINE_LOG;
+    let log = sv_model::paths::engine_log();
     format!("/bin/echo \"== smartvpn engine start $(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) ==\" >>{log}; env SMARTVPN_LOG=info {exe} {args} </dev/null >/dev/null 2>>{log} & /bin/echo \"== smartvpn engine pid=$! ==\" >>{log}")
 }
-fn log_len() -> u64 { std::fs::metadata(app_state::ENGINE_LOG).map(|m| m.len()).unwrap_or(0) }
+fn log_len() -> u64 { std::fs::metadata(sv_model::paths::engine_log()).map(|m| m.len()).unwrap_or(0) }
 fn read_log_since(offset: u64) -> String {
-    std::fs::read(app_state::ENGINE_LOG).map(|bytes| String::from_utf8_lossy(&bytes[(offset.min(bytes.len() as u64)) as usize..]).into_owned()).unwrap_or_default()
+    std::fs::read(sv_model::paths::engine_log()).map(|bytes| String::from_utf8_lossy(&bytes[(offset.min(bytes.len() as u64)) as usize..]).into_owned()).unwrap_or_default()
 }
 fn one_line(line: &str) -> String {
     let flat = line.split_whitespace().collect::<Vec<_>>().join(" "); let mut chars = flat.chars(); let mut out: String = chars.by_ref().take(120).collect();
@@ -203,7 +203,7 @@ fn failure_line(log: &str) -> String {
         if ["panic", "error", "fatal", "failed", "failure", "cannot", "unable", "refus", "denied", "not permitted", "no such file", "unavailable"].iter().any(|mark| lower.contains(mark)) { return one_line(line); }
         last = Some(one_line(line));
     }
-    last.unwrap_or_else(|| format!("{} 是空的", app_state::ENGINE_LOG))
+    last.unwrap_or_else(|| format!("{} 是空的", sv_model::paths::engine_log()))
 }
 #[cfg(test)]
 mod tests {
@@ -276,23 +276,24 @@ mod tests {
             4242,
         );
         let line = engine_start_line(&exe, &args);
+        let log = sv_model::paths::engine_log();
         assert_eq!(
             line,
-            "/bin/echo \"== smartvpn engine start $(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) ==\" \
-             >>/var/log/smartvpn-engine.log; env SMARTVPN_LOG=info \
+            format!("/bin/echo \"== smartvpn engine start $(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) ==\" \
+             >>{log}; env SMARTVPN_LOG=info \
              '/Applications/SmartVPN.app/Contents/MacOS/smartvpn' serve --tun --idle 0 \
              --publish '/Library/Application Support/SmartVPN/engine.json' --watch-parent 4242 \
-             </dev/null >/dev/null 2>>/var/log/smartvpn-engine.log & /bin/echo \
-             \"== smartvpn engine pid=$! ==\" >>/var/log/smartvpn-engine.log"
+             </dev/null >/dev/null 2>>{log} & /bin/echo \
+             \"== smartvpn engine pid=$! ==\" >>{log}")
         );
         // The engine is backgrounded, so the dialog's shell returns at once.
         assert!(line.contains("& /bin/echo"), "{line}");
         // The child's stderr lands in the log the menu names; its verbose
         // stdout stream does not (that one is the root-only run.log).
-        assert!(line.contains("2>>/var/log/smartvpn-engine.log &"), "{line}");
+        assert!(line.contains(&format!("2>>{log} &")), "{line}");
         assert!(line.contains(">/dev/null"), "{line}");
         assert_eq!(
-            line.matches("/var/log/smartvpn-engine.log").count(),
+            line.matches(log).count(),
             3,
             "start marker, engine output and pid all name the log: {line}"
         );
@@ -357,7 +358,7 @@ mod tests {
             failure_line("engine: start pid=1 tun=true tray=true\n"),
             "engine: start pid=1 tun=true tray=true"
         );
-        let empty = format!("{} 是空的", app_state::ENGINE_LOG);
+        let empty = format!("{} 是空的", sv_model::paths::engine_log());
         assert_eq!(failure_line(""), empty);
         assert_eq!(failure_line("== smartvpn engine start ==\n"), empty);
     }

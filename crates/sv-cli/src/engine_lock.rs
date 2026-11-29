@@ -16,10 +16,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The lock file's name. `/var/run` is where a machine-wide runtime file
-/// belongs; the fallback keeps an unelevated run working.
-const NAME: &str = "com.smartvpn.engine.lock";
-
 /// Held for the life of the process: `flock` is released when this descriptor
 /// closes, which is why nothing here deletes the file — and must not: an unlink
 /// while another process is opening the same path is how two engines end up
@@ -35,7 +31,7 @@ pub fn claim() -> bool {
     if HELD.get().is_some() {
         return true;
     }
-    let primary = PathBuf::from("/var/run").join(NAME);
+    let primary = sv_model::paths::engine_lock_file(Path::new("/var/run"));
     match claim_at(&primary) {
         Ok(Some(file)) => {
             let _ = HELD.set(file);
@@ -71,7 +67,7 @@ pub fn claim() -> bool {
 /// The pid the current holder recorded, for the refusal message. `None` when
 /// the holder could not write one (the lock is still the answer).
 pub fn owner_pid() -> Option<String> {
-    [PathBuf::from("/var/run").join(NAME), fallback_path()]
+    [sv_model::paths::engine_lock_file(Path::new("/var/run")), fallback_path()]
         .iter()
         .find_map(|path| {
             std::fs::read_to_string(path)
@@ -83,11 +79,11 @@ pub fn owner_pid() -> Option<String> {
 
 /// `$TMPDIR` (a directory a plain run can write), else `/tmp`.
 fn fallback_path() -> PathBuf {
-    std::env::var_os("TMPDIR")
+    let dir = std::env::var_os("TMPDIR")
         .map(PathBuf::from)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(NAME)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    sv_model::paths::engine_lock_file(&dir)
 }
 
 /// The one lock attempt. `Ok(Some(lock))` is the held lock, `Ok(None)` means
@@ -133,7 +129,7 @@ mod tests {
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).expect("temp dir");
-            Self(dir.join(NAME))
+            Self(sv_model::paths::engine_lock_file(&dir))
         }
     }
 

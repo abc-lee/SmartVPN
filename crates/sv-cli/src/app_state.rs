@@ -1,6 +1,5 @@
 //! macOS launch decisions and menu state.
 use crate::platform_mac::Privilege;
-pub const ENGINE_LOG: &str = "/var/log/smartvpn-engine.log";
 const DETAIL_CHARS: usize = 120;
 const MISSES_BEFORE_GONE: u8 = 2;
 pub const IDLE_TITLE: &str = "未启动";
@@ -129,7 +128,7 @@ impl App {
     pub fn menu(&self) -> Menu {
         let open = self.url.as_ref().map_or_else(|| Row::hidden(OPEN_TITLE), |_| Row::shown(OPEN_TITLE, true));
         let retry = if self.retry_allowed() { Row::shown(RETRY_TITLE, true) } else { Row::hidden(RETRY_TITLE) };
-        let title = format!("日志：{ENGINE_LOG}");
+        let title = format!("日志：{}", sv_model::paths::engine_log());
         let log = if self.phase == Phase::Failed { Row::shown(title, false) } else { Row::hidden(title) };
         Menu { status: Row::shown(self.status(), false), open, retry, log, quit: Row::shown(QUIT_TITLE, true) }
     }
@@ -362,7 +361,7 @@ mod tests {
         assert!(!menu.status.hidden && !menu.status.enabled, "a sentence, not a button");
         assert!(menu.retry.enabled && !menu.retry.hidden);
         assert!(!menu.log.hidden);
-        assert!(menu.log.title.contains(ENGINE_LOG));
+        assert!(menu.log.title.contains(sv_model::paths::engine_log()));
         assert!(menu.open.hidden, "no dead greyed-out settings row");
         assert!(menu.quit.enabled);
         assert_eq!(app.phase(), Phase::Failed, "the app is still running");
@@ -513,7 +512,7 @@ mod tests {
             assert!(menu.quit.enabled && !menu.quit.hidden, "{phase:?} quit");
             assert_eq!(menu.quit.title, QUIT_TITLE);
             if log {
-                assert!(menu.log.title.contains(ENGINE_LOG));
+                assert!(menu.log.title.contains(sv_model::paths::engine_log()));
             }
         }
     }

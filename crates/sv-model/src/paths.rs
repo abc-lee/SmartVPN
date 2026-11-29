@@ -120,7 +120,7 @@ pub fn log_file() -> Option<PathBuf> {
     // so a crash and its own log lines end up together. It carries no secret -
     // the panel URL is logged without its token. A user run keeps its own log.
     if is_root() {
-        return Some(PathBuf::from("/var/log/smartvpn-engine.log"));
+        return Some(PathBuf::from(engine_log()));
     }
     let dir = home()?.join("Library").join("Logs").join(DIR_NAME);
     Some(dir.join("run.log"))
@@ -129,6 +129,19 @@ pub fn log_file() -> Option<PathBuf> {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn log_file() -> Option<PathBuf> {
     None
+}
+
+/// The privileged macOS engine's log. The app shell and the root log resolver
+/// use this one path; an unelevated engine still uses its per-user `run.log`.
+#[cfg(target_os = "macos")]
+pub fn engine_log() -> &'static str {
+    "/var/log/smartvpn-engine.log"
+}
+
+/// The engine's lock file under `dir`. Keeping the name here prevents the lock
+/// owner, its pid reader and the fallback from inventing different files.
+pub fn engine_lock_file(dir: &std::path::Path) -> PathBuf {
+    dir.join("com.smartvpn.engine.lock")
 }
 
 /// `name` under the machine-wide base.

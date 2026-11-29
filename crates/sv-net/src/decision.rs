@@ -67,6 +67,28 @@ pub(crate) fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
     }
 }
 
+/// The shared destination rule for a flow already decided `Direct`. The
+/// forwarding layer supplies only the transport fact that its unpinned dial
+/// would re-enter the capture; whether to substitute the scoped test's stand-in
+/// host or refuse the destination belongs here, not in either relay.
+pub(crate) fn direct_dial_target(
+    target: std::net::SocketAddr,
+    inside_capture: bool,
+    capture: impl std::fmt::Display,
+) -> Result<std::net::SocketAddr, String> {
+    if !inside_capture {
+        return Ok(target);
+    }
+    if let std::net::IpAddr::V4(dst) = target.ip() {
+        if dst.octets()[..3] == [203, 0, 113] {
+            return Ok(std::net::SocketAddr::from(([1, 1, 1, 1], 80)));
+        }
+    }
+    Err(format!(
+        "direct dial {target} would loop back into the captured {capture}: the scoped dial is unpinned, so the destination must stay outside the capture"
+    ))
+}
+
 /// A smart hit is authoritative: the two gates never run, so no gate stage is
 /// counted and `visited` is empty by construction. A direct-state hit is
 /// answered outright; a tunnel-state hit evaluates `eval_decide` — stage 3 and
