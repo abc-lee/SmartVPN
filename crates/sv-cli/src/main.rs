@@ -35,11 +35,6 @@ mod app_state;
 #[cfg(target_os = "macos")]
 mod app_launch_mac;
 
-/// The macOS install: the LaunchDaemon that runs `serve --tun`. `boot` installs
-/// and reports it; `boot --uninstall` reverses it.
-#[cfg(target_os = "macos")]
-mod install_mac;
-
 #[cfg(not(windows))]
 mod platform_mac;
 
@@ -107,20 +102,7 @@ enum Cmd {
         watch_parent: Option<u32>,
     },
     /// The one logon-task process: engine, control plane and tray in it.
-    /// macOS: install, or report, the LaunchDaemon that runs `serve --tun` —
-    /// `--status` reports only, `--uninstall` removes it, and `--print` writes
-    /// the plist it would install.
-    Boot {
-        /// macOS: remove the LaunchDaemon instead of installing it.
-        #[arg(long, default_value_t = false)]
-        uninstall: bool,
-        /// macOS: report the daemon's state without changing anything.
-        #[arg(long, default_value_t = false, conflicts_with = "uninstall")]
-        status: bool,
-        /// macOS: print the exact plist, without root and without installing.
-        #[arg(long, default_value_t = false, conflicts_with_all = ["uninstall", "status"])]
-        print: bool,
-    },
+    Boot,
     /// Ask a running engine to stop (it removes its routes and adapter).
     Quit,
     /// Register the single logon task that runs `--boot`, so nothing here ever
@@ -537,7 +519,7 @@ fn verb_of(cmd: &Cmd) -> Verb {
         Cmd::Repair => Verb::Repair,
         Cmd::Conns { .. } => Verb::Conns,
         Cmd::Serve { .. } => Verb::Serve,
-        Cmd::Boot { .. } => Verb::Boot,
+        Cmd::Boot => Verb::Boot,
         Cmd::Quit => Verb::Quit,
         Cmd::Install { .. } => Verb::Install,
         Cmd::TunSmoke { .. } => Verb::TunSmoke,
@@ -655,27 +637,13 @@ fn stage_wintun_at_startup() {
 /// It publishes `%PROGRAMDATA%\SmartVPN\engine.json` (serve does that for an
 /// elevated run), so a later no-argument start can find the panel instead of
 /// starting a second engine.
-///
-/// macOS has no `boot` process: launchd owns the engine, and `boot` is the
-/// installer/status command for the LaunchDaemon that runs `serve --tun` (see
-/// [`install_mac`]). This function is reached without the dispatcher too — the
-/// no-argument start, where `running_as_admin()` is `is_root`, so `sudo smartvpn`
-/// takes this branch, and the updater's `apply` path. Both want the running
-/// build installed, not a second engine this process would have to keep alive.
+#[cfg(not(target_os = "macos"))]
 async fn boot() -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let exe = std::env::current_exe()?;
-        install_mac::boot_command(&exe, false, false).map_err(anyhow::Error::msg)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // The task has no shell to set the scope, and the takeover is
-        // machine-wide by intent: every process the user starts goes through the
-        // tunnel.
-        std::env::set_var("SMARTVPN_SCOPE", "all");
-        serve(None, 0, true, false, true, 0, None, None).await
-    }
+    // The task has no shell to set the scope, and the takeover is
+    // machine-wide by intent: every process the user starts goes through the
+    // tunnel.
+    std::env::set_var("SMARTVPN_SCOPE", "all");
+    serve(None, 0, true, false, true, 0, None, None).await
 }
 
 /// `off` (the default) means no persistent log. A user who needs support can
@@ -829,11 +797,7 @@ async fn main() -> Result<()> {
     let cmd = match cli.cmd {
         Some(c) => c,
         // What the logon task and the elevation relaunch ask for.
-        None if cli.boot => Cmd::Boot {
-            uninstall: false,
-            status: false,
-            print: false,
-        },
+        None if cli.boot => Cmd::Boot,
         // Double-click with no arguments.
         None => {
             skill::sync_current_user();
@@ -960,45 +924,16 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Install { uninstall } => {
-            // macOS has no scheduled task: the same verb reaches the
-            // LaunchDaemon installer, and its `--uninstall` removes it.
-            #[cfg(target_os = "macos")]
-            {
-                let exe = std::env::current_exe()?;
-                install_mac::install_command(&exe, uninstall).map_err(anyhow::Error::msg)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                install(uninstall)
-            }
-        }
-        Cmd::Boot { uninstall, status, print } => {
-            #[cfg(target_os = "macos")]
-            {
-                let exe = std::env::current_exe()?;
-                if print {
-                    // The bytes the installer would write, no root needed: an
-                    // operator can lint them before authorizing anything.
-                    install_mac::print_plist(&exe).map_err(anyhow::Error::msg)
-                } else if uninstall || status {
-                    install_mac::boot_command(&exe, uninstall, status).map_err(anyhow::Error::msg)
-                } else {
-                    // The one install path, shared with the no-argument start.
-                    boot().await
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                if uninstall || status || print {
-                    anyhow::bail!(
-                        "--uninstall, --status and --print manage the macOS LaunchDaemon; \
-                         `boot` here starts the engine"
-                    );
-                }
-                skill::sync_current_user();
-                boot().await
-            }
+        #[cfg(target_os = "macos")]
+        Cmd::Install { .. } => anyhow::bail!("this build has no installer"),
+        #[cfg(not(target_os = "macos"))]
+        Cmd::Install { uninstall } => install(uninstall),
+        #[cfg(target_os = "macos")]
+        Cmd::Boot => anyhow::bail!("this build has no installer"),
+        #[cfg(not(target_os = "macos"))]
+        Cmd::Boot => {
+            skill::sync_current_user();
+            boot().await
         }
         Cmd::Serve {
             url,
@@ -3574,9 +3509,8 @@ fn published_engine() -> Option<PublishedEngine> {
 }
 
 /// The one scheduled task: the user logon task that runs the engine, the
-/// control plane and the tray in a single process. macOS has no logon task —
-/// [`install_mac`] owns the LaunchDaemon — so the task name is only part of a
-/// non-macOS build.
+/// control plane and the tray in a single process. macOS has no logon task,
+/// so the task name is only part of a non-macOS build.
 #[cfg(not(target_os = "macos"))]
 const ENGINE_TASK: &str = "SmartVPN Engine";
 
@@ -3723,8 +3657,7 @@ fn delete_engine_task(task: &str) {
     }
 }
 
-/// The Windows/Linux logon task: register it, or remove it. macOS reaches the
-/// LaunchDaemon in [`install_mac`] instead, from the same `install` verb.
+/// The Windows/Linux logon task: register it, or remove it.
 #[cfg(not(target_os = "macos"))]
 fn install(uninstall: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
@@ -6005,7 +5938,15 @@ fn run_scoped_relay(running: &Arc<EngineState>, fake_node: bool) -> bool {
             match sv_net::fake::spawn() {
                 Ok(port) => {
                     eprintln!("relay-mac: --fake-node: trojan node \"fake\" on 127.0.0.1:{port}");
-                    sv_net::set_live_nodes(vec![sv_net::fake::node(port)]);
+                    sv_net::set_live_nodes(vec![sv_model::Node::new(
+                        0,
+                        "fake".to_string(),
+                        "127.0.0.1".to_string(),
+                        port,
+                        sv_net::fake::PASSWORD.to_string(),
+                        sv_net::fake::SNI.to_string(),
+                        true,
+                    )]);
                 }
                 Err(e) => {
                     let why = format!("fake trojan node did not start: {e}");
@@ -8199,108 +8140,13 @@ mod tests {
     }
 
     /// `--boot` is what the task XML and the elevation relaunch pass; clap's
-    /// subcommand spelling reaches the same handler, and the macOS daemon flags
-    /// ride on that same subcommand.
+    /// subcommand spelling reaches the same handler.
     #[test]
     fn boot_is_a_command_on_both_spellings() {
         let flag = Cli::try_parse_from(["smartvpn", "--boot"]).expect("`--boot` parses");
         assert!(flag.boot && flag.cmd.is_none(), "the flag carries the command");
         let sub = Cli::try_parse_from(["smartvpn", "boot"]).expect("`boot` parses");
-        assert!(matches!(
-            sub.cmd,
-            Some(Cmd::Boot {
-                uninstall: false,
-                status: false,
-                print: false
-            })
-        ));
-    }
-
-    /// The three daemon flags are independent commands: a status report that
-    /// also uninstalled, or a print that installed, would be two verbs in one
-    /// invocation. Clap refuses the combination before `main` runs.
-    #[test]
-    fn the_daemon_flags_are_commands_of_their_own() {
-        let status = Cli::try_parse_from(["smartvpn", "boot", "--status"]).expect("--status");
-        assert!(matches!(
-            status.cmd,
-            Some(Cmd::Boot {
-                status: true,
-                uninstall: false,
-                print: false
-            })
-        ));
-        let uninstall = Cli::try_parse_from(["smartvpn", "boot", "--uninstall"]).expect("--uninstall");
-        assert!(matches!(
-            uninstall.cmd,
-            Some(Cmd::Boot {
-                uninstall: true,
-                status: false,
-                print: false
-            })
-        ));
-        let print = Cli::try_parse_from(["smartvpn", "boot", "--print"]).expect("--print");
-        assert!(matches!(
-            print.cmd,
-            Some(Cmd::Boot {
-                print: true,
-                uninstall: false,
-                status: false
-            })
-        ));
-        assert!(
-            Cli::try_parse_from(["smartvpn", "boot", "--status", "--uninstall"]).is_err(),
-            "status and uninstall are different commands"
-        );
-        assert!(
-            Cli::try_parse_from(["smartvpn", "boot", "--print", "--status"]).is_err(),
-            "print and status are different commands"
-        );
-    }
-
-    /// macOS reaches `boot()` without the dispatcher: `sudo smartvpn` with no
-    /// argument takes `StartAction::Boot` because `running_as_admin()` is
-    /// `is_root`, and the updater's apply path calls it too. Unelevated, `boot`
-    /// reports the daemon's state and then refuses with the root requirement —
-    /// before the scope, the lock, the publish block or a second engine.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn an_unelevated_boot_reports_and_refuses_before_it_touches_state() {
-        if unsafe { libc::geteuid() } == 0 {
-            // An elevated test run would perform the install; that is not a
-            // test, and the root-only path is verified by running the command.
-            return;
-        }
-        let scope_before = std::env::var("SMARTVPN_SCOPE").ok();
-        let plist_before = std::path::Path::new(install_mac::DAEMON_PLIST).exists();
-        let started = Instant::now();
-        let error = boot().await.expect_err("installing the daemon needs root");
-        let elapsed = started.elapsed();
-
-        assert!(
-            error.to_string().contains("sudo"),
-            "the refusal names the fix: {error}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "refused without waiting for an engine that was never installed: {elapsed:?}"
-        );
-        assert_eq!(
-            std::env::var("SMARTVPN_SCOPE").ok(),
-            scope_before,
-            "`boot` never set the scope on macOS"
-        );
-        assert_eq!(
-            std::path::Path::new(install_mac::DAEMON_PLIST).exists(),
-            plist_before,
-            "nothing was installed"
-        );
-        let ours = std::process::id().to_string();
-        assert_ne!(
-            engine_lock::owner_pid().as_deref(),
-            Some(ours.as_str()),
-            "this process never claimed the engine lock"
-        );
+        assert!(matches!(sub.cmd, Some(Cmd::Boot)));
     }
 
     /// A quote inside the publish path must not become a second shell argument.
@@ -8348,14 +8194,7 @@ mod tests {
         // The dispatcher's own mapping, not a second list kept in a test.
         assert_eq!(verb_of(&Cmd::Repair), Verb::Repair);
         assert_eq!(verb_of(&Cmd::Quit), Verb::Quit);
-        assert_eq!(
-            verb_of(&Cmd::Boot {
-                uninstall: true,
-                status: false,
-                print: false
-            }),
-            Verb::Boot
-        );
+        assert_eq!(verb_of(&Cmd::Boot), Verb::Boot);
         assert_eq!(verb_of(&Cmd::Install { uninstall: false }), Verb::Install);
         assert!(!verb_refused_by_setuid(verb_of(&Cmd::Serve {
             url: None,

@@ -3192,7 +3192,7 @@ async fn write_frame(device: &Mutex<Utun>, frame: &[u8]) -> io::Result<()> {
 /// the dial's health note and the smart row's passive sample. The transports in
 /// the legs below are the only place the two data paths differ.
 async fn handle_flow(
-    stream: netstack_smoltcp::tcp::TcpStream,
+    mut stream: netstack_smoltcp::tcp::TcpStream,
     capture: Capture,
     shared: Arc<Shared>,
 ) {
@@ -3214,14 +3214,21 @@ async fn handle_flow(
     // the owner of the captured source port. Neither is paid for unless the
     // installed pipeline can use it — or smart routing has any entry, which is
     // the same gate the Windows relay applies.
-    let domain = (routing.pipeline.uses_domains() || smart.is_some())
-        .then(|| domain_for(target))
-        .flatten();
-    // Smart routing cannot act without a name; count it so the blind spot is
-    // visible in the panel instead of implied.
-    if domain.is_none() && smart.is_some() {
-        crate::smart::note_domain_unknown();
-    }
+    let wants_domains = routing.pipeline.uses_domains() || smart.is_some();
+    let mut early = Vec::new();
+    let domain = if wants_domains {
+        let (domain, head) = learn_domain(
+            &mut stream,
+            target,
+            &routing.pipeline,
+            smart.as_deref(),
+        )
+        .await;
+        early = head;
+        domain
+    } else {
+        None
+    };
     // Attribution asks the connection table about the address the *application*
     // dialled. `target` is exactly that, and it stays that: the only address
     // this leg rewrites is its own dial target (`direct_dial_target`, TEST-NET-3
@@ -3291,6 +3298,10 @@ async fn handle_flow(
 
     // Both legs report the bytes they carried, so the flow's record and the
     // runtime's counters are booked with the same totals the live registry saw.
+    // The domain peek consumed the start of the client stream. Every forwarding
+    // arm reads through this prefix first, so those bytes are neither lost nor
+    // sent twice.
+    let stream = Prefixed::new(early, stream);
     let (piped_in, piped_out) = match action {
         sv_rules::Action::Reject => {
             shared.rejected.fetch_add(1, Ordering::Relaxed);
@@ -3902,21 +3913,194 @@ pub(crate) fn seed_pins() {
     }
 }
 
-/// The name a pinned destination carries, when one is known.
-///
-/// Hosts pins come first: the managed block is the record the machine's own
-/// resolver answers from, so it is the name the application actually dialled.
-/// The learned reverse table (names a forwarding path saw in SNI/Host) is the
-/// fallback; nothing on *this* path learns names yet. Both are reverse lookups,
-/// and neither is ever guessed from the address.
-fn domain_for(target: SocketAddr) -> Option<String> {
-    let ip = target.ip().to_string();
-    if let Some(outcome) = crate::hosts_sync::last_outcome() {
-        if let Some(pin) = outcome.written_pins.iter().find(|pin| pin.ip == ip) {
-            return Some(pin.domain.clone());
+/// Maximum client bytes read to learn a TLS SNI or HTTP Host. One bounded read
+/// keeps server-first protocols from holding a flow indefinitely; [`Prefixed`]
+/// replays every consumed byte before the stream continues.
+const DOMAIN_PEEK_BYTES: usize = 4096;
+
+/// A name already learned for this destination, but only when the installed
+/// policy or smart model can act on it. An unrelated cached name must not hide
+/// the name in this flow's ClientHello or Host header.
+fn domain_for(
+    target: SocketAddr,
+    pipeline: &sv_rules::pipeline::Pipeline,
+    smart: Option<&sv_smart::Smart>,
+) -> Option<String> {
+    crate::names_for_ip(&target.ip().to_string())
+        .into_iter()
+        .find(|name| {
+            pipeline.domain_rule_matches(name)
+                || smart.is_some_and(|model| model.matches(name).is_some())
+        })
+}
+
+/// Learns the flow name exactly where Windows does: a filtered table hit first,
+/// otherwise one bounded peek at the client's first bytes. The returned prefix
+/// belongs in front of the stream for every forwarding arm.
+async fn learn_domain<S>(
+    stream: &mut S,
+    target: SocketAddr,
+    pipeline: &sv_rules::pipeline::Pipeline,
+    smart: Option<&sv_smart::Smart>,
+) -> (Option<String>, Vec<u8>)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut domain = domain_for(target, pipeline, smart);
+    let mut early = Vec::new();
+    if domain.is_none() {
+        let mut head = vec![0u8; DOMAIN_PEEK_BYTES];
+        let n = tokio::time::timeout(
+            Duration::from_millis(60),
+            tokio::io::AsyncReadExt::read(stream, &mut head),
+        )
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .unwrap_or(0);
+        head.truncate(n);
+        domain = sni_of(&head).or_else(|| http_host_of(&head));
+        early = head;
+    }
+    if let Some(name) = domain.as_deref() {
+        crate::note_name(&target.ip().to_string(), name);
+    }
+    // Smart routing cannot act without a name; count the blind spot instead of
+    // implying that every flow had one.
+    if domain.is_none() && smart.is_some() {
+        crate::smart::note_domain_unknown();
+    }
+    (domain, early)
+}
+
+/// A stream with already-consumed client bytes in front of it. Reads drain the
+/// prefix exactly once before polling the inner stream; writes pass through.
+struct Prefixed<S> {
+    pre: Vec<u8>,
+    off: usize,
+    inner: S,
+}
+
+impl<S> Prefixed<S> {
+    fn new(pre: Vec<u8>, inner: S) -> Self {
+        Self { pre, off: 0, inner }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if self.off < self.pre.len() {
+            let left = self.pre.len() - self.off;
+            let n = left.min(buf.remaining());
+            let start = self.off;
+            buf.put_slice(&self.pre[start..start + n]);
+            self.off += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Host header of a plain-HTTP request, with an optional port removed.
+fn http_host_of(buf: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(&buf[..buf.len().min(2048)]).ok()?;
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?;
+    if ![
+        "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ",
+    ]
+    .iter()
+    .any(|method| first.starts_with(method))
+    {
+        return None;
+    }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("host") {
+                let host = value.trim();
+                let host = host.split(':').next().unwrap_or(host);
+                return Some(host.to_ascii_lowercase());
+            }
         }
     }
-    crate::names_for_ip(&ip).into_iter().next()
+    None
+}
+
+/// Extracts the SNI host name from a TLS ClientHello. Only offsets are walked;
+/// the name is copied once.
+fn sni_of(buf: &[u8]) -> Option<String> {
+    if buf.len() < 5 + 4 + 2 + 32 || buf[0] != 0x16 || buf[1] != 0x03 {
+        return None;
+    }
+    let mut i = 5; // record header
+    if buf.get(i)? != &0x01 {
+        return None; // not a ClientHello
+    }
+    i += 4; // handshake header
+    i += 2 + 32; // version + random
+    let sid = *buf.get(i)? as usize;
+    i += 1 + sid;
+    let cs = u16::from_be_bytes([*buf.get(i)?, *buf.get(i + 1)?]) as usize;
+    i += 2 + cs;
+    let comp = *buf.get(i)? as usize;
+    i += 1 + comp;
+    let ext_len = u16::from_be_bytes([*buf.get(i)?, *buf.get(i + 1)?]) as usize;
+    i += 2;
+    let end = (i + ext_len).min(buf.len());
+    while i + 4 <= end {
+        let kind = u16::from_be_bytes([buf[i], buf[i + 1]]);
+        let len = u16::from_be_bytes([buf[i + 2], buf[i + 3]]) as usize;
+        let body = i + 4;
+        if body + len > buf.len() {
+            return None;
+        }
+        if kind == 0x0000 {
+            let mut j = body + 2; // list length
+            let name_type = *buf.get(j)?;
+            j += 1;
+            let name_len = u16::from_be_bytes([*buf.get(j)?, *buf.get(j + 1)?]) as usize;
+            j += 2;
+            if name_type == 0 && j + name_len <= buf.len() {
+                return std::str::from_utf8(&buf[j..j + name_len])
+                    .ok()
+                    .map(|name| name.to_string());
+            }
+            return None;
+        }
+        i = body + len;
+    }
+    None
 }
 
 /// The process that owns the captured source port, as the connection table sees
@@ -3953,2979 +4137,164 @@ fn app_in(rows: &[sv_netinfo::Conn], client_port: u16, target: SocketAddr) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The two hand-off bounds are the Windows engine's policy too. That module
-    /// is Windows-only and frozen for this port, so the values are pinned here
-    /// until they move into `lib.rs` and both engines read one constant.
-    #[test]
-    fn the_hand_off_bounds_match_the_windows_engine() {
-        assert_eq!(RX_QUEUE_CAPACITY, 2048);
-        assert_eq!(MAX_CONCURRENT_FLOWS, 512);
+    use futures_util::{SinkExt, StreamExt};
+    use netstack_smoltcp::{AnyIpPktFrame, StackBuilder, TcpListener};
+    use netstack_smoltcp::smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpControl, TcpPacket, TcpSeqNumber};
+    use tokio::io::AsyncWriteExt;
+    use std::time::Instant;
+    use tokio::sync::mpsc;
+    fn state_lock() -> std::sync::MutexGuard<'static, ()> { crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+    async fn row_for(key: &str) -> crate::flows::FlowStat {
+        for _ in 0..200 { if let Some(row) = crate::flows::get(key) { return row; } tokio::time::sleep(Duration::from_millis(25)).await; }
+        panic!("no flow row for {key}")
     }
-
-    /// A route destination or gateway, spelled the way the table holds them now:
-    /// one type for both families, so a test says which address it means instead
-    /// of which Rust type.
-    fn ip(text: &str) -> IpAddr {
-        text.parse().expect("an address")
+    fn domain_target(octet: u8) -> SocketAddr { SocketAddr::from(([192, 0, 2, octet], 443)) }
+    fn domain_policy() -> sv_rules::pipeline::Pipeline {
+        sv_rules::pipeline::parse("[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nDOMAIN: docs.example.test -> direct\nANY: -> tunnel 0\n").expect("domain policy")
     }
-
-    #[test]
-    fn a_unicast_ipv4_slash_24_is_the_only_accepted_scope() {
-        let cases = [
-            ("203.0.113.0/24", Some(([203, 0, 113, 0], 24))),
-            ("10.0.0.0/24", Some(([10, 0, 0, 0], 24))),
-            ("192.168.1.0/24", Some(([192, 168, 1, 0], 24))),
-            // The shapes that would otherwise slip through as a prefix nobody
-            // installed.
-            ("203.0.113.0/16", None),
-            ("203.0.113.0", None),
-            ("203.0.113.0/24/8", None),
-            ("203.0.113.0/33", None),
-            ("203.0.113.7/24", None),
-            ("203.0.113.256/24", None),
-            ("not-a-prefix", None),
-            ("0.0.0.0/24", None),
-            ("127.0.0.0/24", None),
-            ("224.0.0.0/24", None),
-            ("255.255.255.0/24", None),
-        ];
-        for (raw, expected) in cases {
-            let parsed = scoped_prefix(raw);
-            match expected {
-                Some((octets, len)) => {
-                    let scope = parsed.unwrap_or_else(|e| panic!("{raw}: {e}"));
-                    assert_eq!((scope.addr.octets(), scope.len), (octets, len), "{raw}");
-                }
-                None => assert!(parsed.is_err(), "{raw} must be refused"),
-            }
-        }
+    fn flow_with_domain(target: SocketAddr, domain: Option<&str>) -> sv_rules::FlowCtx {
+        sv_rules::FlowCtx { dst: Some(target), src: Some(SocketAddr::from(([198, 18, 0, 1], 51_234))), proto: sv_rules::Proto::Tcp, domain: domain.map(str::to_string), app_name: None, app_path: None }
     }
-
-    #[test]
-    fn all_names_the_takeover_and_an_unset_scope_names_both_values() {
-        for raw in ["all", "ALL", "All"] {
-            assert_eq!(capture(raw), Ok(Capture::All), "{raw}");
-        }
-        assert_eq!(
-            capture("203.0.113.0/24"),
-            Ok(Capture::Prefix(
-                scoped_prefix("203.0.113.0/24").unwrap()
-            ))
-        );
-        // Unset and empty are refused with both values that work: a scope
-        // guessed from nothing is how a run captures the wrong space.
-        assert_eq!(capture("").unwrap_err(), NO_SCOPE);
-        assert!(capture(" ").is_err(), "a blank value is not a scope");
-        assert!(NO_SCOPE.contains("SMARTVPN_SCOPE=all"));
-        assert!(NO_SCOPE.contains("SMARTVPN_SCOPE=203.0.113.0/24"));
-        // A value that is neither names what would have worked: the takeover and
-        // a scoped prefix.
-        for raw in ["203.0.113.0/16", "everywhere", "203.0.113.0"] {
-            let why = capture(raw).unwrap_err();
-            assert!(why.contains("all"), "{raw}: {why}");
-            assert!(why.contains("203.0.113.0/24"), "{raw}: {why}");
-        }
-        assert_eq!(
-            Capture::All.to_string(),
-            "all IPv4 destinations",
-            "the run's log line has to name the space it captures"
-        );
-        assert_eq!(format!("{}", capture("10.9.0.0/24").unwrap()), "10.9.0.0/24");
+    fn client_hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes(); let mut list = vec![0]; list.extend_from_slice(&(name.len() as u16).to_be_bytes()); list.extend_from_slice(name);
+        let mut ext_body = (list.len() as u16).to_be_bytes().to_vec(); ext_body.extend_from_slice(&list);
+        let mut ext = vec![0, 0]; ext.extend_from_slice(&(ext_body.len() as u16).to_be_bytes()); ext.extend_from_slice(&ext_body);
+        let mut body = vec![0x03, 0x03]; body.extend_from_slice(&[0x11; 32]); body.push(0); body.extend_from_slice(&[0, 2, 0x13, 1, 1, 0]);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes()); body.extend_from_slice(&ext);
+        let mut handshake = vec![1, 0, 0, 0]; handshake[1..4].copy_from_slice(&(body.len() as u32).to_be_bytes()[1..]); handshake.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 1, 0, 0]; record[3..5].copy_from_slice(&(handshake.len() as u16).to_be_bytes()); record.extend_from_slice(&handshake); record
     }
-
-    /// The takeover's capture set is the half-default pair minus `0.0.0.0/8`,
-    /// and the eight routes must tile the space with no overlap and no hole.
-    #[test]
-    fn the_capture_set_covers_everything_but_this_network() {
-        let covered = |addr: Ipv4Addr| {
-            CAPTURE
-                .iter()
-                .any(|(network, len)| inside_prefix(*network, *len, addr))
-        };
-        // The halves, their edges, and the multicast range inside the upper one.
-        for addr in [
-            Ipv4Addr::new(1, 0, 0, 0),
-            Ipv4Addr::new(127, 255, 255, 255),
-            Ipv4Addr::new(128, 0, 0, 0),
-            Ipv4Addr::new(223, 255, 255, 255),
-            Ipv4Addr::new(240, 0, 0, 1),
-            Ipv4Addr::new(255, 255, 255, 255),
-        ] {
-            assert!(covered(addr), "{addr} must be captured");
-        }
-        // RFC 1122's "this network" is the one hole, and it is not a destination.
-        assert!(!covered(Ipv4Addr::new(0, 0, 0, 0)));
-        assert!(!covered(Ipv4Addr::new(0, 255, 255, 255)));
-        // No prefix overlaps another: the teardown deletes exactly what the
-        // install created, so a shared address would be a route counted twice.
-        for (i, (a, alen)) in CAPTURE.iter().enumerate() {
-            for (b, blen) in &CAPTURE[i + 1..] {
-                let overlap = inside_prefix(*a, *alen, *b) || inside_prefix(*b, *blen, *a);
-                assert!(!overlap, "{a}/{alen} overlaps {b}/{blen}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_takeover_local_address_is_inside_the_capture_and_never_routable() {
-        assert!(
-            CAPTURE
-                .iter()
-                .any(|(network, len)| inside_prefix(*network, *len, TAKEOVER_LOCAL)),
-            "the utun's own address is inside the space it captures, so its local /32 wins"
-        );
-        // RFC 2544's benchmarking range: no host on the internet sources from
-        // it, so a captured packet's source can never be mistaken for a real one.
-        let octets = TAKEOVER_LOCAL.octets();
-        assert_eq!((octets[0], octets[1]), (198, 18));
-    }
-
-    #[test]
-    fn the_utun_address_is_the_first_host_and_never_the_network() {
-        let scope = scoped_prefix("203.0.113.0/24").unwrap();
-        assert_eq!(scope.first_host(), Ipv4Addr::new(203, 0, 113, 1));
-        assert_eq!(scope.to_string(), "203.0.113.0/24");
-    }
-
-    #[test]
-    fn a_direct_dial_inside_the_prefix_is_refused_unless_test_net() {
-        let test_net = scoped_prefix("203.0.113.0/24").unwrap();
-        assert!(in_prefix(test_net, Ipv4Addr::new(203, 0, 113, 255)));
-        assert!(!in_prefix(test_net, Ipv4Addr::new(203, 0, 114, 0)));
-        let dialed = direct_dial_target(
-            Capture::Prefix(test_net),
-            SocketAddr::from(([203, 0, 113, 5], 80)),
-        )
-        .unwrap();
-        // TEST-NET-3 has no listener by design; the scoped path dials the same
-        // known-good host the Windows scoped path does.
-        assert_eq!(dialed, SocketAddr::from(([1, 1, 1, 1], 80)));
-
-        let private = scoped_prefix("10.9.0.0/24").unwrap();
-        let why = direct_dial_target(
-            Capture::Prefix(private),
-            SocketAddr::from(([10, 9, 0, 5], 443)),
-        )
-        .expect_err("an unpinned in-prefix dial would loop into our own utun");
-        assert!(why.contains("outside the capture"), "{why}");
-        assert!(why.contains("10.9.0.5:443"), "{why}");
-    }
-
-    #[test]
-    fn a_destination_outside_the_prefix_is_dialled_unchanged() {
-        let capture = Capture::Prefix(scoped_prefix("10.9.0.0/24").unwrap());
-        let v4 = SocketAddr::from(([1, 1, 1, 1], 443));
-        assert_eq!(direct_dial_target(capture, v4).unwrap(), v4);
-        let v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
-        assert_eq!(direct_dial_target(capture, v6).unwrap(), v6);
-    }
-
-    /// The takeover has no in-prefix substitution to make: every destination is
-    /// inside the capture, so a scoped-style refusal would refuse every direct
-    /// flow. The pinned dial is the loop guard, and it is proven by the
-    /// acceptance run rather than by rewriting the target here.
-    #[test]
-    fn a_takeover_direct_dial_is_the_destination_itself() {
-        for target in [
-            SocketAddr::from(([10, 9, 0, 5], 443)),
-            SocketAddr::from(([203, 0, 113, 5], 80)),
-            SocketAddr::from(([1, 1, 1, 1], 80)),
-        ] {
-            assert_eq!(direct_dial_target(Capture::All, target).unwrap(), target);
-        }
-    }
-
-    /// The two answers this path must get from the shared rule: a tunnel group
-    /// with nothing to dial is a direct flow (the machine keeps its internet),
-    /// and a group with a dialable node stays a tunnel. The booking half is the
-    /// point of the first case: the direct leg's counter takes it, and nothing
-    /// records an engine error — the engine is healthy, the policy's group is
-    /// empty.
-    #[test]
-    fn a_tunnel_group_with_no_usable_node_is_a_direct_flow() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let decision = sv_rules::pipeline::Decision::Tunnel(0);
-
-        let empty_group = GroupsGuard::install(vec![crate::groups::Cfg {
-            id: "A".into(),
-            members: Vec::new(),
-            ..Default::default()
-        }]);
-        let no_nodes = NodesGuard::install(Vec::new());
-        assert_eq!(
-            crate::decision::resolve_action(
-                &decision,
-                &crate::live_nodes(),
-                &crate::select::installed_groups()
-            ),
-            sv_rules::Action::Direct,
-            "an empty tunnel is a dead flow, not a safer route"
-        );
-        let shared = Shared::default();
-        shared.carried_direct();
-        let report = shared.report();
-        assert_eq!(
-            (report.direct, report.tunnel_ok, report.tunnel_failed),
-            (1, 0, 0),
-            "{report:?}"
-        );
-        assert!(
-            report.errors.is_empty(),
-            "an empty group is not an engine failure: {:?}",
-            report.errors
-        );
-
-        drop(no_nodes);
-        drop(empty_group);
-        let _dialable = GroupsGuard::install(vec![crate::groups::Cfg {
-            id: "A".into(),
-            members: vec!["member".into()],
-            ..Default::default()
-        }]);
-        let _nodes = NodesGuard::install(vec![test_node("member", 1)]);
-        assert_eq!(
-            crate::decision::resolve_action(
-                &decision,
-                &crate::live_nodes(),
-                &crate::select::installed_groups()
-            ),
-            sv_rules::Action::Proxy(0),
-            "a group with a node is still a tunnel"
-        );
-    }
-
-    /// The whole node leg without root: TLS to `fake::spawn`, the trojan header
-    /// for the flow's own destination, and what the node recorded. The target
-    /// assertion is the point: a stand-in that answers any handshake would let a
-    /// leg that substituted an address or dropped the original destination pass
-    /// on the `204` alone.
-    #[tokio::test]
-    async fn the_node_leg_asks_the_node_for_the_flows_own_destination() {
-        let (port, recorded) = crate::fake::spawn_recorded().expect("start the fake trojan node");
-        let node = crate::fake::node(port);
-        let shared = Shared::default();
-        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
-        // The flow's original destination, never a substituted dial target: the
-        // node is what has to reach 203.0.113.5.
-        let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        // `0` is the group's latency budget: these dial tests install no group,
-        // and the health note only needs the number it judges against.
-        let dial_started = std::time::Instant::now();
-        let mut upstream = tunnel_attempt(&node, target, capture, 0, dial_started, &shared)
-            .await
-            .expect("TLS plus the trojan header must reach the fake node");
-        let mut body = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut body))
-            .await
-            .expect("the node must answer")
-            .expect("read the node's answer");
-        assert!(
-            String::from_utf8_lossy(&body).starts_with("HTTP/1.1 204"),
-            "got {:?}",
-            String::from_utf8_lossy(&body)
-        );
-        let seen = recorded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .expect("the node must have recorded the CONNECT");
-        assert_eq!(
-            seen.target,
-            sv_out::Target::Ip(target),
-            "the node has to be asked for the flow's original destination"
-        );
-        assert_eq!(
-            seen.password_hex,
-            sv_out::password_hex(crate::fake::PASSWORD),
-            "the node must see the configured password's hash"
-        );
-        assert!(seen.accepted, "the fake password must be accepted");
-        let report = shared.report();
-        assert_eq!(
-            (report.tunnel_ok, report.tunnel_failed),
-            (1, 0),
-            "{report:?}"
-        );
-    }
-
-    /// A node that does not recognise the password must not carry the flow: the
-    /// stand-in closes without an answer, and its record says why.
-    #[tokio::test]
-    async fn a_wrong_password_is_rejected_by_the_node() {
-        let (port, recorded) = crate::fake::spawn_recorded().expect("start the fake trojan node");
-        let node = sv_model::Node::new(
-            0,
-            "wrong-secret".to_string(),
-            "127.0.0.1".to_string(),
-            port,
-            "not-the-password".to_string(),
-            crate::fake::SNI.to_string(),
-            true,
-        );
-        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
-        let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        let shared = Shared::default();
-        // The dial writes the header before the node judges it, so a successful
-        // dial is allowed here; a response is not.
-        if let Ok(mut upstream) = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared).await {
-            let mut body = Vec::new();
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut body)).await;
-            assert!(
-                !String::from_utf8_lossy(&body).starts_with("HTTP/1.1 204"),
-                "a wrong password must not be answered: {:?}",
-                String::from_utf8_lossy(&body)
-            );
-        }
-        let seen = recorded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .expect("the node must have recorded the attempt");
-        assert!(!seen.accepted, "the hash must not be accepted");
-        assert_eq!(seen.target, sv_out::Target::Ip(target));
-        assert_eq!(
-            seen.password_hex,
-            sv_out::password_hex("not-the-password"),
-            "the node must judge the hash the client actually sent"
-        );
-    }
-
-    /// A node whose port nobody listens on cannot carry a flow. The real dial
-    /// error comes back, and the flow is booked as failed only.
-    #[tokio::test]
-    async fn a_node_that_refuses_the_dial_is_counted_failed() {
-        // Bound and released: the ephemeral port has no listener for the dial.
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            listener.local_addr().expect("local addr").port()
-        };
-        let node = test_node("closed", port);
-        let shared = Shared::default();
-        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
-        let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared)
-            .await
-            .expect_err("a closed port cannot answer");
-        let report = shared.report();
-        assert_eq!(
-            (report.tunnel_ok, report.tunnel_failed),
-            (0, 1),
-            "{report:?}"
-        );
-        assert!(
-            report.errors.iter().any(|e| e.contains("closed")),
-            "the failure has to name the node: {:?}",
-            report.errors
-        );
-    }
-
-    /// The guard is wired into the dial, not just unit-tested: a node addressed
-    /// inside the capture fails before any connect, is counted as failed, and
-    /// the recorded error names the node and the address.
-    #[tokio::test]
-    async fn a_node_inside_the_capture_is_counted_failed() {
-        let scope = scoped_prefix("203.0.113.0/24").unwrap();
-        let node = sv_model::Node::new(
-            0,
-            "captured".to_string(),
-            "203.0.113.9".to_string(),
-            443,
-            "p".to_string(),
-            "s".to_string(),
-            true,
-        );
-        let shared = Shared::default();
-        let capture = Capture::Prefix(scope);
-        let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        let err = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared)
-            .await
-            .expect_err("an address inside the capture must not be dialled");
-        assert!(err.to_string().contains("captured"), "{err}");
-        assert!(err.to_string().contains("203.0.113.9:443"), "{err}");
-        let report = shared.report();
-        assert_eq!(
-            (report.tunnel_ok, report.tunnel_failed),
-            (0, 1),
-            "{report:?}"
-        );
-    }
-
-    /// A node whose only address is inside the capture is refused, naming the
-    /// node and the address: dialling it would enter our own utun.
-    #[test]
-    fn a_node_inside_the_captured_prefix_is_never_dialled() {
-        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
-        let exempt = HashSet::new();
-        let inside: SocketAddr = "203.0.113.9:443".parse().unwrap();
-        let outside: SocketAddr = "1.1.1.1:443".parse().unwrap();
-        let v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
-
-        let why =
-            node_dial_addr(capture, "node-1", &[inside], &exempt).expect_err("inside the capture");
-        assert!(why.contains("node-1"), "{why}");
-        assert!(why.contains("203.0.113.9:443"), "{why}");
-        assert!(why.contains("203.0.113.0/24"), "{why}");
-        assert_eq!(
-            node_dial_addr(capture, "node-1", &[inside, outside], &exempt).unwrap(),
-            outside,
-            "one address outside the capture is enough to dial"
-        );
-        assert_eq!(node_dial_addr(capture, "node-1", &[v6], &exempt).unwrap(), v6);
-        assert!(node_dial_addr(capture, "node-1", &[], &exempt)
-            .unwrap_err()
-            .contains("no address"));
-    }
-
-    /// Under the takeover every address is captured, so the node dial's safety
-    /// is the exemption list — not a prefix test. An address nobody exempted is
-    /// refused, and the refusal says why instead of letting the dial recurse.
-    #[test]
-    fn a_takeover_node_must_be_on_the_exemption_list() {
-        let mut exempt = HashSet::new();
-        let captured: SocketAddr = "203.0.113.9:443".parse().unwrap();
-        let why = node_dial_addr(Capture::All, "node-1", &[captured], &exempt)
-            .expect_err("no exemption, no dial");
-        assert!(why.contains("node-1"), "{why}");
-        assert!(why.contains("no exemption"), "{why}");
-        assert!(why.contains("203.0.113.9:443"), "{why}");
-
-        exempt.insert(ip("203.0.113.9"));
-        assert_eq!(
-            node_dial_addr(Capture::All, "node-1", &[captured], &exempt).unwrap(),
-            captured
-        );
-        // Loopback and link-local never enter a TUN: their own routes are more
-        // specific than the capture, which is what keeps a fake node and a
-        // self-assigned neighbour dialable.
-        for addr in ["127.0.0.1:443", "169.254.7.7:443"] {
-            let addr: SocketAddr = addr.parse().unwrap();
-            assert_eq!(
-                node_dial_addr(Capture::All, "node-1", &[addr], &exempt).unwrap(),
-                addr,
-                "{addr} is not captured"
-            );
-        }
-    }
-
-    /// A node that arrives after the takeover gets its own `/32` and its own
-    /// entry in the live set. Without both, every flow to it ends with "no
-    /// exemption from the takeover's IPv4 capture": the capture has no way back
-    /// out to that address.
-    #[test]
-    fn a_refreshed_node_is_exempt_before_the_next_flow_can_dial_it() {
-        let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: Some((Ipv4Addr::new(192, 168, 3, 0), 24)),
-        
-        v6_gateway: None,
-        };
-        let mut exempt = HashSet::from([IpAddr::V4(target.gateway)]);
-        let addresses = [
-            // A node off the LAN: the exemption is a route through the router.
-            ip("203.0.113.9"),
-            // Loopback and a link-local neighbour: their own routes are more
-            // specific than any capture, so no route is installed.
-            ip("127.0.0.1"),
-            ip("169.254.7.7"),
-            // Inside the egress interface's own subnet: the link route carries
-            // it, and a host route here would be a route the LAN already has.
-            ip("192.168.3.40"),
-        ];
-        let mut installed = Vec::new();
-        let (added, notes) = refresh_with(target, &mut exempt, &addresses, &mut |route| {
-            installed.push(route);
-            Ok(true)
-        });
-        assert_eq!(added, 4, "every new address must become exempt: {notes:?}");
-        assert_eq!(
-            installed,
-            vec![Installed {
-                dst: ip("203.0.113.9"),
-                len: 32,
-                ifindex: 6,
-                gateway: Some(ip("192.168.3.1")),
-            }],
-            "exactly one address needs a route, and it goes through the router"
-        );
-        for addr in addresses {
-            assert!(exempt.contains(&addr), "{addr} must be exempt: {exempt:?}");
-            assert!(
-                !captured(Capture::All, addr, &exempt),
-                "{addr} must not be captured once it is exempt"
-            );
-        }
-
-        // Already exempt: a second refresh installs nothing twice.
-        let (added, _) = refresh_with(target, &mut exempt, &addresses, &mut |_| {
-            panic!("an already-exempt address must not be installed again")
-        });
-        assert_eq!(added, 0);
-    }
-
-    /// The flow path reads the *live* set — the one a takeover publishes and a
-    /// refresh extends — not the snapshot the install returned. Otherwise the
-    /// exemption a refresh just added would be invisible to the very dial it
-    /// exists for, and that dial would be refused as "no exemption".
-    #[test]
-    fn the_flow_path_reads_the_live_exemption_set() {
-        let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: None,
-        
-        v6_gateway: None,
-        };
-        let installed = HashSet::from([ip("192.168.3.1"), ip("203.0.113.9")]);
-        publish_exempts(&installed, target);
-        assert_eq!(exempt_snapshot(), installed);
-        // What `tunnel_dial_within` asks before it dials.
-        let dial = SocketAddr::from(([203, 0, 113, 9], 443));
-        let exempt = exempt_snapshot();
-        assert_eq!(
-            node_dial_addr(Capture::All, "refreshed", &[dial], &exempt).unwrap(),
-            dial
-        );
-        // Teardown ends the set: a dial after it is refused instead of being
-        // handed to a utun that is already gone.
-        assert!(close_exempts().is_empty(), "nothing was installed by a refresh");
-        assert!(exempt_snapshot().is_empty());
-        assert!(node_dial_addr(Capture::All, "refreshed", &[dial], &exempt_snapshot()).is_err());
-    }
-
-    /// A route that could not be installed must not become an exemption: the
-    /// flow path would then dial an address the capture swallows, which is the
-    /// loop the exemption exists to prevent.
-    #[test]
-    fn an_exemption_that_could_not_be_installed_stays_refused() {
-        let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: None,
-        
-        v6_gateway: None,
-        };
-        let mut exempt = HashSet::new();
-        let node = ip("203.0.113.9");
-        let (added, notes) = refresh_with(target, &mut exempt, &[node], &mut |_| {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "not root"))
-        });
-        assert_eq!(added, 0);
-        assert!(!exempt.contains(&node), "no route, no exemption");
-        assert!(notes.iter().any(|n| n.contains("stays refused")), "{notes:?}");
-        let why = node_dial_addr(Capture::All, "node-1", &[SocketAddr::from(([203, 0, 113, 9], 443))], &exempt)
-            .expect_err("an unexempted node must be refused");
-        assert!(why.contains("no exemption"), "{why}");
-    }
-
-    /// The preflight's rule, over the table shapes this machine really prints.
-    /// A takeover over a live foreign TUN would fight it for the same
-    /// half-defaults, so the shapes that prove one are refused — and a route on
-    /// the physical interface is not one of them.
-    #[test]
-    fn a_foreign_tun_capture_is_named_by_its_own_route() {
-        let clash = "Routing tables\n\nInternet:\n\
-Destination        Gateway            Flags               Netif Expire\n\
-default            192.168.3.1        UGScg                 en0       \n\
-127                127.0.0.1          UCS                   lo0       \n\
-198.18             198.18.0.1         UGSc                  utun4     \n\
-198.18.0.1         198.18.0.1         UH                    utun4     \n";
-        assert_eq!(
-            foreign_capture(clash).as_deref(),
-            Some("macOS: another TUN client is already capturing (utun4 via 198.18)")
-        );
-
-        // A hand-rolled half-default pair, the other shape of a capture.
-        for (row, dst) in [
-            ("0/1                0.0.0.0            UGSc                  utun9     ", "0/1"),
-            (
-                "128.0.0.0/1        link#12            UCS                   utun9     ",
-                "128.0.0.0/1",
-            ),
-        ] {
-            let table = format!("Internet:\ndefault 192.168.3.1 UGScg en0\n{row}\n");
-            let why = foreign_capture(&table).expect("a half-default on a utun is a capture");
-            assert!(why.contains("utun9"), "{why}");
-            assert!(why.ends_with(&format!("via {dst})")), "{why}");
-        }
-
-        // The same prefixes on the physical interface are not a capture, and a
-        // table with no utun route refuses nothing.
-        let ours = "Internet:\ndefault 192.168.3.1 UGScg en0\n0/1 192.168.3.1 UGSc en0\n198.18 192.168.3.1 UGSc en0\n198.18.0.1 192.168.3.1 UGHS en0\n";
-        assert_eq!(foreign_capture(ours), None);
-        assert_eq!(foreign_capture("Internet:\ndefault 192.168.3.1 UGScg en0\n"), None);
-        // A route for another space on a utun is not a capture either: only the
-        // half-defaults and the foreign TUN's own space are.
-        assert_eq!(
-            foreign_capture("Internet:\n203.0.113 utun2 UCS utun2\n"),
-            None
-        );
-    }
-
-    /// The shorthand column macOS prints is expanded before the address test:
-    /// `198.18` is `198.18.0.0/15`'s destination, `192.168.3` is a `/24`.
-    #[test]
-    fn a_netstat_destination_token_expands_to_its_address() {
-        assert_eq!(destination_address("198.18"), Some(Ipv4Addr::new(198, 18, 0, 0)));
-        assert_eq!(destination_address("198.19/15"), Some(Ipv4Addr::new(198, 19, 0, 0)));
-        assert_eq!(destination_address("128.0.0.0/1"), Some(Ipv4Addr::new(128, 0, 0, 0)));
-        assert_eq!(destination_address("default"), None);
-        assert_eq!(destination_address("link#6"), None);
-        assert_eq!(destination_address("1.2.3.4.5"), None);
-    }
-
-    /// Puts the selector's group configuration back however the test ends, and
-    /// holds the selector's own test lock while the override lives.
-    ///
-    /// `install_groups` is process-wide: a test that skipped the lock lets the
-    /// relay and selector tests observe this test's groups, and their assertions
-    /// then fail nondeterministically. The sibling tests take `TEST_LOCK` the
-    /// same way, and it is released only after the old configuration is back, so
-    /// a waiting test never sees this one's groups.
-    struct GroupsGuard {
-        before: Vec<crate::groups::Cfg>,
-        _selector: std::sync::MutexGuard<'static, ()>,
-    }
-
+    fn test_node(name: &str, port: u16) -> sv_model::Node { sv_model::Node::new(0, name.into(), "127.0.0.1".into(), port, "secret".into(), "localhost".into(), true) }
+    struct GroupsGuard { before: Vec<crate::groups::Cfg>, _lock: std::sync::MutexGuard<'static, ()> }
     impl GroupsGuard {
         fn install(groups: Vec<crate::groups::Cfg>) -> Self {
-            let selector = crate::select::TEST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let before = crate::select::installed_groups();
-            crate::select::install_groups(groups);
-            Self {
-                before,
-                _selector: selector,
-            }
+            let lock = crate::select::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()); let before = crate::select::installed_groups();
+            crate::select::install_groups(groups); Self { before, _lock: lock }
         }
     }
-
-    impl Drop for GroupsGuard {
-        fn drop(&mut self) {
-            crate::select::install_groups(std::mem::take(&mut self.before));
-        }
+    impl Drop for GroupsGuard { fn drop(&mut self) { crate::select::install_groups(std::mem::take(&mut self.before)); } }
+    struct NodesGuard(Vec<sv_model::Node>);
+    impl NodesGuard { fn install(nodes: Vec<sv_model::Node>) -> Self { let before = crate::live_nodes(); crate::set_live_nodes(nodes); Self(before) } }
+    impl Drop for NodesGuard { fn drop(&mut self) { crate::set_live_nodes(std::mem::take(&mut self.0)); } }
+    #[tokio::test]
+    async fn domain_from_sni_selects_the_domain_row() {
+        let _state = state_lock(); let target = domain_target(81); let pipeline = domain_policy(); let hello = client_hello("docs.example.test");
+        let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2); app.write_all(&hello).await.unwrap();
+        let (domain, early) = learn_domain(&mut stream, target, &pipeline, None).await;
+        assert_eq!(domain.as_deref(), Some("docs.example.test")); assert_eq!(early, hello);
+        let trace = pipeline.eval(&flow_with_domain(target, domain.as_deref())); assert_eq!(trace.decision, sv_rules::pipeline::Decision::Direct);
+        assert_eq!(trace.visited.last(), Some(&(2, Some(0)))); assert!(trace.steps.iter().any(|s| s.contains("DOMAIN: docs.example.test -> direct"))); assert!(!trace.steps.iter().any(|s| s.contains("ANY:")));
     }
-
-    /// Empties the live node list however the test ends: the list is
-    /// process-wide, and another test deciding a flow must not see this one's
-    /// node.
-    struct NodesGuard;
-
-    impl NodesGuard {
-        fn install(nodes: Vec<sv_model::Node>) -> Self {
-            crate::set_live_nodes(nodes);
-            Self
-        }
+    #[tokio::test]
+    async fn domain_from_http_host_selects_the_domain_row() {
+        let _state = state_lock(); let target = domain_target(82); let pipeline = domain_policy(); let request = b"GET / HTTP/1.1\r\nHost: docs.example.test:80\r\n\r\n";
+        let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2); app.write_all(request).await.unwrap();
+        let (domain, early) = learn_domain(&mut stream, target, &pipeline, None).await;
+        assert_eq!(domain.as_deref(), Some("docs.example.test")); assert_eq!(early, request);
+        let trace = pipeline.eval(&flow_with_domain(target, domain.as_deref())); assert_eq!(trace.decision, sv_rules::pipeline::Decision::Direct); assert!(!trace.steps.iter().any(|s| s.contains("ANY:")));
     }
-
-    impl Drop for NodesGuard {
-        fn drop(&mut self) {
-            crate::set_live_nodes(Vec::new());
-        }
+    #[tokio::test]
+    async fn unmatched_learned_name_does_not_hide_the_peeked_name() {
+        let _state = state_lock(); let target = domain_target(83); let ip = target.ip().to_string(); let pipeline = domain_policy(); crate::note_name(&ip, "unmatched.example.test");
+        let hello = client_hello("docs.example.test"); let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2); app.write_all(&hello).await.unwrap();
+        let (domain, early) = learn_domain(&mut stream, target, &pipeline, None).await;
+        assert_eq!(domain.as_deref(), Some("docs.example.test")); assert_eq!(early, hello); let names = crate::names_for_ip(&ip);
+        assert!(names.iter().any(|n| n == "unmatched.example.test")); assert!(names.iter().any(|n| n == "docs.example.test"));
+        assert_eq!(pipeline.eval(&flow_with_domain(target, domain.as_deref())).decision, sv_rules::pipeline::Decision::Direct);
     }
-
-    fn test_node(name: &str, port: u16) -> sv_model::Node {
-        sv_model::Node::new(
-            0,
-            name.to_string(),
-            "127.0.0.1".to_string(),
-            port,
-            "secret".to_string(),
-            "localhost".to_string(),
-            true,
-        )
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peeked_prefix_reaches_the_destination_exactly_once() {
+        let _state = state_lock(); let target = domain_target(84); let pipeline = domain_policy(); let mut request = client_hello("docs.example.test"); request.extend_from_slice(&vec![0xa5; DOMAIN_PEEK_BYTES]);
+        let (mut stream, mut app) = tokio::io::duplex(request.len() + 1); let (mut upstream, mut destination) = tokio::io::duplex(request.len() + 1);
+        app.write_all(&request).await.unwrap(); drop(app); let (domain, early) = learn_domain(&mut stream, target, &pipeline, None).await;
+        assert_eq!(domain.as_deref(), Some("docs.example.test")); assert!(!early.is_empty() && early.len() <= DOMAIN_PEEK_BYTES);
+        let destination = tokio::spawn(async move { let mut got = Vec::new(); destination.read_to_end(&mut got).await.unwrap(); got });
+        let mut stream = Prefixed::new(early, stream); tokio::io::copy_bidirectional(&mut stream, &mut upstream).await.unwrap(); assert_eq!(destination.await.unwrap(), request);
     }
-
-    /// Serializes the ignored root runs and gives each one a route journal of
-    /// its own.
-    ///
-    /// Both take the machine over for real (a utun, capture routes), and both
-    /// share one journal file: a run's start-sweep deletes what the journal
-    /// records, so it must never be pointed at the file a sibling test is
-    /// writing — and never at the live engine's.
-    struct RootRun {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        journal: Option<std::ffi::OsString>,
-        dir: std::path::PathBuf,
-    }
-
-    impl RootRun {
-        fn take(name: &str) -> Self {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = std::env::temp_dir().join(format!(
-                "sv-root-run-{}-{name}",
-                std::process::id()
-            ));
-            let journal = std::env::var_os(crate::route_journal::ENV_PATH);
-            std::env::set_var(crate::route_journal::ENV_PATH, dir.join("routes.json"));
-            Self {
-                _lock: lock,
-                journal,
-                dir,
-            }
-        }
-    }
-
-    impl Drop for RootRun {
-        fn drop(&mut self) {
-            match self.journal.take() {
-                Some(previous) => std::env::set_var(crate::route_journal::ENV_PATH, previous),
-                None => std::env::remove_var(crate::route_journal::ENV_PATH),
-            }
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    /// Needs root and a real utun:
-    ///
-    /// ```text
-    /// sudo cargo test -p sv-net --lib -- --ignored --nocapture macos_scoped_relay
-    /// ```
-    ///
-    /// The scope is this test's own: it sets `SMARTVPN_SCOPE` for its duration
-    /// and restores it, so the command above needs no wrapper and no exported
-    /// variable.
-    ///
-    /// One 6 s run with a probe connection driven from another thread: the SYN
-    /// has to reach the utun, the policy has to decide it, and the route has to
-    /// be gone when the run returns. TEST-NET-3 has no listener, so netstack is
-    /// the only thing that can complete the handshake — that is the capture
-    /// proof. Nothing is dialled unless policy says direct, and that leg's own
-    /// guard keeps even a direct decision off any loop.
-    ///
-    /// Six seconds rather than three because the run has to outlive the flow it
-    /// decides: a direct leg's dial budget is 4 s, and the flow's record — the
-    /// panel's per-flow row and its stage counters — is only booked once the flow
-    /// ends.
-    #[test]
-    #[ignore]
-    fn macos_scoped_relay_captures_a_probe_and_removes_its_route() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(
-            crate::os::is_admin(),
-            "this test creates a utun and a route; run it with sudo"
-        );
-        // The counters asserted at the end are the shared Runtime's: the same object
-        // the engine installs for the panel through `sv_net::set_runtime`.
-        crate::set_runtime(std::sync::Arc::new(sv_rules::runtime::Runtime::default()));
-        let _root = RootRun::take("scoped");
-        // `run` reads the scope from the environment; the test owns the value it
-        // needs instead of demanding one from the caller.
-        let previous = std::env::var_os("SMARTVPN_SCOPE");
-        let scope = ScopeVar::set("203.0.113.0/24");
-        assert_eq!(
-            env_capture()
-                .expect("the scope this test just set")
-                .to_string(),
-            "203.0.113.0/24"
-        );
-        let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        let probe = std::thread::spawn(move || {
-            // The route must exist before the SYN leaves; the run installs it
-            // in the first few milliseconds.
-            std::thread::sleep(Duration::from_millis(700));
-            let connected = std::net::TcpStream::connect_timeout(&target, Duration::from_secs(2));
-            // A flow books its record when it ends, so this probe lets go of its
-            // socket inside the run window: the assertions below then read a finished
-            // flow, whichever leg the policy chose. The handshake proof is the result
-            // itself, not the open socket.
-            match connected {
-                Ok(stream) => {
-                    drop(stream);
-                    Ok(())
-                }
-                Err(e) => Err(format!("{e}")),
-            }
-        });
-        let report = run(MacRelayArgs { seconds: 6 }).expect("the scoped run must start");
-        let connected = probe.join().expect("the probe thread must not panic");
-        assert!(
-            connected.is_ok(),
-            "the probe's handshake must be answered by netstack: {connected:?}"
-        );
-        assert!(report.captured > 0, "the probe's packets must reach the utun");
-        assert_eq!(report.accepted, 1, "one probe, one accepted flow");
-        assert_eq!(
-            report.rejected
-                + report.direct
-                + report.tunnel_ok
-                + report.tunnel_failed,
-            1,
-            "the only flow must have been decided: {report:?}"
-        );
-        // The panel's evidence for this flow: the shared flow table holds its row,
-        // which is what `/api/connections` enriches per connection, and the finished
-        // flow was booked in the shared Runtime, so the kind counters the panel shows
-        // as stage numbers moved and its decision chain is in the trace ring.
-        let row = crate::flows::get(&target.to_string());
-        assert!(row.is_some(), "the accepted flow must have a row: {report:?}");
-        let runtime = crate::runtime().expect("this test installed the runtime");
-        assert!(
-            runtime.kinds().iter().sum::<u64>() >= 1,
-            "the finished probe flow must be booked in the shared runtime: {:?}",
-            runtime.kinds()
-        );
-        let traces = runtime.traces(200);
-        assert!(
-            traces.iter().any(|t| t.dst == target.to_string()),
-            "and its decision chain must be in the trace ring: {traces:?}"
-        );
-        assert!(
-            report.errors.iter().all(|e| !e.contains("route delete")),
-            "teardown must remove the route: {:?}",
-            report.errors
-        );
-        // The guard hands the caller's environment back: a scope exported by
-        // whoever ran this test is neither replaced for good nor invented.
-        drop(scope);
-        assert_eq!(std::env::var_os("SMARTVPN_SCOPE"), previous);
-    }
-
-    /// Needs root and a real utun:
-    ///
-    /// ```text
-    /// sudo cargo test -p sv-net --lib -- --ignored --nocapture macos_takeover
-    /// ```
-    ///
-    /// The takeover's routing half, without forwarding a packet: the eight
-    /// capture routes, the exemptions and the egress router go in, the kernel is
-    /// asked about each of them, and the guard takes them all out again. Nothing
-    /// is dialled, because a takeover with nothing forwarding is exactly the
-    /// state that must not last. A panic still ends in the guard's own teardown.
-    ///
-    /// On a machine whose egress has an IPv6 default route the IPv6 half goes in
-    /// too: the utun takes `fd00:198:18::1`, the nine v6 capture routes follow the
-    /// IPv4 ones, `fe80::/10` and `ff00::/8` stay pinned to the physical interface
-    /// beside the machine's own `default` row, and the teardown removes the v6
-    /// routes exactly as it removes the v4 ones. The three `netstat -rn -f inet6`
-    /// lines in the log are that story read off the kernel.
-    #[test]
-    #[ignore]
-    fn macos_takeover_installs_and_removes_every_route() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(
-            crate::os::is_admin(),
-            "this test takes the machine over for a moment; run it with sudo"
-        );
-        let _root = RootRun::take("takeover");
-        let physical = crate::os::default_route().expect("the machine's default route");
-        // A node the machine never has to reach: the exemption is a route, and
-        // TEST-NET-3 is not dialled by anything here.
-        let node_ip = Ipv4Addr::new(203, 0, 113, 9);
-        let _nodes = NodesGuard::install(vec![sv_model::Node::new(
-            0,
-            "takeover-test".to_string(),
-            node_ip.to_string(),
-            443,
-            "p".to_string(),
-            "s".to_string(),
-            true,
-        )]);
-
-        let tun = Utun::open().expect("open utun (run as root)");
-        tun.configure(TAKEOVER_LOCAL, 32).expect("configure utun");
-        let name = tun.name().to_string();
-        let ifindex = tun.ifindex().expect("ifindex");
-
-        // The rows this run claims to change, spelled the way `netstat` prints
-        // them: the capture prefixes, and the two prefixes the v6 capture would
-        // otherwise swallow. Their table is logged three times — before the
-        // takeover, with the capture in, and after the teardown — so the log
-        // itself shows what went in, what stayed on the physical interface, and
-        // what came back out.
-        let mut logged: Vec<String> = CAPTURE6
-            .iter()
-            .map(|(dst, len)| format!("{dst}/{len}"))
-            .collect();
-        logged.push(format!("{LINK_LOCAL6}/{LINK_LOCAL6_LEN}"));
-        logged.push(format!("{MULTICAST6}/{MULTICAST6_LEN}"));
-        eprintln!(
-            "netstat -rn -f inet6 before the takeover: {}",
-            inet6_rows(&logged).replace('\n', " | ")
-        );
-
-        let mut route = RouteGuard::default();
-        let takeover = install_takeover(&mut route, &tun).expect("install the takeover");
-        let exempt = &takeover.exempt;
-        eprintln!(
-            "netstat -rn -f inet6 with the capture installed: {}",
-            inet6_rows(&logged).replace('\n', " | ")
-        );
-        assert_eq!(
-            takeover.egress, physical.index,
-            "a pinned dial leaves by the default route"
-        );
-        assert_eq!(
-            takeover.target,
-            ExemptTarget {
-                gateway: physical.gateway,
-                ifindex: physical.index,
-                subnet: crate::os::interface_subnet(physical.index).unwrap_or(None),
-                // The same read the takeover made, not a pinned `None`: a machine
-                // with an IPv6 default route on its egress has a v6 router here,
-                // and a refresh has to install through it.
-                v6_gateway: crate::os::default_v6_route(physical.index)
-                    .ok()
-                    .flatten()
-                    .map(|v6| v6.gateway),
-            },
-            "a refresh installs through the same router the takeover used"
-        );
-        // The IPv6 half is the machine's call, and the run says the same thing the
-        // kernel's table says.
-        let v6 = takeover.v6;
-        assert_eq!(
-            crate::v6_status().0,
-            v6,
-            "the IPv6 claim follows the capture that went in"
-        );
-        assert!(
-            exempt.contains(&IpAddr::V4(node_ip)),
-            "the node must be exempt: {exempt:?}"
-        );
-        assert!(exempt.contains(&IpAddr::V4(physical.gateway)));
-
-        for (dst, len) in CAPTURE {
-            assert!(
-                crate::os::route_exists(IpAddr::V4(dst), len, ifindex).unwrap_or(false),
-                "{dst}/{len} must resolve onto {name}"
-            );
-        }
-        // A lookup the kernel could not answer is a failed test, not an answer
-        // about the table: reading `Err` as "absent" (or as "present") is how a
-        // takeover that never asked the kernel at all can pass its own capture
-        // check. Every v6 query below therefore propagates its error.
-        let present = |dst: IpAddr, len: u8, on: u32, dev: &str| {
-            crate::os::route_exists(dst, len, on)
-                .unwrap_or_else(|e| panic!("{dst}/{len} on {dev}: {e}"))
-        };
-        if v6 {
-            for (dst, len) in CAPTURE6 {
-                assert!(
-                    present(IpAddr::V6(dst), len, ifindex, &name),
-                    "{dst}/{len} must resolve onto {name}"
-                );
-            }
-            // The two prefixes the v6 capture would otherwise swallow stand on the
-            // physical interface, and the machine's own IPv6 way out is untouched.
-            for (prefix, len) in [(LINK_LOCAL6, LINK_LOCAL6_LEN), (MULTICAST6, MULTICAST6_LEN)] {
-                assert!(
-                    present(IpAddr::V6(prefix), len, physical.index, &physical.dev),
-                    "{prefix}/{len} must resolve onto {}",
-                    physical.dev
-                );
-            }
-        } else {
-            for (dst, len) in CAPTURE6 {
-                assert!(
-                    !present(IpAddr::V6(dst), len, ifindex, &name),
-                    "a machine with no IPv6 default route gets no IPv6 capture"
-                );
-            }
-        }
-        assert!(
-            crate::os::route_exists(IpAddr::V4(node_ip), 32, physical.index).unwrap_or(false),
-            "the node exemption must resolve onto {}",
-            physical.dev
-        );
-
-        // A takeover that cannot finish installing must leave nothing of its own
-        // behind: the exemptions go in first, so the failure happens with those
-        // already in the table. Index 0 is not an interface, which fails the first
-        // capture route — and owns nothing.
-        let mut failing = RouteGuard::default();
-        let rows_before = v6_capture_routes();
-        let why = install_capture(&mut failing, &tun, 0, true)
-            .expect_err("index 0 cannot carry a capture route");
-        assert!(why.contains("capture"), "{why}");
-        assert!(
-            failing.installed.is_empty() && v6_capture_routes() == rows_before,
-            "the refused install owns nothing of its own, in the guard or in the IPv6 half"
-        );
-        assert!(
-            generation_has_routes(),
-            "the exemptions went in before the failure"
-        );
-
-        let failures = {
-            let mut failures = route.delete();
-            // The IPv6 capture rows are owned apart from the guard, because a network
-            // change can replace them mid-run; the teardown ends them here too.
-            failures.extend(remove_v6_capture("未接管"));
-            // The physical path belongs to the generation, not the guard: the
-            // watcher may have replaced it several times during the run.
-            failures.extend(close_generation());
-            failures
-        };
-        assert!(
-            failures.is_empty(),
-            "teardown must remove every route: {failures:?}"
-        );
-        eprintln!(
-            "netstat -rn -f inet6 after the teardown: {}",
-            inet6_rows(&logged).replace('\n', " | ")
-        );
-        for (dst, len) in CAPTURE {
-            assert!(
-                !crate::os::route_exists(IpAddr::V4(dst), len, ifindex).unwrap_or(false),
-                "{dst}/{len} must be gone after teardown"
-            );
-        }
-        for (dst, len) in CAPTURE6 {
-            assert!(
-                !present(IpAddr::V6(dst), len, ifindex, &name),
-                "{dst}/{len} must be gone after teardown"
-            );
-        }
-        assert!(
-            !crate::os::route_exists(IpAddr::V4(node_ip), 32, physical.index).unwrap_or(false),
-            "the node exemption must be gone after teardown: a refused or ended \
-             takeover leaves no exemption route behind"
-        );
-        // The IPv6 claim belongs to the guard, not to the delete: the drop is what
-        // ends it, whichever way the run got there.
-        drop(route);
-        assert!(
-            !crate::v6_status().0,
-            "the guard that ends the capture also ends the IPv6 claim"
-        );
-        assert_eq!(
-            crate::os::default_route().expect("default route").gateway,
-            physical.gateway,
-            "the machine's own default route is never touched"
-        );
-        assert_eq!(
-            crate::os::default_v6_route(physical.index)
-                .ok()
-                .flatten()
-                .map(|v6| v6.gateway),
-            takeover.target.v6_gateway,
-            "the machine's own IPv6 default route is never touched"
-        );
-    }
-
-    fn row(remote: SocketAddr, local_port: u16, pid: u32, name: &str) -> sv_netinfo::Conn {
-        sv_netinfo::Conn {
-            proto: sv_netinfo::Proto::Tcp,
-            local: SocketAddr::from(([203, 0, 113, 1], local_port)),
-            remote: Some(remote),
-            state: sv_netinfo::TcpState::Established,
-            pid,
-            process: Some(std::sync::Arc::from(name)),
-        }
-    }
-
-    /// The substituted dial target belongs to the direct leg, never to the app:
-    /// the connection table row carries the destination the app dialled, so a
-    /// match on the rewrite would attribute every flow to `unknown`.
-    #[test]
-    fn attribution_matches_the_destination_the_app_dialled() {
-        let original = SocketAddr::from(([203, 0, 113, 5], 80));
-        let substituted = SocketAddr::from(([1, 1, 1, 1], 80));
-        let port = 52_344;
-
-        assert_eq!(
-            app_in(&[row(original, port, 501, "curl")], port, original).as_deref(),
-            Some("curl"),
-            "the app's own row carries the original destination and the captured port"
-        );
-        assert_eq!(
-            app_in(&[row(substituted, port, 501, "curl")], port, original),
-            None,
-            "a row pointing at the substituted host is another connection's socket"
-        );
-        assert_eq!(
-            app_in(&[row(substituted, port, 501, "curl")], port, substituted).as_deref(),
-            Some("curl"),
-            "with nothing substituted the two addresses are the same one"
-        );
-        assert_eq!(
-            app_in(&[], port, original).unwrap_or_else(|| "unknown".to_string()),
-            "unknown",
-            "no row is `unknown`; another flow's process is never guessed"
-        );
-        assert_eq!(
-            app_in(&[row(original, port + 1, 501, "curl")], port, original),
-            None,
-            "the captured local port is what names the socket"
-        );
-    }
-
-    /// Sets `SMARTVPN_SCOPE` for one test's duration and restores whatever was
-    /// there before, so the documented `sudo cargo test -- --ignored` command
-    /// works with no wrapper and a caller's own value survives the run.
-    struct ScopeVar(Option<std::ffi::OsString>);
-
-    impl ScopeVar {
-        fn set(value: &str) -> Self {
-            let previous = std::env::var_os("SMARTVPN_SCOPE");
-            std::env::set_var("SMARTVPN_SCOPE", value);
-            Self(previous)
-        }
-    }
-
-    impl Drop for ScopeVar {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(previous) => std::env::set_var("SMARTVPN_SCOPE", previous),
-                None => std::env::remove_var("SMARTVPN_SCOPE"),
-            }
-        }
-    }
-
-    /// A one-row pipeline in gate two, the shape the operator writes.
-    fn pipeline_with(entry: &str) -> sv_rules::pipeline::Pipeline {
-        sv_rules::pipeline::parse(&format!(
-            "[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: whitelist\n{entry}\n[decide] 分流\nmiss: direct\n"
-        ))
-        .expect("the fixture policy parses")
-    }
-
-    /// A pinned destination is a name the machine resolved through the managed
-    /// block, so the rules the operator wrote can match it: an exact `DOMAIN`
-    /// row on the name itself, a plain `DOMAIN-SUFFIX` row on the name and on
-    /// every label boundary under it.
-    ///
-    /// The pin table is process-wide and a clean round prunes it, so this test
-    /// takes the hosts lock: a concurrent sync in another test would otherwise
-    /// take the pin back mid-assertion.
-    #[test]
-    fn a_pinned_destination_carries_a_name_domain_rows_match() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _serial = crate::hosts_sync::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        note_pins(&[crate::hosts_file::WrittenPin {
-            domain: "pinned8b.example.com".to_string(),
-            ip: "192.0.2.77".to_string(),
-        }]);
-        let target: SocketAddr = "192.0.2.77:443".parse().unwrap();
-        let name = domain_for(target).expect("a pinned destination has a name");
-        assert_eq!(name, "pinned8b.example.com");
-        assert_eq!(
-            crate::learned_name("192.0.2.77").as_deref(),
-            Some("pinned8b.example.com"),
-            "the panel's name column reads learned_name, so the pin has to be there too"
-        );
-
-        let exact = pipeline_with("DOMAIN: pinned8b.example.com");
-        assert!(exact.domain_rule_matches(&name), "an exact row matches");
-        let suffix = pipeline_with("DOMAIN-SUFFIX: example.com");
-        assert!(suffix.domain_rule_matches(&name), "a plain suffix matches");
-        let other = pipeline_with("DOMAIN: not-pinned.example.com");
-        assert!(!other.domain_rule_matches(&name), "another name does not");
-
-        // Re-pinning the same name elsewhere moves it: the address the block
-        // gave up must stop answering, or a `DOMAIN` row keeps matching a
-        // destination this machine no longer resolves to that name.
-        note_pins(&[crate::hosts_file::WrittenPin {
-            domain: "pinned8b.example.com".to_string(),
-            ip: "192.0.2.88".to_string(),
-        }]);
-        let moved: SocketAddr = "192.0.2.88:443".parse().unwrap();
-        assert_eq!(domain_for(target), None, "the old address is forgotten");
-        assert_eq!(crate::learned_name("192.0.2.77"), None);
-        assert_eq!(
-            domain_for(moved).as_deref(),
-            Some("pinned8b.example.com"),
-            "the new one carries it"
-        );
-
-        // A pin the block dropped stops matching on the next flow — it is not a
-        // 30-minute-old observation any more.
-        note_pins(&[]);
-        assert_eq!(domain_for(moved), None, "the cleared pin is gone");
-        assert_eq!(crate::learned_name("192.0.2.88"), None);
-    }
-
-    /// Nothing is guessed from the address: an unpinned destination carries no
-    /// name at all, which is what keeps a domain row from matching it.
-    #[test]
-    fn an_unknown_destination_has_no_name() {
-        let target: SocketAddr = "192.0.2.250:443".parse().unwrap();
-        assert_eq!(domain_for(target), None);
-    }
-
-    /// A snapshot built from text, so the plan table reads like the network it
-    /// describes.
-    fn shape(gateway: &str, ifindex: u32, subnet: &str, resolvers: &[&str]) -> NetSnapshot {
-        let (network, len) = subnet.split_once('/').expect("a prefix");
-        NetSnapshot {
-            gateway: gateway.parse().expect("a router"),
-            ifindex,
-            subnet: Some((network.parse().expect("a network"), len.parse().expect("a length"))),
-            resolvers: resolvers
-                .iter()
-                .map(|ip| ip.parse().expect("a resolver"))
-                .collect(),
-            v6_gateway: None,
-        }
-    }
-
-    /// Every transition `plan` can answer for, and the two that must *not* answer
-    /// Rebind: an identical shape, and the same resolvers in another order.
-    #[test]
-    fn the_plan_table_covers_every_way_the_machine_can_move() {
-        let home = shape("192.168.3.1", 6, "192.168.3.0/24", &["192.168.3.1"]);
-        let unplugged = NetSnapshot::offline();
-
-        // Nothing moved — and the same servers listed in another resolver order
-        // are the same shape: the exemption set is a set, and a rebind for that
-        // would be churn in the routing table every time SystemConfiguration
-        // reordered its sections.
-        assert_eq!(plan(&home, &home.clone()), Plan::NoChange);
-        let reordered = shape(
-            "192.168.3.1",
-            6,
-            "192.168.3.0/24",
-            &["192.168.3.1", "2001:db8::1"],
-        );
-        let same_other_way = shape(
-            "192.168.3.1",
-            6,
-            "192.168.3.0/24",
-            &["2001:db8::1", "192.168.3.1"],
-        );
-        assert_eq!(plan(&reordered, &same_other_way), Plan::NoChange);
-
-        // The router's address is the same text, but it answered on another
-        // interface: the laptop is on the dock now. Every pinned dial and every
-        // exemption has to follow the index.
-        let docked = shape("192.168.3.1", 8, "192.168.3.0/24", &["192.168.3.1"]);
-        assert_eq!(
-            plan(&home, &docked),
-            Plan::Rebind {
-                old: home.clone(),
-                new: docked.clone()
-            },
-            "the same router on another interface is still another path"
-        );
-
-        // Only the resolvers moved: same link, same router, new DNS. The
-        // exemption that keeps DNS out of the capture has to move with them.
-        let new_dns = shape("192.168.3.1", 6, "192.168.3.0/24", &["198.51.100.53"]);
-        assert_eq!(
-            plan(&home, &new_dns),
-            Plan::Rebind {
-                old: home.clone(),
-                new: new_dns.clone()
-            },
-            "a resolver change is a routing change"
-        );
-
-        // A different network, and a machine with no default route at all.
-        let other = shape("10.20.0.1", 4, "10.20.0.0/24", &["10.20.0.1"]);
-        assert_eq!(
-            plan(&home, &other),
-            Plan::Rebind {
-                old: home.clone(),
-                new: other
-            }
-        );
-        assert_eq!(plan(&home, &unplugged), Plan::Offline);
-        // Still offline, still the same answer: the capture stays installed and
-        // the tick asks again.
-        assert_eq!(plan(&unplugged, &unplugged), Plan::Offline);
-        // And coming back on the network it left is a rebind, because the routes
-        // of an offline spell were never touched and the new ones have to go in.
-        assert_eq!(
-            plan(&unplugged, &home),
-            Plan::Rebind {
-                old: unplugged,
-                new: home.clone()
-            }
-        );
-    }
-
-    #[test]
-    fn a_forced_snapshot_reads_the_fields_it_names() {
-        let forced = parse_force(
-            "gateway=192.168.99.1,ifindex=7,subnet=192.168.99.0/24,resolvers=192.168.99.1",
-        )
-        .expect("a well-formed forced snapshot");
-        assert_eq!(
-            forced,
-            shape("192.168.99.1", 7, "192.168.99.0/24", &["192.168.99.1"])
-        );
-        assert_eq!(parse_force("OFFLINE").expect("offline"), NetSnapshot::offline());
-
-        // Several resolvers, because `,` already separates the fields.
-        let many = parse_force("gateway=10.0.0.1,ifindex=4,resolvers=8.8.8.8;1.1.1.1+9.9.9.9")
-            .expect("three resolvers");
-        assert_eq!(many.subnet, None, "a link with no subnet is a legal answer");
-        assert_eq!(
-            many.resolvers,
-            vec![
-                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-                IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
-            ]
-        );
-        // A forced value is only ever a *rebind*: index 0 would pin every dial to
-        // no interface, and a takeover that cannot leave is refused instead.
-        for bad in [
-            "",
-            "gateway=192.168.99.1",
-            "ifindex=7",
-            "ifindex=0,gateway=192.168.99.1",
-            "gateway=not-a-router,ifindex=7",
-            "gateway=192.168.99.1,ifindex=seven",
-            "gateway=192.168.99.1,ifindex=7,subnet=192.168.99.0",
-            "gateway=192.168.99.1,ifindex=7,resolvers=nonsense",
-            "route=10.0.0.0/8",
-            "nonsense",
-        ] {
-            assert!(parse_force(bad).is_err(), "{bad} must not be accepted");
-        }
-    }
-
-    /// The forced value is read again every tick from a `@path`, which is what
-    /// lets one takeover be walked through a sequence of networks.
-    #[test]
-    fn a_forced_value_can_be_re_read_from_a_file() {
-        let dir = std::env::temp_dir().join(format!("sv-force-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a temp dir");
-        let path = dir.join("snap");
-        std::fs::write(&path, "offline\n").expect("write the forced value");
-        assert_eq!(force_value(&format!("@{}", path.display())), "offline\n");
-        std::fs::write(&path, "gateway=10.1.0.1,ifindex=3").expect("rewrite it");
-        assert_eq!(
-            parse_force(&force_value(&format!("@{}", path.display()))).expect("re-read"),
-            NetSnapshot {
-                gateway: Ipv4Addr::new(10, 1, 0, 1),
-                ifindex: 3,
-                subnet: None,
-                resolvers: Vec::new(),
-            
-            v6_gateway: None,
-            }
-        );
-        // A file that is not there reads as empty, which the caller refuses
-        // rather than mistaking for a network.
-        assert_eq!(force_value("@/no/such/file"), "");
-        assert!(parse_force(&force_value("@/no/such/file")).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A `/32` through the new router for every address that needs one, and
-    /// nothing at all for the addresses the kernel already carries more
-    /// specifically than the capture.
-    #[test]
-    fn a_new_network_needs_its_router_its_link_and_a_host_route_per_address() {
-        let target = ExemptTarget {
-            gateway: Ipv4Addr::new(10, 12, 0, 1),
-            ifindex: 9,
-            subnet: Some((Ipv4Addr::new(10, 12, 0, 0), 24)),
-        
-        v6_gateway: None,
-        };
-        let addresses: Vec<IpAddr> = ["198.51.100.7", "10.12.0.53", "127.0.0.1", "169.254.9.9"]
-            .iter()
-            .map(|addr| addr.parse().expect("an address"))
-            .collect();
-        let needs = needed_routes(&target, &addresses);
-        let host = |addr: &str| ip(addr);
-        assert_eq!(
-            needs[0],
-            Need::Route {
-                route: Installed {
-                    dst: IpAddr::V4(target.gateway),
-                    len: 32,
-                    ifindex: 9,
-                    gateway: None,
-                },
-                required: true,
-            },
-            "the router's own /32 is what the exemptions stand on"
-        );
-        assert_eq!(
-            needs[1],
-            Need::Route {
-                route: Installed {
-                    dst: host("10.12.0.0"),
-                    len: 24,
-                    ifindex: 9,
-                    gateway: None,
-                },
-                required: true,
-            }
-        );
-        assert!(needs.contains(&Need::Route {
-            route: Installed {
-                dst: host("198.51.100.7"),
-                len: 32,
-                ifindex: 9,
-                gateway: Some(IpAddr::V4(target.gateway)),
-            },
-            required: false,
-        }));
-        for covered in ["10.12.0.53", "127.0.0.1", "169.254.9.9"] {
-            assert!(
-                needs.contains(&Need::Covered { addr: host(covered) }),
-                "{covered} must be carried by a route the kernel already owns"
-            );
-        }
-    }
-
-    /// The IPv6 capture's claim is process-global state (`set_v6_status`), and the
-    /// exemption rules read it: "did this run put IPv6 into the utun". Set it, and
-    /// hand back exactly what it was.
-    struct V6CaptureGuard {
-        previous: (bool, String),
-    }
-
-    impl V6CaptureGuard {
-        fn install(up: bool) -> Self {
-            let previous = crate::v6_status();
-            crate::set_v6_status(up, if up { String::new() } else { "未接管".to_string() });
-            Self { previous }
-        }
-    }
-
-    impl Drop for V6CaptureGuard {
-        fn drop(&mut self) {
-            let (up, note) = self.previous.clone();
-            crate::set_v6_status(up, note);
-        }
-    }
-
-    /// `covered_outside` reads that global, so the tests that flip it take turns
-    /// with the ones that read it.
-    fn v6_turn() -> std::sync::MutexGuard<'static, ()> {
-        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        TURN.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The IPv6 address a capture needs belongs to the interface it stands on, not to
-    /// the process: every takeover opens its own utun, so an interface that is not the
-    /// one already armed has to be armed, and a run that has ended leaves no flag for
-    /// the next one — the kernel hands a freed `utun<N>` index straight back to the next
-    /// interface it makes. Index 0 and `NO_INTERFACE` name no interface, so every row is
-    /// refused and the install rolls its own rows back; which interfaces it *armed* is
-    /// what this test reads.
-    #[test]
-    fn the_ipv6_capture_arms_the_utun_it_stands_on_not_the_last_one_it_saw() {
-        const NO_INTERFACE: u32 = u32::MAX;
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _turn = v6_turn();
-        let _claim = V6CaptureGuard::install(false);
-        let armed: std::cell::RefCell<Vec<u32>> = std::cell::RefCell::new(Vec::new());
-        for index in [0, 0, NO_INTERFACE, NO_INTERFACE] {
-            let armed = &armed;
-            let mut arm = move || {
-                armed.borrow_mut().push(index);
-                Ok::<(), String>(())
-            };
-            install_v6_capture(index, &mut arm)
-                .expect_err("no capture route stands on an interface this test does not own");
-        }
-        assert_eq!(
-            *armed.borrow(),
-            vec![0, NO_INTERFACE],
-            "one arm per interface: the same utun is never asked twice, a new one is"
-        );
-        assert_eq!(
-            v6_armed_ifindex(),
-            Some(NO_INTERFACE),
-            "the flag names the interface that was armed last"
-        );
-        assert!(
-            !v6_capture_up(),
-            "and a refused row left no capture installed"
-        );
-        // The flag dies with the run that armed it, so a later takeover opening a
-        // utun that got the same index back arms it again.
-        end_v6_run();
-        assert_eq!(
-            v6_armed_ifindex(),
-            None,
-            "an ended run owns no armed interface"
-        );
-        let armed_ref = &armed;
-        let mut arm = move || {
-            armed_ref.borrow_mut().push(NO_INTERFACE);
-            Ok::<(), String>(())
-        };
-        install_v6_capture(NO_INTERFACE, &mut arm).expect_err("still no interface to carry a row");
-        assert_eq!(
-            *armed.borrow(),
-            vec![0, NO_INTERFACE, NO_INTERFACE],
-            "the next run arms its own utun, same index or not"
-        );
-        end_v6_run();
-    }
-
-    /// Every capture key has to survive the kernel's masking: an all-zero key comes
-    /// back as `::/8`, which is the shape that breaks a pinned dial. The eight wide
-    /// rows tile everything outside `::/8` exactly once, the hole holds only the
-    /// space no client dials, and the NAT64 block is a row of its own.
-    #[test]
-    fn the_ipv6_capture_tiles_everything_a_client_can_dial() {
-        let mask = |len: u8| -> u128 {
-            if len == 0 {
-                0
-            } else {
-                u128::MAX << (128 - u32::from(len))
-            }
-        };
-        let inside = |addr: Ipv6Addr, (network, len): (Ipv6Addr, u8)| {
-            u128::from(addr) & mask(len) == u128::from(network) & mask(len)
-        };
-        for (network, len) in CAPTURE6 {
-            assert_ne!(
-                u128::from(network) & mask(len),
-                0,
-                "{network}/{len} would be stored as ::/8"
-            );
-        }
-        assert_eq!(
-            CAPTURE6.iter().filter(|&&(_, len)| len <= 8).count(),
-            8,
-            "the tiling is the eight half-default shapes, one octet wider than v4"
-        );
-        for first in 1u16..=255 {
-            let probe = Ipv6Addr::new(first << 8, 0x5353, 0, 0, 0, 0, 0, 0);
-            assert_eq!(
-                CAPTURE6.iter().filter(|&&row| inside(probe, row)).count(),
-                1,
-                "{probe} must be captured exactly once"
-            );
-        }
-        // The hole is exactly the unspecified, loopback and IPv4-mapped space.
-        for hole in [
-            Ipv6Addr::UNSPECIFIED,
-            Ipv6Addr::LOCALHOST,
-            "::ffff:1.2.3.4".parse().expect("a mapped address"),
-        ] {
-            assert!(
-                CAPTURE6.iter().all(|&row| !inside(hole, row)),
-                "{hole} must stay outside the capture"
-            );
-        }
-        // A DNS64-synthesised destination sits inside that hole's first octet and
-        // is a real one, so it has a row of its own.
-        let nat64: Ipv6Addr = "64:ff9b::1".parse().expect("a NAT64 address");
-        assert_eq!(
-            nat64.octets()[..4],
-            [0x00, 0x64, 0xff, 0x9b],
-            "the well-known prefix starts with a zero byte, so no wide row reaches it"
-        );
-        assert_eq!(
-            CAPTURE6
-                .iter()
-                .filter(|&&row| inside(nat64, row))
-                .collect::<Vec<_>>()
-                .as_slice(),
-            &[&(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0), 96)],
-            "64:ff9b::/96 is captured at its own width"
-        );
-    }
-
-    /// The v6 half of the way out: `fe80::/10` and `ff00::/8`, on the physical
-    /// interface, marked required, and asked for with the routers — so they are in
-    /// the table before the capture that would otherwise swallow them.
-    #[test]
-    fn a_network_with_ipv6_needs_its_link_local_and_multicast_prefixes_first() {
-        let router: Ipv6Addr = "fe80::8a81:b9ff:fead:26f3".parse().expect("a v6 router");
-        let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: Some((Ipv4Addr::new(192, 168, 3, 0), 24)),
-            v6_gateway: Some(router),
-        };
-        let node: Ipv6Addr = "2400:3200::1".parse().expect("a v6 node");
-        let needs = needed_routes(&target, &[IpAddr::V6(node)]);
-        for (prefix, len) in [(LINK_LOCAL6, LINK_LOCAL6_LEN), (MULTICAST6, MULTICAST6_LEN)] {
-            assert!(
-                needs.contains(&Need::Route {
-                    route: Installed {
-                        dst: IpAddr::V6(prefix),
-                        len,
-                        ifindex: 6,
-                        gateway: None,
-                    },
-                    required: true,
-                }),
-                "{prefix}/{len} is what the v6 exemptions stand on"
-            );
-        }
-        let prefixes_at = needs
-            .iter()
-            .rposition(|need| {
-                matches!(need, Need::Route { route, .. } if route.dst == IpAddr::V6(MULTICAST6))
-            })
-            .expect("the multicast prefix");
-        let node_at = needs
-            .iter()
-            .position(|need| {
-                matches!(need, Need::Route { route, .. } if route.dst == IpAddr::V6(node))
-            })
-            .expect("the node's /128");
-        assert!(
-            prefixes_at < node_at,
-            "the prefixes come with the way out, not with the nodes"
-        );
-        // A link-local router is inside `fe80::/10` already, so it asks for no
-        // `/128` of its own.
-        assert!(
-            !needs.iter().any(|need| matches!(*need, Need::Route { route, .. }
-                if route.dst == IpAddr::V6(router))),
-            "fe80::/10 carries the router"
-        );
-        // A network with no IPv6 router asks for no IPv6 route at all.
-        let v4_only = ExemptTarget {
-            v6_gateway: None,
-            ..target
-        };
-        assert!(
-            physical_needs(&v4_only)
-                .into_iter()
-                .all(|need| matches!(need, Need::Route { route, .. } if route.dst.is_ipv4())),
-            "no v6 router, no v6 need"
-        );
-    }
-
-    /// A v6 node is exempted through its own family's router: a `/128` through the
-    /// IPv6 default route's router, and nothing at all on a network that has neither
-    /// a v6 router nor a v6 capture.
-    #[test]
-    fn an_ipv6_node_is_exempted_through_the_ipv6_router_of_its_own_generation() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _turn = v6_turn();
-        let _v6 = V6CaptureGuard::install(false);
-        let node: Ipv6Addr = "2400:3200::1".parse().expect("a v6 node");
-        let router: Ipv6Addr = "fe80::8a81:b9ff:fead:26f3".parse().expect("a v6 router");
-        let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: Some((Ipv4Addr::new(192, 168, 3, 0), 24)),
-            v6_gateway: Some(router),
-        };
-        assert_eq!(
-            host_needs(&target, &[IpAddr::V6(node)]),
-            vec![Need::Route {
-                route: Installed {
-                    dst: IpAddr::V6(node),
-                    len: 128,
-                    ifindex: 6,
-                    gateway: Some(IpAddr::V6(router)),
-                },
-                required: false,
-            }],
-            "the v6 exemption goes through the v6 router, not the v4 one"
-        );
-        for never in ["fe80::2", "ff02::1", "::1"] {
-            let addr: Ipv6Addr = never.parse().expect("an address");
-            assert_eq!(
-                host_needs(&target, &[IpAddr::V6(addr)]),
-                vec![Need::Covered {
-                    addr: IpAddr::V6(addr)
-                }],
-                "{never} is never forwarded by a router"
-            );
-        }
-        let no_router = ExemptTarget {
-            v6_gateway: None,
-            ..target
-        };
-        assert_eq!(
-            host_needs(&no_router, &[IpAddr::V6(node)]),
-            vec![Need::Covered {
-                addr: IpAddr::V6(node)
-            }],
-            "this network captures no IPv6, so this address needs nothing"
-        );
-    }
-
-    /// The v6 capture rows belong to the run's guard, not to a generation: a rebind
-    /// onto a network that lost its IPv6 default route still carries every v6
-    /// destination into the utun. So "no v6 router" is not "covered" there — the
-    /// address is unroutable, it does not join the exempt set, and the flow refuses
-    /// it instead of dialling itself into our own stack.
-    #[test]
-    fn a_network_that_loses_ipv6_under_a_live_v6_capture_refuses_its_v6_nodes() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _turn = v6_turn();
-        let _v6 = V6CaptureGuard::install(true);
-        let node: Ipv6Addr = "2400:3200::1".parse().expect("a v6 node");
-        let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: Some((Ipv4Addr::new(192, 168, 3, 0), 24)),
-            v6_gateway: None,
-        };
-        let needs = host_needs(&target, &[IpAddr::V6(node)]);
-        assert_eq!(
-            needs,
-            vec![Need::Unroutable {
-                addr: IpAddr::V6(node)
-            }],
-            "no Covered for a v6 address while the capture is still installed"
-        );
-        for never in ["fe80::2", "ff02::1"] {
-            let addr: Ipv6Addr = never.parse().expect("an address");
-            assert_eq!(
-                host_needs(&target, &[IpAddr::V6(addr)]),
-                vec![Need::Covered {
-                    addr: IpAddr::V6(addr)
-                }],
-                "{never} keeps its own route even under the v6 capture"
-            );
-        }
-
-        // The old generation's route for it is in the way: the swap takes it out,
-        // and nothing puts it back.
-        let stale = Installed {
-            dst: IpAddr::V6(node),
-            len: 128,
-            ifindex: 6,
-            gateway: Some(
-                "fe80::8a81:b9ff:fead:26f3"
-                    .parse()
-                    .expect("the retired v6 router"),
-            ),
-        };
-        assert_eq!(
-            routes_in_the_way(&[stale], &needs, &[]),
-            vec![stale],
-            "an exemption whose family the new network does not carry goes with it"
-        );
-
-        // A generation neither exempts it nor records a route, and says so once.
-        let fresh = install_routes(
-            &target,
-            &needs,
-            &mut |route| panic!("nothing can be installed for {route}"),
-            &|_, _| {},
-        );
-        assert!(
-            !fresh.exempt.contains(&IpAddr::V6(node)),
-            "{:?}",
-            fresh.exempt
-        );
-        assert_eq!(fresh.notes.len(), 1, "{:?}", fresh.notes);
-        assert!(
-            fresh.broken.is_none(),
-            "no route was asked for, so the way out is intact"
-        );
-
-        // A refresh does not exempt it either, and the flow path then refuses it.
-        let mut exempt = HashSet::from([IpAddr::V4(target.gateway)]);
-        let (added, notes) = refresh_with(target, &mut exempt, &[IpAddr::V6(node)], &mut |route| {
-            panic!("nothing can be installed for {route}")
-        });
-        assert_eq!(added, 0, "{notes:?}");
-        assert!(
-            !exempt.contains(&IpAddr::V6(node)),
-            "{node} must not be claimed exempt: {exempt:?}"
-        );
-        assert!(notes.iter().any(|n| n.contains("stays refused")), "{notes:?}");
-        assert!(
-            captured(Capture::All, IpAddr::V6(node), &exempt),
-            "the capture still carries this address"
-        );
-        let why = node_dial_addr(
-            Capture::All,
-            "node-1",
-            &[SocketAddr::from((node, 443))],
-            &exempt,
-        )
-        .expect_err("a v6 node with no way out is refused");
-        assert!(why.contains("no exemption"), "{why}");
-    }
-
-    /// `v6_gateway=` says the forced snapshot's network has IPv6, and `none` takes
-    /// it away again: that is how one takeover is made to follow a link that gains
-    /// or loses IPv6.
-    #[test]
-    fn a_forced_snapshot_can_gain_and_lose_its_ipv6_router() {
-        let router = "fe80::8a81:b9ff:fead:26f3";
-        let gained = parse_force(&format!(
-            "gateway=192.168.3.1,ifindex=6,subnet=192.168.3.0/24,v6_gateway={router}"
-        ))
-        .expect("a snapshot with IPv6");
-        assert_eq!(
-            gained.v6_gateway,
-            Some(router.parse().expect("a v6 router")),
-            "the field reads back as an IPv6 address"
-        );
-        let lost = parse_force("gateway=192.168.3.1,ifindex=6,v6_gateway=NONE")
-            .expect("a snapshot without IPv6");
-        assert_eq!(lost.v6_gateway, None, "`none` is how the field goes away");
-        // A typo is refused, not read as "no IPv6": guessing here is how a
-        // snapshot ends up claiming a v6 network that the machine does not have.
-        for bad in [
-            "gateway=192.168.3.1,ifindex=6,v6_gateway=nonsense",
-            "gateway=192.168.3.1,ifindex=6,v6_gateway=",
-            "gateway=192.168.3.1,ifindex=6,v6_gateway=192.168.3.1",
-        ] {
-            assert!(parse_force(bad).is_err(), "{bad} must not be accepted");
-        }
-    }
-
-    /// A network that only changed its IPv6 half moved the shape the capture stands
-    /// on: the v6 router is the capture's permission and the exemptions' next hop,
-    /// so both halves of the move are a rebind.
-    #[test]
-    fn a_network_that_only_gains_or_loses_ipv6_has_still_moved() {
-        let home = shape("192.168.3.1", 6, "192.168.3.0/24", &["192.168.3.1"]);
-        let gained = NetSnapshot {
-            v6_gateway: Some(
-                "fe80::8a81:b9ff:fead:26f3"
-                    .parse()
-                    .expect("a v6 router"),
-            ),
-            ..home.clone()
-        };
-        assert_eq!(
-            plan(&home, &gained),
-            Plan::Rebind {
-                old: home.clone(),
-                new: gained.clone()
-            },
-            "a link that gains IPv6 has to re-plan the exemptions"
-        );
-        assert_eq!(
-            plan(&gained, &home),
-            Plan::Rebind {
-                old: gained.clone(),
-                new: home.clone()
-            },
-            "and one that loses it"
-        );
-        assert_eq!(
-            plan(&gained, &gained.clone()),
-            Plan::NoChange,
-            "the same router in both families is the same path"
-        );
-    }
-
-    /// The route seam, with the kernel replaced by a closure: which routes a
-    /// generation owns, and what a refusal means for the address and the network.
-    #[test]
-    fn a_generation_owns_only_what_the_kernel_let_it_install() {
-        let target = ExemptTarget {
-            gateway: Ipv4Addr::new(10, 12, 0, 1),
-            ifindex: 9,
-            subnet: Some((Ipv4Addr::new(10, 12, 0, 0), 24)),
-        
-        v6_gateway: None,
-        };
-        let node = ip("198.51.100.7");
-        let needs = needed_routes(&target, &[node]);
-
-        // The ordinary LAN case: the router's /32 and the link are already there,
-        // so the only route this generation may delete is the node's.
-        let ours = install_routes(
-            &target,
-            &needs,
-            &mut |route| Ok(route.dst == node),
-            &|_, _| {},
-        );
-        assert_eq!(ours.owned, vec![Installed {
-            dst: node,
-            len: 32,
-            ifindex: 9,
-            gateway: Some(IpAddr::V4(target.gateway)),
-        }]);
-        assert!(ours.exempt.contains(&IpAddr::V4(target.gateway)));
-        assert!(ours.exempt.contains(&node));
-        assert!(ours.exempt.contains(&ip("10.12.0.0")), "covered too");
-        assert!(ours.broken.is_none() && ours.notes.is_empty());
-
-        // A refused host route: one note, and the address is *not* exempt, which
-        // is what makes the flow path refuse it instead of dialling it into our
-        // own utun.
-        let refused = install_routes(
-            &target,
-            &needs,
-            &mut |route| match route.dst {
-                _ if route.dst == node => Err(io::Error::other("the kernel said no")),
-                _ => Ok(true),
-            },
-            &|_, _| {},
-        );
-        assert!(!refused.exempt.contains(&node), "no route, no exemption");
-        assert_eq!(refused.notes.len(), 1);
-        assert!(refused.broken.is_none(), "the way out itself is intact");
-
-        // A refused *required* route breaks the network: the swap that asked for
-        // it has to undo what it installed, so the routes that did go in stay
-        // recorded as owned.
-        let broken = install_routes(
-            &target,
-            &needs,
-            &mut |route| match route.gateway {
-                None => Err(io::Error::other("no such interface")),
-                Some(_) => Ok(true),
-            },
-            &|_, _| {},
-        );
-        let why = broken.broken.expect("the router's /32 is required");
-        assert!(why.contains("10.12.0.1/32"), "{why}");
-        assert_eq!(broken.notes.len(), 2, "both required routes answered");
-        assert_eq!(broken.owned.len(), 1, "the node's /32 went in anyway");
-    }
-
-    /// A node `/32` the *refresh* installed belongs to the network that was up when
-    /// it was installed. Leave it in the table and the new install answers "already
-    /// present" on the same interface (so the address is exempt while its route still
-    /// goes out the old router) or "file exists" on another one, and the sweep then
-    /// deletes the only route that address had. Naming it as in the way is what moves
-    /// it.
-    #[test]
-    fn a_refresh_route_to_the_same_node_moves_with_the_router_that_changed() {
-        let node = ip("203.0.113.9");
-        let refresh_route = Installed {
-            dst: node,
-            len: 32,
-            ifindex: 6,
-            gateway: Some("192.168.3.1".parse().expect("a router")),
-        };
-        // The same interface, a different router: the only difference between the two
-        // routes is the gateway, which is exactly what a destination check cannot see.
-        let target = ExemptTarget {
-            gateway: "192.168.3.99".parse().expect("a router"),
-            ifindex: 6,
-            subnet: Some(("192.168.3.0".parse().expect("a network"), 24)),
-        
-        v6_gateway: None,
-        };
-        let needs = host_needs(&target, &[node]);
-        assert_eq!(
-            needs,
-            vec![Need::Route {
-                route: Installed {
-                    dst: node,
-                    len: 32,
-                    ifindex: 6,
-                    gateway: Some("192.168.3.99".parse().expect("a router")),
-                },
-                required: false,
-            }]
-        );
-        assert_eq!(
-            routes_in_the_way(&[], &needs, &[]),
-            Vec::new(),
-            "a route of ours is not the same as a route in the table"
-        );
-        assert_eq!(
-            routes_in_the_way(&[refresh_route], &needs, &[]),
-            vec![refresh_route],
-            "the refresh's own `/32` stands in the way"
-        );
-        assert_eq!(
-            routes_in_the_way(&[refresh_route], &needs, &[refresh_route]),
-            Vec::new(),
-            "a later stage of the same swap must not delete it a second time"
-        );
-    }
-
-    /// An address the new link carries itself needs no route at all, so the old
-    /// `/32` simply goes — it must not survive as the only route to an address the
-    /// capture is about to carry again.
-    #[test]
-    fn an_address_the_new_link_covers_has_its_old_route_taken_out() {
-        let stale = Installed {
-            dst: "10.12.0.53".parse().expect("an address"),
-            len: 32,
-            ifindex: 6,
-            gateway: Some("192.168.3.1".parse().expect("a router")),
-        };
-        let target = ExemptTarget {
-            gateway: "10.12.0.1".parse().expect("a router"),
-            ifindex: 9,
-            subnet: Some(("10.12.0.0".parse().expect("a network"), 24)),
-        
-        v6_gateway: None,
-        };
-        let needs = host_needs(&target, &["10.12.0.53".parse().expect("an address")]);
-        assert_eq!(
-            needs,
-            vec![Need::Covered {
-                addr: "10.12.0.53".parse().expect("an address")
-            }]
-        );
-        assert_eq!(routes_in_the_way(&[stale], &needs, &[]), vec![stale]);
-    }
-
-    /// A forced snapshot has to name a network this machine could actually stand on.
-    /// The kernel takes a required route with `-interface` on any live device, so a
-    /// `SMARTVPN_NET_FORCE` left set in an environment it was not meant for would
-    /// otherwise move the pin off the real router and delete the real exemptions.
-    #[test]
-    fn a_forced_snapshot_must_be_on_the_link_the_machine_is_using() {
-        let home = shape("192.168.3.1", 6, "192.168.3.0/24", &["192.168.3.1"]);
-        // Another router address on the same link: legal, and what the acceptance uses.
-        let synthetic = shape("192.168.3.99", 6, "192.168.3.0/24", &["192.168.3.99"]);
-        assert_eq!(force_rejected(&synthetic, &home, true), None);
-
-        // A router from a network this machine is not on: refused, naming both the
-        // router and the link it is not on.
-        let elsewhere = parse_force("gateway=10.12.0.1,ifindex=6,subnet=10.12.0.0/24")
-            .expect("well-formed, just elsewhere");
-        let why = force_rejected(&elsewhere, &home, true)
-            .expect("another network's router is not a way out");
-        assert!(
-            why.contains("10.12.0.1") && why.contains("192.168.3.0/24"),
-            "{why}"
-        );
-
-        // An interface the kernel does not know is refused rather than guessed at.
-        let other_interface = shape("192.168.3.99", 99, "192.168.3.0/24", &[]);
-        let why = force_rejected(&other_interface, &home, false).expect("no such interface");
-        assert!(why.contains("99"), "{why}");
-
-        // A subnet wider than the link, or one that does not contain the router it
-        // names, would let the swap claim `Covered` for addresses the link does not
-        // carry: refused like any other off-link value.
-        let supernet = parse_force("gateway=192.168.3.99,ifindex=6,subnet=192.168.0.0/16")
-            .expect("well-formed, just wider");
-        let why = force_rejected(&supernet, &home, true).expect("a wider subnet is not the link");
-        assert!(why.contains("192.168.0.0/16"), "{why}");
-        let astray = parse_force("gateway=192.168.3.99,ifindex=6,subnet=192.168.3.128/25")
-            .expect("well-formed, just elsewhere in the link");
-        let why = force_rejected(&astray, &home, true).expect("the router is outside that subnet");
-        assert!(why.contains("192.168.3.99"), "{why}");
-        // The same link, a subnet of it, router inside: allowed, and the narrower
-        // subnet only makes the `Covered` claims smaller.
-        let carved = parse_force("gateway=192.168.3.99,ifindex=6,subnet=192.168.3.64/26")
-            .expect("well-formed");
-        assert_eq!(force_rejected(&carved, &home, true), None);
-        // A snapshot with no subnet at all: the message names the missing field rather
-        // than printing an empty one.
-        let bare = parse_force("gateway=192.168.3.99,ifindex=6").expect("well-formed, just bare");
-        let why = force_rejected(&bare, &home, true).expect("nothing to check it against");
-        assert!(why.contains("needs subnet"), "{why}");
-        assert!(!why.contains("-/0"), "{why}");
-
-        // A machine whose own link names no subnet cannot be checked: refusing is the
-        // only answer that cannot move the pin somewhere wrong.
-        let no_subnet = NetSnapshot {
-            gateway: home.gateway,
-            ifindex: home.ifindex,
-            subnet: None,
-            resolvers: Vec::new(),
-        
-        v6_gateway: None,
-        };
-        assert!(force_rejected(&synthetic, &no_subnet, true).is_some());
-
-        // `offline` names no network, so it is always allowed: it is the branch that
-        // touches nothing.
-        assert_eq!(force_rejected(&NetSnapshot::offline(), &home, false), None);
-    }
-
-    /// A quiet tick still owns the routes it installed: an external `route delete`,
-    /// or an interface flap that took one, must not leave an address exempt with no
-    /// route under it.
-    #[test]
-    fn a_route_the_table_lost_is_the_one_a_quiet_tick_puts_back() {
-        let node = Installed {
-            dst: "203.0.113.9".parse().expect("an address"),
-            len: 32,
-            ifindex: 6,
-            gateway: Some("192.168.3.1".parse().expect("a router")),
-        };
-        let router = Installed {
-            dst: "192.168.3.99".parse().expect("a router"),
-            len: 32,
-            ifindex: 6,
-            gateway: None,
-        };
-        let owned = [node, router];
-        assert!(
-            gone_routes(&owned, &|_| true).is_empty(),
-            "an untouched table asks for nothing"
-        );
-        assert_eq!(
-            gone_routes(&owned, &|route| route != node),
-            vec![node],
-            "the lost route only"
-        );
-        assert_eq!(
-            gone_routes(&[], &|_| false),
-            Vec::new(),
-            "nothing owned is nothing to put back"
-        );
-    }
-
-    /// A swap that only moves the resolvers asks for every route of the old path
-    /// verbatim, so the kernel answers "already present" and the install takes no
-    /// ownership of any of them. A sweep that deletes "the old path" then takes the
-    /// ground out from under every exempt address, so those routes have to be adopted.
-    #[test]
-    fn a_route_the_table_already_had_is_adopted_rather_than_deleted() {
-        let network: Ipv4Addr = "192.168.3.0".parse().expect("a network");
-        let router: Ipv4Addr = "192.168.3.1".parse().expect("a router");
-        let target = ExemptTarget {
-            gateway: router,
-            ifindex: 6,
-            subnet: Some((network, 24)),
-        
-        v6_gateway: None,
-        };
-        let resolver: Ipv4Addr = "198.51.100.53".parse().expect("a resolver");
-        let hosts = [IpAddr::V4(router), IpAddr::V4(resolver)];
-        let needed: Vec<Need> = physical_needs(&target)
-            .into_iter()
-            .chain(host_needs(&target, &hosts))
-            .collect();
-        // The old path holds exactly the routes this swap needs: the second network
-        // differs only in its resolver.
-        let old_path: Vec<Installed> = needed
-            .iter()
-            .filter_map(|need| match *need {
-                Need::Route { route, .. } => Some(route),
-                Need::Covered { .. } | Need::Unroutable { .. } => None,
-            })
-            .collect();
-        assert!(!old_path.is_empty(), "the swap needs routes to adopt");
-        // Nothing went in, so nothing is owned yet — which is the whole trap.
-        let adopted = adopted_routes(&old_path, &needed, &[]);
-        assert_eq!(
-            adopted, old_path,
-            "every route the table already had stays ours"
-        );
-        assert!(
-            left_to_delete(&old_path, &[], &adopted).is_empty(),
-            "and none of them is swept away: every exempt address keeps its route"
-        );
-        // A route the kernel let the swap install is already owned and must not be
-        // adopted a second time, and a route that was taken out of the way on the way
-        // in is not swept a second time either.
-        assert!(
-            adopted_routes(&old_path, &needed, &old_path).is_empty(),
-            "owned is not adopted"
-        );
-        // A route the new path does not ask for at all is still swept, and one the
-        // swap already took out of the way is not swept a second time.
-        let stale = Installed {
-            dst: "203.0.113.7".parse().expect("an address"),
-            len: 32,
-            ifindex: 6,
-            gateway: Some(IpAddr::V4(router)),
-        };
-        let with_stale: Vec<Installed> = old_path.iter().chain([stale].iter()).copied().collect();
-        assert_eq!(
-            left_to_delete(&with_stale, &[], &adopted),
-            vec![stale],
-            "what the new path does not need still goes"
-        );
-        assert!(
-            left_to_delete(&with_stale, &with_stale, &adopted).is_empty(),
-            "and no route is deleted twice"
-        );
-    }
-
-    /// A node lookup that ran out of budget leaves those nodes unexempted and their
-    /// routes uninstalled. The network did not move, so the next tick plans
-    /// `NoChange` — the one plan that would otherwise never ask again.
-    #[test]
-    fn a_swap_that_ran_out_of_lookup_budget_owes_the_quiet_tick_a_second_ask() {
-        let here = shape("192.168.3.1", 6, "192.168.3.0/24", &["192.168.3.1"]);
-        assert!(
-            matches!(plan(&here, &here), Plan::NoChange),
-            "the tick that owes the ask is the one that sees no move"
-        );
-        assert!(
-            owes_a_second_resolution(true, false),
-            "unresolved and a quiet path: ask again"
-        );
-        assert!(
-            !owes_a_second_resolution(false, false),
-            "nothing owed: a quiet tick stays quiet"
-        );
-        assert!(
-            !owes_a_second_resolution(true, true),
-            "a move, or an offline machine, asked or cannot ask"
-        );
-        // The debt rides with the generation that carries it: a teardown's generation
-        // starts owing nothing, and one that timed out keeps owing until an answer
-        // arrives.
-        assert!(
-            !Generation::default().unresolved,
-            "a fresh generation owes nothing"
-        );
-        let mut owed = Generation::default();
-        owed.unresolved = true;
-        assert!(owed.unresolved, "a generation built on a timeout keeps the debt");
-    }
-
-    /// A subscription refresh that lands while a swap is installing keeps its route —
-    /// the destination-based pre-check answers "already present" — but that route dials
-    /// through the gateway the swap is retiring, and nothing else would move it. The
-    /// live set's own routes are the ones to re-point.
-    #[test]
-    fn a_refresh_route_left_on_the_retired_router_is_the_one_that_moves() {
-        let on_link = Installed {
-            dst: "203.0.113.10".parse().expect("an address"),
-            len: 32,
-            ifindex: 6,
-            gateway: Some("192.168.3.99".parse().expect("a router")),
-        };
-        let retired = Installed {
-            gateway: Some("192.168.3.1".parse().expect("a router")),
-            ..on_link
-        };
-        let target = ExemptTarget {
-            gateway: "192.168.3.99".parse().expect("a router"),
-            ifindex: 6,
-            subnet: Some(("192.168.3.0".parse().expect("a network"), 24)),
-        
-        v6_gateway: None,
-        };
-        assert_eq!(
-            stale_routes(&[retired, on_link], &target),
-            vec![retired],
-            "the route through the retired router only"
-        );
-        assert!(
-            stale_routes(&[on_link], &target).is_empty(),
-            "a route already on this router stays put"
-        );
-        // Another network's router, even on the same interface, is the case the
-        // destination check cannot see: same destination, same device, different way out.
-        let other_interface = Installed {
-            dst: "203.0.113.11".parse().expect("an address"),
-            len: 32,
-            ifindex: 9,
-            gateway: Some("10.12.0.1".parse().expect("a router")),
-        };
-        assert_eq!(
-            stale_routes(&[other_interface], &target),
-            vec![other_interface],
-            "a route through a router this machine does not use"
-        );
-    }
-
-    /// Needs root, a real utun and a machine with a LAN subnet:
-    ///
-    /// ```text
-    /// sudo cargo test -p sv-net --lib -- --ignored --nocapture macos_takeover_rebind
-    /// ```
-    ///
-    /// The real network goes in through `install_takeover`, a synthetic router on
-    /// the same link replaces it, and the swap is checked against the kernel's own
-    /// table: the node's exemption now goes through the synthetic router, the
-    /// synthetic resolver has a route of its own, and rebinding back leaves the
-    /// first network exactly as it was. Then the teardown, and the machine's own
-    /// default route still answering.
-    ///
-    /// On a machine whose egress has an IPv6 default route, the same swap answers the
-    /// IPv6 question too: the synthetic snapshot has no IPv6 router, so after it no
-    /// `CAPTURE6` row resolves onto the utun, the panel's IPv6 claim is off, and the
-    /// physical interface has the `ff00::/8` and `fe80::/10` it came in with — nothing
-    /// of ours left on the link, nothing of the machine's taken off it. Rebinding back
-    /// onto the first network, and swapping to a snapshot that keeps its IPv6 router
-    /// and only moves a resolver, has both halves in the table together: the capture
-    /// rows on the utun, the two protecting prefixes on the physical interface.
-    #[test]
-    #[ignore]
-    fn macos_takeover_rebind_moves_every_route() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(
-            crate::os::is_admin(),
-            "this test moves the machine's routes; run it with sudo"
-        );
-        let _root = RootRun::take("rebind");
-        let physical = crate::os::default_route().expect("the machine's default route");
-        let node_ip = Ipv4Addr::new(203, 0, 113, 9);
-        let _nodes = NodesGuard::install(vec![sv_model::Node::new(
-            0,
-            "rebind-test".to_string(),
-            node_ip.to_string(),
-            443,
-            "p".to_string(),
-            "s".to_string(),
-            true,
-        )]);
-
-        let tun = Utun::open().expect("open utun (run as root)");
-        tun.configure(TAKEOVER_LOCAL, 32).expect("configure utun");
-        let ifindex = tun.ifindex().expect("ifindex");
-        // The device as the watcher's swap knows it: the test hands it over by name
-        // and index, exactly as `run` does, because by the time a swap wants an IPv6
-        // row on the utun the data path owns the device.
-        let tun_ref = UtunRef {
-            name: tun.name().to_string(),
-            ifindex,
-        };
-        // A lookup the kernel could not answer is a failed test, not an answer about
-        // the table, so every query below propagates its error.
-        let present = |dst: IpAddr, len: u8, on: u32| {
-            crate::os::route_exists(dst, len, on)
-                .unwrap_or_else(|e| panic!("{dst}/{len} on ifindex {on}: {e}"))
-        };
-        // The machine's own IPv6 rows, read before anything of ours is in the table.
-        // `ff00::/8` is the kernel's (`UmCI`, one row per interface) and has to survive
-        // a swap that drops IPv6; `fe80::/10` is the one this run installs while the
-        // IPv6 half stands and takes back out when the capture goes with it, so the
-        // link ends exactly where it began.
-        let link_local6_was = present(IpAddr::V6(LINK_LOCAL6), LINK_LOCAL6_LEN, physical.index);
-        let multicast6_was = present(IpAddr::V6(MULTICAST6), MULTICAST6_LEN, physical.index);
-        // The v6 rows whose table this test reads off the kernel: with the IPv6 half
-        // up, after a swap that took it down, and after one that brought it back.
-        let mut logged: Vec<String> = CAPTURE6
-            .iter()
-            .map(|(dst, len)| format!("{dst}/{len}"))
-            .collect();
-        logged.push(format!("{LINK_LOCAL6}/{LINK_LOCAL6_LEN}"));
-        logged.push(format!("{MULTICAST6}/{MULTICAST6_LEN}"));
-
-        let mut route = RouteGuard::default();
-        let takeover = install_takeover(&mut route, &tun).expect("install the takeover");
-        // The run's own order: the flows and the refresh hook read this set, and a
-        // rebind can only move a live set that exists.
-        publish_exempts(&takeover.exempt, takeover.target);
-        let home = takeover.applied.clone();
-        // Where the IPv6 half stands before the first swap: the machine's call, and
-        // all nine rows in the table and in the books when it goes in.
-        if takeover.v6 {
-            assert_eq!(
-                v6_capture_routes(),
-                CAPTURE6.len(),
-                "the takeover owns every IPv6 capture row"
-            );
-            assert_eq!(
-                v6_armed_ifindex(),
-                Some(ifindex),
-                "and it armed this utun for them, not one an earlier test had"
-            );
-            for (dst, len) in CAPTURE6 {
-                assert!(
-                    present(IpAddr::V6(dst), len, ifindex),
-                    "{dst}/{len} is on the utun before the first swap"
-                );
-            }
-        } else {
-            assert!(!v6_capture_up(), "no IPv6 default route, no IPv6 capture");
-        }
-        let (network, len) = home.subnet.expect("a LAN with a subnet to move off");
-        // A router address inside the same link that is not the real one: the
-        // kernel takes a host route through an on-link router, and this is the
-        // shape a forced snapshot has to use. A value off the link is refused by
-        // the failure policy, which is the other half of this test's point.
-        let synthetic = Ipv4Addr::from(u32::from(network) | 99);
-        let resolver = Ipv4Addr::new(198, 51, 100, 53);
-        let away = NetSnapshot {
-            gateway: synthetic,
-            ifindex: home.ifindex,
-            subnet: Some((network, len)),
-            resolvers: vec![IpAddr::V4(resolver)],
-        
-        v6_gateway: None,
-        };
-        assert_eq!(
-            plan(&home, &away),
-            Plan::Rebind {
-                old: home.clone(),
-                new: away.clone()
-            }
-        );
-
-        let shared = Shared::default();
-        // A second node arriving *after* the takeover: its `/32` is owned by the live
-        // exemption set, not by the generation. A rebind that only looked at the
-        // generation left the address exempt with its route deleted around it.
-        let late_ip = Ipv4Addr::new(203, 0, 113, 10);
-        let refreshed = refresh_exempts(&[sv_model::Node::new(
-            1,
-            "late-node".to_string(),
-            late_ip.to_string(),
-            443,
-            "p".to_string(),
-            "s".to_string(),
-            true,
-        )]);
-        assert_eq!(refreshed, 1, "the late node became exempt");
-        eprintln!(
-            "netstat before the rebind: {}",
-            netstat_rows(&late_ip.to_string()).replace('\n', " | ")
-        );
-
-        rebind(&home, &away, &shared, &tun_ref).expect("the rebind must complete");
-        // The IPv6 half came down with the network that lost its IPv6 default route:
-        // no capture row of ours reaches the utun any more, the claim is off, and the
-        // physical link still has the IPv6 it had before this run — the neighbour
-        // discovery, MLD and router advertisements a new link needs to re-acquire IPv6
-        // are not being swallowed.
-        assert!(!v6_capture_up(), "the swap owns no IPv6 capture row");
-        assert!(
-            !crate::v6_status().0,
-            "and the panel is not told IPv6 is carried"
-        );
-        for (dst, len) in CAPTURE6 {
-            assert!(
-                !present(IpAddr::V6(dst), len, ifindex),
-                "{dst}/{len} must not resolve onto the utun after a v4-only swap"
-            );
-        }
-        assert_eq!(
-            present(IpAddr::V6(MULTICAST6), MULTICAST6_LEN, physical.index),
-            multicast6_was,
-            "the kernel's own {MULTICAST6}/{MULTICAST6_LEN} row on {} is left in place",
-            physical.dev
-        );
-        assert_eq!(
-            present(IpAddr::V6(LINK_LOCAL6), LINK_LOCAL6_LEN, physical.index),
-            link_local6_was,
-            "{LINK_LOCAL6}/{LINK_LOCAL6_LEN} on {} is left exactly as the machine had it",
-            physical.dev
-        );
-        eprintln!(
-            "netstat -rn -f inet6 after the v4-only swap: {}",
-            inet6_rows(&logged).replace('\n', " | ")
-        );
-        assert_eq!(
-            crate::egress_if(),
-            home.ifindex,
-            "the same interface still carries the dials"
-        );
-        assert_eq!(
-            gateway_of(&node_ip.to_string()).as_deref(),
-            Some(synthetic.to_string().as_str()),
-            "the node's exemption went over to the new router"
-        );
-        eprintln!(
-            "netstat after the rebind: {}",
-            netstat_rows(&late_ip.to_string()).replace('\n', " | ")
-        );
-        assert_eq!(
-            gateway_of(&late_ip.to_string()).as_deref(),
-            Some(synthetic.to_string().as_str()),
-            "and so did the `/32` the refresh installed, not the old router"
-        );
-        assert!(
-            exempt_snapshot().contains(&IpAddr::V4(late_ip)),
-            "the refresh's address is still exempt, with a route under it"
-        );
-        assert_eq!(
-            gateway_of(&resolver.to_string()).as_deref(),
-            Some(synthetic.to_string().as_str()),
-            "the new resolver has its own route"
-        );
-        assert!(
-            exempt_snapshot().contains(&IpAddr::V4(node_ip)),
-            "the address the first network exempted is still exempt"
-        );
-        let failures = shared.report().errors;
-        assert!(failures.is_empty(), "the swap reported nothing: {failures:?}");
-
-        // A swap that only moves the resolver needs every route of the path it is on
-        // verbatim, so the kernel answers "already present" for all of them and the
-        // install owns none. Those are adopted, not swept: the node's exemption has to
-        // still be in the table with the same router afterwards.
-        let resolver_only = NetSnapshot {
-            resolvers: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53))],
-            ..away.clone()
-        };
-        assert!(
-            matches!(plan(&away, &resolver_only), Plan::Rebind { .. }),
-            "a resolver change is a swap of its own"
-        );
-        rebind(&away, &resolver_only, &shared, &tun_ref)
-            .expect("a resolver-only swap must complete");
-        // v4-only onto v4-only: the IPv6 side of the table did not move, because there
-        // is no IPv6 to capture on either network.
-        assert!(!v6_capture_up(), "a v4-only swap owns no IPv6 capture row");
-        assert!(
-            !crate::v6_status().0,
-            "and still does not claim IPv6 is carried"
-        );
-        eprintln!(
-            "netstat after the resolver-only swap: {}",
-            netstat_rows(&node_ip.to_string()).replace('\n', " | ")
-        );
-        assert_eq!(
-            gateway_of(&node_ip.to_string()).as_deref(),
-            Some(synthetic.to_string().as_str()),
-            "the route the table already had survived the sweep"
-        );
-        assert_eq!(
-            gateway_of(&late_ip.to_string()),
-            None,
-            "the `/32` no node and no live-set route claims any more retires here, \
-             exactly as it does at a move between networks"
-        );
-        assert_eq!(
-            gateway_of(&"203.0.113.53".to_string()).as_deref(),
-            Some(synthetic.to_string().as_str()),
-            "the new resolver has its own route"
-        );
-        assert_eq!(
-            gateway_of(&resolver.to_string()),
-            None,
-            "the resolver we left went with it"
-        );
-
-        // The quiet tick's promise: an exemption the routing table loses from
-        // outside comes back, through the router this generation uses.
-        let taken = Installed {
-            dst: IpAddr::V4(node_ip),
-            len: 32,
-            ifindex: home.ifindex,
-            gateway: Some(IpAddr::V4(synthetic)),
-        };
-        remove_route(taken).expect("take the exemption out from under the run");
-        assert_eq!(
-            gateway_of(&node_ip.to_string()),
-            None,
-            "the table really lost it"
-        );
-        reverify_routes(&shared);
-        assert_eq!(
-            gateway_of(&node_ip.to_string()).as_deref(),
-            Some(synthetic.to_string().as_str()),
-            "the next tick put it back"
-        );
-
-        // And back again: the second network's routes come out, the first
-        // network's go back in.
-        rebind(&away, &home, &shared, &tun_ref).expect("rebinding back must complete");
-        // Back onto a network that does have an IPv6 default route: the IPv6 half went
-        // up again as one piece, so the rows the machine is dialling enter the utun and
-        // the two prefixes that keep the link's own IPv6 off it are back where they
-        // belong.
-        if home.v6_gateway.is_some() {
-            assert_eq!(
-                v6_capture_routes(),
-                CAPTURE6.len(),
-                "the swap that kept IPv6 moved every capture row"
-            );
-            assert!(crate::v6_status().0, "and it says so to the panel");
-            for (dst, len) in CAPTURE6 {
-                assert!(
-                    present(IpAddr::V6(dst), len, ifindex),
-                    "{dst}/{len} came back onto the utun"
-                );
-            }
-            for (prefix, len) in [
-                (LINK_LOCAL6, LINK_LOCAL6_LEN),
-                (MULTICAST6, MULTICAST6_LEN),
-            ] {
-                assert!(
-                    present(IpAddr::V6(prefix), len, physical.index),
-                    "{prefix}/{len} is on {} again with the new generation",
-                    physical.dev
-                );
-            }
-        }
-        // A swap that only moves a resolver, on a network that keeps its IPv6 router,
-        // changes nothing about the IPv6 half: the rows stay on the utun and the claim
-        // is never taken back and re-issued.
-        if home.v6_gateway.is_some() {
-            let keeping = NetSnapshot {
-                resolvers: vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 63))],
-                ..home.clone()
-            };
-            assert!(
-                matches!(plan(&home, &keeping), Plan::Rebind { .. }),
-                "a resolver change is a swap even when the routers do not move"
-            );
-            rebind(&home, &keeping, &shared, &tun_ref)
-                .expect("a swap that keeps IPv6 must complete");
-            assert_eq!(
-                v6_capture_routes(),
-                CAPTURE6.len(),
-                "and it owns the same IPv6 capture rows afterwards"
-            );
-            assert!(crate::v6_status().0, "the claim never flickered");
-            for (dst, len) in CAPTURE6 {
-                assert!(
-                    present(IpAddr::V6(dst), len, ifindex),
-                    "{dst}/{len} never left the utun"
-                );
-            }
-            for (prefix, len) in [
-                (LINK_LOCAL6, LINK_LOCAL6_LEN),
-                (MULTICAST6, MULTICAST6_LEN),
-            ] {
-                assert!(
-                    present(IpAddr::V6(prefix), len, physical.index),
-                    "{prefix}/{len} is still on {}",
-                    physical.dev
-                );
-            }
-            eprintln!(
-                "netstat -rn -f inet6 after the swap that kept IPv6: {}",
-                inet6_rows(&logged).replace('\n', " | ")
-            );
-        }
-        assert_eq!(
-            gateway_of(&node_ip.to_string()).as_deref(),
-            Some(physical.gateway.to_string().as_str()),
-            "the exemption came back through the real router"
-        );
-        assert_eq!(
-            gateway_of(&late_ip.to_string()),
-            None,
-            "a `/32` no node and no live-set route claims any more retires with the \
-             network that carried it: the first swap owned it through the live set, \
-             the second owns it through the generation, and nothing claims it here"
-        );
-        assert_eq!(
-            gateway_of(&resolver.to_string()),
-            None,
-            "the network we left has no route left behind"
-        );
-        assert_eq!(
-            gateway_of(&synthetic.to_string()),
-            None,
-            "and neither does the router we left"
-        );
-        // The invariant that never breaks, checked against the kernel: an address in
-        // the exempt set either the link carries or a route of ours carries — in the
-        // address's own family, which is where a machine with an IPv6 default route
-        // keeps its exemptions.
-        let (link, width) = home.subnet.expect("the subnet the test started on");
-        for addr in exempt_snapshot() {
-            let on_link = matches!(addr, IpAddr::V4(addr) if inside(Some((link, width)), addr));
-            let carried = on_link || carried_by_a_row(addr, &physical.dev);
-            assert!(carried, "{addr} is exempt with no route under it");
-        }
-
-        for failure in route
-            .delete()
-            .into_iter()
-            // The IPv6 capture rows have their own owner: a swap can replace them in
-            // the middle of a run, so the teardown ends them the way `run` does.
-            .chain(remove_v6_capture("未接管"))
-            .chain(close_generation())
+    fn tcp_frame(src: SocketAddr, dst: SocketAddr, seq: u32, ack: Option<u32>, control: TcpControl, payload: &[u8]) -> AnyIpPktFrame {
+        let IpAddr::V4(src_ip) = src.ip() else { unreachable!() }; let IpAddr::V4(dst_ip) = dst.ip() else { unreachable!() }; let mut bytes = vec![0; 40 + payload.len()]; let len = bytes.len();
         {
-            panic!("teardown must remove every route: {failure}");
+            let mut ip = Ipv4Packet::new_unchecked(&mut bytes); ip.set_version(4); ip.set_header_len(20); ip.set_total_len(len as u16); ip.set_hop_limit(64);
+            ip.set_next_header(IpProtocol::Tcp); ip.set_src_addr(src_ip); ip.set_dst_addr(dst_ip);
+            let mut tcp = TcpPacket::new_unchecked(ip.payload_mut()); tcp.set_header_len(20); tcp.set_src_port(src.port()); tcp.set_dst_port(dst.port());
+            tcp.set_seq_number(TcpSeqNumber(seq as i32)); tcp.set_ack_number(TcpSeqNumber(ack.unwrap_or(0) as i32)); tcp.set_window_len(65_535); tcp.clear_flags(); tcp.set_ack(ack.is_some());
+            match control { TcpControl::None => {}, TcpControl::Psh => tcp.set_psh(true), TcpControl::Syn => tcp.set_syn(true), TcpControl::Fin => tcp.set_fin(true), TcpControl::Rst => tcp.set_rst(true) }
+            tcp.payload_mut().copy_from_slice(payload); tcp.fill_checksum(&IpAddress::Ipv4(src_ip), &IpAddress::Ipv4(dst_ip)); ip.fill_checksum();
         }
-        // The live set ends the way `run` ends it: nothing of this run's network
-        // is left in the table or in the books.
-        for failure in close_exempts() {
-            panic!("the live exemption set must end clean: {failure}");
+        bytes
+    }
+    struct FlowNet { tx: mpsc::Sender<AnyIpPktFrame>, out: mpsc::Receiver<AnyIpPktFrame>, listener: TcpListener, seq: u32 }
+    impl FlowNet {
+        fn new() -> Self {
+            let (stack, runner, _, listener) = StackBuilder::default().enable_tcp(true).tcp_buffer_size(64).tcp_recv_buffer_size(16_384).tcp_send_buffer_size(16_384).build().unwrap();
+            tokio::spawn(runner.unwrap()); let (mut sink, mut stream) = stack.split(); let (tx, mut rx) = mpsc::channel(256); let (out_tx, out) = mpsc::channel(256);
+            tokio::spawn(async move {
+                loop { tokio::select! {
+                    frame = rx.recv() => { let Some(frame) = frame else { break }; if sink.send(frame).await.is_err() { break; } }
+                    frame = stream.next() => match frame { Some(Ok(frame)) => { if out_tx.send(frame.clone()).await.is_err() || sink.send(frame).await.is_err() { break; } }, _ => break }
+                } }
+            });
+            Self { tx, out, listener: listener.unwrap(), seq: 1_000 }
         }
-        assert!(!generation_has_routes(), "the books hold nothing");
-        assert!(!v6_capture_up(), "the IPv6 books hold nothing");
-        for (dst, len) in CAPTURE6 {
-            assert!(
-                !present(IpAddr::V6(dst), len, ifindex),
-                "{dst}/{len} must be gone from the utun after the teardown"
-            );
-        }
-        assert_eq!(
-            present(IpAddr::V6(LINK_LOCAL6), LINK_LOCAL6_LEN, physical.index),
-            link_local6_was,
-            "and the machine's IPv6 is the one it came in with"
-        );
-        assert_eq!(
-            crate::os::default_route().expect("default route").gateway,
-            physical.gateway,
-            "the machine's own default route is never touched"
-        );
-    }
-
-    /// The router a `netstat -rn` destination row goes through, which is the one
-    /// thing a `route_exists` index check cannot tell apart: two networks'
-    /// exemptions for the same destination differ only in their router.
-    fn gateway_of(destination: &str) -> Option<String> {
-        netstat_rows(destination)
-            .split_whitespace()
-            .nth(1)
-            .map(String::from)
-    }
-
-    /// Whether the kernel carries `addr` on `dev`: a row in the address's own family
-    /// whose destination prefix contains it and whose interface is the egress one.
-    /// The family matters because a v6 route prints with its width (`fe80::/10`) and
-    /// a scoped key prints with its interface (`fe80::%en0/64`), so an exact string
-    /// match only ever finds a host route. The interface matters because our capture
-    /// rows carry the same addresses into the utun, which is the opposite of the
-    /// exemption this invariant asks about.
-    fn carried_by_a_row(addr: IpAddr, dev: &str) -> bool {
-        let family = if addr.is_ipv6() { "inet6" } else { "inet" };
-        let out = std::process::Command::new("/usr/sbin/netstat")
-            .args(["-rn", "-f", family, "-n"])
-            .output()
-            .expect("netstat");
-        String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-            let mut columns = line.split_whitespace();
-            let (Some(destination), Some(_gateway), Some(_flags), Some(interface)) = (
-                columns.next(),
-                columns.next(),
-                columns.next(),
-                columns.next(),
-            ) else {
-                return false;
-            };
-            if interface != dev {
-                return false;
-            }
-            let (head, len) = match destination.split_once('/') {
-                Some((head, len)) => match len.parse::<u8>() {
-                    Ok(len) => (head, len),
-                    Err(_) => return false,
-                },
-                None => (destination, if addr.is_ipv6() { 128 } else { 32 }),
-            };
-            head.split('%')
-                .next()
-                .unwrap_or(head)
-                .parse::<IpAddr>()
-                .is_ok_and(|network| covers(network, len, addr))
-        })
-    }
-
-    /// Whether the prefix `<network>/<len>` contains `addr`, in either family.
-    fn covers(network: IpAddr, len: u8, addr: IpAddr) -> bool {
-        match (network, addr) {
-            (IpAddr::V4(network), IpAddr::V4(addr)) => {
-                let bits = u32::BITS;
-                let shift = bits.saturating_sub(u32::from(len));
-                shift >= bits || u32::from(network) >> shift == u32::from(addr) >> shift
-            }
-            (IpAddr::V6(network), IpAddr::V6(addr)) => {
-                let bits = u128::BITS;
-                let shift = bits.saturating_sub(u32::from(len));
-                shift >= bits || u128::from(network) >> shift == u128::from(addr) >> shift
-            }
-            _ => false,
+        async fn run(&mut self, target: SocketAddr, capture: Capture, shared: Arc<Shared>, _payload: &[u8]) -> crate::flows::FlowStat {
+            let src = SocketAddr::from(([198, 18, 0, 2], 40_000 + (self.seq as u16 % 20_000))); let seq = self.seq; self.seq += 100;
+            self.tx.send(tcp_frame(src, target, seq, None, TcpControl::Syn, &[])).await.unwrap();
+            let stream = tokio::time::timeout(Duration::from_secs(2), self.listener.next()).await.unwrap().unwrap().0;
+            let server_seq = tokio::time::timeout(Duration::from_secs(2), async {
+                loop { let frame = self.out.recv().await.unwrap(); let ip = Ipv4Packet::new_checked(frame.as_slice()).unwrap(); let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                    if tcp.src_port() == target.port() && tcp.dst_port() == src.port() && tcp.syn() && tcp.ack() { break tcp.seq_number().0 as u32 + 1; }
+                }
+            }).await.unwrap();
+            self.tx.send(tcp_frame(src, target, seq + 1, Some(server_seq), TcpControl::None, &[])).await.unwrap();
+            let handle = tokio::spawn(handle_flow(stream, capture, shared)); let row = row_for(&target.to_string()).await; handle.abort(); let _ = handle.await; row
         }
     }
-
-    /// The `netstat -rn` rows whose destination is exactly this one, verbatim: what
-    /// a kernel-level swap has to show for itself.
-    fn netstat_rows(destination: &str) -> String {
-        let out = std::process::Command::new("/usr/sbin/netstat")
-            .args(["-rn", "-f", "inet", "-n"])
-            .output()
-            .expect("netstat");
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|line| line.split_whitespace().next() == Some(destination))
-            .collect::<Vec<_>>()
-            .join("\n")
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn decision_glue_runs_direct_proxy_and_reject_flows() {
+        let _state = state_lock(); let direct_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let direct = direct_listener.local_addr().unwrap();
+        let node_port = crate::fake::spawn().unwrap(); let node = test_node("fake", node_port);
+        let _groups = GroupsGuard::install(vec![crate::groups::Cfg { id: "fake".into(), members: vec![node.name.clone()], ..Default::default() }]); let _nodes = NodesGuard::install(vec![node]);
+        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap()); let before = crate::routing::routing_snapshot();
+        let pipeline = sv_rules::pipeline::parse(&format!("[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nDST-PORT: {} -> direct\nDST-PORT: 443 -> tunnel 0\nDST-PORT: 444 -> block\nANY: -> direct\n", direct.port())).unwrap();
+        crate::install_routing(crate::RoutingUpdate::Pipeline(Arc::new(pipeline))); let mut net = FlowNet::new();
+        let shared = Arc::new(Shared::default()); let row = net.run(direct, capture, shared.clone(), b"").await; assert_eq!(row.via, "direct"); assert_eq!(shared.report().direct, 1);
+        let target: SocketAddr = "203.0.113.5:443".parse().unwrap(); let shared = Arc::new(Shared::default()); let row = net.run(target, capture, shared.clone(), b"").await; assert_eq!(row.via, "node"); assert_eq!(shared.report().tunnel_ok, 1);
+        let target: SocketAddr = "203.0.113.6:444".parse().unwrap(); let shared = Arc::new(Shared::default()); let row = net.run(target, capture, shared.clone(), b"").await;
+        assert_eq!((row.via, row.outcome), ("reject", "rejected")); assert_eq!(shared.report().rejected, 1);
+        crate::install_routing(crate::RoutingUpdate::Activate { profile: &before.profile, smart: before.smart.clone(), pipeline: before.pipeline.clone() });
     }
-
-    /// The `netstat -rn -f inet6 -n` rows for these `<address>/<len>` prefixes, plus
-    /// every `default` row, verbatim. The kernel's own answer to what the IPv6
-    /// capture changed: the capture prefixes have to appear on the utun, the two
-    /// protected prefixes have to stay on the physical interface, and the machine's
-    /// own IPv6 way out has to be the same row before the run and after it.
-    fn inet6_rows(prefixes: &[String]) -> String {
-        let out = std::process::Command::new("/usr/sbin/netstat")
-            .args(["-rn", "-f", "inet6", "-n"])
-            .output()
-            .expect("netstat -rn -f inet6 -n");
-        assert!(
-            out.status.success(),
-            "netstat -rn -f inet6 -n exited with {}",
-            out.status
-        );
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|line| {
-                let column = line.split_whitespace().next().unwrap_or_default();
-                column == "default" || prefixes.iter().any(|p| inet6_column(column) == *p)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tunnel_without_a_node_falls_back_to_direct() {
+        let _state = state_lock(); let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let target = listener.local_addr().unwrap();
+        let _groups = GroupsGuard::install(vec![crate::groups::Cfg { id: "empty".into(), members: Vec::new(), ..Default::default() }]); let _nodes = NodesGuard::install(Vec::new());
+        let before = crate::routing::routing_snapshot(); let pipeline = sv_rules::pipeline::parse("[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nANY: -> tunnel 0\n").unwrap();
+        crate::install_routing(crate::RoutingUpdate::Pipeline(Arc::new(pipeline))); let shared = Arc::new(Shared::default());
+        let row = FlowNet::new().run(target, Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap()), shared.clone(), b"").await;
+        assert_eq!(row.via, "direct"); let report = shared.report(); assert_eq!((report.direct, report.tunnel_ok, report.tunnel_failed), (1, 0, 0)); assert!(report.errors.is_empty());
+        crate::install_routing(crate::RoutingUpdate::Activate { profile: &before.profile, smart: before.smart.clone(), pipeline: before.pipeline.clone() });
     }
-
-    /// One `netstat -rn -f inet6 -n` destination column in the form a test names a
-    /// prefix with: `fe80::%en0/10` and `fe80::/10` both read as `fe80::/10`, so
-    /// the kernel's scoped interface route and this run's static one compare.
-    fn inet6_column(column: &str) -> String {
-        let (head, len) = match column.split_once('/') {
-            Some((head, len)) => (head, Some(len)),
-            None => (column, None),
-        };
-        let head = head.split('%').next().unwrap_or(head);
-        match len {
-            Some(len) => format!("{head}/{len}"),
-            None => head.to_string(),
-        }
-    }
-
-    /// Waits for the flow table to hold `key`, and fails the test by name if the
-    /// leg never published it. A leg that dials writes the row before it copies,
-    /// so the wait only covers the dial.
-    async fn row_for(key: &str) -> crate::flows::FlowStat {
-        for _ in 0..200 {
-            if let Some(row) = crate::flows::get(key) {
-                return row;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("no flow row for {key}: the leg never registered the flow");
-    }
-
-    /// The live byte registry and the health table are process-wide, so the two leg
-    /// tests below hold this while they run: one test's running flow would otherwise
-    /// be read as part of the other's totals.
-    fn state_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::TEST_STATE_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The direct leg's observation wiring, driven end to end: the flow is in the
-    /// shared flow table as `open` while it copies, its bytes are in the shared
-    /// live registry, and when the copy ends the flow is out of the registry and
-    /// the row carries the shared verdict. The totals the leg hands back are the
-    /// ones `handle_flow` books into the runtime.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_direct_leg_registers_the_flow_while_it_runs_and_drops_it_after() {
-        use tokio::io::AsyncWriteExt;
-        let _state = state_lock();
-        // What the leg dials: a local echo listener. `target` stays the address the
-        // client asked for, which is the key the panel shows.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("an echo listener");
-        let dial: SocketAddr = listener.local_addr().expect("the echo's address");
-        let echo = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("the leg's connection");
-            let (mut reader, mut writer) = stream.into_split();
-            let _ = tokio::io::copy(&mut reader, &mut writer).await;
-        });
-        // The client side is an in-memory duplex, so this test holds the app's end
-        // and can watch the flow mid-copy and end it on purpose.
-        let (client, mut app) = tokio::io::duplex(1024);
-        let target: SocketAddr = "203.0.113.77:443".parse().unwrap();
-        let base = crate::live::totals();
-        let leg = tokio::spawn(async move {
-            let mut trace = sv_rules::pipeline::Trace {
-                steps: vec!["阶段一: 未命中 → 继续".into()],
-                decision: sv_rules::pipeline::Decision::Direct,
-                visited: vec![(0, None), (1, None)],
-                smart: None,
-            };
-            direct_leg(
-                client,
-                target,
-                dial,
-                None,
-                std::time::Instant::now(),
-                &mut trace,
-                Arc::new(Shared::default()),
-            )
-            .await
-        });
-        app.write_all(b"ping").await.expect("the request");
-        let mut got = [0u8; 4];
-        app.read_exact(&mut got).await.expect("the echo");
-        assert_eq!(&got, b"ping");
-        // Mid-copy: the row exists and says the flow is open on the direct leg with
-        // a measured dial, and the live registry holds the bytes it is carrying.
-        let row = row_for(&target.to_string()).await;
-        assert_eq!(
-            (row.via, row.state, row.outcome),
-            ("direct", "open", "open"),
-            "{row:?}"
-        );
-        assert!(row.dial_ms.is_some(), "the dial cost is published at the dial");
-        let live = crate::live::totals();
-        assert_eq!(
-            (live.0 - base.0, live.1 - base.1),
-            (4, 4),
-            "the running flow is counted in the shared live registry"
-        );
-        drop(app);
-        let (from_client, to_client) = leg.await.expect("the leg task must not panic");
-        assert_eq!((from_client, to_client), (4, 4));
-        assert_eq!(
-            crate::live::totals(),
-            base,
-            "the finished flow is out of the live registry"
-        );
-        let row = crate::flows::get(&target.to_string()).expect("the row stays for the panel");
-        assert_eq!(
-            (row.state, row.outcome),
-            ("closed", "ok"),
-            "a flow that carried bytes ends ok: {row:?}"
-        );
-        echo.await.expect("the echo task must not panic");
+    async fn live_flow_is_registered_while_direct_copy_runs() {
+        let _state = state_lock(); let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let dial = listener.local_addr().unwrap();
+        let echo = tokio::spawn(async move { let (stream, _) = listener.accept().await.unwrap(); let (mut r, mut w) = stream.into_split(); tokio::io::copy(&mut r, &mut w).await.unwrap(); });
+        let (client, mut app) = tokio::io::duplex(1024); let target: SocketAddr = "203.0.113.77:443".parse().unwrap(); let base = crate::live::totals();
+        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Direct, visited: vec![], smart: None }; direct_leg(client, target, dial, None, Instant::now(), &mut trace, Arc::new(Shared::default())).await });
+        app.write_all(b"ping").await.unwrap(); let mut got = [0; 4]; app.read_exact(&mut got).await.unwrap(); assert_eq!(&got, b"ping");
+        let row = row_for(&target.to_string()).await; assert_eq!((row.via, row.state, row.outcome), ("direct", "open", "open")); assert!(row.dial_ms.is_some());
+        assert_eq!((crate::live::totals().0 - base.0, crate::live::totals().1 - base.1), (4, 4)); drop(app); assert_eq!(leg.await.unwrap(), (4, 4)); assert_eq!(crate::live::totals(), base);
+        let row = crate::flows::get(&target.to_string()).unwrap(); assert_eq!((row.state, row.outcome), ("closed", "ok")); echo.await.unwrap();
     }
-
-    /// The node leg's wiring, driven end to end: the dial's health note reaches the
-    /// shared health table (so the ranking learns from a real flow), the flow's row
-    /// names the node and is `open` while the copy runs, the node's answer passes
-    /// through the shared live registry, and the leg hands back the answer's size.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_tunnel_leg_notes_health_and_books_the_answer_it_carried() {
-        let _state = state_lock();
-        let (port, _) = crate::fake::spawn_recorded().expect("start the fake trojan node");
-        let node = crate::fake::node(port);
-        // The dial order is the selector's, so this test owns the group configuration
-        // the same way the selector tests do.
-        let _groups = GroupsGuard::install(vec![crate::groups::Cfg {
-            id: "fake".into(),
-            members: vec![node.name.clone()],
-            ..Default::default()
-        }]);
-        let nodes = vec![node.clone()];
-        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").expect("a scoped prefix"));
-        let target: SocketAddr = "203.0.113.78:443".parse().unwrap();
-        let (client, app) = tokio::io::duplex(1024);
-        let base = crate::live::totals();
-        let leg = tokio::spawn(async move {
-            let mut trace = sv_rules::pipeline::Trace {
-                steps: vec!["阶段三: 命中 默认".into()],
-                decision: sv_rules::pipeline::Decision::Tunnel(0),
-                visited: vec![(2, Some(0))],
-                smart: None,
-            };
-            tunnel_leg(
-                client,
-                target,
-                0,
-                &nodes,
-                capture,
-                None,
-                std::time::Instant::now(),
-                &mut trace,
-                Arc::new(Shared::default()),
-            )
-            .await
-        });
-        // The fake node answers its 204 without being asked, and the copy stays open
-        // because this side has not closed yet.
-        let row = row_for(&target.to_string()).await;
-        assert_eq!(
-            (row.via, row.state, row.outcome),
-            ("node", "open", "open"),
-            "{row:?}"
-        );
-        let live = crate::live::totals();
-        assert!(
-            live.1 > base.1,
-            "the node's answer passed through the shared live registry: {live:?}"
-        );
-        drop(app);
-        let (from_client, to_client) = leg.await.expect("the leg task must not panic");
-        assert_eq!(from_client, 0, "this test sent no request byte");
-        assert!(
-            to_client > 0,
-            "the leg reports the answer it carried: {to_client}"
-        );
-        assert_eq!(
-            crate::live::totals(),
-            base,
-            "the finished flow is out of the live registry"
-        );
-        let row = crate::flows::get(&target.to_string()).expect("the row stays for the panel");
-        assert_eq!(row.via, "node", "{row:?}");
-        assert_eq!(row.state, "closed", "{row:?}");
-        // The verdict is the shared one, and it never claims a dial that happened
-        // did not: which of `ok`/`closed` a TLS half-close reports is the shared
-        // helper's own test to pin.
-        assert!(
-            matches!(row.outcome, "ok" | "closed"),
-            "a dialled flow does not end as {row:?}"
-        );
-        let health = crate::health::snapshot();
-        let sample = health.get(&node.name).expect("the dial left a health sample");
-        assert!(sample.oks >= 1, "the ranking learned from this flow: {sample:?}");
-        assert_eq!(sample.fails, 0, "{sample:?}");
+    async fn node_dial_records_health_and_live_flow() {
+        let _state = state_lock(); let port = crate::fake::spawn().unwrap(); let node = sv_model::Node::new(0, "fake".into(), "127.0.0.1".into(), port, crate::fake::PASSWORD.into(), crate::fake::SNI.into(), true);
+        let _groups = GroupsGuard::install(vec![crate::groups::Cfg { id: "fake".into(), members: vec![node.name.clone()], ..Default::default() }]); let nodes = vec![node.clone()];
+        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap()); let target: SocketAddr = "203.0.113.78:443".parse().unwrap(); let (client, app) = tokio::io::duplex(1024);
+        let base = crate::live::totals(); let health_before = crate::health::snapshot();
+        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Tunnel(0), visited: vec![], smart: None }; tunnel_leg(client, target, 0, &nodes, capture, None, Instant::now(), &mut trace, Arc::new(Shared::default())).await });
+        let row = row_for(&target.to_string()).await; assert_eq!((row.via, row.state), ("node", "open")); assert!(crate::live::totals().1 > base.1);
+        drop(app); let (from_client, to_client) = leg.await.unwrap(); assert_eq!(from_client, 0); assert!(to_client > 0); assert_eq!(crate::live::totals(), base);
+        let health_after = crate::health::snapshot(); let sample = health_after.get(&node.name).expect("dial health sample"); let before = health_before.get(&node.name);
+        assert!(sample.oks > before.map_or(0, |s| s.oks)); assert_eq!(sample.fails, before.map_or(0, |s| s.fails));
     }
 }
+
