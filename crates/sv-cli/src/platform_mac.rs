@@ -105,7 +105,12 @@ fn detached_line(exe: &str, args: &str) -> String {
     } else {
         format!("{exe} {args}")
     };
-    format!("{{ {line} ; }} >/dev/null 2>&1 &")
+    // `nohup` so the engine outlives the dialog's shell, and a real log instead
+    // of /dev/null: a start that dies has to leave the reason somewhere, or the
+    // only symptom is a greyed menu item.
+    format!(
+        "nohup env SMARTVPN_LOG=info {line} >>/var/log/smartvpn-engine.log 2>&1 &"
+    )
 }
 
 /// How this process came to be privileged. The effective uid alone cannot tell

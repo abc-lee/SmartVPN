@@ -437,9 +437,41 @@ async fn launch_app() -> Result<()> {
     match decide_app_launch(platform_mac::privilege()) {
         AppLaunch::InProcess => run_app().await,
         AppLaunch::GuiWithChild => {
-            // An engine from an earlier run is attached to, not duplicated:
-            // `None` is what makes the item ask for its one authorization.
-            tray_mac::run_client(discover_panel_url());
+            // An engine from an earlier run is attached to, not duplicated.
+            if let Some(url) = discover_panel_url() {
+                tray_mac::run_client(Some(url));
+                return Ok(());
+            }
+            // Nothing running: this launch asks for its one authorization now.
+            // A menu-bar item whose only action stays greyed out is not a start.
+            let Some(endpoint) = app_endpoint() else {
+                anyhow::bail!("this machine has no machine-wide state directory");
+            };
+            let args = engine_args(&endpoint, std::process::id());
+            let answer = platform_mac::start_engine_elevated(&args)
+                .map_err(|_| ());
+            let after = after_ask(answer);
+            let url = match after {
+                AfterAsk::WatchEngine => {
+                    // The authorized engine publishes its endpoint a moment
+                    // after the dialog closes; wait for it rather than showing
+                    // a disabled item the user cannot use.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    loop {
+                        if let Some(url) = discover_panel_url() {
+                            break Some(url);
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+                // Dismissed or failed: nothing was started, so there is nothing
+                // to own, stop or show.
+                AfterAsk::ExitQuietly | AfterAsk::ExitWithError => return Ok(()),
+            };
+            tray_mac::run_client(url);
             Ok(())
         }
     }
