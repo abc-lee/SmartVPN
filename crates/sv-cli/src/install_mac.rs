@@ -36,7 +36,11 @@ pub const DAEMON_LABEL: &str = "com.smartvpn.engine";
 pub const DAEMON_PLIST: &str = "/Library/LaunchDaemons/com.smartvpn.engine.plist";
 /// launchd's own log for the daemon: what a failed bootstrap actually said, when
 /// the terminal that ran `boot` is long gone.
-pub const ENGINE_LOG: &str = "/Library/Logs/SmartVPN/engine.log";
+/// The daemon's own stdout/stderr. It must stay readable: this is the file a
+/// support run asks for, and a 0700 directory around it made every startup
+/// failure invisible. It carries no token - the panel URL with its token is
+/// written to `RUN_LOG`, which stays private.
+pub const ENGINE_LOG: &str = "/var/log/smartvpn-engine.log";
 /// The engine's tracing log, handed over as an environment variable so the job
 /// does not depend on the resolver's default.
 pub const RUN_LOG: &str = "/Library/Logs/SmartVPN/run.log";
@@ -168,7 +172,11 @@ pub fn plist_xml(bin: &Path, publish: &Path) -> String {
     keyed_string(&mut out, 1, "StandardErrorPath", ENGINE_LOG);
     out.push_str("    <key>ThrottleInterval</key>\n    <integer>10</integer>\n");
     out.push_str("    <key>EnvironmentVariables</key>\n    <dict>\n");
-    keyed_string(&mut out, 2, "SMARTVPN_LOG_FILE", RUN_LOG);
+    // `info` is what makes the daemon's own log a support artefact at all: with
+    // logging off, a start that hangs leaves an empty file and nothing to read.
+    // The log carries no token, so it can stay under /var/log; the panel URL is
+    // only ever written by a run that has SMARTVPN_LOG_FILE set explicitly.
+    keyed_string(&mut out, 2, "SMARTVPN_LOG", "info");
     keyed_string(&mut out, 2, "SMARTVPN_SCOPE", "all");
     out.push_str("    </dict>\n");
     out.push_str("</dict>\n</plist>\n");
@@ -839,15 +847,15 @@ mod tests {
     <key>ProcessType</key>
     <string>Background</string>
     <key>StandardOutPath</key>
-    <string>/Library/Logs/SmartVPN/engine.log</string>
+    <string>/var/log/smartvpn-engine.log</string>
     <key>StandardErrorPath</key>
-    <string>/Library/Logs/SmartVPN/engine.log</string>
+    <string>/var/log/smartvpn-engine.log</string>
     <key>ThrottleInterval</key>
     <integer>10</integer>
     <key>EnvironmentVariables</key>
     <dict>
-        <key>SMARTVPN_LOG_FILE</key>
-        <string>/Library/Logs/SmartVPN/run.log</string>
+        <key>SMARTVPN_LOG</key>
+        <string>info</string>
         <key>SMARTVPN_SCOPE</key>
         <string>all</string>
     </dict>

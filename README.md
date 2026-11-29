@@ -65,6 +65,38 @@ cd ui
 node build.mjs
 ```
 
+## macOS 安装与权限
+
+从 DMG 把 `SmartVPN.app` 拖进「应用程序」，双击运行。macOS 规定：创建 utun 虚拟网卡、修改系统路由表、写 `/etc/hosts` 都必须管理员身份，所以**每次启动都会弹出系统密码框**（系统会缓存几分钟，短时间内重复启动可能不再询问）——这是系统要求，不是程序自选。
+
+### 默认做法（推荐）
+
+每次启动弹一次系统密码，授权后程序的采集部分以管理员身份运行；系统会在几分钟内缓存这次授权，短时间内重复启动不再询问，超过缓存时间后仍会再问。点菜单栏「退出」，引擎、路由、hosts 托管段一起清理，机器恢复原样。程序不会自启；需要开机启动，自己把 App 加入「系统设置 → 通用 → 登录项与扩展」。
+
+### 想省掉密码（可选，有风险）
+
+把程序本身设为 setuid root，并限定只有管理员组能运行：
+
+```sh
+sudo chown root:admin "/Applications/SmartVPN.app/Contents/MacOS/smartvpn"
+sudo chmod 4750 "/Applications/SmartVPN.app/Contents/MacOS/smartvpn"
+```
+
+之后双击直接运行，不再询问密码。
+
+**风险，请读完再决定：**
+
+- setuid 的含义是"这个程序一运行就是 root"。**本机任何 admin 组成员都能以 root 权限调用它提供的能力**——接管或停止流量、改写 `/etc/hosts`、启停引擎；管理员本来就能用 `sudo`，所以这相当于把授权固化到程序上。
+- 属组设为 `admin` 时，只有管理员账号能启动它；如果属组是 `staff`（每个用户的主组），则**本机所有账号都能启动**，请不要那样设。
+- 只在你自己一个人控制、且信任机器上所有管理员账号的机器上这样做。多人共用或来路不明的账号存在时，保持默认的每次授权。
+
+恢复默认（改回每次询问）：
+
+```sh
+sudo chmod 755 "/Applications/SmartVPN.app/Contents/MacOS/smartvpn"
+sudo chown "$(whoami):admin" "/Applications/SmartVPN.app/Contents/MacOS/smartvpn"
+```
+
 ## 智能路由
 
 ![智能路由](docs/assets/smart-routing.png)
@@ -198,7 +230,7 @@ flowchart TD
 
 ## 已知限制
 
-- 仅 Windows x64（Wintun + Win32 路由/WFP）；macOS 分支在计划中。
+- Windows x64 使用 Wintun + Win32 路由/WFP；macOS 使用 utun + PF_ROUTE，两者的接管能力各自实现，其余代码共用一套。
 - 智能路由只匹配确切主机名，不做通配，也不枚举子域。
 - 不自建 DNS；如果系统解析器本身被污染，hosts 只能修应用侧。
 - 路由是易失的；进程被强杀后残留路由需重启或 `repair` 清理。

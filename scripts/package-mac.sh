@@ -28,7 +28,9 @@ original_search_list=
 search_list_added=0
 
 cleanup() {
-    restore_search_list
+    # The trap is armed before the helpers are defined; an early failure must not
+    # turn into "command not found" in the middle of the real error.
+    command -v restore_search_list >/dev/null 2>&1 && restore_search_list || true
     [ -n "$work" ] && rm -rf "$work"
     [ -n "$stage" ] && rm -rf "$stage"
     [ -n "$original_search_list" ] && rm -f "$original_search_list"
@@ -62,12 +64,25 @@ mkdir -p "$contents/MacOS"
 cp "$release_bin" "$bundle_bin"
 chmod 0755 "$bundle_bin"
 
+# The bundle's icon: the same artwork the Windows build embeds, built into an
+# .icns from the iconset checked into the repo. A Finder window with a generic
+# application icon reads as "something unpacked", not as an installed product.
+iconset="$root/assets/icons/smartvpn.iconset"
+if [ -d "$iconset" ]; then
+    mkdir -p "$contents/Resources"
+    iconutil -c icns "$iconset" -o "$contents/Resources/AppIcon.icns"
+else
+    echo "package-mac: missing $iconset" >&2
+    exit 1
+fi
+
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key><string>com.smartvpn.engine</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleName</key><string>SmartVPN</string>
     <key>CFBundleDisplayName</key><string>SmartVPN</string>
     <key>CFBundleExecutable</key><string>smartvpn</string>

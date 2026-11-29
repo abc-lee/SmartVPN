@@ -89,6 +89,12 @@ enum Cmd {
         /// Write {url, port, token, pid} here so a plain `smartvpn` can find us.
         #[arg(long)]
         publish: Option<std::path::PathBuf>,
+        /// macOS: stop when this pid (the app that started the engine) is gone.
+        /// A killed app must not leave a capture running, and the app is not
+        /// there to stop it. One poll every couple of seconds, then the
+        /// ordinary teardown.
+        #[arg(long)]
+        watch_parent: Option<u32>,
     },
     /// The one logon-task process: engine, control plane and tray in it.
     /// macOS: install, or report, the LaunchDaemon that runs `serve --tun` —
@@ -107,9 +113,6 @@ enum Cmd {
     },
     /// Ask a running engine to stop (it removes its routes and adapter).
     Quit,
-    /// macOS only: a user-session menu-bar item for an engine owned by another process.
-    #[cfg(target_os = "macos")]
-    Tray,
     /// Register the single logon task that runs `--boot`, so nothing here ever
     /// needs UAC again.
     Install {
@@ -316,29 +319,64 @@ fn stderr_should_redirect(attach_ok: bool, log_path: &Option<std::path::PathBuf>
     !attach_ok && log_path.is_some()
 }
 
-/// What a no-argument start does, decided from what the machine already has.
-/// On Windows the logon-task process owns the engine, panel and tray, so a
-/// double-click opens the panel and gets out of the way. On macOS the engine
-/// belongs to the root daemon and a user click owns the menu-bar item; a root
-/// start (the launchd install path or a hand run) keeps the open-panel/boot
-/// split.
+/// What a no-argument start does on Windows, decided from what the machine
+/// already has. The logon-task process owns the engine, panel and tray, so a
+/// double-click opens the panel and gets out of the way. macOS has no separate
+/// task: there the launch is [`decide_app_launch`], driven by privilege.
+#[cfg(not(target_os = "macos"))]
 enum StartAction {
     OpenPanel(String),
     Boot,
     Elevate,
-    #[cfg(target_os = "macos")]
-    Tray,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn decide_no_arg_start(published: Option<String>, admin: bool) -> StartAction {
-    #[cfg(target_os = "macos")]
-    if !admin {
-        return StartAction::Tray;
-    }
     match published {
         Some(url) => StartAction::OpenPanel(url),
         None if admin => StartAction::Boot,
         None => StartAction::Elevate,
+    }
+}
+
+/// The engine arguments the app's one authorization runs. This is the same
+/// engine mode a daemon would have had — capture, control plane, published
+/// endpoint — minus `--tray`, because the menu bar belongs to the user process
+/// that asked. `--watch-parent` is what keeps a crashed app from leaving a
+/// capture behind: the engine notices and takes its own exit path.
+#[cfg(target_os = "macos")]
+fn engine_args(publish: &std::path::Path, parent: u32) -> String {
+    format!(
+        "serve --tun --idle 0 --publish {} --watch-parent {parent}",
+        platform_mac::sh_quote(&publish.display().to_string())
+    )
+}
+
+/// Where a root engine publishes the endpoint the user's session reads back.
+#[cfg(target_os = "macos")]
+fn app_endpoint() -> Option<std::path::PathBuf> {
+    sv_model::paths::machine_file("engine.json")
+}
+
+/// What a double-click does, once this process's privilege is known.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg(target_os = "macos")]
+enum AppLaunch {
+    /// Already privileged: this process is the app *and* the engine.
+    InProcess,
+    /// Unprivileged: this process is the app, an elevated child is the engine.
+    GuiWithChild,
+}
+
+/// A fully-root AppKit process has no window-server session, so the menu bar
+/// would never appear. That is the whole reason the unprivileged launch keeps
+/// the GUI in the user's process and hands only the engine to root.
+#[cfg(target_os = "macos")]
+fn decide_app_launch(privilege: platform_mac::Privilege) -> AppLaunch {
+    use platform_mac::Privilege;
+    match privilege {
+        Privilege::Root | Privilege::Setuid => AppLaunch::InProcess,
+        Privilege::Unprivileged => AppLaunch::GuiWithChild,
     }
 }
 
@@ -363,29 +401,301 @@ fn open_panel(url: &str) {
     }
 }
 
-#[cfg(not(windows))]
+/// A build with neither Win32 nor AppKit has no handler to hand the URL to, so
+/// the address is printed and the engine keeps the panel. macOS is not here on
+/// purpose: its panel is opened only by the menu-bar item's `打开设置`.
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn open_panel(url: &str) {
     println!("panel: {url}");
 }
 
-/// The user-session menu-bar item: no capture, no control host, no engine
-/// lock. The AppKit item lives on this process's main thread and discovers
-/// whichever engine is published; `退出` leaves that engine alone.
+/// Hands a URL to the session's default handler. The child is reaped on its own
+/// thread: `/usr/bin/open` exits as soon as the browser has the URL, and a
+/// process that lives for days must not keep a zombie per click.
 #[cfg(target_os = "macos")]
-fn tray_client() -> Result<()> {
-    tray_mac::run_client();
-    Ok(())
+fn open_url(url: &str) {
+    match std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("open {url}: {e}"),
+    }
 }
 
-/// The tray's `启动引擎`: the same one elevation the no-argument path asks
-/// for, reaching `platform_mac` through the shared `relaunch_elevated`.
+/// The macOS double-click, end to end: no daemon, no install step, no login
+/// item, one binary.
+///
+/// * Already privileged (`sudo`, or a setuid install): this process is the app
+///   and the engine both — menu bar, panel and capture in one.
+/// * Unprivileged: this process keeps the GUI (a root AppKit process has no
+///   window-server session, so the menu bar would silently not appear) and the
+///   engine is the elevated child the one authorization starts.
 #[cfg(target_os = "macos")]
-fn tray_start_engine() {
-    match relaunch_elevated("--boot") {
-        Ok(true) => eprintln!("tray: elevation accepted — the LaunchDaemon is taking over"),
-        Ok(false) => eprintln!("tray: elevation declined — no engine was started"),
-        Err(e) => eprintln!("tray: cannot relaunch elevated: {e}"),
+async fn launch_app() -> Result<()> {
+    match decide_app_launch(platform_mac::privilege()) {
+        AppLaunch::InProcess => run_app().await,
+        AppLaunch::GuiWithChild => {
+            // An engine from an earlier run is attached to, not duplicated:
+            // `None` is what makes the item ask for its one authorization.
+            tray_mac::run_client(discover_panel_url());
+            Ok(())
+        }
     }
+}
+
+/// The app itself, in this process: engine, panel and menu-bar item. `serve`
+/// publishes the endpoint because this run is root, and its own exit path —
+/// routes, hosts block and engine lock — is the only shutdown there is.
+#[cfg(target_os = "macos")]
+async fn run_app() -> Result<()> {
+    serve(None, 0, true, false, true, 0, None, None).await
+}
+
+/// One step of `退出` in the app that owns a child engine. Pure, because the
+/// order is the whole requirement: the machine is put back *before* the
+/// menu-bar item is allowed to disappear.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QuitStep {
+    /// `/api/quit` with the published token, or the identity-checked pid stop
+    /// when there is none: the engine's own exit path, not a kill.
+    StopEngine,
+    /// Until its control port is closed and its pid is gone — routes removed,
+    /// hosts block cleared, engine lock released.
+    WaitGone,
+    /// Only now close the app.
+    ExitApp,
+}
+
+#[cfg(target_os = "macos")]
+const APP_QUIT_ORDER: [QuitStep; 3] = [QuitStep::StopEngine, QuitStep::WaitGone, QuitStep::ExitApp];
+
+/// What the app does with the answer to its one authorization. Declining starts
+/// nothing: no engine, no icon, no half state.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AfterAsk {
+    /// Authorized: watch for the engine to publish, then behave normally.
+    WatchEngine,
+    /// Dismissed: no engine was started, so there is nothing to own or stop.
+    ExitQuietly,
+    /// Answered and the command failed: same exit, with the reason logged.
+    ExitWithError,
+}
+
+#[cfg(target_os = "macos")]
+fn after_ask(answer: Result<bool, ()>) -> AfterAsk {
+    match answer {
+        Ok(true) => AfterAsk::WatchEngine,
+        Ok(false) => AfterAsk::ExitQuietly,
+        Err(()) => AfterAsk::ExitWithError,
+    }
+}
+
+/// Stops the engine this app started, through the verified stop path, and waits
+/// for it to be gone. `退出` calls this before the menu-bar item closes: the
+/// routes, the hosts block and the engine lock all belong to that child.
+///
+/// The endpoint file is the authority on which process to stop — it names the
+/// pid and sits beside the token — so nothing is guessed from a process name.
+#[cfg(target_os = "macos")]
+fn stop_engine_now() -> Result<(), String> {
+    let Some(endpoint) = app_endpoint() else {
+        return Ok(());
+    };
+    let text = match std::fs::read_to_string(&endpoint) {
+        Ok(text) => text,
+        // No endpoint: nothing was ever started, so there is nothing to stop.
+        Err(_) => return Ok(()),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return Ok(());
+    };
+    let Some(pid) = v["pid"].as_u64().map(|pid| pid as u32) else {
+        return Ok(());
+    };
+    if !pid_alive(pid) {
+        return Ok(());
+    }
+    if let Some(engine) = engine_at_endpoint(&endpoint) {
+        // Healthy: `/api/quit` with the token, else the identity-checked
+        // signal — both are the engine's own teardown, not a kill.
+        return stop_external_engine(&engine);
+    }
+    // A live pid whose control port is silent is the stalled case. The identity
+    // check is what makes ending it safe; anything unproven stays untouched.
+    let port = v["port"].as_u64().unwrap_or(0) as u16;
+    let engine = PublishedEngine {
+        pid,
+        port,
+        token: panel_token(&endpoint),
+    };
+    let proven = stalled_engine_pid(&engine)?;
+    kill_stalled_engine(proven)
+}
+
+/// How often the engine asks whether the app that started it is still there.
+/// Two seconds: a crash costs at most one poll of capture, and an idle engine
+/// pays two cheap syscalls for it.
+#[cfg(target_os = "macos")]
+const PARENT_POLL: Duration = Duration::from_secs(2);
+
+/// Whether the app that started this engine is gone: its pid is dead, or a
+/// different program has taken the number.
+fn parent_watch_decision(alive: bool, same_image: bool) -> bool {
+    !alive || !same_image
+}
+
+/// macOS: the engine's side of "do not outlive the app". A killed app is not
+/// there to stop its child, so the child watches: once the pid it was told to
+/// watch is gone — or belongs to another program — it asks itself to stop, and
+/// the ordinary teardown (`/api/quit`, SIGTERM and the watchdog all reach the
+/// same flag) removes the routes and the hosts block.
+#[cfg(target_os = "macos")]
+fn spawn_parent_watch(parent: u32) {
+    tokio::spawn(async move {
+        let ours = std::env::current_exe().ok();
+        loop {
+            let alive = pid_alive(parent);
+            let same = match (&ours, process_image_path(parent)) {
+                (Some(exe), Some(image)) => same_path(&image, exe),
+                // Alive but unreadable is not proof of anything: a recycled
+                // pid would have to be alive *and* readable to fool this.
+                _ => true,
+            };
+            if parent_watch_decision(alive, same) {
+                eprintln!("engine: the app that started this engine is gone; stopping");
+                request_quit();
+                return;
+            }
+            tokio::time::sleep(PARENT_POLL).await;
+        }
+    });
+}
+
+/// The pid of the engine that is answering right now — the fact a launch needs
+/// *before* it asks for root, so it can tell afterwards whether an engine is one
+/// it caused. A stale endpoint file answers `None`: its pid is not an engine
+/// anybody is running.
+#[cfg(target_os = "macos")]
+fn published_engine_pid() -> Option<u32> {
+    engine_at_endpoint(&app_endpoint()?).map(|engine| engine.pid)
+}
+
+/// Whether a launch that is about to close should stop the published engine.
+/// Only the one it caused: a pid that was already publishing before the dialog
+/// is somebody else's working engine — a second double-click — and stopping it
+/// would take the user's traffic down with the duplicate window.
+#[cfg(target_os = "macos")]
+fn stop_own_engine(before: Option<u32>, now: Option<u32>) -> bool {
+    now.is_some() && now != before
+}
+
+/// The environment a setuid caller controls. Every `SMARTVPN_*` is one: they
+/// pick the hosts file, the policy, the node groups, the capture scope and the
+/// log destination, which is exactly the set of decisions a local user must not
+/// be able to make for a process that runs as root.
+#[cfg(target_os = "macos")]
+fn caller_controlled_var(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with("SMARTVPN_")
+}
+
+#[cfg(target_os = "macos")]
+fn scrub_caller_env() {
+    let names: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| caller_controlled_var(name))
+        .collect();
+    for name in names {
+        std::env::remove_var(name);
+    }
+}
+
+/// What a setuid launch must settle before anything reads a path: drop the
+/// caller's `SMARTVPN_*` overrides, and point `HOME` at the invoking user's
+/// real account instead of whatever the caller exported. Root already resolves
+/// the machine-wide state, policy and log paths, so nothing else needs forcing.
+///
+/// Everything this reads happens before the first environment or path lookup in
+/// `main`; a guard that ran later would be decoration.
+#[cfg(target_os = "macos")]
+fn guard_setuid_launch() -> platform_mac::Privilege {
+    let privilege = platform_mac::privilege();
+    if privilege == platform_mac::Privilege::Setuid {
+        scrub_caller_env();
+        // SAFETY: `getuid` takes no arguments and touches no memory we own.
+        let uid = unsafe { libc::getuid() };
+        match platform_mac::account_home(uid) {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        eprintln!("setuid: caller's SMARTVPN_* environment cleared; machine-scoped paths only");
+    }
+    privilege
+}
+
+/// The CLI verbs as one flat list, so the setuid refusal is a table instead of
+/// a `match` sprinkled through the dispatcher.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg(target_os = "macos")]
+enum Verb {
+    Probe,
+    Sub,
+    Repair,
+    Conns,
+    Serve,
+    Boot,
+    Quit,
+    Install,
+    TunSmoke,
+    TunRelay,
+}
+
+#[cfg(target_os = "macos")]
+fn verb_of(cmd: &Cmd) -> Verb {
+    match cmd {
+        Cmd::Probe { .. } => Verb::Probe,
+        Cmd::Sub { .. } => Verb::Sub,
+        Cmd::Repair => Verb::Repair,
+        Cmd::Conns { .. } => Verb::Conns,
+        Cmd::Serve { .. } => Verb::Serve,
+        Cmd::Boot { .. } => Verb::Boot,
+        Cmd::Quit => Verb::Quit,
+        Cmd::Install { .. } => Verb::Install,
+        Cmd::TunSmoke { .. } => Verb::TunSmoke,
+        Cmd::TunRelay { .. } => Verb::TunRelay,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verb_name(verb: Verb) -> &'static str {
+    match verb {
+        Verb::Probe => "probe",
+        Verb::Sub => "sub",
+        Verb::Repair => "repair",
+        Verb::Conns => "conns",
+        Verb::Serve => "serve",
+        Verb::Boot => "boot",
+        Verb::Quit => "quit",
+        Verb::Install => "install",
+        Verb::TunSmoke => "tun-smoke",
+        Verb::TunRelay => "tun-relay",
+    }
+}
+
+/// Whether a setuid launch must refuse this verb. These rewrite routing or
+/// state, or signal a root process, on behalf of whoever happened to execute
+/// the file. A setuid launch keeps exactly one privilege path worth having —
+/// the app, i.e. the no-argument launch and its `serve` — and an operator who
+/// means the rest runs them as real root (`sudo`), where `getuid()` is 0.
+#[cfg(target_os = "macos")]
+fn verb_refused_by_setuid(verb: Verb) -> bool {
+    matches!(
+        verb,
+        Verb::Repair | Verb::Boot | Verb::Quit | Verb::Install | Verb::TunSmoke | Verb::TunRelay
+    )
 }
 
 /// The wintun driver, compiled into the exe: a release is one executable, and
@@ -488,7 +798,7 @@ async fn boot() -> Result<()> {
         // machine-wide by intent: every process the user starts goes through the
         // tunnel.
         std::env::set_var("SMARTVPN_SCOPE", "all");
-        serve(None, 0, true, false, true, 0, None).await
+        serve(None, 0, true, false, true, 0, None, None).await
     }
 }
 
@@ -555,6 +865,13 @@ fn spawn_log_guard(path: std::path::PathBuf) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // macOS: first statement in the process, before any log setting, state
+    // path or policy is resolved. A 4755 binary runs as root for whoever
+    // executes it, so the caller's environment must be gone before anything
+    // reads it, and the mode must be known before the dispatcher may refuse an
+    // operator verb. Nothing else on any platform is affected.
+    #[cfg(target_os = "macos")]
+    let privilege = guard_setuid_launch();
     // Persistent logging is opt-in. A resident VPN must not fill the system
     // drive by default; `%ProgramData%\SmartVPN\log.cfg` (or SMARTVPN_LOG)
     // turns it on for diagnosis. `info` also enables the memory sampler.
@@ -643,65 +960,86 @@ async fn main() -> Result<()> {
         },
         // Double-click with no arguments.
         None => {
-            // The process that just installed this build started us: go
-            // straight to the engine. Waiting for a published endpoint here
-            // would watch a panel that does not exist yet, and asking for
-            // elevation again would hand the machine to a third copy.
-            if update::applying() {
-                skill::sync_current_user();
-                return boot().await;
-            }
             skill::sync_current_user();
-            let admin = running_as_admin();
-            // A root start keeps the old wait: the launchd job can still be
-            // bringing the adapter up. A user click owns the tray now, and
-            // that item's status poll picks the engine up whenever it appears.
-            #[cfg(not(target_os = "macos"))]
-            if published_engine().is_none() {
-                let _ = wait_for_published_engine(Duration::from_secs(20));
-            }
+            // macOS: one process, one implementation. The app is either
+            // already privileged — root, setuid, or the copy the one
+            // authorization started — and runs here, or it asks once and
+            // exits. No daemon, no install step, no login item.
             #[cfg(target_os = "macos")]
-            if admin && published_engine().is_none() {
-                let _ = wait_for_published_engine(Duration::from_secs(20));
-            }
-            // A panel is only worth opening where there is a token to open it
-            // with; a tokenless engine still sends a root start to `boot`, which
-            // is refused by the engine lock rather than double-hosted.
-            return match decide_no_arg_start(published_engine().and_then(|e| e.panel_url()), admin)
             {
-                // The engine owns the tray, the routes and the panel already:
-                // show its page and get out of the way. A second tray would
-                // duplicate the icon, and a tray that quits must not stop an
-                // engine this process never started.
-                StartAction::OpenPanel(url) => {
-                    open_panel(&url);
-                    Ok(())
+                // The process that just installed this build started us: go
+                // straight to the engine.
+                if update::applying() {
+                    return run_app().await;
                 }
-                // Already elevated — the task, or a hand run: take the machine.
-                StartAction::Boot => boot().await,
-                // Nothing is running: one elevation, and the elevated copy is
-                // the process that runs. Everything else stays unprivileged.
-                StartAction::Elevate => match relaunch_elevated("--boot") {
-                    Ok(true) => {
-                        eprintln!("elevation: a second, elevated instance is starting");
+                return launch_app().await;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // The process that just installed this build started us: go
+                // straight to the engine. Waiting for a published endpoint here
+                // would watch a panel that does not exist yet, and asking for
+                // elevation again would hand the machine to a third copy.
+                if update::applying() {
+                    return boot().await;
+                }
+                let admin = running_as_admin();
+                // The logon task's engine can still be bringing the adapter
+                // up; a double-click waits it out.
+                if published_engine().is_none() {
+                    let _ = wait_for_published_engine(Duration::from_secs(20));
+                }
+                // A panel is only worth opening where there is a token to open
+                // it with; a tokenless engine still sends a root start to
+                // `boot`, which is refused by the engine lock rather than
+                // double-hosted.
+                return match decide_no_arg_start(
+                    published_engine().and_then(|e| e.panel_url()),
+                    admin,
+                ) {
+                    // The engine owns the tray, the routes and the panel
+                    // already: show its page and get out of the way.
+                    StartAction::OpenPanel(url) => {
+                        open_panel(&url);
                         Ok(())
                     }
-                    Ok(false) => {
-                        eprintln!("elevation: declined or unavailable — the panel alone cannot capture traffic");
-                        std::process::exit(1);
-                    }
-                    Err(e) => {
-                        eprintln!("elevation: cannot relaunch: {e}");
-                        std::process::exit(1);
-                    }
-                },
-                // The installed macOS product: a menu-bar item in this
-                // session, a root daemon doing the capture.
-                #[cfg(target_os = "macos")]
-                StartAction::Tray => tray_client(),
-            };
+                    // Already elevated — the task, or a hand run: take the
+                    // machine.
+                    StartAction::Boot => boot().await,
+                    // Nothing is running: one elevation, and the elevated copy
+                    // is the process that runs.
+                    StartAction::Elevate => match relaunch_elevated("--boot") {
+                        Ok(true) => {
+                            eprintln!("elevation: a second, elevated instance is starting");
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            eprintln!("elevation: declined or unavailable — the panel alone cannot capture traffic");
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            eprintln!("elevation: cannot relaunch: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                };
+            }
         }
     };
+    // A setuid binary runs as root for whoever executes it. The verbs that
+    // rewrite routing or state, or signal a root process, are an operator's,
+    // not a caller's; the app's own launch — the no-argument branch above —
+    // never reaches this check, and real root (`getuid() == 0`) is unaffected.
+    #[cfg(target_os = "macos")]
+    if privilege == platform_mac::Privilege::Setuid {
+        let verb = verb_of(&cmd);
+        if verb_refused_by_setuid(verb) {
+            anyhow::bail!(
+                "{}: this is a setuid launch, not root; refusing. Run it with sudo when you mean it",
+                verb_name(verb)
+            );
+        }
+    }
     match cmd {
         Cmd::Probe { sub, live } => probe(&sub, live).await,
         Cmd::Sub { url } => sub_cmd(&url).await,
@@ -745,8 +1083,6 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        #[cfg(target_os = "macos")]
-        Cmd::Tray => tray_client(),
         Cmd::Install { uninstall } => {
             // macOS has no scheduled task: the same verb reaches the
             // LaunchDaemon installer, and its `--uninstall` removes it.
@@ -787,9 +1123,28 @@ async fn main() -> Result<()> {
                 boot().await
             }
         }
-        Cmd::Serve { url, idle, tun, fake_node, tray, port, publish } => {
+        Cmd::Serve {
+            url,
+            idle,
+            tun,
+            fake_node,
+            tray,
+            port,
+            publish,
+            watch_parent,
+        } => {
             skill::sync_current_user();
-            serve(url, idle, tun, fake_node, tray, port, publish).await
+            serve(
+                url,
+                idle,
+                tun,
+                fake_node,
+                tray,
+                port,
+                publish,
+                watch_parent,
+            )
+            .await
         }
         Cmd::TunSmoke {
             dest,
@@ -1598,7 +1953,7 @@ struct EngineState {
 /// retry behind it.
 fn sync_hosts_if_allowed() {
     if sv_model::paths::is_root() || std::env::var_os("SMARTVPN_HOSTS").is_some() {
-        sync_hosts_if_allowed();
+        sv_net::hosts_sync::sync_now();
     } else {
         sv_net::hosts_sync::note_unprivileged();
     }
@@ -2099,10 +2454,10 @@ fn running_as_admin() -> bool {
     }
 }
 
-/// Asks Windows to start this executable again with the "runas" verb and the
-/// given arguments. Returns true when the request was accepted, so the caller
-/// can exit and leave the machine to the elevated instance.
-#[cfg(not(windows))]
+/// Asks the host to start this executable again with administrator rights and
+/// waits for that command. Windows uses it for the logon-task install; macOS
+/// does not, because its app launch runs in place ([`launch_app`]).
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn relaunch_elevated(args: &str) -> Result<bool> {
     platform_mac::relaunch_elevated(args).map_err(anyhow::Error::msg)
 }
@@ -3270,9 +3625,15 @@ fn pid_alive(pid: u32) -> bool {
 
 #[cfg(not(windows))]
 fn pid_alive(pid: u32) -> bool {
-    // `kill(pid, 0)` is the question without the signal: 0 means the process
-    // is there, anything else (ESRCH) means it is gone.
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    // `kill(pid, 0)` is the question without the signal. Success means it is
+    // there; `EPERM` means it is there and belongs to somebody else — the root
+    // engine, seen from the user's session that launched this app — and only
+    // `ESRCH` means gone. Reading `EPERM` as "gone" made every root engine
+    // invisible to the session that is supposed to reach it.
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// The live engine, or `None` when nothing live is published. Windows keeps the
@@ -3450,6 +3811,7 @@ fn remove_legacy_shortcut() {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn wait_for_published_engine(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -4542,8 +4904,20 @@ async fn serve(
     tray: bool,
     port: u16,
     publish: Option<std::path::PathBuf>,
+    watch_parent: Option<u32>,
 ) -> Result<()> {
     spawn_memory_log();
+    // A killed app cannot stop its engine, so the engine watches it instead.
+    // Armed before the takeover: a parent that dies during startup must leave
+    // nothing capturing, and this is the same flag `/api/quit` sets.
+    #[cfg(target_os = "macos")]
+    if let Some(parent) = watch_parent {
+        spawn_parent_watch(parent);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if watch_parent.is_some() {
+        eprintln!("--watch-parent is a macOS lifecycle flag; ignored on this platform");
+    }
     // An elevated run is machine-scoped by nature: publish the endpoint and use
     // the shared profile, whether it was started from a task or a double-click.
     let publish = publish.or_else(|| running_as_admin().then(publish_path).flatten());
@@ -5400,9 +5774,8 @@ async fn serve(
         });
     }
     println!(
-        "control: http://127.0.0.1:{}/#t={} (idle {}s)",
+        "control: http://127.0.0.1:{}/ (token in the token file; idle {}s)",
         addr.port(),
-        token,
         idle
     );
 
@@ -6348,6 +6721,54 @@ mod tests {
     /// The routing snapshot and the curve store are process-wide, so the tests
     /// that publish one must not run against each other.
     static ROUTING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// An allowed startup sync must reach the hosts writer. When
+    /// `SMARTVPN_HOSTS` (or root) makes the write legal, the permission gate
+    /// used to call itself: the first real write on macOS overflowed the stack
+    /// before the engine could publish its control endpoint, so the daemon
+    /// restarted forever. A stale managed block in the temp hosts file proves
+    /// the writer actually ran, not merely that the gate returned.
+    #[test]
+    fn an_allowed_startup_sync_reaches_the_writer_instead_of_recursing() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sv-sync-allowed-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        std::fs::write(
+            &hosts,
+            format!(
+                "127.0.0.1 localhost\n{}\n",
+                sv_smart::block(&[sv_smart::Entry {
+                    ip: "127.0.0.2".parse().unwrap(),
+                    names: vec!["sync-recursion.example".to_string()],
+                }])
+            ),
+        )
+        .unwrap();
+        std::env::set_var("SMARTVPN_HOSTS", &hosts);
+        // An empty live model: the sync must take the stale block back out.
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+        sync_hosts_if_allowed();
+        let outcome = sv_net::hosts_sync::last_outcome().expect("a startup sync ran");
+        assert!(outcome.applied, "the allowed sync must reach the writer: {outcome:?}");
+        let text = std::fs::read_to_string(&hosts).unwrap();
+        assert!(
+            !text.contains(sv_smart::START_MARKER),
+            "the stale managed block must be cleared by this sync: {text}"
+        );
+        std::env::remove_var("SMARTVPN_HOSTS");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn startup_removes_a_legacy_curve_file() {
@@ -8018,36 +8439,191 @@ mod tests {
         );
     }
 
-    /// A double-click must not put a second tray on the desktop next to the
-    /// engine's own, and must not stop an engine it did not start. With
-    /// nothing running it asks for elevation exactly once.
+    /// A double-click has two shapes and no third: privileged runs in place,
+    /// unprivileged keeps the GUI in the user's process and hands only the
+    /// engine to root. A fully-root AppKit process has no window-server session,
+    /// so "run the whole app as root" is exactly the shape that must not exist.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn a_double_click_reuses_the_running_engine_or_asks_for_one_boot() {
-        let url = "http://127.0.0.1:17890/#t=t";
-        #[cfg(target_os = "macos")]
-        {
-            // The installed product is a menu-bar item plus a root daemon:
-            // a user click owns the item, never the capture. Root keeps the
-            // panel/boot split, including the wait for a published engine.
-            assert!(matches!(
-                decide_no_arg_start(Some(url.into()), false),
-                StartAction::Tray
-            ));
-            assert!(matches!(decide_no_arg_start(None, false), StartAction::Tray));
-            assert!(
-                matches!(decide_no_arg_start(Some(url.into()), true), StartAction::OpenPanel(u) if u == url),
-                "a root start still opens the panel"
-            );
-            assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
+    fn a_double_click_runs_in_place_or_keeps_the_gui_in_the_user_session() {
+        use platform_mac::Privilege;
+        assert_eq!(decide_app_launch(Privilege::Root), AppLaunch::InProcess);
+        assert_eq!(decide_app_launch(Privilege::Setuid), AppLaunch::InProcess);
+        assert_eq!(
+            decide_app_launch(Privilege::Unprivileged),
+            AppLaunch::GuiWithChild
+        );
+    }
+
+    /// The one authorization runs the engine, not an installer: the same engine
+    /// mode a daemon would have had — publishing where the user's session reads
+    /// it, watching the app that started it, and with no `--tray` because the
+    /// menu bar stays in the user's process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_authorized_start_is_an_engine_and_not_an_install() {
+        let publish = std::path::Path::new("/Library/Application Support/SmartVPN/engine.json");
+        let args = engine_args(publish, 4242);
+        assert_eq!(
+            args,
+            "serve --tun --idle 0 --publish '/Library/Application Support/SmartVPN/engine.json' --watch-parent 4242"
+        );
+        for forbidden in ["--boot", "--tray", "--install"] {
+            assert!(!args.contains(forbidden), "{args}");
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert!(
-                matches!(decide_no_arg_start(Some(url.into()), false), StartAction::OpenPanel(u) if u == url),
-                "the panel is opened, not re-hosted, and the engine stays up"
-            );
-            assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
-            assert!(matches!(decide_no_arg_start(None, false), StartAction::Elevate));
+        // The flag set is the CLI's, not a string this code invented: the same
+        // tokens, unquoted, have to parse.
+        let parsed = Cli::try_parse_from([
+            "smartvpn",
+            "serve",
+            "--tun",
+            "--idle",
+            "0",
+            "--publish",
+            "/Library/Application Support/SmartVPN/engine.json",
+            "--watch-parent",
+            "4242",
+        ])
+        .expect("the app's engine command line parses");
+        assert!(matches!(
+            parsed.cmd,
+            Some(Cmd::Serve {
+                tun: true,
+                idle: 0,
+                tray: false,
+                watch_parent: Some(4242),
+                ..
+            })
+        ));
+    }
+
+    /// A quote inside the publish path must not become a second shell argument.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quote_in_the_publish_path_cannot_end_the_argument() {
+        assert_eq!(platform_mac::sh_quote("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(platform_mac::sh_quote("/tmp/it's"), r#"'/tmp/it'\''s'"#);
+    }
+
+    /// `退出` puts the machine back before the icon goes away: the engine is
+    /// stopped and confirmed gone first, and only then does the app close.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quit_stops_the_engine_before_closing_the_app() {
+        assert_eq!(APP_QUIT_ORDER[0], QuitStep::StopEngine);
+        assert_eq!(APP_QUIT_ORDER[1], QuitStep::WaitGone);
+        assert_eq!(APP_QUIT_ORDER[2], QuitStep::ExitApp);
+    }
+
+    /// A dismissed dialog starts nothing at all: no engine, no icon, no half
+    /// state. The exit is quiet, because the user's answer was "no".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_declined_authorization_leaves_nothing_running() {
+        assert_eq!(after_ask(Ok(true)), AfterAsk::WatchEngine);
+        assert_eq!(after_ask(Ok(false)), AfterAsk::ExitQuietly);
+        assert_eq!(after_ask(Err(())), AfterAsk::ExitWithError);
+    }
+
+    /// A killed app cannot stop its engine, so the engine watches the app. A
+    /// dead pid, or the number belonging to another program, both mean nobody
+    /// is going to stop it: it takes its own exit path.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_engine_whose_app_died_stops_itself() {
+        assert!(!parent_watch_decision(true, true), "the app is still there");
+        assert!(parent_watch_decision(true, false), "the pid was recycled");
+        assert!(parent_watch_decision(false, true), "the app is gone");
+        assert!(parent_watch_decision(false, false));
+    }
+
+    /// A setuid launch is root for whoever ran the file. The verbs that rewrite
+    /// routing or state, or stop a root process, are an operator's: they must
+    /// refuse unless the caller is real root. The app's own path — the
+    /// no-argument launch and its `serve` — is not one of them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setuid_launch_refuses_the_operator_verbs() {
+        let refused = [
+            Verb::Repair,
+            Verb::Boot,
+            Verb::Quit,
+            Verb::Install,
+            Verb::TunSmoke,
+            Verb::TunRelay,
+        ];
+        let allowed = [Verb::Serve, Verb::Probe, Verb::Sub, Verb::Conns];
+        for verb in refused {
+            assert!(verb_refused_by_setuid(verb), "{}", verb_name(verb));
+        }
+        for verb in allowed {
+            assert!(!verb_refused_by_setuid(verb), "{}", verb_name(verb));
+        }
+        // The dispatcher's own mapping, not a second list kept in a test.
+        assert_eq!(verb_of(&Cmd::Repair), Verb::Repair);
+        assert_eq!(verb_of(&Cmd::Quit), Verb::Quit);
+        assert_eq!(
+            verb_of(&Cmd::Boot {
+                uninstall: true,
+                status: false,
+                print: false
+            }),
+            Verb::Boot
+        );
+        assert_eq!(verb_of(&Cmd::Install { uninstall: false }), Verb::Install);
+        assert!(!verb_refused_by_setuid(verb_of(&Cmd::Serve {
+            url: None,
+            idle: 0,
+            tun: true,
+            fake_node: false,
+            tray: true,
+            port: 0,
+            publish: None,
+            watch_parent: None,
+        })));
+    }
+
+    /// A launch that failed to bring its own engine up must not stop somebody
+    /// else's: only a pid that appeared after the dialog is this launch's to
+    /// end. A duplicate double-click therefore leaves the first engine alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_launch_only_stops_an_engine_it_started() {
+        assert!(!stop_own_engine(None, None), "nothing was started");
+        assert!(stop_own_engine(None, Some(900)), "a new engine appeared");
+        assert!(
+            !stop_own_engine(Some(900), Some(900)),
+            "the engine was already publishing before the dialog"
+        );
+        assert!(stop_own_engine(Some(900), Some(901)), "a different engine");
+        assert!(
+            !stop_own_engine(Some(900), None),
+            "the engine it started never published; its parent watch ends it"
+        );
+    }
+
+    /// The environment a setuid caller controls is the `SMARTVPN_*` family: it
+    /// names the hosts file, the policy, the node groups, the capture scope and
+    /// the log. `HOME` is answered from the password entry instead, and `PATH`
+    /// is left alone because nothing here resolves a program by name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setuid_launch_scrubs_the_callers_environment() {
+        for name in [
+            "SMARTVPN_HOSTS",
+            "SMARTVPN_POLICY",
+            "SMARTVPN_LOG",
+            "SMARTVPN_LOG_FILE",
+            "SMARTVPN_SCOPE",
+            "SMARTVPN_NODEGROUPS",
+            "SMARTVPN_SMART",
+            "SMARTVPN_CN_TABLE",
+            "SMARTVPN_UPDATE",
+        ] {
+            assert!(caller_controlled_var(std::ffi::OsStr::new(name)), "{name}");
+        }
+        for name in ["HOME", "PATH", "USER", "SMARTVPN", "smartvpn_hosts"] {
+            assert!(!caller_controlled_var(std::ffi::OsStr::new(name)), "{name}");
         }
     }
 

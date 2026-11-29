@@ -116,11 +116,13 @@ pub fn log_file() -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 pub fn log_file() -> Option<PathBuf> {
-    let dir = if is_root() {
-        PathBuf::from("/Library/Logs").join(DIR_NAME)
-    } else {
-        home()?.join("Library").join("Logs").join(DIR_NAME)
-    };
+    // Root's log is the file support reads: same path launchd sends stdout to,
+    // so a crash and its own log lines end up together. It carries no secret -
+    // the panel URL is logged without its token. A user run keeps its own log.
+    if is_root() {
+        return Some(PathBuf::from("/var/log/smartvpn-engine.log"));
+    }
+    let dir = home()?.join("Library").join("Logs").join(DIR_NAME);
     Some(dir.join("run.log"))
 }
 
