@@ -512,7 +512,7 @@ impl FlowControl {
         !g.marked()
             && g.latch == FlowLatch::ProbePending
             && g.latched_at
-                .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(PROBE_PENDING_MAX_MS))
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(PROBE_PENDING_MAX_MS))
     }
 
     /// Applies §14.5's disposition column under the grace lock and returns what
@@ -1394,7 +1394,9 @@ pub fn sweep_latched(now: Instant, cap: usize) -> usize {
                 if g.marked() {
                     silence_expired(&c, g.superseded_at, now, LATCHED_FLOW_MAX_MS)
                 } else {
-                    overdue(g.latched_at, now, PROBE_PENDING_MAX_MS)
+                    // One rule for the unmarked ProbePending bound: the flow's own
+                    // §19.3 eligibility test, not a second copy of it here.
+                    c.probe_pending_overdue(now)
                 }
             }
             FlowLatch::Superseded => silence_expired(&c, g.superseded_at, now, LATCHED_FLOW_MAX_MS),
@@ -1825,14 +1827,18 @@ pub fn note_flow_outcome(id: u64, latch: FlowLatch, now: Instant) -> bool {
 /// that did not join this round is never labelled by its outcome, and neither is a
 /// joiner whose route was published under a different rev: that round answers
 /// another selection, and handing its verdict to a stale-rev flow invents a verdict
-/// for an intent it never made. A marked flow keeps its mark, and an already
-/// terminal flow keeps its verdict ([`FlowControl::note_outcome`]).
+/// for an intent it never made. A joiner the publication wake has already re-armed
+/// to `Normal` is likewise not covered: it stopped waiting on this round, so a join
+/// set that still remembers its id must not terminalize a resting flow with a pass
+/// it no longer joined — the label path obeys the same rule as [`disposition`]. A
+/// marked flow (`Superseded`) is still covered, and an already terminal flow keeps
+/// its verdict ([`FlowControl::note_outcome`]).
 ///
 /// This is a label, not a close: the pass closes through
 /// [`cancel_unhealthy_scope`], and the pool closes what it pooled. Returns how
 /// many of the covered joiners were still registered.
 pub fn note_round_outcome(slot: &crate::probe::RoundOutcome, latch: FlowLatch, now: Instant) -> usize {
-    let flows: Vec<Arc<FlowControl>> = {
+    let covered: Vec<Arc<FlowControl>> = {
         let r = registry().lock().unwrap_or_else(|e| e.into_inner());
         slot.join_set
             .iter()
@@ -1840,6 +1846,17 @@ pub fn note_round_outcome(slot: &crate::probe::RoundOutcome, latch: FlowLatch, n
             .filter(|c| c.meta.identity.covered_by(slot))
             .collect()
     };
+    // Same discipline as [`note_scope_outcome`]: the registry guard is released
+    // before the grace latch is read, so the registry lock never nests inside a
+    // flow's grace lock. Drop the covered joiners the wake has already returned to
+    // `Normal` — they are no longer waiting on this round, so its verdict is not
+    // theirs. [`disposition`] already refuses to cover such a flow; this is that
+    // rule on the label path. A marked flow (`Superseded`) is kept, so it can still
+    // take the pass's `Committed` (§14.5).
+    let flows: Vec<Arc<FlowControl>> = covered
+        .into_iter()
+        .filter(|c| c.grace().latch != FlowLatch::Normal)
+        .collect();
     for c in &flows {
         c.note_outcome(latch, now);
     }
@@ -3577,6 +3594,7 @@ mod tests {
     fn a_round_outcome_never_reaches_a_stale_rev_joiner() {
         let t0 = Instant::now();
         let (_guard, covered) = register_flow(smart_meta("cover-rev.example"));
+        assert!(covered.arm_probe(t0), "the covered control is waiting on this round");
         let stale = |latch: Option<FlowLatch>| {
             let mut meta = smart_meta("cover-rev.example");
             meta.identity.selection_rev = 5; // dialled under a superseded selection
@@ -3616,9 +3634,9 @@ mod tests {
 
     /// P2: a flow that went back to `Normal` — the wake's re-arm, or a pass whose
     /// budget expired — is no longer waiting on any round, so a join set that
-    /// still remembers it must not make that round's outcome **its** outcome.
-    /// Only a `ProbePending` flow takes a covered label, the way
-    /// [`note_scope_outcome`] already filters.
+    /// still remembers it must not make that round's outcome **its** outcome. The
+    /// label path filters the way [`disposition`] already does: a `Normal` flow is
+    /// never covered, while a still-waiting or marked flow keeps its label.
     #[test]
     fn a_resting_flow_is_never_covered_by_a_round_it_no_longer_waits_on() {
         let (_guard, control) = register_flow(smart_meta("resting-cover.example"));
@@ -3638,6 +3656,31 @@ mod tests {
         let after = control.grace();
         assert_eq!(after.latch, FlowLatch::Normal, "no terminal latch handed to a resting flow");
         assert_eq!(after.latched_at, None, "and no stamp written either");
+
+        // The label path (`note_round_outcome`) must obey the same rule as the pure
+        // table and the settle path. `control` is a Normal joiner at the round's
+        // base rev, so [`covered_by`] is true, yet it is no longer waiting — the
+        // wake that returned it to Normal already spent the verdict. The pass must
+        // not terminalize a flow it no longer has an intent from.
+        assert_eq!(
+            note_round_outcome(&slot, FlowLatch::Committed, t0),
+            0,
+            "a covered flow already back at Normal is not labelled"
+        );
+        assert_eq!(control.grace().latch, FlowLatch::Normal, "and it stays Normal");
+        assert_eq!(control.grace().latched_at, None, "with no stamp written");
+
+        // The filter is Normal-specific, not "only ProbePending": a covered flow
+        // that is still waiting keeps its path to the pass's commit (§14.5).
+        let (_guard, waiting) = register_flow(smart_meta("resting-cover.example"));
+        assert!(waiting.arm_probe(t0));
+        let waiting_slot = round_slot(7, &[waiting.meta.id], Some(none()));
+        assert_eq!(
+            note_round_outcome(&waiting_slot, FlowLatch::Committed, t0),
+            1,
+            "a ProbePending covered joiner still takes the commit"
+        );
+        assert_eq!(waiting.grace().latch, FlowLatch::Committed);
     }
 
     /// §14.6: a terminal latch is the answer a flow was given, and no later pass
