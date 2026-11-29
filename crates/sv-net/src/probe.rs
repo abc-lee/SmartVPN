@@ -1227,10 +1227,10 @@ fn due_domains<'a>(
 /// Called from the relay's passive failure counter on the flow's own task, so
 /// this only records the request and wakes the sleeping scheduler: it never
 /// resolves, dials or waits. Repeated requests before the scheduler runs are
-/// coalesced;
-/// the scheduler still refuses one that arrives inside the [`TriggerGate`]
-/// backoff window. Nothing is queued for a domain the current snapshot does
-/// not manage, because [`crate::smart::observe`] is the only caller.
+/// coalesced, and the scheduler still refuses one that arrives inside the
+/// [`TriggerGate`] backoff window. Nothing is queued for a domain the current
+/// snapshot does not manage, because [`crate::smart::observe`] is the only
+/// caller.
 ///
 /// An exit-set change is not a passive trigger: use [`request_prompt`]
 /// for that, which bypasses the gate and retries while the domain is in
@@ -1281,10 +1281,19 @@ pub fn request_prompt(domain: &str) {
 /// [`crate::watchdog::PROBE_PENDING_MAX_MS`], so an uncovered joiner ages out on
 /// the same clock the outcome expires on.
 pub const ROUND_OUTCOME_TTL_MS: u64 = 90_000;
-/// §3.1: the worst-case bound for one failure pass's wait for a round outcome
-/// (queue + direct round + tunnel legs + margin). The coordinator passes it to
-/// [`await_round_outcome`]; a budget that expires leaves the flow
-/// `ProbePending`, never terminal (§14.4).
+/// §3.1: how long one failure pass is willing to wait for a round outcome —
+/// a latency deadline, not a bound on the round. The coordinator passes it to
+/// [`await_round_outcome`].
+///
+/// A worst-case round can legitimately run past it: the two direct families are
+/// probed one after the other (each of them allowed a second strike after a dial
+/// failure), and a round that votes for the tunnel then spends up to
+/// [`TUNNEL_PROBE_CAP_MS`] more on that leg. So expiry says the pass stopped
+/// waiting, not that the round failed: it re-arms the flows that joined its round
+/// ([`crate::watchdog::rearm_waiting_flows`]) back to their pre-emit latch, and an
+/// outcome published afterwards still becomes the row's answer but no longer
+/// labels them — the arm that owned their next label is gone. Expiry writes
+/// nothing terminal, closes nothing and charges nothing (§14.4).
 pub const PROBE_PASS_BUDGET_MS: u64 = 19_250;
 
 /// §25: the tunnel legs of a round. `NODE_DIAL_BUDGET_MS` +
@@ -1770,6 +1779,7 @@ pub fn publish_round_outcome(
         slot.clone()
     };
 
+    // Both wakes run with the map unlocked: the registry must never be walked
     // while the outcome map is held, or `unregister_flow`'s prune inverts the
     // order and deadlocks (§10.3).
     #[cfg(windows)]
@@ -5158,7 +5168,7 @@ mod tests {
     }
 
     #[test]
-    fn a_non_slow_probe_resets_the_trigger_gap_and_a_slow_one_keeps_it() {
+    fn a_probe_with_no_failed_family_resets_the_trigger_gap_and_a_failed_one_keeps_it() {
         let mut gate = TriggerGate::default();
         assert!(gate.allow("reset.example", 0));
         assert!(gate.allow("reset.example", 60_000), "gap is now 120 s");
@@ -5167,14 +5177,14 @@ mod tests {
         gate.note_probe("reset.example", false);
         assert!(
             gate.allow("reset.example", 120_000),
-            "a non-slow probe resets the gap to 60 s"
+            "a probe with no Failed family resets the gap to 60 s"
         );
         assert!(!gate.allow("reset.example", 180_000), "gap doubled again");
 
         gate.note_probe("reset.example", true);
         assert!(
             !gate.allow("reset.example", 180_000),
-            "a slow probe must keep the doubled gap"
+            "a Failed family must keep the doubled gap"
         );
         assert!(gate.allow("reset.example", 240_000));
     }
