@@ -257,8 +257,8 @@ pub fn install(app_binary: &Path) -> Result<Summary, String> {
     // A hand-started engine keeps the routes and the `flock`; the daemon would
     // never get either. Ask it to leave through its own quit path, which is the
     // path that removes its routes and managed hosts section.
-    if let Some(url) = crate::published_engine() {
-        crate::stop_external_engine(&url)
+    if let Some(engine) = crate::published_engine() {
+        crate::stop_external_engine(&engine)
             .map_err(|why| format!("an engine is already running and did not stop: {why}"))?;
         summary.note("stopped the engine that was already running (/api/quit)");
     }
@@ -693,12 +693,13 @@ fn wait_for_engine_pid() -> Result<Option<u32>, String> {
 
 /// The panel URL, once the engine has published it. The address is piped back
 /// to the terminal that installed the daemon because that is the one place the
-/// operator will look for it.
+/// operator will look for it. An engine with no console session to hand its token
+/// to publishes the address alone, so what is printed here is the address it has.
 fn wait_for_panel() -> Option<String> {
     let deadline = Instant::now() + PANEL_WAIT;
     loop {
-        if let Some(url) = crate::published_engine() {
-            return Some(url);
+        if let Some(engine) = crate::published_engine() {
+            return Some(engine.url());
         }
         if Instant::now() >= deadline {
             return None;

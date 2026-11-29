@@ -664,7 +664,11 @@ async fn main() -> Result<()> {
             if admin && published_engine().is_none() {
                 let _ = wait_for_published_engine(Duration::from_secs(20));
             }
-            return match decide_no_arg_start(published_engine(), admin) {
+            // A panel is only worth opening where there is a token to open it
+            // with; a tokenless engine still sends a root start to `boot`, which
+            // is refused by the engine lock rather than double-hosted.
+            return match decide_no_arg_start(published_engine().and_then(|e| e.panel_url()), admin)
+            {
                 // The engine owns the tray, the routes and the panel already:
                 // show its page and get out of the way. A second tray would
                 // duplicate the icon, and a tray that quits must not stop an
@@ -719,10 +723,13 @@ async fn main() -> Result<()> {
         }
         Cmd::Quit => {
             match published_engine() {
-                Some(url) => {
+                Some(engine) => {
                     // The engine clears its own managed section before exiting;
-                    // a stop that times out must leave it untouched.
-                    stop_external_engine(&url).map_err(anyhow::Error::msg)?;
+                    // a stop that times out must leave it untouched. An engine
+                    // that published no credential is stopped by the pid that
+                    // same endpoint file names — a missing token never means
+                    // there is nothing to stop.
+                    stop_external_engine(&engine).map_err(anyhow::Error::msg)?;
                     println!("engine stopped");
                 }
                 None => {
@@ -847,8 +854,18 @@ async fn main() -> Result<()> {
             })
             .await?
         }
-        #[cfg(not(windows))]
-        Cmd::TunRelay { .. } => anyhow::bail!("this build has no macOS forwarding engine yet"),
+        // `tun-relay` is the Windows engine's debug entry: it drives the Windows
+        // relay directly. The macOS data path exists and runs inside `serve
+        // --tun` ([`run_scoped_relay`]), which owns its utun, its routes and its
+        // teardown, so there is no second entry into it here.
+        #[cfg(target_os = "macos")]
+        Cmd::TunRelay { .. } => anyhow::bail!(
+            "`tun-relay` drives the Windows relay; this build's macOS forwarding engine runs inside `serve --tun`"
+        ),
+        #[cfg(not(any(windows, target_os = "macos")))]
+        Cmd::TunRelay { .. } => anyhow::bail!(
+            "`tun-relay` drives the Windows relay; this build has no forwarding engine to drive"
+        ),
     }
 }
 
@@ -2792,6 +2809,62 @@ const STALL_PROBE: Duration = Duration::from_millis(1500);
 /// Budget for `taskkill` and for the wait that follows it.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
+/// An engine the endpoint file names and the machine still shows: which process
+/// it is, which port answers, and — separately — whether this process can
+/// authenticate to it.
+///
+/// Finding an engine and being allowed to command it are two different facts.
+/// A macOS daemon that booted before anyone logged in has no console session to
+/// hand its token to, so macOS' `publish_endpoint_and_token` deliberately
+/// publishes the endpoint and no credential. The machine is still captured: every
+/// caller that needs to know *whether* an engine is running, or has to stop one,
+/// must see it — only the callers that open or command the panel need the token.
+/// Windows keeps both halves in `engine.json`, so there `token` is never
+/// `None` for a file this build wrote.
+struct PublishedEngine {
+    /// The process the endpoint file names, alive when it was read.
+    pid: u32,
+    /// The control port it names, open when it was read.
+    port: u16,
+    /// The control token, when the endpoint publishes one.
+    token: Option<String>,
+}
+
+impl PublishedEngine {
+    /// `host:port` of the control host.
+    fn hostport(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    /// The panel URL: the token in the fragment where there is one, the bare
+    /// address where there is none — so a summary line never invents a
+    /// credential, and never leaks one either.
+    fn url(&self) -> String {
+        match &self.token {
+            Some(token) => format!("http://127.0.0.1:{}/#t={}", self.port, token),
+            None => format!("http://127.0.0.1:{}/", self.port),
+        }
+    }
+
+    /// The URL worth pointing a browser at — only where there is a token to
+    /// authorize with. A page opened without one renders, then fails every call.
+    fn panel_url(&self) -> Option<String> {
+        self.token.is_some().then(|| self.url())
+    }
+
+    /// Whether that engine is still there. Both halves are asked: a live pid can
+    /// be a recycled number, an open port another process's listener.
+    fn is_alive(&self) -> bool {
+        pid_alive(self.pid) && engine_port_open(self.port)
+    }
+}
+
+impl std::fmt::Display for PublishedEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.url())
+    }
+}
+
 /// True only when the control port answers an actual request. A bare connect
 /// proves nothing: while the accept loop is parked, the listen backlog still
 /// completes TCP handshakes, so a wedged engine looks healthy to a probe that
@@ -2847,7 +2920,27 @@ fn process_image_path(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS: `proc_pidpath` answers for a process of the same uid (and for any
+/// process, for root — the uid the root daemon needs to be signalled from
+/// anyway). A process owned by somebody else answers `EPERM`, which is reported
+/// as "unreadable" rather than as "not ours".
+#[cfg(target_os = "macos")]
+fn process_image_path(pid: u32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len() as u32,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    String::from_utf8(buf[..n as usize].to_vec()).ok()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn process_image_path(_pid: u32) -> Option<String> {
     None
 }
@@ -2864,16 +2957,13 @@ fn same_path(a: &str, b: &std::path::Path) -> bool {
 }
 
 /// Proves a stalled engine is *this program* before anything is killed: the pid
-/// must be the one `engine.json` published for that port, that pid's image path
-/// must be this executable, and its control port must really be silent. Any
-/// check that fails means no kill at all. Killing by image name
-/// (`taskkill /IM smartvpn.exe`) is never used — it would take a healthy engine,
-/// or a second user's process, down with it.
-fn stalled_engine_pid(url: &str) -> Result<u32, String> {
-    let (_hostport, port, _token) =
-        engine_url_parts(url).ok_or_else(|| format!("not a published engine URL: {url}"))?;
-    let pid = published_pid(port)
-        .ok_or_else(|| format!("engine.json names no pid for port {port}"))?;
+/// is the one the endpoint file published for that port (discovery read it and
+/// found the process alive), that pid's image path must be this executable, and
+/// its control port must really be silent. Any check that fails means no kill at
+/// all. Killing by image name (`taskkill /IM smartvpn.exe`) is never used — it
+/// would take a healthy engine, or a second user's process, down with it.
+fn stalled_engine_pid(engine: &PublishedEngine) -> Result<u32, String> {
+    let (pid, port) = (engine.pid, engine.port);
     // The identity checks below need a live process; a pid that is already gone
     // is a good outcome, not something to kill.
     if !pid_alive(pid) {
@@ -2894,6 +2984,31 @@ fn stalled_engine_pid(url: &str) -> Result<u32, String> {
         ));
     }
     Ok(pid)
+}
+
+/// Proves a pid is *our* engine before `quit` signals it. Same identity rule as
+/// [`stalled_engine_pid`], minus the stall probe: an engine with no published
+/// token is stopped while it is healthy, so a silent port is not required here.
+/// Where the image path cannot be read — `proc_pidpath` refuses across users —
+/// the engine's own lock file is the other proof: only this program writes that
+/// pid, and the engine holds the flock for its whole life.
+#[cfg(target_os = "macos")]
+fn pid_is_our_engine(pid: u32) -> Result<(), String> {
+    if !pid_alive(pid) {
+        return Err(format!("pid {pid} is not running"));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    match process_image_path(pid) {
+        Some(image) if same_path(&image, &exe) => Ok(()),
+        Some(image) => Err(format!(
+            "pid {pid} runs {image}, not {}; refusing to signal it",
+            exe.display()
+        )),
+        None if engine_lock::owner_pid().as_deref() == Some(pid.to_string().as_str()) => Ok(()),
+        None => Err(format!(
+            "pid {pid} has no readable image path and does not hold the engine lock: refusing to signal it"
+        )),
+    }
 }
 
 /// Ends a stalled engine by its verified pid, then waits (bounded) for the pid
@@ -2941,24 +3056,28 @@ fn kill_stalled_engine(pid: u32) -> Result<(), String> {
 /// must work with nothing running, and it never creates a TUN. A published
 /// engine that will not answer the stop is treated as stalled: it is identified
 /// before it is ended, and an engine that cannot be identified is never killed.
+/// An engine that published **no token** and is still alive afterwards is a
+/// machine still captured by a process this one could neither ask nor signal to
+/// stop: the sweep is refused outright rather than run under it. Windows and
+/// Linux never take that branch — their endpoint file always carries the token.
 /// `stop`, `stalled`, `kill` and `sweep` are injected so every branch is testable
 /// without touching the machine.
 fn repair_with_engine_check(
-    published: Option<String>,
-    stop: &dyn Fn(&str) -> Result<(), String>,
-    stalled: &dyn Fn(&str) -> Result<u32, String>,
+    published: Option<PublishedEngine>,
+    stop: &dyn Fn(&PublishedEngine) -> Result<(), String>,
+    stalled: &dyn Fn(&PublishedEngine) -> Result<u32, String>,
     kill: &dyn Fn(u32) -> Result<(), String>,
     sweep: &dyn Fn() -> Vec<String>,
 ) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
-    if let Some(url) = &published {
+    if let Some(engine) = &published {
         // A stop that does not finish used to abort the whole command, which left
         // the machine captured with nothing left to try. Now the stalled case is
         // handled: identify first, kill only what is provably ours, and only then
         // sweep. If identity cannot be proven, no process is touched and the
         // routing sweep still runs — that is the part that puts the network back.
-        if let Err(e) = stop(url) {
-            match stalled(url) {
+        if let Err(e) = stop(engine) {
+            match stalled(engine) {
                 Err(why) => notes.push(format!(
                     "engine did not stop ({e}); NOT killing it: {why}; sweeping routes/adapter/hosts only"
                 )),
@@ -2974,50 +3093,88 @@ fn repair_with_engine_check(
                 }
             }
         }
+        // The stalled path above only ends an engine whose control port has gone
+        // silent. A tokenless engine that is still answering — or that this
+        // process had no permission to signal — is still capturing the machine:
+        // sweeping its routes and hosts under it makes the box look clean while
+        // traffic keeps flowing through a live takeover.
+        if engine.token.is_none() && engine.is_alive() {
+            return Err(format!(
+                "engine pid {} on 127.0.0.1:{} published no control token and is still running: \
+                 this process could not stop it, and nothing was swept because it still owns those routes",
+                engine.pid, engine.port,
+            ));
+        }
     }
     notes.extend(sweep());
     Ok(notes)
 }
 
-/// Stops *another* process: POST `/api/quit`, then wait until both its control
-/// port and its pid are gone. A timeout is an error because the engine may
-/// still be writing the managed hosts section; the caller must not clear it.
-fn stop_external_engine(url: &str) -> Result<(), String> {
-    let (hostport, port, token) = engine_url_parts(url)
-        .ok_or_else(|| format!("not a published engine URL: {url}"))?;
-    let pid = published_pid(port).ok_or_else(|| {
-        format!("engine.json does not name a pid for port {port}; refusing to clear hosts")
-    })?;
-    stop_external_engine_at(&hostport, port, &token, pid, EXTERNAL_STOP_WAIT)
-}
-
-/// `http://127.0.0.1:PORT/#t=TOKEN` -> `(host:port, port, token)`.
-fn engine_url_parts(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.trim_start_matches("http://");
-    let (hostport, frag) = rest.split_once("/#t=")?;
-    let port = hostport.rsplit(':').next()?.parse::<u16>().ok()?;
-    Some((hostport.to_string(), port, frag.trim().to_string()))
-}
-
-/// The pid published next to the url. Matched by port so a stale engine.json
-/// for a different process cannot make the wait watch the wrong pid.
-fn published_pid(port: u16) -> Option<u32> {
-    let text = std::fs::read_to_string(publish_path()?).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    if v["port"].as_u64()? as u16 != port {
-        return None;
+/// Stops *another* process. With a published token that means POST `/api/quit`
+/// and then waiting until both its control port and its pid are gone. With none
+/// (the macOS daemon that had no console session to hand a token to) the endpoint
+/// file is the pidfile and the stop goes by that pid — see
+/// [`stop_engine_without_token`]. Either way a timeout is an error because the
+/// engine may still be writing the managed hosts section; the caller must not
+/// clear it.
+fn stop_external_engine(engine: &PublishedEngine) -> Result<(), String> {
+    match &engine.token {
+        Some(token) => stop_external_engine_at(
+            &engine.hostport(),
+            engine.port,
+            token,
+            engine.pid,
+            EXTERNAL_STOP_WAIT,
+        ),
+        None => stop_engine_without_token(engine),
     }
-    Some(v["pid"].as_u64()? as u32)
 }
 
-fn stop_external_engine_at(
-    hostport: &str,
-    port: u16,
-    token: &str,
-    pid: u32,
-    wait: Duration,
-) -> Result<(), String> {
-    post_quit(hostport, port, token);
+/// macOS: no token is not a licence to leave the engine running. The endpoint
+/// file names the pid, and that pid is verified to be this executable (or to
+/// hold the engine's own lock) before anything is signalled. `SIGTERM` is the
+/// polite stop: [`install_macos_quit_handler`] sets the same flag `/api/quit`
+/// sets, so the engine unwinds its own routes and managed hosts section. The
+/// wait afterwards is the same bounded one the HTTP path uses.
+#[cfg(target_os = "macos")]
+fn stop_engine_without_token(engine: &PublishedEngine) -> Result<(), String> {
+    pid_is_our_engine(engine.pid).map_err(|why| {
+        format!(
+            "engine on 127.0.0.1:{} published no control token and its pid is not provably ours: {why}; nothing was stopped",
+            engine.port
+        )
+    })?;
+    terminate_pid(engine.pid)?;
+    wait_until_engine_gone(engine.port, engine.pid, EXTERNAL_STOP_WAIT)
+}
+
+/// Windows/Linux: the endpoint file holds the credential, so a published engine
+/// with no token is a file this build never wrote. `/api/quit` is the only stop
+/// these builds know, and the pid of a service host is not ours to signal: the
+/// refusal is the same one the old URL parse produced.
+#[cfg(not(target_os = "macos"))]
+fn stop_engine_without_token(engine: &PublishedEngine) -> Result<(), String> {
+    Err(format!("not a published engine URL: {}", engine.url()))
+}
+
+/// `SIGTERM` to an engine pid already proven to be ours.
+#[cfg(target_os = "macos")]
+fn terminate_pid(pid: u32) -> Result<(), String> {
+    // SAFETY: a valid signal number to a pid this function verified; the handler
+    // installed by `install_macos_quit_handler` only stores an atomic.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(format!(
+            "kill({pid}, SIGTERM): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// The bounded wait both stop paths share: until the control port is closed and
+/// the pid is gone.
+fn wait_until_engine_gone(port: u16, pid: u32, wait: Duration) -> Result<(), String> {
     let deadline = Instant::now() + wait;
     loop {
         let port_up = engine_port_open(port);
@@ -3038,6 +3195,17 @@ fn stop_external_engine_at(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn stop_external_engine_at(
+    hostport: &str,
+    port: u16,
+    token: &str,
+    pid: u32,
+    wait: Duration,
+) -> Result<(), String> {
+    post_quit(hostport, port, token);
+    wait_until_engine_gone(port, pid, wait)
 }
 
 /// Plain HTTP over loopback: the token travels in the fragment of the URL the
@@ -3084,46 +3252,63 @@ fn pid_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
-/// The live engine's panel URL — address and bearer token together — or `None`
-/// when nothing live is published. Windows reads both out of `engine.json`.
+/// The live engine, or `None` when nothing live is published. Windows keeps the
+/// address and the credential in the one `engine.json`: the token rides in the
+/// url's fragment, so an endpoint that names a live engine names its token too.
 #[cfg(not(target_os = "macos"))]
-fn published_engine() -> Option<String> {
+fn published_engine() -> Option<PublishedEngine> {
     let text = std::fs::read_to_string(publish_path()?).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let url = v["url"].as_str()?.to_string();
     let pid = v["pid"].as_u64()? as u32;
     let port = v["port"].as_u64()? as u16;
-    (engine_port_open(port) && pid_alive(pid)).then_some(url)
+    if !(engine_port_open(port) && pid_alive(pid)) {
+        return None;
+    }
+    Some(PublishedEngine {
+        pid,
+        port,
+        token: url
+            .rsplit_once("/#t=")
+            .map(|(_, token)| token.trim().to_string()),
+    })
 }
 
 /// macOS: the address comes from `engine.json` and the token from the `0600`
-/// file beside it, assembled here so every caller still gets one URL. A
-/// published port with no token file (nobody was logged in when the engine
-/// started) is not a panel this process can use: it has nothing to authorize a
-/// request with.
+/// file beside it. The pid is checked first: it is free to check, and a port left
+/// open by some other process must not make a stale endpoint look live (or stall
+/// the menu bar's status poll on a 300ms connect timeout).
+///
+/// A published endpoint with no token file (nobody was logged in when the engine
+/// started) is still an engine — one this process has nothing to authorize a
+/// request with. That is a field of the answer, not a reason to answer "none".
 #[cfg(target_os = "macos")]
-fn panel_url_from_endpoint(endpoint: &std::path::Path) -> Option<String> {
+fn engine_at_endpoint(endpoint: &std::path::Path) -> Option<PublishedEngine> {
     let text = std::fs::read_to_string(endpoint).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let pid = v["pid"].as_u64()? as u32;
     let port = v["port"].as_u64()? as u16;
-    let token = panel_token(endpoint)?;
-    // The pid first: it is free to check, and a port left open by some other
-    // process must not make a stale endpoint look live (or stall the menu
-    // bar's status poll on a 300ms connect timeout).
-    (pid_alive(pid) && engine_port_open(port))
-        .then(|| format!("http://127.0.0.1:{port}/#t={token}"))
+    if !pid_alive(pid) || !engine_port_open(port) {
+        return None;
+    }
+    Some(PublishedEngine {
+        pid,
+        port,
+        token: panel_token(endpoint),
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn published_engine() -> Option<String> {
-    panel_url_from_endpoint(&publish_path()?)
+fn published_engine() -> Option<PublishedEngine> {
+    engine_at_endpoint(&publish_path()?)
 }
 
 /// Every endpoint this session may legitimately read: the root daemon's
 /// machine-wide copy first, then the console user's own (a hand-run panel
 /// with `--publish "$HOME/..."`). A stale file yields no panel, so the next
-/// candidate gets its chance — the item must never link to a dead engine.
+/// candidate gets its chance — the item must never link to a dead engine. Only
+/// a token makes a panel usable, so an engine that published none is skipped
+/// here even though [`published_engine`] reports it.
 #[cfg(target_os = "macos")]
 fn discover_panel_url() -> Option<String> {
     let machine = sv_model::paths::machine_file("engine.json");
@@ -3131,7 +3316,7 @@ fn discover_panel_url() -> Option<String> {
     machine
         .iter()
         .chain(user.iter())
-        .find_map(|path| panel_url_from_endpoint(path))
+        .find_map(|path| engine_at_endpoint(path)?.panel_url())
 }
 
 /// The one scheduled task: the user logon task that runs the engine, the
@@ -3293,8 +3478,8 @@ fn install(uninstall: bool) -> Result<()> {
         // The engine owns the machine while it runs. A stop that does not
         // finish aborts here, before the task/publish file or the managed hosts
         // section is touched.
-        if let Some(url) = published_engine() {
-            stop_external_engine(&url).map_err(anyhow::Error::msg)?;
+        if let Some(engine) = published_engine() {
+            stop_external_engine(&engine).map_err(anyhow::Error::msg)?;
         } else {
             // No engine to clear up after itself: drop a stranded managed
             // section before the task that would rebuild it is removed.
@@ -3313,8 +3498,8 @@ fn install(uninstall: bool) -> Result<()> {
     }
     // Installing over a live engine must not let the new process tear down the
     // old engine's routes while it is still serving traffic.
-    if let Some(url) = published_engine() {
-        stop_external_engine(&url).map_err(anyhow::Error::msg)?;
+    if let Some(engine) = published_engine() {
+        stop_external_engine(&engine).map_err(anyhow::Error::msg)?;
     }
     // The logon task carries the tray now: the Startup entry the previous build
     // wrote would only start a second one.
@@ -4321,9 +4506,11 @@ fn spawn_memory_log() {
     });
 }
 
-/// The macOS forwarding engine is the one component this port may implement
-/// separately; until it lands the panel still runs, but `serve` says so instead
-/// of pretending to forward.
+/// The engine process: the control panel, the policy/hosts pipeline and the
+/// watchdog, plus the forwarding data path. `--tun` asks for the takeover, which
+/// on macOS is [`run_scoped_relay`] running `sv_net::relay_mac`: the utun, its
+/// routes and its teardown belong to this process. The Windows relay has a
+/// separate debug entry (`tun-relay`); macOS has this one only.
 async fn serve(
     url: Option<String>,
     idle: u64,
@@ -6893,15 +7080,12 @@ mod tests {
             })
         };
 
-        let url = format!("http://127.0.0.1:{port}/#t=t0k");
-        let (hostport, port, token) = engine_url_parts(&url).unwrap();
-        let result = stop_external_engine_at(
-            &hostport,
+        let engine = PublishedEngine {
+            pid: std::process::id(),
             port,
-            &token,
-            std::process::id(),
-            Duration::from_millis(250),
-        );
+            token: Some("t0k".into()),
+        };
+        let result = stop_external_engine(&engine);
         // The caller's contract: clear only after `Ok`, never after `Err`.
         let cleared = result.is_ok();
         stop.store(true, Ordering::SeqCst);
@@ -7318,7 +7502,7 @@ mod tests {
     #[test]
     fn repair_never_kills_an_engine_it_cannot_identify_but_still_sweeps() {
         let out = repair_with_engine_check(
-            Some("http://127.0.0.1:1/#t=t".into()),
+            Some(PublishedEngine { pid: 4242, port: 1, token: Some("t".into()) }),
             &|_| Err("stop timed out".into()),
             &|_| Err("pid 4242 runs C:\\Windows\\System32\\svchost.exe, not our exe".into()),
             &|_| panic!("an unidentified pid must never be killed"),
@@ -7338,7 +7522,7 @@ mod tests {
     fn repair_ends_a_verified_stalled_engine_before_sweeping() {
         let killed: Mutex<Vec<u32>> = Mutex::new(Vec::new());
         let out = repair_with_engine_check(
-            Some("http://127.0.0.1:1/#t=t".into()),
+            Some(PublishedEngine { pid: 4242, port: 1, token: Some("t".into()) }),
             &|_| Err("stop timed out".into()),
             &|_| Ok(4242),
             &|pid| {
@@ -7358,7 +7542,7 @@ mod tests {
     #[test]
     fn repair_reports_a_stalled_engine_it_cannot_end_and_sweeps_nothing() {
         let out = repair_with_engine_check(
-            Some("http://127.0.0.1:1/#t=t".into()),
+            Some(PublishedEngine { pid: 4242, port: 1, token: Some("t".into()) }),
             &|_| Err("stop timed out".into()),
             &|_| Ok(4242),
             &|_| Err("taskkill /F /PID 4242 failed: access denied".into()),
@@ -7367,6 +7551,216 @@ mod tests {
         .unwrap_err();
         assert!(
             out.contains("could not be ended") && out.contains("nothing was swept"),
+            "{out}"
+        );
+    }
+
+    /// An engine that publishes a token keeps the old contract even while it is
+    /// still alive: `/api/quit` was delivered and the stalled path had its
+    /// chance, so the routing sweep runs. That is the Windows path, unchanged.
+    #[test]
+    fn repair_still_sweeps_for_a_live_engine_it_asked_to_quit() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let out = repair_with_engine_check(
+            Some(PublishedEngine {
+                pid: std::process::id(),
+                port,
+                token: Some("t".into()),
+            }),
+            &|_| Err("stop timed out".into()),
+            &|_| Err("still answers the control port: the engine is slow, not stalled".into()),
+            &|_| panic!("an engine that answers its control port is never killed"),
+            &|| vec!["routes swept".into()],
+        )
+        .expect("a tokened engine was asked politely; the sweep still runs");
+        assert_eq!(out.last().unwrap(), "routes swept");
+    }
+
+    /// The case discovery used to hide: a macOS daemon that had no console
+    /// session to hand its token to answers its port, publishes no credential,
+    /// and cannot be identified for a kill. Sweeping its routes and hosts under
+    /// it leaves the machine captured while looking clean, so the sweep is
+    /// refused outright.
+    #[test]
+    fn repair_refuses_to_sweep_under_a_live_engine_that_published_no_token() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let out = repair_with_engine_check(
+            Some(PublishedEngine {
+                pid: std::process::id(),
+                port,
+                token: None,
+            }),
+            &|_| Err("its pid is not provably ours: refusing to signal it".into()),
+            &|_| Err("still answers the control port: the engine is slow, not stalled".into()),
+            &|_| panic!("an engine that answers its control port is never killed"),
+            &|| panic!("nothing may be swept while a tokenless engine owns the routes"),
+        )
+        .unwrap_err();
+        assert!(
+            out.contains("published no control token") && out.contains("nothing was swept"),
+            "{out}"
+        );
+    }
+
+    /// The refusal turns on the engine being *alive*, not on the missing token:
+    /// once that engine's pid and port are gone the sweep runs as it always did.
+    #[test]
+    fn repair_sweeps_once_a_tokenless_engine_has_really_stopped() {
+        let out = repair_with_engine_check(
+            Some(PublishedEngine {
+                pid: 4242,
+                port: 1,
+                token: None,
+            }),
+            &|engine| {
+                assert!(engine.token.is_none(), "stopped by pid, not by /api/quit");
+                Ok(())
+            },
+            &|_| panic!("a stopped engine is not stalled"),
+            &|_| panic!("nothing to kill"),
+            &|| vec!["routes swept".into()],
+        )
+        .expect("the tokenless engine is gone, so the sweep may run");
+        assert_eq!(out.last().unwrap(), "routes swept");
+    }
+
+    /// A macOS daemon that booted before anyone logged in publishes its endpoint
+    /// and no token. That is an engine: discovery names its pid and port and
+    /// leaves the credential `None`, so `quit` and `repair` see the capture
+    /// rather than an empty machine.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_endpoint_with_no_token_is_still_a_published_engine() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let endpoint = dir.path().join("engine.json");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &endpoint,
+            format!(
+                r#"{{"url":"http://127.0.0.1:{port}/","port":{port},"pid":{}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+
+        let engine =
+            engine_at_endpoint(&endpoint).expect("a live pid and open port name an engine");
+        assert_eq!(engine.pid, std::process::id());
+        assert_eq!(engine.port, port);
+        assert_eq!(engine.token, None, "no token file beside the endpoint");
+        assert_eq!(
+            engine.url(),
+            format!("http://127.0.0.1:{port}/"),
+            "the address it really publishes, no invented credential"
+        );
+        assert_eq!(engine.panel_url(), None, "nothing to authorize a panel with");
+        assert!(engine.is_alive());
+    }
+
+    /// The same endpoint once a console session appears and the engine hands its
+    /// token over: the engine is the same fact, the credential the new one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_token_file_beside_the_endpoint_adds_the_panel_url() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let endpoint = dir.path().join("engine.json");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &endpoint,
+            format!(
+                r#"{{"url":"http://127.0.0.1:{port}/","port":{port},"pid":{}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("token"), "t0k\n").unwrap();
+
+        let engine = engine_at_endpoint(&endpoint).expect("the same live endpoint");
+        assert_eq!(engine.token.as_deref(), Some("t0k"), "the side file's token");
+        assert_eq!(
+            engine.panel_url().as_deref(),
+            Some(format!("http://127.0.0.1:{port}/#t=t0k").as_str()),
+            "the panel URL is the address plus the token"
+        );
+    }
+
+    /// Liveness is part of discovery: a pid that is gone makes the endpoint
+    /// stale, with a token or without one. That is the state `quit` answers by
+    /// clearing a stranded hosts section instead of stopping something.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_endpoint_naming_a_dead_pid_is_no_engine() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let endpoint = dir.path().join("engine.json");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!pid_alive(pid), "the child must be gone for this to mean anything");
+        std::fs::write(
+            &endpoint,
+            format!(r#"{{"url":"http://127.0.0.1:{port}/","port":{port},"pid":{pid}}}"#),
+        )
+        .unwrap();
+
+        assert!(
+            engine_at_endpoint(&endpoint).is_none(),
+            "a dead pid is a stale endpoint, not an engine"
+        );
+        std::fs::write(dir.path().join("token"), "t0k\n").unwrap();
+        assert!(
+            engine_at_endpoint(&endpoint).is_none(),
+            "a token file does not bring a dead engine back"
+        );
+    }
+
+    /// `quit` may only signal the pid an endpoint names once that pid is provably
+    /// this program. A live process running something else is refused — the same
+    /// rule `repair` follows before it kills.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_pid_running_something_else_is_never_signalled() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let why = pid_is_our_engine(pid).unwrap_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(why.contains("refusing to signal it"), "{why}");
+    }
+
+    /// The other side of that gate: this very test binary's pid is provably
+    /// ours, so a real `quit` running beside a real engine gets through it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_pid_of_this_very_program_passes_the_identity_gate() {
+        pid_is_our_engine(std::process::id()).expect("our own pid runs this executable");
+    }
+
+    /// A tokenless stop that cannot verify the pid says so and signals nothing:
+    /// a missing credential is never a licence to kill a stranger.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tokenless_stop_that_cannot_verify_the_pid_signals_nothing() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!pid_alive(pid));
+        let out = stop_engine_without_token(&PublishedEngine {
+            pid,
+            port: 1,
+            token: None,
+        })
+        .unwrap_err();
+        assert!(
+            out.contains("no control token") && out.contains("nothing was stopped"),
             "{out}"
         );
     }
