@@ -3185,6 +3185,12 @@ async fn write_frame(device: &Mutex<Utun>, frame: &[u8]) -> io::Result<()> {
 
 /// One accepted stream: build the flow context the Windows relay builds, run the
 /// same three-stage pipeline, and act on its answer.
+///
+/// Every observation the Windows relay makes at a point in a flow is made at the
+/// same point here: the smart hit in front of the pipeline, the stage and kind
+/// counters in [`crate::runtime`], the live byte registry, the per-flow record,
+/// the dial's health note and the smart row's passive sample. The transports in
+/// the legs below are the only place the two data paths differ.
 async fn handle_flow(
     stream: netstack_smoltcp::tcp::TcpStream,
     capture: Capture,
@@ -3194,15 +3200,28 @@ async fn handle_flow(
     // client socket (`client_src`), remote is the address the client dialled.
     let client_src = *stream.local_addr();
     let target = *stream.remote_addr();
+    // Passive sampling needs one total for this flow; every existing timer starts
+    // at a dial attempt, not at accept.
+    let t_flow = std::time::Instant::now();
     let routing = crate::routing::routing_snapshot();
+    // One routing snapshot for this flow: the policy rules and the smart model
+    // are exactly the pair that was installed together, as on Windows.
+    let smart = routing
+        .smart
+        .has_entries()
+        .then(|| Arc::clone(&routing.smart));
     // A domain rule needs a name before the decision, and a process rule needs
     // the owner of the captured source port. Neither is paid for unless the
-    // installed pipeline can use it — the same gate the Windows relay applies.
-    let domain = routing
-        .pipeline
-        .uses_domains()
+    // installed pipeline can use it — or smart routing has any entry, which is
+    // the same gate the Windows relay applies.
+    let domain = (routing.pipeline.uses_domains() || smart.is_some())
         .then(|| domain_for(target))
         .flatten();
+    // Smart routing cannot act without a name; count it so the blind spot is
+    // visible in the panel instead of implied.
+    if domain.is_none() && smart.is_some() {
+        crate::smart::note_domain_unknown();
+    }
     // Attribution asks the connection table about the address the *application*
     // dialled. `target` is exactly that, and it stays that: the only address
     // this leg rewrites is its own dial target (`direct_dial_target`, TEST-NET-3
@@ -3217,12 +3236,24 @@ async fn handle_flow(
         dst: Some(target),
         src: Some(client_src),
         proto: sv_rules::Proto::Tcp,
-        domain,
+        domain: domain.clone(),
         app_name: app.clone(),
         // The connection table carries a process name, not its path; a path
         // condition matches nothing here rather than matching the wrong file.
         app_path: None,
     };
+    // A smart hit owns the flow and is judged before the gates run, so the
+    // pipeline never sees it; the configured entry name is what the passive
+    // sample has to key, not the name this path learned for the address.
+    let smart_hit = match (smart.as_deref(), domain.as_deref()) {
+        (Some(model), Some(name)) => crate::smart::hit(model, name),
+        _ => None,
+    };
+    let smart_entry = match (smart_hit.as_ref(), smart.as_deref()) {
+        (Some(hit), Some(model)) => model.domains.get(hit.entry),
+        _ => None,
+    };
+    let passive_domain = smart_entry.map(|entry| entry.domain.clone());
     // The Windows relay's decision sequence, in its order and with its inputs:
     // the pipeline answers, `resolve_action` reads that answer against the live
     // node list and the installed groups, and a tunnel they cannot serve becomes
@@ -3230,8 +3261,12 @@ async fn handle_flow(
     // degradation; only the transports below differ.
     let nodes = crate::live_nodes();
     let groups = crate::select::installed_groups();
-    let mut trace = routing.pipeline.eval(&flow);
-    let action = crate::decision::resolve_action(&trace.decision, &nodes, &groups);
+    let mut trace = crate::decision::route_flow(
+        smart_hit,
+        || routing.pipeline.eval(&flow),
+        || routing.pipeline.eval_decide(&flow),
+    );
+    let mut action = crate::decision::resolve_action(&trace.decision, &nodes, &groups);
     if action == sv_rules::Action::Direct
         && matches!(trace.decision, sv_rules::pipeline::Decision::Tunnel(_))
     {
@@ -3242,6 +3277,9 @@ async fn handle_flow(
         }
         crate::decision::degrade_to_direct(&mut trace);
     }
+    // The effective action is what matters: a tunnel decision that degraded to
+    // direct still has to honour the families the smart row selected.
+    action = crate::decision::refuse_unselected_family(action, smart_entry, target, &mut trace);
     tracing::info!(
         "relay-mac: {client_src} -> {target} => {action:?} app={} [{}]",
         // `-` is "not consulted": a policy with no process rule skips the table
@@ -3251,30 +3289,83 @@ async fn handle_flow(
         trace.steps.join(" | ")
     );
 
-    match action {
+    // Both legs report the bytes they carried, so the flow's record and the
+    // runtime's counters are booked with the same totals the live registry saw.
+    let (piped_in, piped_out) = match action {
         sv_rules::Action::Reject => {
             shared.rejected.fetch_add(1, Ordering::Relaxed);
+            refused_flow(target);
             // No byte is written: the client sees the connection die, which is
             // what "blocked" means.
             close_without_answer(stream).await;
+            (0, 0)
         }
         // The group's dial order, built from the list the action was decided
         // against: `tunnel_leg` owns the dial and both counters.
-        sv_rules::Action::Proxy(group) => {
-            tunnel_leg(stream, target, group, &nodes, capture, shared).await
-        }
+        sv_rules::Action::Proxy(group) => tunnel_leg(
+            stream,
+            target,
+            group,
+            &nodes,
+            capture,
+            passive_domain.as_deref(),
+            t_flow,
+            &mut trace,
+            shared,
+        )
+        .await,
         sv_rules::Action::Direct => match direct_dial_target(capture, target) {
-            Ok(dial) => direct_leg(stream, target, dial, shared).await,
+            Ok(dial) => direct_leg(
+                stream,
+                target,
+                dial,
+                passive_domain.as_deref(),
+                t_flow,
+                &mut trace,
+                shared,
+            )
+            .await,
             // The one destination this leg cannot reach is refused instead of
             // dialled: the dial would enter our own utun and start the same
             // flow again. Counted as not carried, and named once in the report.
             Err(why) => {
                 shared.rejected.fetch_add(1, Ordering::Relaxed);
-                shared.note_error(why);
+                shared.note_error(why.clone());
+                trace.steps.push(why);
+                refused_flow(target);
                 close_without_answer(stream).await;
+                (0, 0)
             }
         },
-    }
+    };
+    // One record per finished flow: this is where the panel's stage counters,
+    // decision counts and trace ring come from.
+    crate::decision::record_flow(&trace, &target.to_string(), 1, piped_in, piped_out);
+}
+
+/// The per-flow record for a flow the policy refused before a socket existed:
+/// no dial was measured, the row says `rejected`, exactly as the Windows relay
+/// writes it.
+fn refused_flow(target: SocketAddr) {
+    let at = std::time::Instant::now();
+    crate::flows::note(
+        target.to_string(),
+        crate::flows::FlowStat {
+            dial_ms: None,
+            via: "reject",
+            ttfb_ms: None,
+            outcome: "rejected",
+            at,
+            rtt_ms: None,
+            retrans: None,
+            in_flight: None,
+            // Blocked before a socket existed: the flow ended without ever
+            // opening.
+            last_activity: at,
+            state: "closed",
+            reset_reason: None,
+        },
+    );
 }
 
 /// The address a direct flow really dials.
@@ -3322,65 +3413,165 @@ fn is_test_net_3(addr: Ipv4Addr) -> bool {
 }
 
 /// Dials the client's destination and copies both ways until one side closes.
-async fn direct_leg(
-    mut stream: netstack_smoltcp::tcp::TcpStream,
+///
+/// The leg answers with the bytes it carried, so the caller books the flow's
+/// record and the runtime's counters from the same numbers the live registry saw.
+async fn direct_leg<S>(
+    stream: S,
     target: SocketAddr,
     dial: SocketAddr,
+    passive_domain: Option<&str>,
+    t_flow: std::time::Instant,
+    trace: &mut sv_rules::pipeline::Trace,
     shared: Arc<Shared>,
-) {
+) -> (u64, u64)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     // The direct dial leaves through the physical interface: `dial_out` pins the
     // socket to the egress index this relay chose. With the takeover's capture
     // in place an unpinned dial is handed straight to our own utun; the pin is
     // what makes this leg reach the internet instead of looping.
     let budget = DIRECT_DIAL_BUDGET;
+    let t_dial = std::time::Instant::now();
     let dialed = tokio::time::timeout(
         budget + Duration::from_millis(500),
         tokio::task::spawn_blocking(move || crate::dial_out(dial, budget)),
     )
     .await;
+    let dialed = match dialed {
+        Ok(Ok(Ok(stream))) => Ok(stream),
+        Ok(Ok(Err(e))) => Err(format!("direct dial {target} (as {dial}) failed: {e}")),
+        Ok(Err(e)) => Err(format!("direct dial task for {target} failed: {e}")),
+        Err(_) => Err(format!(
+            "direct dial {target} timed out after {} ms",
+            budget.as_millis()
+        )),
+    };
     let upstream = match dialed {
-        Ok(Ok(Ok(stream))) => stream,
-        Ok(Ok(Err(e))) => {
-            shared.note_error(format!("direct dial {target} (as {dial}) failed: {e}"));
-            return;
-        }
-        Ok(Err(e)) => {
-            shared.note_error(format!("direct dial task for {target} failed: {e}"));
-            return;
-        }
-        Err(_) => {
-            shared.note_error(format!(
-                "direct dial {target} timed out after {} ms",
-                budget.as_millis()
-            ));
-            return;
+        Ok(upstream) => upstream,
+        Err(why) => {
+            // The policy said direct and the dial did not complete: the flow's own
+            // record and the smart row's window both have to see it, exactly as the
+            // Windows direct arm reports it.
+            shared.note_error(why.clone());
+            trace.steps.push(why);
+            let dial_ms = crate::decision::elapsed_ms(t_dial);
+            let at = std::time::Instant::now();
+            crate::flows::note(
+                target.to_string(),
+                crate::flows::FlowStat {
+                    dial_ms: Some(dial_ms),
+                    via: "direct",
+                    ttfb_ms: None,
+                    outcome: "dial_failed",
+                    at,
+                    // The dial never completed, so there is no connection to
+                    // describe.
+                    rtt_ms: None,
+                    retrans: None,
+                    in_flight: None,
+                    last_activity: at,
+                    state: "closed",
+                    reset_reason: None,
+                },
+            );
+            crate::decision::note_passive(
+                passive_domain,
+                crate::probe::now_ms(),
+                dial_ms,
+                crate::decision::elapsed_ms(t_flow),
+                0,
+                0,
+                true,
+            );
+            return (0, 0);
         }
     };
     // `from_std` refuses a blocking socket; the dial leaves it blocking.
     if let Err(e) = upstream.set_nonblocking(true) {
         shared.note_error(format!("direct dial {dial}: set_nonblocking: {e}"));
-        return;
+        return (0, 0);
     }
     let mut upstream = match tokio::net::TcpStream::from_std(upstream) {
         Ok(stream) => stream,
         Err(e) => {
             shared.note_error(format!("direct dial {dial}: register: {e}"));
-            return;
+            return (0, 0);
         }
     };
+    // The dial cost, captured before any transfer time, goes into the flow record
+    // now: a long download has to show its latency while it is still open.
+    let dial_ms = crate::decision::elapsed_ms(t_dial);
+    let at = std::time::Instant::now();
+    crate::flows::note(
+        target.to_string(),
+        crate::flows::FlowStat {
+            dial_ms: Some(dial_ms),
+            via: "direct",
+            ttfb_ms: None,
+            outcome: "open",
+            at,
+            // Nothing sampled yet: the flow has only just been dialled. This leg
+            // has no TCP_INFO sampler, so it reports an absence, never zeroes.
+            rtt_ms: None,
+            retrans: None,
+            in_flight: None,
+            last_activity: at,
+            state: "open",
+            reset_reason: None,
+        },
+    );
     shared.carried_direct();
     tracing::debug!(
         "relay-mac: direct {target} via {dial} (egress ifindex {})",
         crate::egress_if()
     );
+    // The flow is registered while it runs — that is the live byte total the panel
+    // reads — and the guard takes it out of the registry when this leg ends.
+    let (live_id, live) = crate::live::register();
+    let _live = crate::live::LiveGuard::new(live_id);
+    let mut stream = crate::live::Counted::new(stream, live.clone());
     // A reset mid-copy is ordinary internet weather, not a relay failure: the
     // flow is over and the client's app decides what to do about it.
-    match tokio::io::copy_bidirectional(&mut stream, &mut upstream).await {
+    let copied = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    match &copied {
         Ok((from_client, to_client)) => tracing::debug!(
             "relay-mac: direct {target} done, in={from_client} out={to_client}"
         ),
         Err(e) => tracing::debug!("relay-mac: direct {target} ended: {e}"),
     }
+    // One finalize for both endings. The bytes come from `live`, not from the
+    // copy, and the verdict is the shared one the node leg uses too.
+    let (from_client, to_client) = live.totals();
+    let (state, outcome) = crate::decision::copy_verdict(&copied, from_client, to_client);
+    let at = std::time::Instant::now();
+    crate::flows::note(
+        target.to_string(),
+        crate::flows::FlowStat {
+            dial_ms: Some(dial_ms),
+            via: "direct",
+            ttfb_ms: None,
+            outcome,
+            at,
+            rtt_ms: None,
+            retrans: None,
+            in_flight: None,
+            last_activity: at,
+            state,
+            reset_reason: None,
+        },
+    );
+    crate::decision::note_passive(
+        passive_domain,
+        crate::probe::now_ms(),
+        dial_ms,
+        crate::decision::elapsed_ms(t_flow),
+        from_client,
+        to_client,
+        false,
+    );
+    (from_client, to_client)
 }
 
 /// The node leg's dial: TLS to `node`, the trojan header for `target`, and
@@ -3491,16 +3682,29 @@ async fn tunnel_attempt(
     node: &sv_model::Node,
     target: SocketAddr,
     capture: Capture,
+    max_ms: u32,
+    t_dial: std::time::Instant,
     shared: &Shared,
 ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     match tunnel_dial(node, target, capture).await {
         Ok(upstream) => {
             shared.tunnel_ok.fetch_add(1, Ordering::Relaxed);
+            // The node's ranking learns from real flows, not from probes alone:
+            // the dial's cost, measured on the caller's `t_dial` clock, goes to the
+            // same health notes the Windows leg writes.
+            let dial_ms = crate::decision::elapsed_ms(t_dial);
+            let token = crate::health::endpoint_fp(node);
+            crate::health::note_ok(&node.name, token, dial_ms as f64);
+            crate::health::note_flow_latency(&node.name, token, dial_ms, max_ms);
             tracing::info!("relay-mac: tunnel_ok node={} target={target}", node.name);
             Ok(upstream)
         }
         Err(e) => {
             shared.tunnel_failed.fetch_add(1, Ordering::Relaxed);
+            // A dial that did not complete is evidence about this endpoint's
+            // fingerprint, and the trouble count is the shared one.
+            crate::health::note_fail(&node.name, crate::health::endpoint_fp(node));
+            crate::health::bump_trouble_for(&node.name);
             shared.note_error(format!("tunnel via {} to {target} failed: {e}", node.name));
             tracing::info!(
                 "relay-mac: tunnel_failed node={} target={target}: {e}",
@@ -3520,7 +3724,10 @@ async fn tunnel_attempt(
 /// read is how this side learns the handshake landed — bytes can only arrive on
 /// an established socket — and a client that sends nothing first is closed once
 /// [`CLOSE_SETTLE`] has given the handshake time to complete.
-async fn close_without_answer(mut stream: netstack_smoltcp::tcp::TcpStream) {
+async fn close_without_answer<S>(mut stream: S)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut first = [0u8; 1];
     // Discarded: the client's request has nowhere to go on this path. The
     // elapsed outcome is not acted on — either way the stream is dropped next.
@@ -3543,25 +3750,77 @@ async fn close_without_answer(mut stream: netstack_smoltcp::tcp::TcpStream) {
 /// connection through [`close_without_answer`] — it never receives a byte of a
 /// response. The crate has no abort hook, so a RST cannot be forced; the close
 /// is a FIN once the handshake has settled.
-async fn tunnel_leg(
-    mut stream: netstack_smoltcp::tcp::TcpStream,
+async fn tunnel_leg<S>(
+    stream: S,
     target: SocketAddr,
     group: u16,
     nodes: &[sv_model::Node],
     capture: Capture,
+    passive_domain: Option<&str>,
+    t_flow: std::time::Instant,
+    trace: &mut sv_rules::pipeline::Trace,
     shared: Arc<Shared>,
-) {
+) -> (u64, u64)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let picks = crate::select::flow_order_from(group as usize, nodes);
+    // The node's own latency budget is the group's slowest verified dial: the
+    // same number the Windows leg hands to `health::note_flow_latency`.
+    let max_ms = crate::select::group_max_ms(group as usize);
+    let mut last_dial_ms = 0u32;
     for node in picks
         .iter()
         .take(crate::decision::MAX_FLOW_NODE_ATTEMPTS)
     {
-        let Ok(mut upstream) = tunnel_attempt(node, target, capture, &shared).await else {
-            // The real dial error is already logged and counted; the next
-            // candidate is this same flow's fallback, as on Windows.
-            continue;
+        let t_dial = std::time::Instant::now();
+        let dialed = tunnel_attempt(node, target, capture, max_ms, t_dial, &shared).await;
+        let dial_ms = crate::decision::elapsed_ms(t_dial);
+        let mut upstream = match dialed {
+            Ok(upstream) => upstream,
+            Err(_) => {
+                // The real dial error is already logged and counted; the next
+                // candidate is this same flow's fallback, as on Windows.
+                last_dial_ms = dial_ms;
+                continue;
+            }
         };
-        match tokio::io::copy_bidirectional(&mut stream, &mut upstream).await {
+        // Which node carried the flow is part of the flow's own evidence, and the
+        // dial cost is published now: a long-lived flow has to show its latency
+        // while it is still open, not only after it closes.
+        trace.steps.push(format!("节点 {}", node.name));
+        let at = std::time::Instant::now();
+        crate::flows::note(
+            target.to_string(),
+            crate::flows::FlowStat {
+                dial_ms: Some(dial_ms),
+                via: "node",
+                ttfb_ms: None,
+                outcome: "open",
+                at,
+                // A node tunnel is not our own TCP endpoint and this build has no
+                // sampler for it, so there is no kernel sample to report.
+                rtt_ms: None,
+                retrans: None,
+                in_flight: None,
+                last_activity: at,
+                state: "open",
+                reset_reason: None,
+            },
+        );
+        // The flow is registered while it runs, and the guard takes it out of the
+        // live registry when this leg ends, whichever way it ended.
+        let (live_id, live) = crate::live::register();
+        let _live = crate::live::LiveGuard::new(live_id);
+        let mut stream = crate::live::Counted::new(stream, live.clone());
+        let copied = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        // A copy error is recorded, not blamed: a browser closing the tab also
+        // surfaces as a broken pipe, and parking a healthy node costs more than
+        // missing one bad flow.
+        if let Err(e) = &copied {
+            trace.steps.push(format!("节点 {} 传输中断：{e}", node.name));
+        }
+        match &copied {
             Ok((from_client, to_client)) => tracing::debug!(
                 "relay-mac: tunnel {target} via {} done, in={from_client} out={to_client}",
                 node.name
@@ -3571,9 +3830,51 @@ async fn tunnel_leg(
                 node.name
             ),
         }
-        return;
+        // One finalize for both endings. The bytes come from `live`, not from the
+        // copy, and the verdict is the shared one the direct leg uses too.
+        let (from_client, to_client) = live.totals();
+        let (state, outcome) = crate::decision::copy_verdict(&copied, from_client, to_client);
+        let at = std::time::Instant::now();
+        crate::flows::note(
+            target.to_string(),
+            crate::flows::FlowStat {
+                dial_ms: Some(dial_ms),
+                via: "node",
+                ttfb_ms: None,
+                outcome,
+                at,
+                rtt_ms: None,
+                retrans: None,
+                in_flight: None,
+                last_activity: at,
+                state,
+                reset_reason: None,
+            },
+        );
+        crate::decision::note_passive(
+            passive_domain,
+            crate::probe::now_ms(),
+            dial_ms,
+            crate::decision::elapsed_ms(t_flow),
+            from_client,
+            to_client,
+            false,
+        );
+        return (from_client, to_client);
     }
+    // Every candidate's dial failed, so the flow is a real path rejection for this
+    // route and the smart row's window has to see it.
+    crate::decision::note_passive(
+        passive_domain,
+        crate::probe::now_ms(),
+        last_dial_ms,
+        crate::decision::elapsed_ms(t_flow),
+        0,
+        0,
+        true,
+    );
     close_without_answer(stream).await;
+    (0, 0)
 }
 
 /// Publishes the pins the hosts writer just wrote.
@@ -3908,7 +4209,10 @@ mod tests {
         // The flow's original destination, never a substituted dial target: the
         // node is what has to reach 203.0.113.5.
         let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        let mut upstream = tunnel_attempt(&node, target, capture, &shared)
+        // `0` is the group's latency budget: these dial tests install no group,
+        // and the health note only needs the number it judges against.
+        let dial_started = std::time::Instant::now();
+        let mut upstream = tunnel_attempt(&node, target, capture, 0, dial_started, &shared)
             .await
             .expect("TLS plus the trojan header must reach the fake node");
         let mut body = Vec::new();
@@ -3964,7 +4268,7 @@ mod tests {
         let shared = Shared::default();
         // The dial writes the header before the node judges it, so a successful
         // dial is allowed here; a response is not.
-        if let Ok(mut upstream) = tunnel_attempt(&node, target, capture, &shared).await {
+        if let Ok(mut upstream) = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared).await {
             let mut body = Vec::new();
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut body)).await;
@@ -4001,7 +4305,7 @@ mod tests {
         let shared = Shared::default();
         let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
         let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        tunnel_attempt(&node, target, capture, &shared)
+        tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared)
             .await
             .expect_err("a closed port cannot answer");
         let report = shared.report();
@@ -4035,7 +4339,7 @@ mod tests {
         let shared = Shared::default();
         let capture = Capture::Prefix(scope);
         let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        let err = tunnel_attempt(&node, target, capture, &shared)
+        let err = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared)
             .await
             .expect_err("an address inside the capture must not be dialled");
         assert!(err.to_string().contains("captured"), "{err}");
@@ -4386,12 +4690,17 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// and restores it, so the command above needs no wrapper and no exported
     /// variable.
     ///
-    /// One 3 s run with a probe connection driven from another thread: the SYN
+    /// One 6 s run with a probe connection driven from another thread: the SYN
     /// has to reach the utun, the policy has to decide it, and the route has to
     /// be gone when the run returns. TEST-NET-3 has no listener, so netstack is
     /// the only thing that can complete the handshake — that is the capture
     /// proof. Nothing is dialled unless policy says direct, and that leg's own
     /// guard keeps even a direct decision off any loop.
+    ///
+    /// Six seconds rather than three because the run has to outlive the flow it
+    /// decides: a direct leg's dial budget is 4 s, and the flow's record — the
+    /// panel's per-flow row and its stage counters — is only booked once the flow
+    /// ends.
     #[test]
     #[ignore]
     fn macos_scoped_relay_captures_a_probe_and_removes_its_route() {
@@ -4400,6 +4709,9 @@ default            192.168.3.1        UGScg                 en0       \n\
             crate::os::is_admin(),
             "this test creates a utun and a route; run it with sudo"
         );
+        // The counters asserted at the end are the shared Runtime's: the same object
+        // the engine installs for the panel through `sv_net::set_runtime`.
+        crate::set_runtime(std::sync::Arc::new(sv_rules::runtime::Runtime::default()));
         let _root = RootRun::take("scoped");
         // `run` reads the scope from the environment; the test owns the value it
         // needs instead of demanding one from the caller.
@@ -4416,9 +4728,20 @@ default            192.168.3.1        UGScg                 en0       \n\
             // The route must exist before the SYN leaves; the run installs it
             // in the first few milliseconds.
             std::thread::sleep(Duration::from_millis(700));
-            std::net::TcpStream::connect_timeout(&target, Duration::from_secs(2))
+            let connected = std::net::TcpStream::connect_timeout(&target, Duration::from_secs(2));
+            // A flow books its record when it ends, so this probe lets go of its
+            // socket inside the run window: the assertions below then read a finished
+            // flow, whichever leg the policy chose. The handshake proof is the result
+            // itself, not the open socket.
+            match connected {
+                Ok(stream) => {
+                    drop(stream);
+                    Ok(())
+                }
+                Err(e) => Err(format!("{e}")),
+            }
         });
-        let report = run(MacRelayArgs { seconds: 3 }).expect("the scoped run must start");
+        let report = run(MacRelayArgs { seconds: 6 }).expect("the scoped run must start");
         let connected = probe.join().expect("the probe thread must not panic");
         assert!(
             connected.is_ok(),
@@ -4433,6 +4756,23 @@ default            192.168.3.1        UGScg                 en0       \n\
                 + report.tunnel_failed,
             1,
             "the only flow must have been decided: {report:?}"
+        );
+        // The panel's evidence for this flow: the shared flow table holds its row,
+        // which is what `/api/connections` enriches per connection, and the finished
+        // flow was booked in the shared Runtime, so the kind counters the panel shows
+        // as stage numbers moved and its decision chain is in the trace ring.
+        let row = crate::flows::get(&target.to_string());
+        assert!(row.is_some(), "the accepted flow must have a row: {report:?}");
+        let runtime = crate::runtime().expect("this test installed the runtime");
+        assert!(
+            runtime.kinds().iter().sum::<u64>() >= 1,
+            "the finished probe flow must be booked in the shared runtime: {:?}",
+            runtime.kinds()
+        );
+        let traces = runtime.traces(200);
+        assert!(
+            traces.iter().any(|t| t.dst == target.to_string()),
+            "and its decision chain must be in the trace ring: {traces:?}"
         );
         assert!(
             report.errors.iter().all(|e| !e.contains("route delete")),
@@ -6404,5 +6744,188 @@ default            192.168.3.1        UGScg                 en0       \n\
             Some(len) => format!("{head}/{len}"),
             None => head.to_string(),
         }
+    }
+
+    /// Waits for the flow table to hold `key`, and fails the test by name if the
+    /// leg never published it. A leg that dials writes the row before it copies,
+    /// so the wait only covers the dial.
+    async fn row_for(key: &str) -> crate::flows::FlowStat {
+        for _ in 0..200 {
+            if let Some(row) = crate::flows::get(key) {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no flow row for {key}: the leg never registered the flow");
+    }
+
+    /// The live byte registry and the health table are process-wide, so the two leg
+    /// tests below hold this while they run: one test's running flow would otherwise
+    /// be read as part of the other's totals.
+    fn state_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The direct leg's observation wiring, driven end to end: the flow is in the
+    /// shared flow table as `open` while it copies, its bytes are in the shared
+    /// live registry, and when the copy ends the flow is out of the registry and
+    /// the row carries the shared verdict. The totals the leg hands back are the
+    /// ones `handle_flow` books into the runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_direct_leg_registers_the_flow_while_it_runs_and_drops_it_after() {
+        use tokio::io::AsyncWriteExt;
+        let _state = state_lock();
+        // What the leg dials: a local echo listener. `target` stays the address the
+        // client asked for, which is the key the panel shows.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("an echo listener");
+        let dial: SocketAddr = listener.local_addr().expect("the echo's address");
+        let echo = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("the leg's connection");
+            let (mut reader, mut writer) = stream.into_split();
+            let _ = tokio::io::copy(&mut reader, &mut writer).await;
+        });
+        // The client side is an in-memory duplex, so this test holds the app's end
+        // and can watch the flow mid-copy and end it on purpose.
+        let (client, mut app) = tokio::io::duplex(1024);
+        let target: SocketAddr = "203.0.113.77:443".parse().unwrap();
+        let base = crate::live::totals();
+        let leg = tokio::spawn(async move {
+            let mut trace = sv_rules::pipeline::Trace {
+                steps: vec!["阶段一: 未命中 → 继续".into()],
+                decision: sv_rules::pipeline::Decision::Direct,
+                visited: vec![(0, None), (1, None)],
+                smart: None,
+            };
+            direct_leg(
+                client,
+                target,
+                dial,
+                None,
+                std::time::Instant::now(),
+                &mut trace,
+                Arc::new(Shared::default()),
+            )
+            .await
+        });
+        app.write_all(b"ping").await.expect("the request");
+        let mut got = [0u8; 4];
+        app.read_exact(&mut got).await.expect("the echo");
+        assert_eq!(&got, b"ping");
+        // Mid-copy: the row exists and says the flow is open on the direct leg with
+        // a measured dial, and the live registry holds the bytes it is carrying.
+        let row = row_for(&target.to_string()).await;
+        assert_eq!(
+            (row.via, row.state, row.outcome),
+            ("direct", "open", "open"),
+            "{row:?}"
+        );
+        assert!(row.dial_ms.is_some(), "the dial cost is published at the dial");
+        let live = crate::live::totals();
+        assert_eq!(
+            (live.0 - base.0, live.1 - base.1),
+            (4, 4),
+            "the running flow is counted in the shared live registry"
+        );
+        drop(app);
+        let (from_client, to_client) = leg.await.expect("the leg task must not panic");
+        assert_eq!((from_client, to_client), (4, 4));
+        assert_eq!(
+            crate::live::totals(),
+            base,
+            "the finished flow is out of the live registry"
+        );
+        let row = crate::flows::get(&target.to_string()).expect("the row stays for the panel");
+        assert_eq!(
+            (row.state, row.outcome),
+            ("closed", "ok"),
+            "a flow that carried bytes ends ok: {row:?}"
+        );
+        echo.await.expect("the echo task must not panic");
+    }
+
+    /// The node leg's wiring, driven end to end: the dial's health note reaches the
+    /// shared health table (so the ranking learns from a real flow), the flow's row
+    /// names the node and is `open` while the copy runs, the node's answer passes
+    /// through the shared live registry, and the leg hands back the answer's size.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tunnel_leg_notes_health_and_books_the_answer_it_carried() {
+        let _state = state_lock();
+        let (port, _) = crate::fake::spawn_recorded().expect("start the fake trojan node");
+        let node = crate::fake::node(port);
+        // The dial order is the selector's, so this test owns the group configuration
+        // the same way the selector tests do.
+        let _groups = GroupsGuard::install(vec![crate::groups::Cfg {
+            id: "fake".into(),
+            members: vec![node.name.clone()],
+            ..Default::default()
+        }]);
+        let nodes = vec![node.clone()];
+        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").expect("a scoped prefix"));
+        let target: SocketAddr = "203.0.113.78:443".parse().unwrap();
+        let (client, app) = tokio::io::duplex(1024);
+        let base = crate::live::totals();
+        let leg = tokio::spawn(async move {
+            let mut trace = sv_rules::pipeline::Trace {
+                steps: vec!["阶段三: 命中 默认".into()],
+                decision: sv_rules::pipeline::Decision::Tunnel(0),
+                visited: vec![(2, Some(0))],
+                smart: None,
+            };
+            tunnel_leg(
+                client,
+                target,
+                0,
+                &nodes,
+                capture,
+                None,
+                std::time::Instant::now(),
+                &mut trace,
+                Arc::new(Shared::default()),
+            )
+            .await
+        });
+        // The fake node answers its 204 without being asked, and the copy stays open
+        // because this side has not closed yet.
+        let row = row_for(&target.to_string()).await;
+        assert_eq!(
+            (row.via, row.state, row.outcome),
+            ("node", "open", "open"),
+            "{row:?}"
+        );
+        let live = crate::live::totals();
+        assert!(
+            live.1 > base.1,
+            "the node's answer passed through the shared live registry: {live:?}"
+        );
+        drop(app);
+        let (from_client, to_client) = leg.await.expect("the leg task must not panic");
+        assert_eq!(from_client, 0, "this test sent no request byte");
+        assert!(
+            to_client > 0,
+            "the leg reports the answer it carried: {to_client}"
+        );
+        assert_eq!(
+            crate::live::totals(),
+            base,
+            "the finished flow is out of the live registry"
+        );
+        let row = crate::flows::get(&target.to_string()).expect("the row stays for the panel");
+        assert_eq!(row.via, "node", "{row:?}");
+        assert_eq!(row.state, "closed", "{row:?}");
+        // The verdict is the shared one, and it never claims a dial that happened
+        // did not: which of `ok`/`closed` a TLS half-close reports is the shared
+        // helper's own test to pin.
+        assert!(
+            matches!(row.outcome, "ok" | "closed"),
+            "a dialled flow does not end as {row:?}"
+        );
+        let health = crate::health::snapshot();
+        let sample = health.get(&node.name).expect("the dial left a health sample");
+        assert!(sample.oks >= 1, "the ranking learned from this flow: {sample:?}");
+        assert_eq!(sample.fails, 0, "{sample:?}");
     }
 }

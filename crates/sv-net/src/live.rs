@@ -18,11 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-#[cfg(windows)]
 use std::pin::Pin;
-#[cfg(windows)]
 use std::task::{Context, Poll};
-#[cfg(windows)]
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Per-flow counters. `from_client` is client → upstream and `to_client` is
@@ -278,8 +275,7 @@ impl Drop for LiveGuard {
 /// (`to_client`). The inner stream is otherwise untouched. Each direction also
 /// runs through its own [`TlsSniff`], so the same bytes are booked a second time
 /// as application payload, with the instant they passed: that is the pair the
-/// watchdog needs to tell "the peer is chatting" from "the peer answered".
-#[cfg(windows)]
+/// watchdog judges B by, and the pair the panel's live byte total reads.
 pub struct Counted<S> {
     inner: S,
     live: Arc<LiveBytes>,
@@ -287,7 +283,6 @@ pub struct Counted<S> {
     write_sniff: TlsSniff,
 }
 
-#[cfg(windows)]
 impl<S> Counted<S> {
     pub fn new(inner: S, live: Arc<LiveBytes>) -> Self {
         Self {
@@ -299,7 +294,6 @@ impl<S> Counted<S> {
     }
 }
 
-#[cfg(windows)]
 impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -323,7 +317,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     }
 }
 
-#[cfg(windows)]
 impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -493,7 +486,6 @@ mod tests {
         assert_eq!(live.app_times(), (None, None));
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn counted_app_counters_ignore_a_tls_handshake_answer() {
         use tokio::io::AsyncWriteExt;
@@ -515,7 +507,6 @@ mod tests {
         assert!(live.app_times().1.is_some(), "the answer has a clock");
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn counted_reads_stamp_the_request_only_for_app_payload() {
         use tokio::io::AsyncReadExt;
@@ -531,14 +522,12 @@ mod tests {
         assert!(live.app_times().0.is_some());
     }
 
-    #[cfg(windows)]
     struct Mem {
         read: Vec<u8>,
         pos: usize,
         written: Vec<u8>,
     }
 
-    #[cfg(windows)]
     impl Mem {
         fn new(read: &[u8]) -> Self {
             Self {
@@ -549,7 +538,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     impl AsyncRead for Mem {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -565,7 +553,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     impl AsyncWrite for Mem {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -586,7 +573,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn counted_increments_the_direction_that_moved() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

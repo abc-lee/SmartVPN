@@ -66,3 +66,784 @@ pub(crate) fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
         smart.decision = sv_rules::pipeline::Decision::Direct;
     }
 }
+
+/// A smart hit is authoritative: the two gates never run, so no gate stage is
+/// counted and `visited` is empty by construction. A direct-state hit is
+/// answered outright; a tunnel-state hit evaluates `eval_decide` — stage 3 and
+/// nothing else. The trace carries `smart` so `Runtime::record` can put the flow
+/// in its own bucket, out of `unmatched` and out of every stage/entry counter. A
+/// miss evaluates the full pipeline exactly once, as before.
+///
+/// Every data path routes its flow through here, so a smart row is judged by one
+/// rule and accounted the same way on both machines.
+pub(crate) fn route_flow(
+    hit: Option<crate::smart::Hit>,
+    eval: impl FnOnce() -> sv_rules::pipeline::Trace,
+    eval_decide: impl FnOnce() -> sv_rules::pipeline::Trace,
+) -> sv_rules::pipeline::Trace {
+    let hit = match hit {
+        Some(hit) => hit,
+        None => return eval(),
+    };
+    if hit.target == crate::smart::Target::Direct {
+        let decision = sv_rules::pipeline::Decision::Direct;
+        return sv_rules::pipeline::Trace {
+            steps: vec![hit.step],
+            decision: decision.clone(),
+            visited: Vec::new(),
+            smart: Some(sv_rules::pipeline::SmartRoute {
+                entry: hit.entry,
+                decision,
+            }),
+        };
+    }
+    let mut trace = eval_decide();
+    let decision = trace.decision.clone();
+    trace.steps.insert(0, hit.step);
+    trace.smart = Some(sv_rules::pipeline::SmartRoute {
+        entry: hit.entry,
+        decision,
+    });
+    trace
+}
+
+/// The node list a flow is decided and dialled against: the live subscription
+/// when one is installed, otherwise the list captured at relay start (an entry
+/// that parsed its own subscription may not have installed one). The decision
+/// and the dial have to read the same list, or a refresh can leave the flow
+/// choosing a group the list it was judged on cannot serve.
+pub(crate) fn dial_nodes(captured: &[sv_model::Node]) -> std::borrow::Cow<'_, [sv_model::Node]> {
+    let fresh = crate::live_nodes();
+    if fresh.is_empty() {
+        std::borrow::Cow::Borrowed(captured)
+    } else {
+        std::borrow::Cow::Owned(fresh)
+    }
+}
+
+/// Whether a smart row selected the destination's address family. A v4-only
+/// row must not silently send an IPv6 direct flow past that choice.
+pub(crate) fn smart_family_selected(entry: &sv_smart::Domain, target: std::net::SocketAddr) -> bool {
+    let exits = entry.exit_set();
+    if target.is_ipv4() {
+        exits.family_enabled(sv_smart::Family::V4)
+    } else {
+        exits.family_enabled(sv_smart::Family::V6)
+    }
+}
+
+/// A smart row's family selection survives a degraded tunnel: the row was asked
+/// for a tunnel, nothing in that group could be dialled, and the flow that now
+/// leaves directly must still honour which families the user selected for that
+/// row. A row with no family selection (a plain tunnel row) is never refused
+/// here.
+///
+/// Both data paths call this immediately after the degradation check, so one
+/// machine's panel cannot carry a flow the other would have refused.
+pub(crate) fn refuse_unselected_family(
+    action: sv_rules::Action,
+    entry: Option<&sv_smart::Domain>,
+    target: std::net::SocketAddr,
+    trace: &mut sv_rules::pipeline::Trace,
+) -> sv_rules::Action {
+    if action != sv_rules::Action::Direct {
+        return action;
+    }
+    let Some(entry) = entry else {
+        return action;
+    };
+    let exits = entry.exit_set();
+    if exits.families.is_empty() || smart_family_selected(entry, target) {
+        return action;
+    }
+    trace.steps.push(format!(
+        "智能路由: 目标 {} 未勾选 → 拒绝",
+        if target.is_ipv4() { "IPv4" } else { "IPv6" }
+    ));
+    trace.decision = sv_rules::pipeline::Decision::Block;
+    if let Some(smart) = trace.smart.as_mut() {
+        smart.decision = sv_rules::pipeline::Decision::Block;
+    }
+    sv_rules::Action::Reject
+}
+
+/// Classifies one completed smart-managed flow for the passive failure counter.
+///
+/// `from_client`/`to_client` are the relay's own counters: `from_client` is
+/// client→upstream (the request side) and `to_client` is upstream→client (the
+/// response side). A zero-response flow is therefore `to_client == 0` with a
+/// request byte present. A policy `Reject` never reaches this helper; the only
+/// `Rejected` observation is the tunnel dial failure branch.
+fn passive_outcome(rejected: bool, from_client: u64, to_client: u64) -> crate::smart::Outcome {
+    if rejected {
+        crate::smart::Outcome::Rejected
+    } else if to_client == 0 && from_client > 0 {
+        crate::smart::Outcome::ZeroByte
+    } else {
+        crate::smart::Outcome::Closed
+    }
+}
+
+/// Delivers one finished flow at a flow end. `domain` is the configured entry
+/// (not the learned ClientHello name); `None` means the flow was not smart
+/// managed and nothing is recorded.
+///
+/// The route the flow took is not part of the observation: the counter asks only
+/// whether the flow failed, and a rejected or zero-response tunnel dial is a real
+/// failure of the route the client used. Latency never enters here — the
+/// watchdog judges that against an absolute line.
+///
+/// Timers: `dial_ms` is the relay's existing per-dial `Instant`; `total_ms` is
+/// the flow's own clock from accept to end. No existing timer records the
+/// latter, and `flows::FlowStat::ttfb_ms` is unset on every path.
+///
+/// Both data paths call this at every way a flow can end, so a smart row's
+/// window is filled by real traffic whichever machine carried it.
+pub(crate) fn note_passive(
+    domain: Option<&str>,
+    now_ms: u64,
+    dial_ms: u32,
+    total_ms: u32,
+    from_client: u64,
+    to_client: u64,
+    rejected: bool,
+) {
+    let Some(domain) = domain else {
+        return;
+    };
+    crate::smart::observe(
+        domain,
+        now_ms,
+        crate::smart::Observation {
+            dial_ms,
+            total_ms,
+            bytes_in: to_client,
+            bytes_out: from_client,
+            outcome: passive_outcome(rejected, from_client, to_client),
+        },
+    );
+}
+
+pub(crate) fn elapsed_ms(start: std::time::Instant) -> u32 {
+    start.elapsed().as_millis().min(u32::MAX as u128) as u32
+}
+
+/// Books one finished flow in the shared `Runtime`: the stage counters, the kind
+/// counters, the smart bucket and the trace ring the panel reads all come from
+/// this one call. Both data paths make it once per flow, at the moment the flow
+/// ended, with the flow's own byte totals.
+///
+/// The app column is a placeholder on purpose: the panel reads the real process
+/// name out of the OS connection table, and this is the value the Windows relay
+/// has always passed.
+pub(crate) fn record_flow(
+    trace: &sv_rules::pipeline::Trace,
+    dst: &str,
+    packets: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+) {
+    if let Some(rt) = crate::runtime() {
+        rt.record(trace, "unknown", dst, packets, bytes_in, bytes_out);
+    }
+}
+
+/// What a copy that ended by itself writes into the flow record: `state` and
+/// `outcome`. `state` is `closed` — the transfer ended on its own, nobody reset
+/// it — and `outcome` is `ok` only when bytes actually moved, `closed` for a
+/// zero-byte end or a broken copy. The byte counts are the live counters, not
+/// the copy's tuple: a partial write can make the two disagree.
+///
+/// The Windows relay reaches this through its `flow_verdict`, which adds the
+/// watchdog's `stopped` verdict on top of it; a data path with no guarded copy
+/// calls this directly and so never reports a verdict nobody measured.
+pub(crate) fn copy_verdict(
+    copied: &std::io::Result<(u64, u64)>,
+    from_client: u64,
+    to_client: u64,
+) -> (&'static str, &'static str) {
+    match copied {
+        Ok(_) if from_client > 0 || to_client > 0 => ("closed", "ok"),
+        _ => ("closed", "closed"),
+    }
+}
+
+#[cfg(test)]
+mod passive_tests {
+    use super::passive_outcome;
+    use crate::smart::Outcome;
+
+    #[test]
+    fn a_flow_is_zero_byte_only_when_a_request_got_no_response_byte() {
+        assert_eq!(passive_outcome(false, 10, 0), Outcome::ZeroByte);
+        assert_eq!(passive_outcome(false, 0, 10), Outcome::Closed);
+        assert_eq!(passive_outcome(false, 0, 0), Outcome::Closed);
+        assert_eq!(passive_outcome(false, 10, 10), Outcome::Closed);
+    }
+
+    #[test]
+    fn a_failed_tunnel_dial_is_the_only_rejected_end() {
+        assert_eq!(passive_outcome(true, 0, 0), Outcome::Rejected);
+        assert_eq!(passive_outcome(true, 10, 10), Outcome::Rejected);
+    }
+
+    /// The one question the passive counter asks, decided in one place: latency
+    /// never makes a flow a failure, only a broken end does.
+    #[test]
+    fn a_slow_answer_is_never_a_failure() {
+        let flow = |outcome, bytes_in, bytes_out| crate::smart::Observation {
+            dial_ms: 900,
+            total_ms: 1_000,
+            bytes_in,
+            bytes_out,
+            outcome,
+        };
+        assert!(flow(Outcome::ZeroByte, 0, 10).failed());
+        assert!(flow(Outcome::Rejected, 0, 0).failed());
+        assert!(
+            flow(Outcome::Closed, 0, 10).failed(),
+            "closed with no response byte"
+        );
+        assert!(!flow(Outcome::Closed, 1, 10).failed());
+        assert!(!flow(Outcome::Ok, 0, 0).failed());
+    }
+
+    /// The macOS leg has no guarded copy, so its verdict comes straight from the
+    /// copy's own ending: bytes moved is `ok`, nothing moved or a broken copy is
+    /// `closed`, and neither claims a `stopped` nobody measured.
+    #[test]
+    fn a_copy_that_carried_bytes_is_ok_and_one_that_did_not_is_closed() {
+        let moved = Ok((4, 9));
+        assert_eq!(super::copy_verdict(&moved, 4, 9), ("closed", "ok"));
+        let empty = Ok((0, 0));
+        assert_eq!(super::copy_verdict(&empty, 0, 0), ("closed", "closed"));
+        let broken: std::io::Result<(u64, u64)> =
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "reset"));
+        assert_eq!(super::copy_verdict(&broken, 0, 0), ("closed", "closed"));
+        // The live counters decide, not the copy's tuple: a partial write that
+        // broke still carried bytes.
+        assert_eq!(super::copy_verdict(&broken, 120, 0), ("closed", "closed"));
+        assert_eq!(super::copy_verdict(&empty, 120, 40), ("closed", "ok"));
+    }
+}
+
+#[cfg(test)]
+mod smart_flow_tests {
+    use super::{
+        degrade_to_direct, dial_nodes, refuse_unselected_family, resolve_action, route_flow,
+        smart_family_selected,
+    };
+    use crate::groups::Cfg;
+    use sv_smart::{Domain, Smart, State};
+
+    fn model(domain: &str, state: State) -> Smart {
+        let mut model = Smart::default();
+        let mut entry = Domain::new(domain);
+        entry.state = state;
+        // `Domain::new` selects both families without the tunnel; these tests
+        // need the tunnel selected so a tunnel state really reaches stage 3.
+        entry.exits = Some(sv_smart::Exits::new(
+            vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            true,
+        ));
+        model.domains.push(entry);
+        model
+    }
+
+    #[test]
+    fn a_v4_only_smart_row_rejects_an_ipv6_target() {
+        let mut entry = Domain::new("v4-only.example.com");
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
+        assert!(!smart_family_selected(
+            &entry,
+            "[2001:db8::9]:443".parse().unwrap()
+        ));
+        assert!(smart_family_selected(&entry, "203.0.113.9:443".parse().unwrap()));
+    }
+
+    /// The refusal the two data paths share: a row that selected only IPv4 sends an
+    /// IPv6 flow that ended up direct back as a reject, and says so in the trace the
+    /// panel shows. A row with no family selection, and the same row against an IPv4
+    /// destination, both carry on.
+    #[test]
+    fn a_v4_only_row_refuses_a_direct_ipv6_flow_and_no_other_does() {
+        use std::net::SocketAddr;
+        let v6: SocketAddr = "[2001:db8::9]:443".parse().unwrap();
+        let v4: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        let mut entry = Domain::new("v4-only.example.com");
+        entry.state = State::Tunnel;
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        let direct_trace = || sv_rules::pipeline::Trace {
+            steps: vec!["选定的组没有可拨节点 → 直连".into()],
+            decision: sv_rules::pipeline::Decision::Direct,
+            visited: Vec::new(),
+            smart: Some(sv_rules::pipeline::SmartRoute {
+                entry: 0,
+                decision: sv_rules::pipeline::Decision::Direct,
+            }),
+        };
+        let mut trace = direct_trace();
+        assert_eq!(
+            refuse_unselected_family(
+                sv_rules::Action::Direct,
+                Some(&entry),
+                v6,
+                &mut trace
+            ),
+            sv_rules::Action::Reject,
+            "the row's family selection survives the degradation"
+        );
+        assert_eq!(trace.decision, sv_rules::pipeline::Decision::Block);
+        assert_eq!(
+            trace
+                .smart
+                .as_ref()
+                .expect("the row is still attributed")
+                .decision,
+            sv_rules::pipeline::Decision::Block
+        );
+        assert_eq!(
+            trace.steps.last().map(String::as_str),
+            Some("智能路由: 目标 IPv6 未勾选 → 拒绝")
+        );
+
+        let mut trace = direct_trace();
+        assert_eq!(
+            refuse_unselected_family(sv_rules::Action::Direct, Some(&entry), v4, &mut trace),
+            sv_rules::Action::Direct,
+            "the selected family is carried"
+        );
+        assert_eq!(trace.steps.len(), 1, "no refusal is explained");
+
+        // A row with no family selected at all (a plain tunnel row) is not this
+        // helper's business: nothing was excluded, so nothing is refused.
+        let mut plain = Domain::new("plain.example.com");
+        plain.exits = Some(sv_smart::Exits::new(Vec::new(), true));
+        let mut trace = direct_trace();
+        assert_eq!(
+            refuse_unselected_family(sv_rules::Action::Direct, Some(&plain), v6, &mut trace),
+            sv_rules::Action::Direct
+        );
+        // No smart row, no refusal.
+        let mut trace = direct_trace();
+        assert_eq!(
+            refuse_unselected_family(sv_rules::Action::Direct, None, v6, &mut trace),
+            sv_rules::Action::Direct
+        );
+        // Only a direct flow can be refused: a flow still on its proxy leg is the
+        // family the row asked for.
+        let mut trace = direct_trace();
+        assert_eq!(
+            refuse_unselected_family(sv_rules::Action::Proxy(0), Some(&entry), v6, &mut trace),
+            sv_rules::Action::Proxy(0)
+        );
+    }
+
+    fn groups() -> Vec<Cfg> {
+        vec![Cfg {
+            id: "A".into(),
+            members: vec!["node-1".into()],
+            ..Default::default()
+        }]
+    }
+
+    fn pipeline_trace() -> sv_rules::pipeline::Trace {
+        sv_rules::pipeline::Trace {
+            steps: vec!["评估".into()],
+            decision: sv_rules::pipeline::Decision::Tunnel(0),
+            visited: vec![(0, None), (1, None), (2, Some(0))],
+            smart: None,
+        }
+    }
+
+    /// What `Pipeline::eval_decide` answers for a stage-3 hit: the decide list
+    /// ran, and nothing is attributed to a stage or an entry.
+    fn decide_trace() -> sv_rules::pipeline::Trace {
+        sv_rules::pipeline::Trace {
+            steps: vec!["阶段三: 命中 默认".into()],
+            decision: sv_rules::pipeline::Decision::Tunnel(0),
+            visited: Vec::new(),
+            smart: None,
+        }
+    }
+
+    /// A tunnel-state hit runs stage 3 only: the full pipeline (gates first)
+    /// must not run, and the trace keeps both the smart line and the
+    /// attribution that puts the flow in the smart bucket.
+    #[test]
+    fn a_stage3_smart_hit_runs_only_the_decide_list() {
+        let hit = crate::smart::hit(&model("example.com", State::Tunnel), "example.com")
+            .expect("a managed domain matches");
+        let trace = route_flow(
+            Some(hit),
+            || panic!("a stage-3 hit must not run the gates"),
+            decide_trace,
+        );
+        assert_eq!(
+            trace.smart,
+            Some(sv_rules::pipeline::SmartRoute {
+                entry: 0,
+                decision: sv_rules::pipeline::Decision::Tunnel(0),
+            })
+        );
+        assert!(trace.visited.is_empty(), "no stage is attributed");
+        assert_eq!(trace.decision, sv_rules::pipeline::Decision::Tunnel(0));
+        assert_eq!(
+            trace.steps[0],
+            "智能路由: 命中 example.com → 交给阶段三"
+        );
+        assert_eq!(trace.steps[1], "阶段三: 命中 默认", "the decide list ran");
+
+        // The same trace the relay hands to Runtime::record: it must land in
+        // the ring and the smart bucket, with no stage or unmatched hits.
+        let rt = sv_rules::runtime::Runtime::default();
+        rt.record(&trace, "chrome.exe", "x:443", 1, 0, 0);
+        assert_eq!(
+            rt.smart(),
+            sv_rules::runtime::SmartCounters {
+                total: 1,
+                direct: 0,
+                tunnel: 1
+            }
+        );
+        assert_eq!(rt.stage_counts(), [(0, 0); 3]);
+        assert!(rt.entry(0, 0).is_none() && rt.entry(2, 0).is_none());
+        assert_eq!(rt.totals().0.hits, 1);
+        assert_eq!(rt.totals().1.hits, 0, "not unmatched");
+        let rows = rt.traces(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].steps[0],
+            "智能路由: 命中 example.com → 交给阶段三"
+        );
+        assert_eq!(rows[0].decision, sv_rules::pipeline::Decision::Tunnel(0));
+        assert!(rows[0].refs.is_empty());
+        assert!(rows[0].smart.is_some());
+    }
+
+    #[test]
+    fn a_direct_smart_hit_carries_direct() {
+        let hit = crate::smart::hit(&model("example.com", State::ForceV4), "example.com")
+            .expect("a managed domain matches");
+        let trace = route_flow(
+            Some(hit),
+            || panic!("a direct hit must not evaluate the pipeline"),
+            || panic!("a direct hit must not evaluate stage 3 either"),
+        );
+        assert_eq!(trace.decision, sv_rules::pipeline::Decision::Direct);
+        assert_eq!(
+            trace.smart,
+            Some(sv_rules::pipeline::SmartRoute {
+                entry: 0,
+                decision: sv_rules::pipeline::Decision::Direct,
+            })
+        );
+        assert_eq!(trace.steps[0], "智能路由: 命中 example.com → 直连 v4");
+    }
+
+    /// A stage-3 tunnel with nothing to dial goes out directly, so the trace
+    /// `Runtime::record` reads has to follow the action: the flow lands in the
+    /// direct bucket, not in the tunnel one, and the panel row says direct too.
+    #[test]
+    fn a_degraded_tunnel_is_recorded_as_direct() {
+        let hit = crate::smart::hit(&model("example.com", State::Tunnel), "example.com")
+            .expect("a managed domain matches");
+        let mut trace = route_flow(
+            Some(hit),
+            || panic!("a stage-3 hit must not run the gates"),
+            decide_trace,
+        );
+        assert_eq!(
+            resolve_action(&trace.decision, &[], &groups()),
+            sv_rules::Action::Direct,
+            "no node can serve the tunnel the route asked for"
+        );
+        degrade_to_direct(&mut trace);
+        assert_eq!(trace.decision, sv_rules::pipeline::Decision::Direct);
+        assert_eq!(
+            trace.smart,
+            Some(sv_rules::pipeline::SmartRoute {
+                entry: 0,
+                decision: sv_rules::pipeline::Decision::Direct,
+            })
+        );
+        assert_eq!(
+            trace.steps.last().map(String::as_str),
+            Some("选定的组没有可拨节点 → 直连"),
+            "the explanation stays"
+        );
+
+        let rt = sv_rules::runtime::Runtime::default();
+        rt.record(&trace, "chrome.exe", "x:443", 1, 0, 0);
+        assert_eq!(
+            rt.smart(),
+            sv_rules::runtime::SmartCounters {
+                total: 1,
+                direct: 1,
+                tunnel: 0
+            }
+        );
+        assert_eq!(rt.kinds(), [0, 1, 0], "not booked as a tunnel");
+        assert_eq!(
+            rt.traces(10)[0].decision,
+            sv_rules::pipeline::Decision::Direct
+        );
+    }
+
+    #[test]
+    fn a_proxy_with_no_live_nodes_is_direct() {
+        assert_eq!(
+            resolve_action(&sv_rules::pipeline::Decision::Tunnel(0), &[], &groups()),
+            sv_rules::Action::Direct
+        );
+    }
+
+    #[test]
+    fn a_proxy_for_a_group_that_does_not_exist_is_direct() {
+        assert_eq!(
+            resolve_action(
+                &sv_rules::pipeline::Decision::Tunnel(3),
+                &[node("resolve-action-no-such-group")],
+                &groups(),
+            ),
+            sv_rules::Action::Direct
+        );
+    }
+
+    /// The group the caller names has to be the group the selector holds, and
+    /// its members have to name a node in the list. An installed
+    /// "every node" group would make the assertion pass for a group the caller
+    /// never asked for.
+    #[test]
+    fn a_proxy_with_a_dialable_group_stays_a_proxy() {
+        // The dial order is the selector's, so this test owns the process-wide
+        // group configuration the same way the selector tests do.
+        let _selector = crate::select::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let nodes = vec![node("resolve-action-dialable")];
+        let groups = vec![group_holding("resolve-action-dialable")];
+        crate::select::install_groups(groups.clone());
+        assert_eq!(
+            resolve_action(
+                &sv_rules::pipeline::Decision::Tunnel(0),
+                &nodes,
+                &groups,
+            ),
+            sv_rules::Action::Proxy(0)
+        );
+    }
+
+    /// A non-empty subscription and an existing group are not enough: the
+    /// selector's dial order decides. A member list naming nodes this
+    /// subscription does not carry leaves nothing to dial, so the flow goes out
+    /// directly instead of opening an empty tunnel.
+    #[test]
+    fn a_proxy_whose_group_has_an_empty_dial_order_is_direct() {
+        let _selector = crate::select::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let nodes = vec![node("resolve-action-present")];
+        let groups = vec![group_holding("resolve-action-absent")];
+        crate::select::install_groups(groups.clone());
+        assert_eq!(
+            resolve_action(
+                &sv_rules::pipeline::Decision::Tunnel(0),
+                &nodes,
+                &groups,
+            ),
+            sv_rules::Action::Direct
+        );
+    }
+
+    /// The relay decides on the list the dial path dials, not on the capture it
+    /// started with: after a refresh renamed the nodes, the group the startup
+    /// list could not serve has to become a real tunnel.
+    #[test]
+    fn a_refreshed_subscription_serves_a_group_the_captured_list_cannot() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _selector = crate::select::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let groups = vec![group_holding("resolve-action-refreshed")];
+        crate::select::install_groups(groups.clone());
+        crate::set_live_nodes(vec![node("resolve-action-refreshed")]);
+        let captured = vec![node("resolve-action-stale")];
+        assert_eq!(
+            resolve_action(
+                &sv_rules::pipeline::Decision::Tunnel(0),
+                &captured,
+                &groups,
+            ),
+            sv_rules::Action::Direct,
+            "the startup list cannot serve the group"
+        );
+        let dialed = dial_nodes(&captured);
+        assert_eq!(
+            resolve_action(
+                &sv_rules::pipeline::Decision::Tunnel(0),
+                &dialed,
+                &groups,
+            ),
+            sv_rules::Action::Proxy(0),
+            "the live list the dial path uses can"
+        );
+    }
+
+    /// A group whose only member is `member`, so the index, the id and the
+    /// member list all describe the same thing the caller names.
+    fn group_holding(member: &str) -> Cfg {
+        Cfg {
+            id: "A".into(),
+            members: vec![member.into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn direct_and_block_need_no_node_at_all() {
+        assert_eq!(
+            resolve_action(&sv_rules::pipeline::Decision::Direct, &[], &[]),
+            sv_rules::Action::Direct
+        );
+        assert_eq!(
+            resolve_action(&sv_rules::pipeline::Decision::Block, &[], &[]),
+            sv_rules::Action::Reject
+        );
+    }
+
+    fn node(name: &str) -> sv_model::Node {
+        // A unique endpoint per test: the selector's health table is
+        // process-wide, and a shared endpoint could park a node another test
+        // needs dialable.
+        sv_model::Node::new(
+            0,
+            name.into(),
+            format!("{name}.test.invalid"),
+            443,
+            "p".into(),
+            "s".into(),
+            true,
+        )
+    }
+
+    #[test]
+    fn a_snapshot_with_zero_domains_leaves_the_pipeline_path_untouched() {
+        let model = Smart::default();
+        assert!(crate::smart::hit(&model, "example.com").is_none());
+        let mut evaluated = 0;
+        let trace = route_flow(
+            None,
+            || {
+                evaluated += 1;
+                pipeline_trace()
+            },
+            || panic!("a miss runs the full pipeline, not stage 3 alone"),
+        );
+        assert_eq!(
+            evaluated, 1,
+            "the pipeline still decides when smart is empty"
+        );
+        assert!(trace.smart.is_none());
+        assert_eq!(
+            trace.visited,
+            vec![(0, None), (1, None), (2, Some(0))],
+            "the pipeline's visitation is preserved"
+        );
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use std::sync::Arc;
+
+    /// The `Runtime` this test binary books flow records into. `RUNTIME` is a
+    /// process-wide `OnceCell` that keeps the first one installed, so this reads
+    /// the counters relative to what it sees first rather than assuming the binary
+    /// starts empty.
+    fn runtime() -> Arc<sv_rules::runtime::Runtime> {
+        crate::set_runtime(Arc::new(sv_rules::runtime::Runtime::default()));
+        Arc::clone(crate::runtime().expect("set_runtime installed one"))
+    }
+
+    /// One call feeds the panel: a finished flow moves the kind counter, the stage
+    /// attribution and the trace ring together, carrying the flow's own byte
+    /// totals, and a smart-decided flow is booked in the panel's smart bucket and
+    /// attributed to no stage entry. Both data paths hand these arguments over at
+    /// the same point of their flow path, which is why a flow this machine carried
+    /// has to show up in the same counters and the same lines a Windows flow does.
+    ///
+    /// One test, not two: the counters and the ring are the process-wide runtime's,
+    /// and two tests booking into it at once would read each other's records.
+    #[test]
+    fn the_shared_record_books_a_plain_and_a_smart_flow() {
+        let rt = runtime();
+        let kinds = rt.kinds();
+        let ring = rt.traces(1).len();
+        let stage = rt.entry(2, 0).map(|c| c.hits).unwrap_or(0);
+        let smart = rt.smart();
+        super::record_flow(
+            &sv_rules::pipeline::Trace {
+                steps: vec!["阶段三: 命中 默认".into(), "节点 hk-1".into()],
+                decision: sv_rules::pipeline::Decision::Tunnel(0),
+                visited: vec![(2, Some(0))],
+                smart: None,
+            },
+            "203.0.113.9:443",
+            1,
+            120,
+            4_096,
+        );
+        let after = rt.kinds();
+        assert_eq!(after[0], kinds[0] + 1, "one more tunnel flow");
+        assert_eq!(
+            (after[1], after[2]),
+            (kinds[1], kinds[2]),
+            "nothing else is booked"
+        );
+        assert_eq!(
+            rt.entry(2, 0).expect("the decide entry is counted").hits,
+            stage + 1,
+            "the stage attribution moved"
+        );
+        let rows = rt.traces(200);
+        assert_eq!(rows.len(), ring + 1, "the trace ring gained the flow");
+        let row = &rows[0];
+        assert_eq!(row.dst, "203.0.113.9:443");
+        assert_eq!((row.bytes_in, row.bytes_out), (120, 4_096), "the leg's totals");
+        assert_eq!(row.app, "unknown", "the placeholder both data paths pass");
+        assert_eq!(row.decision, sv_rules::pipeline::Decision::Tunnel(0));
+        assert_eq!(row.refs, vec![(2, Some(0))]);
+
+        super::record_flow(
+            &sv_rules::pipeline::Trace {
+                steps: vec!["智能路由: 命中 example.com → 交给阶段三".into()],
+                decision: sv_rules::pipeline::Decision::Tunnel(0),
+                visited: Vec::new(),
+                smart: Some(sv_rules::pipeline::SmartRoute {
+                    entry: 0,
+                    decision: sv_rules::pipeline::Decision::Tunnel(0),
+                }),
+            },
+            "203.0.113.10:443",
+            1,
+            80,
+            1_024,
+        );
+        let booked = rt.smart();
+        assert_eq!(booked.total, smart.total + 1, "the 智能路由 line moved");
+        assert_eq!(booked.tunnel, smart.tunnel + 1);
+        assert_eq!(booked.direct, smart.direct);
+        let rows = rt.traces(200);
+        assert_eq!(rows.len(), ring + 2, "and so did its ring row");
+        let row = &rows[0];
+        assert_eq!(row.dst, "203.0.113.10:443");
+        assert!(row.smart.is_some(), "the row says the smart model decided it");
+        assert!(row.refs.is_empty(), "and attributed it to no stage entry");
+        assert_eq!(
+            rt.entry(2, 0).expect("the decide entry").hits,
+            stage + 1,
+            "a smart flow adds no stage attribution"
+        );
+    }
+}

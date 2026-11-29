@@ -1824,16 +1824,25 @@ struct EngineState {
 /// sv-net so the panel cannot drift from the forwarder. `rx_dropped` is the
 /// bounded Wintun→netstack queue's counter: non-zero means netstack could not
 /// keep up and captured frames were dropped instead of queued without bound.
-/// The managed hosts block belongs to the account that owns `/etc/hosts`: in the
-/// product that is the root launchd engine. A user-level run records why it is
-/// not written instead of surfacing an EACCES as a failure with an endless
-/// retry behind it.
+/// The managed hosts block, on macOS, belongs to the account that owns
+/// `/etc/hosts`: in the product that is the root engine. A user-level run records
+/// why it is not written instead of surfacing an EACCES as a failure with an
+/// endless retry behind it.
+///
+/// Windows keeps its unconditional sync: `is_root()` is a macOS question there,
+/// and the elevator already decided who may write the file.
+#[cfg(target_os = "macos")]
 fn sync_hosts_if_allowed() {
     if sv_model::paths::is_root() || std::env::var_os("SMARTVPN_HOSTS").is_some() {
         sv_net::hosts_sync::sync_now();
     } else {
         sv_net::hosts_sync::note_unprivileged();
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_hosts_if_allowed() {
+    sv_net::hosts_sync::sync_now();
 }
 
 #[cfg(windows)]
