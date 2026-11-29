@@ -16,12 +16,14 @@
 //! fallback still decodes the `/24` destination column only, so a denied socket
 //! for another width is an error rather than an unchecked "not present".
 //!
-//! IPv4 only: this stage has no IPv6 takeover, so no `AF_INET6` message is
-//! encoded.
+//! `AF_INET6` messages are encoded too, and the IPv6 section below spells out
+//! what differs: a 28-byte `sockaddr_in6`, the prefix width carried as a 128-bit
+//! netmask *address* rather than a length, and a gateway that is not one router
+//! until its interface scope is named.
 
 use std::ffi::CString;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -1001,6 +1003,450 @@ fn sockaddr_dl(index: u16, name: &[u8]) -> Vec<u8> {
     sa
 }
 
+// ---------------------------------------------------------------------------
+// IPv6: the same three operations in `AF_INET6` shape.
+//
+// `struct sockaddr_in6` is 28 bytes on macOS (`sin6_len`, `sin6_family`,
+// `sin6_port`, `sin6_flowinfo`, `sin6_addr`, `sin6_scope_id`) and already a
+// multiple of four, so no route message needs padding around it. Two fields have
+// no IPv4 counterpart and both are load-bearing here:
+//
+// * `sin6_scope_id` on a *gateway* is the only way to name the link a link-local
+//   router lives on, and the IPv6 default route's gateway is `fe80::…`, which is
+//   not unique without it. Measured on macOS 15: `route -n add -inet6 -host
+//   2400:3200::1 fe80::8a81:…%en0` installs (`2400:3200::1 fe80::…%en0 UGHS en0`)
+//   and the unpinned dial to that host then leaves physically; the same message
+//   with a zero scope cannot name the router at all.
+// * the width travels as a 128-bit *netmask address*, not a length: XNU derives
+//   the prefix from the mask (`in6_masklen`), so every encoded network route
+//   carries its own mask.
+
+/// `sizeof(struct sockaddr_in6)` on macOS, and the offset of each field the
+/// messages fill.
+const SA_IN6_LEN: usize = 28;
+const SA_IN6_FAMILY: usize = 1;
+const SA_IN6_ADDR: usize = 8;
+const SA_IN6_SCOPE: usize = 24;
+
+/// The widest IPv6 prefix. A longer one has no mask to encode.
+const MAX6_PREFIX_LEN: u8 = 128;
+
+pub fn add_args6(prefix: Ipv6Addr, len: u8, dev: &str) -> Vec<String> {
+    build6("add", prefix, len, dev)
+}
+
+pub fn delete_args6(prefix: Ipv6Addr, len: u8, dev: &str) -> Vec<String> {
+    build6("delete", prefix, len, dev)
+}
+
+fn build6(verb: &str, prefix: Ipv6Addr, len: u8, dev: &str) -> Vec<String> {
+    vec![
+        "-n".to_string(),
+        verb.to_string(),
+        "-inet6".to_string(),
+        "-net".to_string(),
+        format!("{prefix}/{len}"),
+        "-interface".to_string(),
+        dev.to_string(),
+    ]
+}
+
+/// Adds `<prefix>/<len>` on `dev`: the IPv6 arm of [`add_net`].
+pub fn add_net6(prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<()> {
+    add_via6(prefix, len, dev).map(|_| ())
+}
+
+/// Deletes the route [`add_net6`] added. `ESRCH` is success, as for IPv4.
+pub fn delete_net6(prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<()> {
+    delete_via6(prefix, len, dev).map(|_| ())
+}
+
+/// Adds `host/128` through an IPv6 router, scoped to `dev`.
+///
+/// IPv6 has no on-link gateway that is not on some link, so the interface is not
+/// optional: it is the scope that makes a link-local router address mean one
+/// thing. The postcondition is the same kernel lookup [`add_host_via`] uses.
+pub fn add_host_via6(host: Ipv6Addr, gateway: Ipv6Addr, dev: &str) -> io::Result<()> {
+    match change_host_via6(RTM_ADD, host, gateway, dev) {
+        Ok(()) => {}
+        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(err) if is_permission(&err) => run(host_args6("add", host, gateway, dev))?,
+        Err(err) => return Err(err),
+    }
+    confirm_captured6(host, 128, dev)
+}
+
+/// Deletes the host route [`add_host_via6`] installed. Unlike the IPv4 arm, this
+/// one needs `dev`: the router it names is link-local, and without its scope the
+/// delete would describe a route the kernel never stored.
+pub fn delete_host_via6(host: Ipv6Addr, gateway: Ipv6Addr, dev: &str) -> io::Result<()> {
+    match change_host_via6(RTM_DELETE, host, gateway, dev) {
+        Ok(()) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(err) if is_permission(&err) => run(host_args6("delete", host, gateway, dev)),
+        Err(err) => Err(err),
+    }
+}
+
+/// The `route(8)` arguments for an IPv6 host route through a scoped router. The
+/// `%<dev>` suffix is how `route(8)` spells `sin6_scope_id`.
+fn host_args6(verb: &str, host: Ipv6Addr, gateway: Ipv6Addr, dev: &str) -> Vec<String> {
+    vec![
+        "-n".to_string(),
+        verb.to_string(),
+        "-inet6".to_string(),
+        "-host".to_string(),
+        host.to_string(),
+        format!("{gateway}%{dev}"),
+    ]
+}
+
+fn add_via6(prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<Path> {
+    valid_length6(len)?;
+    match change6(RTM_ADD, prefix, len, dev) {
+        Ok(()) => confirm_captured6(prefix, len, dev).map(|()| Path::Socket),
+        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+            confirm_captured6(prefix, len, dev).map(|()| Path::Socket)
+        }
+        Err(err) if is_permission(&err) => {
+            run(add_args6(prefix, len, dev))?;
+            confirm_captured6(prefix, len, dev).map(|()| Path::RouteCommand)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn delete_via6(prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<Path> {
+    match change6(RTM_DELETE, prefix, len, dev) {
+        Ok(()) => Ok(Path::Socket),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(Path::Socket),
+        Err(err) if is_permission(&err) => {
+            run(delete_args6(prefix, len, dev))?;
+            Ok(Path::RouteCommand)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// The postcondition of [`add_net6`] and [`add_host_via6`]: the prefix has to
+/// resolve onto `dev`. `EEXIST` from `RTM_ADD` proves only that *some* route for
+/// it exists — on a machine with a wide IPv6 default route, plenty do — so the
+/// kernel lookup is the only answer that separates "captured" from "installed
+/// over somebody else's route".
+fn confirm_captured6(prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<()> {
+    if present_via6_socket(prefix, len, dev)?.0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("route {prefix}/{len} already exists and is not bound to {dev}"),
+    ))
+}
+
+/// Whether the kernel sends `<prefix>/<len>` through `dev`.
+///
+/// A `/128` host route through a router is present as `host/128` with no mask in
+/// its key, exactly like the IPv4 arm's `/32`, so the lookup carries no mask for
+/// it and its mask for every other width.
+pub fn route_present6(prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<bool> {
+    valid_length6(len)?;
+    match present_via6_socket(prefix, len, dev) {
+        Ok((present, _)) => Ok(present),
+        // The `netstat -rn -f inet6 -n` fallback prints the destination as
+        // `<address>/<len>` (bare address for a host route), which this module
+        // can match exactly at any width — unlike the IPv4 `/24`-only token.
+        Err(err) if is_permission(&err) => Ok(present_via_netstat6(prefix, len, dev)?),
+        Err(err) => Err(err),
+    }
+}
+
+fn present_via6_socket(prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<(bool, Path)> {
+    let index = ifindex(dev)?;
+    let seq = next_seq();
+    let msg = encode_lookup6(prefix, len, dev, index, seq);
+    let (errno, reply_index, reply) = match round_trip(&msg, seq, RTM_GET) {
+        Ok(reply) => reply,
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => (libc::ESRCH, 0, Vec::new()),
+        Err(err) => return Err(err),
+    };
+    match errno {
+        libc::ESRCH | libc::ENETUNREACH => return Ok((false, Path::Socket)),
+        0 => {}
+        errno => return Err(io::Error::from_raw_os_error(errno)),
+    }
+    let Some(dst) = reply_destination6(&reply) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "route socket reply carries no IPv6 destination",
+        ));
+    };
+    Ok((dst == prefix && reply_index == index, Path::Socket))
+}
+
+fn present_via_netstat6(prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<bool> {
+    let dst = if len == MAX6_PREFIX_LEN {
+        prefix.to_string()
+    } else {
+        format!("{prefix}/{len}")
+    };
+    let out = Command::new(NETSTAT)
+        .args(["-rn", "-f", "inet6", "-n"])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("netstat exited with {}", out.status)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line_matches(line, &dst, dev)))
+}
+
+/// Rejects a width that is not an IPv6 prefix.
+fn valid_length6(len: u8) -> io::Result<()> {
+    if len <= MAX6_PREFIX_LEN {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{len} is not an IPv6 prefix length"),
+    ))
+}
+
+fn change6(rtm_type: u16, prefix: Ipv6Addr, len: u8, dev: &str) -> io::Result<()> {
+    let index = ifindex(dev)?;
+    let seq = next_seq();
+    let msg = encode6(rtm_type, prefix, len, dev, index, seq);
+    let (errno, _index, _reply) = round_trip(&msg, seq, rtm_type)?;
+    if errno == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(errno))
+    }
+}
+
+fn change_host_via6(rtm_type: u16, host: Ipv6Addr, gateway: Ipv6Addr, dev: &str) -> io::Result<()> {
+    let scope = ifindex_u32(dev)?;
+    let seq = next_seq();
+    let msg = encode_host_via6(rtm_type, host, gateway, scope, seq);
+    let (errno, _index, _reply) = round_trip(&msg, seq, rtm_type)?;
+    if errno == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(errno))
+    }
+}
+
+/// Encodes an IPv6 network request. The shape is the IPv4 arm's with the
+/// `AF_INET6` sockaddrs substituted: `DST`/`GATEWAY`(link)/`NETMASK`/`IFP` on an
+/// add, `DST`/`NETMASK`/`IFP` on a delete, and no mask on a `/128`, which is
+/// stored — and therefore deleted — as a host route keyed by its address alone.
+fn encode6(rtm_type: u16, prefix: Ipv6Addr, len: u8, dev: &str, index: u16, seq: i32) -> Vec<u8> {
+    let dst = sockaddr_in6(prefix.octets(), 0);
+    let link = sockaddr_dl(index, dev.as_bytes());
+
+    let mut msg = vec![0u8; RT_MSGHDR_LEN];
+    let addrs = if len == MAX6_PREFIX_LEN {
+        msg.extend_from_slice(&dst);
+        msg.extend_from_slice(&link);
+        msg.extend_from_slice(&link);
+        HOST_ADDRS
+    } else if rtm_type == RTM_ADD {
+        let mask = sockaddr_in6(mask_octets6(len), 0);
+        msg.extend_from_slice(&dst);
+        msg.extend_from_slice(&link);
+        msg.extend_from_slice(&mask);
+        msg.extend_from_slice(&link);
+        NET_ADD_ADDRS
+    } else {
+        let mask = sockaddr_in6(mask_octets6(len), 0);
+        msg.extend_from_slice(&dst);
+        msg.extend_from_slice(&mask);
+        msg.extend_from_slice(&link);
+        NET_DELETE_ADDRS
+    };
+
+    let msglen = u16::try_from(msg.len()).expect("route message fits rtm_msglen");
+    put_u16(&mut msg, OFF_MSGLEN, msglen);
+    msg[OFF_VERSION] = libc::RTM_VERSION as u8;
+    msg[OFF_TYPE] = rtm_type as u8;
+    put_u16(&mut msg, OFF_INDEX, index);
+    put_i32(&mut msg, OFF_FLAGS, RTF_UP | RTF_STATIC);
+    put_i32(&mut msg, OFF_ADDRS, addrs);
+    // SAFETY: getpid takes no arguments and touches no memory we own.
+    let pid = unsafe { libc::getpid() };
+    put_i32(&mut msg, OFF_PID, pid);
+    put_i32(&mut msg, OFF_SEQ, seq);
+    msg
+}
+
+/// Encodes an IPv6 `RTM_GET` for the exact key `<prefix>` with the width's own
+/// mask, plus the interface the reply has to name. The `/128` carries no mask for
+/// the same reason the IPv4 `/32` does not: that is the key the route was stored
+/// under ([`encode6`]).
+fn encode_lookup6(dst: Ipv6Addr, len: u8, dev: &str, index: u16, seq: i32) -> Vec<u8> {
+    let mut msg = vec![0u8; RT_MSGHDR_LEN];
+    msg.extend_from_slice(&sockaddr_in6(dst.octets(), 0));
+    let mut addrs = RTA_DST;
+    if len < MAX6_PREFIX_LEN {
+        msg.extend_from_slice(&sockaddr_in6(mask_octets6(len), 0));
+        addrs |= RTA_NETMASK;
+    }
+    msg.extend_from_slice(&sockaddr_dl(index, dev.as_bytes()));
+    addrs |= RTA_IFP;
+
+    let msglen = u16::try_from(msg.len()).expect("route message fits rtm_msglen");
+    put_u16(&mut msg, OFF_MSGLEN, msglen);
+    msg[OFF_VERSION] = libc::RTM_VERSION as u8;
+    msg[OFF_TYPE] = RTM_GET as u8;
+    put_u16(&mut msg, OFF_INDEX, index);
+    put_i32(&mut msg, OFF_FLAGS, RTF_UP | RTF_STATIC);
+    put_i32(&mut msg, OFF_ADDRS, addrs);
+    // SAFETY: getpid takes no arguments and touches no memory we own.
+    let pid = unsafe { libc::getpid() };
+    put_i32(&mut msg, OFF_PID, pid);
+    put_i32(&mut msg, OFF_SEQ, seq);
+    msg
+}
+
+/// Encodes an IPv6 host route through a router: `route -inet6 -host <host>
+/// <router>%<dev>`. `RTA_GATEWAY` carries the router with its scope, and
+/// `RTF_GATEWAY|RTF_HOST` is what stops the kernel from trying to resolve the
+/// destination on our own link.
+fn encode_host_via6(rtm_type: u16, host: Ipv6Addr, gateway: Ipv6Addr, scope: u32, seq: i32) -> Vec<u8> {
+    let dst = sockaddr_in6(host.octets(), 0);
+    let gateway = sockaddr_in6(gateway.octets(), scope);
+
+    let mut msg = vec![0u8; RT_MSGHDR_LEN];
+    msg.extend_from_slice(&dst);
+    msg.extend_from_slice(&gateway);
+
+    let msglen = u16::try_from(msg.len()).expect("route message fits rtm_msglen");
+    put_u16(&mut msg, OFF_MSGLEN, msglen);
+    msg[OFF_VERSION] = libc::RTM_VERSION as u8;
+    msg[OFF_TYPE] = rtm_type as u8;
+    put_i32(&mut msg, OFF_FLAGS, RTF_UP | RTF_STATIC | RTF_GATEWAY | RTF_HOST);
+    put_i32(&mut msg, OFF_ADDRS, RTA_DST | RTA_GATEWAY);
+    // SAFETY: getpid takes no arguments and touches no memory we own.
+    let pid = unsafe { libc::getpid() };
+    put_i32(&mut msg, OFF_PID, pid);
+    put_i32(&mut msg, OFF_SEQ, seq);
+    msg
+}
+
+/// The destination an IPv6 route reply names, trimmed of the trailing zero bytes
+/// `sa_trim` drops (the buffer is filled with zeros first, so a key of
+/// `01 00 00 …` for `100::/8` reads back whole).
+fn reply_destination6(buf: &[u8]) -> Option<Ipv6Addr> {
+    if buf.len() < RT_MSGHDR_LEN || buf[OFF_VERSION] != libc::RTM_VERSION as u8 {
+        return None;
+    }
+    let addrs = get_i32(buf, OFF_ADDRS);
+    let mut off = RT_MSGHDR_LEN;
+    for bit in [
+        RTA_DST, RTA_GATEWAY, RTA_NETMASK, RTA_GENMASK, RTA_IFP, RTA_IFA, RTA_AUTHOR, RTA_BRD,
+        RTA_XMASK,
+    ] {
+        if addrs & bit == 0 {
+            continue;
+        }
+        let len = usize::from(*buf.get(off)?);
+        if off + len > buf.len() {
+            return None;
+        }
+        if bit == RTA_DST {
+            if i32::from(buf[off + SA_IN6_FAMILY]) != libc::AF_INET6 {
+                return None;
+            }
+            // The address starts `SA_IN6_ADDR` bytes *into this sockaddr*, so
+            // both bounds ride on `off`: without it the clamp lands at 24 for a
+            // reply that starts at 92, nothing is copied, and every lookup reads
+            // `::` — which turns a correct capture into "not this prefix".
+            let mut raw = [0u8; 16];
+            let end = (off + len).min(off + SA_IN6_ADDR + 16);
+            if end > off + SA_IN6_ADDR {
+                raw[..end - (off + SA_IN6_ADDR)].copy_from_slice(&buf[off + SA_IN6_ADDR..end]);
+            }
+            return Some(Ipv6Addr::from(raw));
+        }
+        off += roundup4(len).max(4);
+    }
+    None
+}
+
+/// An `AF_INET6` sockaddr: 28 bytes, port and flow info zero, the address and —
+/// for a gateway only — the interface index that scopes it.
+fn sockaddr_in6(addr: [u8; 16], scope: u32) -> [u8; SA_IN6_LEN] {
+    let mut sa = [0u8; SA_IN6_LEN];
+    sa[0] = SA_IN6_LEN as u8; // sa_len; ROUNDUP(28, 4) leaves no padding
+    sa[SA_IN6_FAMILY] = libc::AF_INET6 as u8;
+    sa[SA_IN6_ADDR..SA_IN6_ADDR + 16].copy_from_slice(&addr);
+    sa[SA_IN6_SCOPE..SA_IN6_SCOPE + 4].copy_from_slice(&scope.to_le_bytes());
+    sa
+}
+
+/// The 128-bit netmask `len` bits wide, as the mask *address* XNU asks for.
+fn mask_octets6(len: u8) -> [u8; 16] {
+    let bits = usize::from(len.min(128));
+    let mut mask = [0u8; 16];
+    for (i, byte) in mask.iter_mut().enumerate() {
+        // Ones are counted per byte, so the shift is always within `u8`.
+        let ones = bits.saturating_sub(i * 8).min(8);
+        *byte = if ones == 0 {
+            0
+        } else {
+            0xffu8 << (8 - ones)
+        };
+    }
+    mask
+}
+
+/// The machine's IPv6 default route *on `dev`*, when it has one.
+///
+/// The takeover's IPv6 exemptions go through this router, and it must be the
+/// router of the interface the IPv4 default already chose: `netstat -rn -f inet6`
+/// lists a `default` row for every utun as well (`default fe80::%utun0`), and
+/// following one of those would point the exemptions at a tunnel. A machine with
+/// an IPv4-only link simply has no such row, which is `Ok(None)` and not an
+/// error: the takeover then captures IPv4 only, exactly as it did before IPv6.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultV6Route {
+    /// The router the default row names, with any `%scope` suffix removed.
+    pub gateway: Ipv6Addr,
+    /// The interface that row names.
+    pub dev: String,
+    /// `if_nametoindex(dev)`; also the scope the router's address needs.
+    pub index: u32,
+}
+
+pub fn default_v6_route(dev: &str) -> io::Result<Option<DefaultV6Route>> {
+    let out = Command::new(NETSTAT)
+        .args(["-rn", "-f", "inet6", "-n"])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("netstat exited with {}", out.status)));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some((gateway, row_dev)) = text
+        .lines()
+        .find_map(|line| default_row(line).filter(|(_, found)| *found == dev))
+    else {
+        return Ok(None);
+    };
+    // The gateway may be printed scoped (`fe80::1%en0`); the scope is the
+    // interface this row already names, so the address alone is what remains.
+    let gateway = gateway.split('%').next().unwrap_or(gateway);
+    let Ok(gateway) = gateway.parse::<Ipv6Addr>() else {
+        // A default row with no parsable v6 gateway (a point-to-point tunnel
+        // spelled `fe80::%utun0`, say) names nothing to route exemptions
+        // through. Treat it as no IPv6 default route.
+        return Ok(None);
+    };
+    Ok(Some(DefaultV6Route {
+        gateway,
+        dev: row_dev.to_string(),
+        index: ifindex_u32(row_dev)?,
+    }))
+}
+
 const fn roundup4(len: usize) -> usize {
     (len + 3) & !3
 }
@@ -1071,6 +1517,301 @@ mod tests {
         let err = add_via(Ipv4Addr::new(203, 0, 113, 0), 33, "lo0").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
+
+    #[test]
+    fn ipv6_add_arguments_are_exact() {
+        assert_eq!(
+            add_args6("2001:db8::".parse().unwrap(), 32, "utun7"),
+            vec![
+                "-n".to_string(),
+                "add".to_string(),
+                "-inet6".to_string(),
+                "-net".to_string(),
+                "2001:db8::/32".to_string(),
+                "-interface".to_string(),
+                "utun7".to_string(),
+            ]
+        );
+        assert_eq!(
+            delete_args6("100::".parse().unwrap(), 8, "utun7"),
+            vec![
+                "-n".to_string(),
+                "delete".to_string(),
+                "-inet6".to_string(),
+                "-net".to_string(),
+                "100::/8".to_string(),
+                "-interface".to_string(),
+                "utun7".to_string(),
+            ]
+        );
+    }
+
+    /// `route(8)` spells a scoped router as `<address>%<dev>`, which is how
+    /// `sin6_scope_id` reaches the kernel from the command line.
+    #[test]
+    fn ipv6_host_arguments_name_the_scoped_router() {
+        assert_eq!(
+            host_args6(
+                "add",
+                "2400:3200::1".parse().unwrap(),
+                "fe80::8a81:b9ff:fead:26f3".parse().unwrap(),
+                "en0"
+            ),
+            vec![
+                "-n".to_string(),
+                "add".to_string(),
+                "-inet6".to_string(),
+                "-host".to_string(),
+                "2400:3200::1".to_string(),
+                "fe80::8a81:b9ff:fead:26f3%en0".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ipv6_width_that_is_not_a_prefix_is_refused() {
+        let err = route_present6("2001:db8::".parse().unwrap(), 129, "lo0").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "129 is not an IPv6 prefix length");
+        let err = add_via6("2001:db8::".parse().unwrap(), 129, "lo0").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// XNU derives the IPv6 width from the mask *address*, so each capture
+    /// prefix's mask has to be the real 128-bit one.
+    #[test]
+    fn the_ipv6_netmask_is_a_full_width_address() {
+        assert_eq!(mask_octets6(0), [0u8; 16]);
+        assert_eq!(
+            mask_octets6(1),
+            [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            mask_octets6(8),
+            [0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            mask_octets6(64),
+            [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(mask_octets6(128), [0xffu8; 16]);
+    }
+
+    /// The IPv6 shapes the takeover installs: the capture prefixes and a host
+    /// route through a link-local router. `RTM_GET` needs no root, and none of
+    /// these is installed on this machine, so the kernel's own answer is "not on
+    /// lo0" — the point is that the message is accepted for these widths.
+    #[test]
+    fn an_ipv6_slash_1_and_a_slash_128_are_checked_by_the_kernel() {
+        for (prefix, len) in [
+            ("100::".parse::<Ipv6Addr>().unwrap(), 8),
+            ("8000::".parse::<Ipv6Addr>().unwrap(), 1),
+            ("ff00::".parse::<Ipv6Addr>().unwrap(), 8),
+            ("2400:3200::1".parse::<Ipv6Addr>().unwrap(), 128),
+        ] {
+            let (present, path) = present_via6_socket(prefix, len, "lo0")
+                .unwrap_or_else(|e| panic!("{prefix}/{len}: {e}"));
+            assert!(!present, "{prefix}/{len} is not on lo0");
+            assert_eq!(path, Path::Socket);
+        }
+    }
+
+    /// The same lookup, asked about a route this kernel really has: `::1/128` on
+    /// `lo0` is a host route keyed by its address alone, which is the shape the
+    /// capture's postcondition has to recognise. An absent destination reads as
+    /// `::` — and `::` is never the prefix that was asked for, so a wrong read
+    /// looks exactly like "the route exists but belongs to somebody else".
+    #[test]
+    fn a_route_this_kernel_holds_is_found_by_the_ipv6_lookup() {
+        let (present, path) = present_via6_socket("::1".parse().unwrap(), 128, "lo0")
+            .expect("PF_ROUTE RTM_GET is unprivileged");
+        assert!(present, "::1/128 is lo0's host route on every macOS");
+        assert_eq!(path, Path::Socket);
+    }
+
+    /// The capture's postcondition reads the reply's own key, and a real reply is
+    /// *trimmed*: `sa_trim` drops an address's trailing zero bytes, so a `100::/8`
+    /// key arrives as a single address byte and the zero-filled buffer supplies the
+    /// rest. The read has to start at that sockaddr's *position in the message* — a
+    /// reply that parses as `::` makes every correct capture look like a foreign
+    /// route, and the takeover refuses to start.
+    #[test]
+    fn the_ipv6_reply_names_the_route_it_describes() {
+        // One sockaddr slot: `kept` address bytes survive the trim, and the slot is
+        // padded to a word exactly as the encoder pads the requests it sends.
+        let reply = |parts: &[(i32, [u8; 16], usize)]| {
+            let mut buf = vec![0u8; RT_MSGHDR_LEN];
+            buf[OFF_VERSION] = libc::RTM_VERSION as u8;
+            buf[OFF_TYPE] = RTM_GET as u8;
+            let mut addrs = 0;
+            let mut off = RT_MSGHDR_LEN;
+            for (bit, octets, kept) in parts {
+                let sa_len = SA_IN6_ADDR + kept;
+                let slot = roundup4(sa_len).max(4);
+                let mut sa = sockaddr_in6(*octets, 0);
+                // `sa_trim` is what shortened this sockaddr in the first place.
+                sa[0] = sa_len as u8;
+                buf.extend_from_slice(&sa[..sa_len]);
+                buf.resize(off + slot, 0);
+                addrs |= bit;
+                off += slot;
+            }
+            put_i32(&mut buf, OFF_ADDRS, addrs);
+            put_u16(&mut buf, OFF_MSGLEN, off as u16);
+            buf
+        };
+
+        // The capture keys: one non-zero address byte each, trimmed to nothing.
+        for prefix in [
+            "100::".parse::<Ipv6Addr>().unwrap(),
+            "8000::".parse::<Ipv6Addr>().unwrap(),
+            "ff00::".parse::<Ipv6Addr>().unwrap(),
+        ] {
+            assert_eq!(
+                reply_destination6(&reply(&[(RTA_DST, prefix.octets(), 1)])),
+                Some(prefix),
+                "{prefix} is the key of the route this reply describes"
+            );
+        }
+        // A full-width address — a v6 node's exemption — and a key followed by the
+        // router's slot, where the destination slot is the one that matters.
+        let node = "2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap();
+        assert_eq!(
+            reply_destination6(&reply(&[(RTA_DST, node.octets(), 16)])),
+            Some(node)
+        );
+        let router = "fe80::8a81:b9ff:fead:26f3".parse::<Ipv6Addr>().unwrap();
+        assert_eq!(
+            reply_destination6(&reply(&[
+                (RTA_DST, node.octets(), 16),
+                (RTA_GATEWAY, router.octets(), 16),
+            ])),
+            Some(node),
+            "an exemption route's key is its destination, not the router it dials through"
+        );
+        // A reply that carries no destination is an error, not a "not present".
+        assert_eq!(
+            reply_destination6(&reply(&[(RTA_NETMASK, mask_octets6(8), 1)])),
+            None
+        );
+        assert_eq!(reply_destination6(&[]), None);
+    }
+
+    /// The encoded message has to be what XNU reads: the destination sockaddr
+    /// first, with `sa_len` 28 and `AF_INET6`, and for a host route through a
+    /// router the *scope* of the egress interface inside the gateway sockaddr.
+    #[test]
+    fn the_ipv6_messages_carry_the_family_and_the_scope() {
+        let add = encode6(RTM_ADD, "100::".parse().unwrap(), 8, "utun7", 21, 1);
+        assert_eq!(get_i32(&add, OFF_ADDRS), NET_ADD_ADDRS);
+        assert_eq!(add[RT_MSGHDR_LEN], SA_IN6_LEN as u8);
+        assert_eq!(
+            i32::from(add[RT_MSGHDR_LEN + SA_IN6_FAMILY]),
+            libc::AF_INET6
+        );
+        assert_eq!(
+            &add[RT_MSGHDR_LEN + SA_IN6_ADDR..RT_MSGHDR_LEN + SA_IN6_ADDR + 16],
+            "100::".parse::<Ipv6Addr>().unwrap().octets()
+        );
+        // The mask follows the destination and the link sockaddr. Each sockaddr
+        // occupies a multiple of four bytes on the wire, so the gap is the
+        // rounded `sa_len`, not the raw one.
+        let link_at = RT_MSGHDR_LEN + SA_IN6_LEN;
+        let mask_at = link_at + roundup4(add[link_at] as usize);
+        assert_eq!(add[link_at + SA_IN6_FAMILY], libc::AF_LINK as u8);
+        assert_eq!(
+            &add[mask_at + SA_IN6_ADDR..mask_at + SA_IN6_ADDR + 16],
+            mask_octets6(8)
+        );
+
+        // A delete names no gateway, and a `/128` carries no mask: the key is the
+        // address alone.
+        let del = encode6(RTM_DELETE, "100::".parse().unwrap(), 8, "utun7", 21, 1);
+        assert_eq!(get_i32(&del, OFF_ADDRS), NET_DELETE_ADDRS);
+        let host = encode6(RTM_ADD, "::1".parse().unwrap(), 128, "lo0", 1, 1);
+        assert_eq!(get_i32(&host, OFF_ADDRS), HOST_ADDRS);
+
+        let via = encode_host_via6(
+            RTM_ADD,
+            "2400:3200::1".parse().unwrap(),
+            "fe80::8a81:b9ff:fead:26f3".parse().unwrap(),
+            6,
+            1,
+        );
+        assert_eq!(get_i32(&via, OFF_ADDRS), RTA_DST | RTA_GATEWAY);
+        assert_eq!(
+            get_i32(&via, OFF_FLAGS),
+            RTF_UP | RTF_STATIC | RTF_GATEWAY | RTF_HOST
+        );
+        let gateway_at = RT_MSGHDR_LEN + SA_IN6_LEN;
+        assert_eq!(
+            &via[gateway_at + SA_IN6_ADDR..gateway_at + SA_IN6_ADDR + 16],
+            "fe80::8a81:b9ff:fead:26f3"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+                .octets()
+        );
+        assert_eq!(
+            get_i32(&via, gateway_at + SA_IN6_SCOPE),
+            6,
+            "a link-local router is only one router once its link is named"
+        );
+        assert_eq!(via.len(), RT_MSGHDR_LEN + 2 * SA_IN6_LEN);
+    }
+
+    /// The IPv6 table lists a `default` row per utun as well as the physical one,
+    /// so the row has to be chosen by interface, not by being first.
+    #[test]
+    fn the_ipv6_default_row_is_the_one_on_the_egress_interface() {
+        let table = "Internet6:\n\
+Destination                       Gateway                       Flags      Netif Expire\n\
+::1                               link#1                        UHL         lo0\n\
+default                           fe80::1%utun0                 UGcIg     utun0\n\
+default                           fe80::8a81:b9ff:fead:26f3%en0 UGcg        en0\n\
+fe80::%utun0/64                   fe80::1%utun0                 UcI       utun0\n";
+        let rows: Vec<(&str, &str)> = table.lines().filter_map(default_row).collect();
+        assert_eq!(
+            rows.iter().filter(|(_, dev)| *dev == "en0").count(),
+            1,
+            "one default row names the physical interface: {rows:?}"
+        );
+        let (gateway, dev) = rows
+            .iter()
+            .find(|(_, found)| *found == "en0")
+            .copied()
+            .expect("the physical default row");
+        assert_eq!(gateway, "fe80::8a81:b9ff:fead:26f3%en0");
+        assert_eq!(dev, "en0");
+        assert_eq!(
+            gateway
+                .split('%')
+                .next()
+                .unwrap()
+                .parse::<Ipv6Addr>()
+                .ok(),
+            Some("fe80::8a81:b9ff:fead:26f3".parse().unwrap())
+        );
+    }
+
+    /// The same read against the live table: no root, nothing installed. This is
+    /// the question the takeover asks itself before it captures IPv6, so it has to
+    /// answer on a real machine without a route socket. A machine with no IPv6 way
+    /// out on its IPv4 egress answers `None` — that is a result, not a failure. A
+    /// machine that has one has to give back a router the exemption installs can be
+    /// pointed at: the scope suffix is off the address, and the index is the one
+    /// the interface name carries.
+    #[test]
+    fn the_machines_own_ipv6_default_row_reads() {
+        let v4 = default_route().expect("the machine has an IPv4 default route");
+        let found = default_v6_route(&v4.dev).expect("the IPv6 default row reads");
+        if let Some(found) = found {
+            assert_eq!(found.dev, v4.dev, "the row named the interface asked for");
+            assert_eq!(found.index, v4.index, "one interface name, one index");
+            assert!(!found.gateway.is_unspecified(), "{found:?} is no router");
+            assert!(!found.gateway.is_multicast(), "{found:?} is no router");
+        }
+    }
+
     /// The takeover's two shapes: a `/1` capture and a `/32` exemption host.
     /// `RTM_GET` needs no root, and neither prefix is installed on this machine,
     /// so the kernel's own answer is "not on lo0" — the point is that the message

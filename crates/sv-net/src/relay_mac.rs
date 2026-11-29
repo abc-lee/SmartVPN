@@ -1,5 +1,6 @@
 //! The macOS data path: utun → netstack → (tunnel | direct | reject), scoped to
-//! one /24 or taking over the whole IPv4 space. This build captures IPv4 only.
+//! one /24 or taking over the whole IPv4 space and, on a machine that has one,
+//! its IPv6 half.
 //!
 //! M0b-2 Task 5b built the scoped path: capture one /24 into a utun, terminate
 //! TCP in `netstack_smoltcp`, evaluate the same three-stage pipeline the Windows
@@ -25,12 +26,16 @@
 //! capture, so the pin — not a refusal — is what keeps a direct dial out of our
 //! own stack.
 //!
-//! IPv6 stays outside the capture: the OS seam answers "no IPv6 default route"
-//! (`sv-os-mac` has no IPv6 route messages or utun address configuration yet),
-//! so no v6 route is installed and v6 traffic keeps leaving the way it came in.
-//! The v6 fields in the snapshot and the exemption rules remain, because a
-//! refresh and the watcher still describe the machine's whole shape; they are
-//! `None`/inactive until an IPv6 stage fills the seam.
+//! IPv6 is taken over by the same takeover, on the machine's own terms: the v6
+//! capture ([`CAPTURE6`]) goes in only when the machine has an IPv6 default route
+//! on the egress interface, because that router is also what the v6 exemptions
+//! stand on. With it, `fe80::/10` and `ff00::/8` are pinned to the physical
+//! interface before the capture, every v6 node and resolver address gets a
+//! `/128` through the v6 router, and an accepted v6 flow goes through the same
+//! policy, the same tunnel leg (whose trojan header carries the v6 destination)
+//! and the same pin — `IPV6_BOUND_IF`. Without such a route the machine is
+//! IPv4-only as far as this build is concerned, and v6 traffic keeps leaving the
+//! way it came in.
 //!
 //! Everything privileged happens here and nowhere else: a utun and a route both
 //! need root, so a run without it fails with one sentence rather than half a
@@ -114,6 +119,12 @@ const CAPTURE: [(Ipv4Addr, u8); 8] = [
     (Ipv4Addr::new(128, 0, 0, 0), 1),
 ];
 
+/// The utun's own IPv6 address in takeover mode: a unique-local address
+/// (`RFC 4193`) spelling the same benchmark range as [`TAKEOVER_LOCAL`], so a
+/// captured v6 source address cannot be one a client is dialling and the two
+/// families' sources read the same in `netstat`.
+const TAKEOVER_LOCAL6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 1);
+
 /// The IPv6 space a takeover routes into the utun.
 ///
 /// The same shape as [`CAPTURE`], one octet wider: the eight prefixes that cover
@@ -141,7 +152,6 @@ const CAPTURE: [(Ipv4Addr, u8); 8] = [
 /// starts with a zero byte, and none of the eight wide rows reaches it. It gets a
 /// row of its own, whose key is non-zero (`0064:ff9b::…`), so the kernel stores it
 /// exactly as sent and it cannot become the all-zero shape that breaks the pin.
-#[cfg(test)]
 const CAPTURE6: [(Ipv6Addr, u8); 9] = [
     (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 8),
     (Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 0), 7),
@@ -1356,8 +1366,9 @@ struct Takeover {
     /// The shape those routes were built on: the watcher's starting point.
     applied: NetSnapshot,
     /// Whether the IPv6 capture went in with the IPv4 one, which is what makes an
-    /// IPv6 destination a looping one for the flow path's guard. This build's
-    /// takeover never captures IPv6, so only the root test reads it today.
+    /// IPv6 destination a looping one for the flow path's guard. The guard reads
+    /// the same answer off the process-global claim (`v6_status`), so only the
+    /// root test reads this field.
     #[allow(dead_code)]
     v6: bool,
 }
@@ -1482,20 +1493,19 @@ fn install_takeover(guard: &mut RouteGuard, tun: &Utun) -> Result<Takeover, Stri
     })
 }
 
-/// Puts the capture itself on the routing table: the IPv4 half.
+/// Puts the capture itself on the routing table: the IPv4 half always, the IPv6
+/// half when the network has an IPv6 default route to exempt.
 ///
 /// `tun_index` is the interface these routes stand on, and it is passed next to
 /// the device rather than read from it, so the abort path can be tested: index 0
 /// is not an interface, which fails the first capture route and leaves every
 /// exemption that went in before it for the teardown to prove it removes.
 ///
-/// `v6` is the caller's answer to "did the machine have an IPv6 default route on
-/// this egress". This stage captures IPv4 only: `sv-os-mac` has neither an IPv6
-/// address configuration for a utun nor IPv6 route messages, so a `true` here is
-/// refused before it can install a route that points into an interface with no
-/// address. Nothing reaches it today — [`super::os::default_v6_route`] answers
-/// `None` — and a future IPv6 stage replaces the refusal with the address and
-/// route install the archive measured.
+/// The IPv6 capture needs the utun to carry an IPv6 address first: macOS answers
+/// a v6 route add on an interface with no `inet6` address with `Network is
+/// unreachable` (measured). A v6 address on a takeover that will not capture v6
+/// would be worse than nothing — it makes the interface IPv6-capable to the rest
+/// of the system — so it is asked for only when the IPv6 half is really going in.
 fn install_capture(
     guard: &mut RouteGuard,
     tun: &Utun,
@@ -1514,14 +1524,26 @@ fn install_capture(
             .map_err(|e| format!("takeover: capture {route} failed: {e}"))?;
         eprintln!("relay-mac: takeover: capture {route} installed");
     }
-    if v6 {
-        crate::set_v6_status(false, "本构建不接管 IPv6");
-        return Err(format!(
-            "takeover: this build cannot give {} an IPv6 address, so there is no IPv6 capture",
-            tun.name()
-        ));
+    if !v6 {
+        crate::set_v6_status(false, "本机该出口没有 IPv6 默认路由，未接管 IPv6");
+        return Ok(());
     }
-    crate::set_v6_status(false, "本机该出口没有 IPv6 默认路由，未接管 IPv6");
+    tun.configure_v6(TAKEOVER_LOCAL6)
+        .map_err(|e| format!("takeover: ifconfig {TAKEOVER_LOCAL6} on {}: {e}", tun.name()))?;
+    eprintln!("relay-mac: takeover: {} carries {TAKEOVER_LOCAL6}", tun.name());
+    for (dst, len) in CAPTURE6 {
+        let route = Installed {
+            dst: IpAddr::V6(dst),
+            len,
+            ifindex: tun_index,
+            gateway: None,
+        };
+        guard
+            .take(route)
+            .map_err(|e| format!("takeover: capture {route} failed: {e}"))?;
+        eprintln!("relay-mac: takeover: capture {route} installed");
+    }
+    crate::set_v6_status(true, "");
     Ok(())
 }
 
@@ -4246,6 +4268,13 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// asked about each of them, and the guard takes them all out again. Nothing
     /// is dialled, because a takeover with nothing forwarding is exactly the
     /// state that must not last. A panic still ends in the guard's own teardown.
+    ///
+    /// On a machine whose egress has an IPv6 default route the IPv6 half goes in
+    /// too: the utun takes `fd00:198:18::1`, the nine v6 capture routes follow the
+    /// IPv4 ones, `fe80::/10` and `ff00::/8` stay pinned to the physical interface
+    /// beside the machine's own `default` row, and the teardown removes the v6
+    /// routes exactly as it removes the v4 ones. The three `netstat -rn -f inet6`
+    /// lines in the log are that story read off the kernel.
     #[test]
     #[ignore]
     fn macos_takeover_installs_and_removes_every_route() {
@@ -4274,9 +4303,30 @@ default            192.168.3.1        UGScg                 en0       \n\
         let name = tun.name().to_string();
         let ifindex = tun.ifindex().expect("ifindex");
 
+        // The rows this run claims to change, spelled the way `netstat` prints
+        // them: the capture prefixes, and the two prefixes the v6 capture would
+        // otherwise swallow. Their table is logged three times — before the
+        // takeover, with the capture in, and after the teardown — so the log
+        // itself shows what went in, what stayed on the physical interface, and
+        // what came back out.
+        let mut logged: Vec<String> = CAPTURE6
+            .iter()
+            .map(|(dst, len)| format!("{dst}/{len}"))
+            .collect();
+        logged.push(format!("{LINK_LOCAL6}/{LINK_LOCAL6_LEN}"));
+        logged.push(format!("{MULTICAST6}/{MULTICAST6_LEN}"));
+        eprintln!(
+            "netstat -rn -f inet6 before the takeover: {}",
+            inet6_rows(&logged).replace('\n', " | ")
+        );
+
         let mut route = RouteGuard::default();
         let takeover = install_takeover(&mut route, &tun).expect("install the takeover");
         let exempt = &takeover.exempt;
+        eprintln!(
+            "netstat -rn -f inet6 with the capture installed: {}",
+            inet6_rows(&logged).replace('\n', " | ")
+        );
         assert_eq!(
             takeover.egress, physical.index,
             "a pinned dial leaves by the default route"
@@ -4317,10 +4367,18 @@ default            192.168.3.1        UGScg                 en0       \n\
                 "{dst}/{len} must resolve onto {name}"
             );
         }
+        // A lookup the kernel could not answer is a failed test, not an answer
+        // about the table: reading `Err` as "absent" (or as "present") is how a
+        // takeover that never asked the kernel at all can pass its own capture
+        // check. Every v6 query below therefore propagates its error.
+        let present = |dst: IpAddr, len: u8, on: u32, dev: &str| {
+            crate::os::route_exists(dst, len, on)
+                .unwrap_or_else(|e| panic!("{dst}/{len} on {dev}: {e}"))
+        };
         if v6 {
             for (dst, len) in CAPTURE6 {
                 assert!(
-                    crate::os::route_exists(IpAddr::V6(dst), len, ifindex).unwrap_or(false),
+                    present(IpAddr::V6(dst), len, ifindex, &name),
                     "{dst}/{len} must resolve onto {name}"
                 );
             }
@@ -4328,19 +4386,18 @@ default            192.168.3.1        UGScg                 en0       \n\
             // physical interface, and the machine's own IPv6 way out is untouched.
             for (prefix, len) in [(LINK_LOCAL6, LINK_LOCAL6_LEN), (MULTICAST6, MULTICAST6_LEN)] {
                 assert!(
-                    crate::os::route_exists(IpAddr::V6(prefix), len, physical.index)
-                        .unwrap_or(false),
+                    present(IpAddr::V6(prefix), len, physical.index, &physical.dev),
                     "{prefix}/{len} must resolve onto {}",
                     physical.dev
                 );
             }
         } else {
-            assert!(
-                CAPTURE6.iter().all(|&(dst, len)| {
-                    !crate::os::route_exists(IpAddr::V6(dst), len, ifindex).unwrap_or(true)
-                }),
-                "a machine with no IPv6 default route gets no IPv6 capture"
-            );
+            for (dst, len) in CAPTURE6 {
+                assert!(
+                    !present(IpAddr::V6(dst), len, ifindex, &name),
+                    "a machine with no IPv6 default route gets no IPv6 capture"
+                );
+            }
         }
         assert!(
             crate::os::route_exists(IpAddr::V4(node_ip), 32, physical.index).unwrap_or(false),
@@ -4376,6 +4433,10 @@ default            192.168.3.1        UGScg                 en0       \n\
             failures.is_empty(),
             "teardown must remove every route: {failures:?}"
         );
+        eprintln!(
+            "netstat -rn -f inet6 after the teardown: {}",
+            inet6_rows(&logged).replace('\n', " | ")
+        );
         for (dst, len) in CAPTURE {
             assert!(
                 !crate::os::route_exists(IpAddr::V4(dst), len, ifindex).unwrap_or(false),
@@ -4384,7 +4445,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         }
         for (dst, len) in CAPTURE6 {
             assert!(
-                !crate::os::route_exists(IpAddr::V6(dst), len, ifindex).unwrap_or(false),
+                !present(IpAddr::V6(dst), len, ifindex, &name),
                 "{dst}/{len} must be gone after teardown"
             );
         }
@@ -5881,5 +5942,45 @@ default            192.168.3.1        UGScg                 en0       \n\
             .filter(|line| line.split_whitespace().next() == Some(destination))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The `netstat -rn -f inet6 -n` rows for these `<address>/<len>` prefixes, plus
+    /// every `default` row, verbatim. The kernel's own answer to what the IPv6
+    /// capture changed: the capture prefixes have to appear on the utun, the two
+    /// protected prefixes have to stay on the physical interface, and the machine's
+    /// own IPv6 way out has to be the same row before the run and after it.
+    fn inet6_rows(prefixes: &[String]) -> String {
+        let out = std::process::Command::new("/usr/sbin/netstat")
+            .args(["-rn", "-f", "inet6", "-n"])
+            .output()
+            .expect("netstat -rn -f inet6 -n");
+        assert!(
+            out.status.success(),
+            "netstat -rn -f inet6 -n exited with {}",
+            out.status
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| {
+                let column = line.split_whitespace().next().unwrap_or_default();
+                column == "default" || prefixes.iter().any(|p| inet6_column(column) == *p)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// One `netstat -rn -f inet6 -n` destination column in the form a test names a
+    /// prefix with: `fe80::%en0/10` and `fe80::/10` both read as `fe80::/10`, so
+    /// the kernel's scoped interface route and this run's static one compare.
+    fn inet6_column(column: &str) -> String {
+        let (head, len) = match column.split_once('/') {
+            Some((head, len)) => (head, Some(len)),
+            None => (column, None),
+        };
+        let head = head.split('%').next().unwrap_or(head);
+        match len {
+            Some(len) => format!("{head}/{len}"),
+            None => head.to_string(),
+        }
     }
 }

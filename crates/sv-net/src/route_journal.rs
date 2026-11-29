@@ -3,7 +3,9 @@
 //!
 //! Most of what a run installs is self-cleaning: a capture route points at the
 //! run's own utun, and the kernel drops every route of a dead device with it.
-//! The exemption `/32`s are the exception. They stand on the physical interface
+//! The exemption `/32`s are the exception, and so is everything a v6-capable
+//! network makes the takeover install on the physical interface — the `/128`s,
+//! `fe80::/10` and `ff00::/8`. They stand on the physical interface
 //! and name the physical router, so they survive a `kill -9`, a watchdog
 //! `exit(1)` or a panic — and a stale one blackholes a node's server or the
 //! machine's resolver through a gateway that may no longer answer. Nothing else
@@ -294,12 +296,21 @@ fn delete_route(entry: &Entry) -> io::Result<()> {
             sv_os_mac::route::delete_host_via(dst, gateway)
         }
         (IpAddr::V4(dst), None) => sv_os_mac::route::delete_net(dst, entry.len, &entry.dev),
-        // This build installs no IPv6 route, so an IPv6 entry can only come from
-        // a journal an IPv6-capable build wrote. It stays recorded: forgetting it
-        // would strand a route nobody else knows about.
+        // The IPv6 arms of the same two shapes. A takeover on a machine with an
+        // IPv6 default route records `fe80::/10`-shaped protections, capture
+        // prefixes and `/128` exemptions too, and a `kill -9` between the install
+        // and the teardown leaves them in the table. The interface name is what
+        // scopes a link-local router's delete, which is why `dev` is in the entry.
+        (IpAddr::V6(dst), Some(IpAddr::V6(gateway))) => {
+            sv_os_mac::route::delete_host_via6(dst, gateway, &entry.dev)
+        }
+        (IpAddr::V6(dst), None) => sv_os_mac::route::delete_net6(dst, entry.len, &entry.dev),
+        // One family end to end. A journal holding the other combination is not
+        // this engine's, so the entry stays recorded rather than being deleted by
+        // a guess.
         (dst, gateway) => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("this build installs no IPv6 route; {dst} via {gateway:?} stays recorded"),
+            io::ErrorKind::InvalidInput,
+            format!("{dst} via {gateway:?} mixes families; entry stays recorded"),
         )),
     };
     // The device can still go between the check above and the delete.
@@ -471,6 +482,22 @@ mod tests {
         });
         assert_eq!(deleted, entries.to_vec(), "exactly what was recorded");
         assert!(notes.iter().any(|n| n.contains("2 stranded route(s)")), "{notes:?}");
+    }
+
+    /// One family end to end: an entry that mixes them is not this engine's, and
+    /// the sweep's delete says so rather than encoding a route no kernel holds.
+    /// It reaches the answer without touching the table, so the entry stays.
+    #[test]
+    fn a_mixed_family_entry_is_refused_rather_than_guessed() {
+        let mixed = Entry {
+            dst: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+            len: 32,
+            dev: "en0".to_string(),
+            gateway: Some(IpAddr::V6("fe80::8a81:b9ff:fead:26f3".parse().expect("a v6 router"))),
+        };
+        let err = delete_route(&mixed).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("mixes families"), "{err}");
     }
 
     /// A journal written by a build that only knew IPv4 holds dotted-quad

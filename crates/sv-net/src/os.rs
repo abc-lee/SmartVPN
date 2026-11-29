@@ -1,12 +1,11 @@
 //! The macOS arm of the OS seam the forwarding engine asks everything through.
 //!
-//! Route changes and resolvers delegate to `sv-os-mac`; elevation, the pinned
-//! dial and the IPv6-route answer stay here, next to the engine that needs
-//! them. Everything is IPv4: this stage installs no IPv6 route, so the family
-//! arms below refuse one instead of pretending it was installed.
+//! Route changes and resolvers delegate to `sv-os-mac`; elevation and the pinned
+//! dial stay here, next to the engine that needs them. Both families are routed:
+//! every family arm below hands `dst`'s own family to the matching route message.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -16,12 +15,12 @@ pub fn is_admin() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Adds `dst/len` as an interface route on `ifindex`.
+/// Adds `dst/len` as an interface route on `ifindex`, in the family `dst` is in.
 pub fn add_route(dst: IpAddr, len: u8, ifindex: u32) -> io::Result<()> {
     let dev = interface_name(ifindex)?;
     match dst {
         IpAddr::V4(addr) => sv_os_mac::route::add_net(addr, len, &dev),
-        IpAddr::V6(_) => Err(ipv6_unsupported("add an interface route")),
+        IpAddr::V6(addr) => sv_os_mac::route::add_net6(addr, len, &dev),
     }
 }
 
@@ -29,32 +28,41 @@ pub fn del_route(dst: IpAddr, len: u8, ifindex: u32) -> io::Result<()> {
     let dev = interface_name(ifindex)?;
     match dst {
         IpAddr::V4(addr) => sv_os_mac::route::delete_net(addr, len, &dev),
-        IpAddr::V6(_) => Err(ipv6_unsupported("delete an interface route")),
+        IpAddr::V6(addr) => sv_os_mac::route::delete_net6(addr, len, &dev),
     }
 }
 
 /// A host route through the physical gateway: an address the takeover must keep
 /// out of its own capture (a node, a resolver).
+///
+/// `ifindex` is the interface the gateway is reachable on. IPv4 does not need it
+/// — the router's own route says where it is — but an IPv6 router is a link-local
+/// address, and its interface is the only thing that makes it one router.
 pub fn add_host_route(host: IpAddr, gateway: IpAddr, ifindex: u32) -> io::Result<()> {
     let dev = interface_name(ifindex)?;
     match (host, gateway) {
         (IpAddr::V4(host), IpAddr::V4(gateway)) => {
             sv_os_mac::route::add_host_via(host, gateway, &dev)
         }
-        (IpAddr::V6(_), IpAddr::V6(_)) => Err(ipv6_unsupported("add a host route")),
+        (IpAddr::V6(host), IpAddr::V6(gateway)) => {
+            sv_os_mac::route::add_host_via6(host, gateway, &dev)
+        }
         _ => Err(mismatched_families(host, gateway)),
     }
 }
 
 pub fn del_host_route(host: IpAddr, gateway: IpAddr, ifindex: u32) -> io::Result<()> {
     // The v4 delete matches by destination and router, but an index that names
-    // no interface is still a caller error worth the same answer.
-    let _dev = interface_name(ifindex)?;
+    // no interface is still a caller error worth the same answer — and for v6 the
+    // interface is the router's scope, without which the delete names no route.
+    let dev = interface_name(ifindex)?;
     match (host, gateway) {
         (IpAddr::V4(host), IpAddr::V4(gateway)) => {
             sv_os_mac::route::delete_host_via(host, gateway)
         }
-        (IpAddr::V6(_), IpAddr::V6(_)) => Err(ipv6_unsupported("delete a host route")),
+        (IpAddr::V6(host), IpAddr::V6(gateway)) => {
+            sv_os_mac::route::delete_host_via6(host, gateway, &dev)
+        }
         _ => Err(mismatched_families(host, gateway)),
     }
 }
@@ -68,32 +76,21 @@ fn mismatched_families(host: IpAddr, gateway: IpAddr) -> io::Error {
     )
 }
 
-/// This build captures IPv4 only. The engine never asks for an IPv6 route
-/// because [`default_v6_route`] answers `None`; a request that still arrives is
-/// a caller bug and says so rather than reporting a route it did not install.
-fn ipv6_unsupported(what: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("IPv6 is not routed by this build: cannot {what}"),
-    )
-}
-
 /// The machine's default route: the router its exemptions go through and the
 /// interface a pinned dial leaves by.
 pub fn default_route() -> io::Result<sv_os_mac::route::DefaultRoute> {
     sv_os_mac::route::default_route()
 }
 
-/// The IPv6 route the engine would have used, if this build took IPv6 over.
-pub struct V6Route {
-    pub gateway: Ipv6Addr,
-}
-
-/// No IPv6 default route: this stage captures IPv4 and leaves IPv6 exactly as
-/// it found it. `sv-os-mac` has no IPv6 route lookup yet, and inventing one here
-/// would make the engine install exemptions through a router nobody read.
-pub fn default_v6_route(_ifindex: u32) -> io::Result<Option<V6Route>> {
-    Ok(None)
+/// The machine's IPv6 default route on the interface the IPv4 default already
+/// chose, when it has one.
+///
+/// `Ok(None)` is the IPv4-only network: the takeover then captures IPv4 and
+/// leaves IPv6 exactly as it found it. Asking for the *same* interface is the
+/// point — `netstat -rn -f inet6` lists a `default` row for every utun, and a
+/// takeover that followed one of those would stand its exemptions on a tunnel.
+pub fn default_v6_route(ifindex: u32) -> io::Result<Option<sv_os_mac::route::DefaultV6Route>> {
+    sv_os_mac::route::default_v6_route(&interface_name(ifindex)?)
 }
 
 /// The IPv4 subnet the egress interface carries, when it has one.
@@ -101,12 +98,13 @@ pub fn interface_subnet(ifindex: u32) -> io::Result<Option<(Ipv4Addr, u8)>> {
     sv_os_mac::route::interface_subnet(&interface_name(ifindex)?)
 }
 
-/// Whether the kernel routing table holds `dst/len` on that interface.
+/// Whether the kernel routing table holds `dst/len` on that interface, in the
+/// family `dst` is in. A failed lookup is an error, never a "not present" answer.
 pub fn route_exists(dst: IpAddr, len: u8, ifindex: u32) -> io::Result<bool> {
     let dev = interface_name(ifindex)?;
     match dst {
         IpAddr::V4(addr) => sv_os_mac::route::route_present(addr, len, &dev),
-        IpAddr::V6(_) => Err(ipv6_unsupported("look up an interface route")),
+        IpAddr::V6(addr) => sv_os_mac::route::route_present6(addr, len, &dev),
     }
 }
 

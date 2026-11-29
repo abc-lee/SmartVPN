@@ -3,7 +3,7 @@
 use crate::route;
 use std::ffi::CString;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Command;
 
@@ -41,6 +41,24 @@ struct SockaddrCtl {
 /// prefix that must reach it is installed separately with [`crate::route::add_net`].
 pub fn ifconfig_args<'a>(name: &'a str, addr: &'a str) -> Vec<&'a str> {
     vec![name, "inet", addr, addr, "up", "mtu", MTU]
+}
+
+/// The prefix length an IPv6 utun address is configured with: 64, the width the
+/// measured capture routes installed and sourced packets at on macOS 15. A /128
+/// was not tried; the utun has one address, and it only has to be a source for
+/// captured packets.
+pub const V6_PREFIX_LEN: &str = "64";
+
+/// The second `ifconfig` call, giving the utun its IPv6 address.
+///
+/// A fresh utun has no `inet6` address, and macOS then refuses every IPv6 route
+/// with `Network is unreachable`: measured on macOS 15, `route -n add -inet6
+/// -net 100::/8 -interface utun7` fails until the interface carries one. It has
+/// to be a *separate* call from [`ifconfig_args`] — chaining `inet … inet6 …`
+/// into one line fails with `inet6: bad value` — and `alias` keeps it secondary,
+/// so the interface's IPv4 address and source selection are untouched.
+pub fn ifconfig_args6<'a>(name: &'a str, addr: &'a str) -> Vec<&'a str> {
+    vec![name, "inet6", addr, "prefixlen", V6_PREFIX_LEN, "alias"]
 }
 
 /// One utun interface, alive for as long as this process holds its control
@@ -179,6 +197,22 @@ impl Utun {
         route::valid_length(prefix_len)?;
         let status = Command::new("/sbin/ifconfig")
             .args(ifconfig_args(&self.name, &addr.to_string()))
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("ifconfig exited with {status}")))
+        }
+    }
+
+    /// Gives the interface its IPv6 address, in the separate call
+    /// [`ifconfig_args6`] explains. Without it no IPv6 route can be installed on
+    /// this utun at all, so a takeover that means to capture IPv6 asks for it
+    /// before it asks for a single route.
+    pub fn configure_v6(&self, addr: Ipv6Addr) -> io::Result<()> {
+        let addr = addr.to_string();
+        let status = Command::new("/sbin/ifconfig")
+            .args(ifconfig_args6(&self.name, &addr))
             .status()?;
         if status.success() {
             Ok(())
@@ -459,6 +493,16 @@ mod tests {
         );
     }
 
+    /// The second call, in the form measured to make IPv6 route adds land: a
+    /// separate `inet6 … alias`, never chained onto the `inet` line.
+    #[test]
+    fn ipv6_ifconfig_arguments_are_exact() {
+        assert_eq!(
+            super::ifconfig_args6("utun7", "fd00:198:18::1"),
+            vec!["utun7", "inet6", "fd00:198:18::1", "prefixlen", "64", "alias"]
+        );
+    }
+
     /// The mask the route messages carry comes from one function, so a prefix
     /// length cannot mean one width for the interface and another for its
     /// routes. (The utun itself is point-to-point and carries no netmask.)
@@ -570,11 +614,16 @@ mod tests {
     /// Open, arm and destroy a utun. Needs root:
     /// `sudo -E cargo test -p sv-os-mac --lib -- --ignored`
     ///
-    /// Everything it touches is TEST-NET-3 (`203.0.113.1/24`), and the interface
-    /// it creates is gone before the test returns.
+    /// Everything it touches is TEST-NET-3 (`203.0.113.1/24`) and the IPv6
+    /// documentation prefix (`2001:db8::/32`, RFC 3849), and the interface it
+    /// creates is gone before the test returns.
     #[test]
     #[ignore]
     fn opens_configures_and_destroys_a_utun() {
+        // IPv6's TEST-NET: a documentation prefix nothing here is dialled by.
+        const DOC_LOCAL: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        const DOC_ROUTE: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x100, 0, 0, 0, 0, 0);
+
         let tun = Utun::open().expect("open utun (run as root)");
         let name = tun.name().to_string();
         assert!(name.starts_with("utun"), "got {name}");
@@ -589,6 +638,21 @@ mod tests {
             Some((Ipv4Addr::new(203, 0, 113, 0), 24)),
             "{name} carries 203.0.113.1/24"
         );
+
+        // The second call the IPv6 capture stands on, proven by what it makes
+        // possible: a fresh utun with no `inet6` address answers every IPv6
+        // route add with `Network is unreachable`, so the route installing — and
+        // the kernel then resolving it onto this interface — is the read-back of
+        // the address. The route is deleted before the interface goes.
+        tun.configure_v6(DOC_LOCAL)
+            .expect("ifconfig inet6/prefixlen/alias on the utun");
+        crate::route::add_net6(DOC_ROUTE, 48, &name)
+            .expect("an IPv6 route installs once the interface has an address");
+        assert!(
+            crate::route::route_present6(DOC_ROUTE, 48, &name).unwrap(),
+            "{DOC_ROUTE}/48 resolves onto {name}"
+        );
+        crate::route::delete_net6(DOC_ROUTE, 48, &name).expect("the route is removed");
 
         tun.destroy().expect("destroy drops the interface");
         assert!(!interface_exists(&name), "{name} is gone");
