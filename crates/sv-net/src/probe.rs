@@ -1070,8 +1070,8 @@ struct TriggerEntry {
 ///
 /// The model deliberately knows nothing about this: it is not persisted, not
 /// part of a reload, and cannot change a route. `allow` is the one place the
-/// sequence advances; a refused request does not. A probe that ends without a
-/// `Failed` family resets the next gap to the floor.
+/// sequence advances; a refused request does not. A probe that ends with a
+/// working exit resets the next gap to the floor.
 #[derive(Debug, Default)]
 pub(crate) struct TriggerGate {
     entries: std::collections::HashMap<String, TriggerEntry>,
@@ -1101,9 +1101,9 @@ impl TriggerGate {
         }
     }
 
-    /// Feed back a completed probe. Only a `Failed` family keeps the doubled
-    /// backoff; anything else is evidence that the path works, so the next
-    /// trigger is allowed after the 60 s floor.
+    /// Feed back a completed probe. Only a round that found no working exit
+    /// keeps the doubled backoff; any working exit is evidence that the path
+    /// works, so the next trigger is allowed after the 60 s floor.
     pub(crate) fn note_probe(&mut self, domain: &str, failed: bool) {
         if failed {
             return;
@@ -2420,7 +2420,7 @@ mod imp {
                 in_flight.remove(&name);
                 last_probe.insert(name.clone(), at);
                 // A triggered probe that found a working path earns a faster
-                // retry; a `Failed` round keeps the doubled gap.
+                // retry; a round with no working exit keeps the doubled gap.
                 triggers.note_probe(&name, failed);
             }
             Err(e) => {
@@ -2430,6 +2430,24 @@ mod imp {
                 in_flight.clear();
             }
         }
+    }
+
+    /// Whether the round found **no working direct exit**: some family came back
+    /// `Failed`, and no family completed TCP + method.
+    ///
+    /// The old reading ("any `Failed` family") punished a dual-stack row whose v6
+    /// is permanently broken while its v4 answers: every such round kept the
+    /// trigger's doubled backoff and labelled a healthy re-rank `Failure`, so a
+    /// row that was fine spent its whole life behind a ten-minute gate. A round
+    /// only counts against the gate when nothing served it. `Slow` is a success,
+    /// and `Absent` / `Inconclusive` / `NotMeasured` are not evidence of a broken
+    /// path, so a round made only of those is no verdict — and no verdict never
+    /// keeps the gate closed.
+    pub(crate) fn no_working_exit(v4: &ProbeFamily, v6: &ProbeFamily) -> bool {
+        let working = |leg: &ProbeFamily| leg.ok || matches!(leg.sample, Sample::Fast | Sample::Slow);
+        !working(v4)
+            && !working(v6)
+            && matches!((v4.sample, v6.sample), (Sample::Failed, _) | (_, Sample::Failed))
     }
 
     async fn evaluate(
@@ -2457,12 +2475,6 @@ mod imp {
             }
         );
         let (v4_sample, v6_sample) = (v4.sample, v6.sample);
-        // "The probe did not find a working path" is the family-level answer:
-        // a `Failed` family is what keeps the trigger's doubled backoff and
-        // what stops a triggered retry from being treated as a recovery.
-        // `Slow` is a success, and Inconclusive/Absent are not evidence of a
-        // broken path, so none of them keep the gate closed.
-        let failed = v4_sample == Sample::Failed || v6_sample == Sample::Failed;
         let now = now_ms();
         let v4_probe = ProbeFamily {
             sample: v4_sample,
@@ -2478,6 +2490,11 @@ mod imp {
             tcp_ms: v6.tcp_ms,
             ok: v6.ok,
         };
+        // "The probe did not find a working path" is the round-level answer: it is
+        // what keeps the trigger's doubled backoff, what stops a triggered retry
+        // from being treated as a recovery, and what makes a state move a `Failure`
+        // rather than a `Preference` (§10.2).
+        let failed = no_working_exit(&v4_probe, &v6_probe);
         // §4 (M4): the round is stored **after** its commit is verified, never
         // before it. A round dropped by an identity check, or one whose hosts
         // record did not land, therefore cannot publish its addresses.
@@ -5198,7 +5215,7 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_with_no_failed_family_resets_the_trigger_gap_and_a_failed_one_keeps_it() {
+    fn a_probe_with_a_working_exit_resets_the_trigger_gap_and_a_no_exit_one_keeps_it() {
         let mut gate = TriggerGate::default();
         assert!(gate.allow("reset.example", 0));
         assert!(gate.allow("reset.example", 60_000), "gap is now 120 s");
@@ -5207,16 +5224,115 @@ mod tests {
         gate.note_probe("reset.example", false);
         assert!(
             gate.allow("reset.example", 120_000),
-            "a probe with no Failed family resets the gap to 60 s"
+            "a probe with a working exit resets the gap to 60 s"
         );
         assert!(!gate.allow("reset.example", 180_000), "gap doubled again");
 
         gate.note_probe("reset.example", true);
         assert!(
             !gate.allow("reset.example", 180_000),
-            "a Failed family must keep the doubled gap"
+            "a round that found no working exit must keep the doubled gap"
         );
         assert!(gate.allow("reset.example", 240_000));
+    }
+
+    #[test]
+    fn a_dual_stack_round_with_one_working_family_is_not_a_no_exit_round() {
+        // The family the row actually uses answers; the other one is permanently
+        // broken. That is a healthy round, whichever order the legs come in.
+        let broken = || ProbeFamily {
+            sample: Sample::Failed,
+            addr: Some("203.0.113.9".into()),
+            method_ms: None,
+            tcp_ms: Some(30),
+            ok: false,
+        };
+        for (sample, tag) in [(Sample::Fast, "Fast"), (Sample::Slow, "Slow")] {
+            let working = ProbeFamily {
+                sample,
+                addr: Some("203.0.113.10".into()),
+                method_ms: Some(1_200),
+                tcp_ms: Some(20),
+                ok: true,
+            };
+            assert!(
+                !super::imp::no_working_exit(&working, &broken()),
+                "a {tag} v4 next to a dead v6 served the row"
+            );
+            assert!(
+                !super::imp::no_working_exit(&broken(), &working),
+                "a {tag} v6 next to a dead v4 served the row"
+            );
+        }
+        // And the gate treats such a round as a recovery, not a failure.
+        let mut gate = TriggerGate::default();
+        assert!(gate.allow("half-broken.example", 0));
+        assert!(
+            gate.allow("half-broken.example", 60_000),
+            "gap is now 120 s"
+        );
+        assert!(!gate.allow("half-broken.example", 120_000), "only 60 s elapsed");
+        gate.note_probe("half-broken.example", false);
+        assert!(
+            gate.allow("half-broken.example", 120_000),
+            "the dead family alone must reset the gap to 60 s"
+        );
+    }
+
+    #[test]
+    fn a_round_that_found_no_working_exit_keeps_the_trigger_gap() {
+        let v4 = ProbeFamily {
+            sample: Sample::Failed,
+            addr: Some("203.0.113.9".into()),
+            method_ms: None,
+            tcp_ms: Some(30),
+            ok: false,
+        };
+        let skipped = || ProbeFamily {
+            sample: Sample::NotMeasured,
+            addr: None,
+            method_ms: None,
+            tcp_ms: None,
+            ok: false,
+        };
+        assert!(
+            super::imp::no_working_exit(&v4, &skipped()),
+            "the only measured family failed"
+        );
+        assert!(
+            super::imp::no_working_exit(&v4, &ProbeFamily {
+                sample: Sample::Failed,
+                addr: None,
+                method_ms: None,
+                tcp_ms: None,
+                ok: false,
+            }),
+            "both families failing is the clearest no-exit round"
+        );
+        // Without a `Failed` leg the round has no verdict at all, which is not
+        // evidence of a broken path.
+        for sample in [Sample::Absent, Sample::Inconclusive, Sample::NotMeasured] {
+            assert!(
+                !super::imp::no_working_exit(&ProbeFamily { sample, ..skipped() }, &skipped()),
+                "{sample:?} alone is not a no-exit round"
+            );
+        }
+        let mut gate = TriggerGate::default();
+        assert!(gate.allow("no-exit.example", 0));
+        assert!(
+            gate.allow("no-exit.example", 60_000),
+            "gap is now 120 s"
+        );
+        assert!(!gate.allow("no-exit.example", 120_000), "only 60 s elapsed");
+        gate.note_probe("no-exit.example", true);
+        assert!(
+            !gate.allow("no-exit.example", 179_999),
+            "a no-exit round keeps the doubled gap"
+        );
+        assert!(
+            gate.allow("no-exit.example", 180_000),
+            "120 s after the accepted trigger it is free again"
+        );
     }
 
     #[test]
