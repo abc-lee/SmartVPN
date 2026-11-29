@@ -1499,3 +1499,33 @@ target\release\smartvpn.exe repair
   无 re-arm；`HostsFailed` 未写入；若干测试覆盖缺口。
 - 发布：仍未发布；未跑 72h soak/弱网漫游。
 - 禁止：未获批准不要重启/停止 live、不要起第二个 serve、不要跑 `repair`。
+
+## 四十五、macOS 适配分支（`feat/macos-port`，2026-11-30）
+
+**范围：** 主仓产品在 macOS 上的移植，一个二进制、一套业务代码；只有转发层分叉。
+
+- 转发层（唯一允许不同）：`sv-net/src/relay_mac.rs` + `sv-os-mac`（utun、PF_ROUTE、DNS/出口）+ `route_journal`。
+  生产代码 3,981 行。
+- 其余全部共享：策略/智能路由/探测/解析/存储/面板/路径/锁——macOS 侧只在同一实现里加 `cfg` 分支。
+- 外壳（macOS 必需，另算）：`Contents/MacOS/smartvpn`（界面）+ `Contents/Helpers/smartvpn-engine`（引擎）、
+  菜单栏、启动控制、DMG（项目自签名）。
+
+**权限模型（实测倒逼）：** macOS 拒绝 setuid 进程使用 AppKit（`running setugid(), which is not allowed`），
+所以 4750 只能给 `Contents/Helpers/smartvpn-engine`，绝不能给 App 本体；helper 免密启动引擎，界面保持用户身份。
+
+**真机验收（本机 macOS 15.8，Intel）：**
+
+- 免密启动 → 接管 9 条 IPv4/IPv6 路由 → `tun:true`、`nodes:78`；
+- `命中 DOMAIN-SUFFIX: google.com → 走节点`、`智能路由: 命中 github.com → 直连 v4`，
+  `tunnel_ok node=🇭🇰 香港 I0A`；
+- baidu / example / api.github.com / cloudflare 均 200；
+- 退出：路由 0、hosts 托管段 0、进程 0，网络不受影响；
+- `cargo test --workspace`：803 passed / 0 failed。
+
+**已知限制：** macOS 没有 `TCP_INFO` 采样器，逐流 RTT/重传显示为空而不是伪造 0；进程归因来自
+libproc 连接表（无按进程流量字节）；`DNS 缓存刷新` 只用 `dscacheutil`，`killall -HUP mDNSResponder`
+在新系统上不可用。
+
+**合并注意：** `relay.rs` 的三个纯函数（`resolve_action`、`degrade_to_direct`、`MAX_FLOW_NODE_ATTEMPTS`）
+已搬到共享 `decision.rs`，Windows 侧只改成 `use`，行为不变；合并时由主仓确认这一处。
+
