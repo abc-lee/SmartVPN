@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes, or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.20"
+  version: "0.6.21"
   draft: true
 ---
 
@@ -12,7 +12,7 @@ metadata:
 
 SmartVPN is a whole-machine **TUN router**, not a proxy. Every flow is captured at
 the IP layer and decided by an ordered rules pipeline; the pipeline's third stage
-(the decide stage, 阶段三) picks which node group a tunneled flow dials. A separate
+(the decide stage, 阶段三「策略路由」) picks which node group a tunneled flow dials. A separate
 **smart routing** layer probes individual domains and, when needed, pins the best
 address in the **hosts file**. Each row carries an **exit set** — which address
 families (`v4`/`v6`) and whether the tunnel it may use. Smart routing owns no
@@ -513,7 +513,7 @@ printing Chinese `steps`, or they look like mojibake.
 For a smart hit the first `steps` line is `智能路由: 命中 <domain> → 直连` (with
 `直连 v4` / `直连 v6` when the derived state forces one family) or
 `智能路由: 命中 <domain> → 交给阶段三` (`crates/sv-net/src/smart.rs:576-591`). A
-tunnel-exit hit then shows only stage 3 — `阶段三`, then
+tunnel-exit hit then shows only stage 3 — `阶段三「策略路由」`, then
 `<decide name>: 命中 <entry> → Tunnel(N)` or `<decide name>: 未命中 → 默认 <decision>`
 (`crates/sv-rules/src/pipeline.rs:199-215`) — never a gate line, and a degraded
 tunnel ends with `选定的组没有可拨节点 → 直连` with `decision` and `smart` both
