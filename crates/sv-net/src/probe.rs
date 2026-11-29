@@ -342,21 +342,6 @@ pub fn is_due(
     }
 }
 
-/// Maps one completed method attempt to a sample. A failure — the method
-/// errored, or it did not finish inside [`sv_smart::METHOD_BUDGET_MS`] — is the
-/// `Failed` vote, never `Slow`: an over-budget candidate is not a slow path, it
-/// is a path that did not answer. The `Fast`/`Slow` line is the row's
-/// configured `slow_ms`, inclusive, and both sides of it are successes.
-pub fn timed_sample(success: bool, elapsed_ms: u64, slow_ms: u32) -> Sample {
-    if !success || elapsed_ms > sv_smart::METHOD_BUDGET_MS {
-        Sample::Failed
-    } else if elapsed_ms <= slow_ms as u64 {
-        Sample::Fast
-    } else {
-        Sample::Slow
-    }
-}
-
 /// Maps a resolver error. A missing record is a fact (`Absent`); anything that
 /// says the measurement itself is untrustworthy must never move a state.
 pub fn resolve_error_sample(err: &crate::resolve::ResolveError) -> Sample {
@@ -3506,7 +3491,7 @@ mod imp {
                 v6: probes.1.clone(),
                 selected: selected_exit(updated, probes),
                 selection_rev: receipt.rev(),
-                tunnel: sv_smart::TunnelSample::NotMeasured,
+                tunnel,
             },
         );
         Some(receipt)
@@ -5437,33 +5422,6 @@ mod tests {
         assert_eq!(timed_out[0].reason.as_deref(), Some("方法超时"));
     }
 
-    /// One budget, one boundary: the row's `slow_ms` splits a success into
-    /// `Fast`/`Slow`, and the method budget is the outer edge past which a
-    /// method is a failure rather than a slow answer.
-    #[test]
-    fn sample_mapping_is_strict_at_the_threshold_and_the_budget() {
-        assert_eq!(timed_sample(true, 800, 800), Sample::Fast);
-        assert_eq!(timed_sample(true, 801, 800), Sample::Slow);
-        assert_eq!(timed_sample(false, 5, 800), Sample::Failed);
-        // 4.2 s is never `Slow`: an over-budget method did not answer.
-        assert_eq!(sv_smart::METHOD_BUDGET_MS, 4_000);
-        assert_eq!(
-            timed_sample(true, sv_smart::METHOD_BUDGET_MS + 1, 800),
-            Sample::Failed
-        );
-        assert_eq!(
-            timed_sample(true, 4_200, 800),
-            Sample::Failed,
-            "a 4.2 s answer is a failure, not a slow success"
-        );
-        assert_eq!(
-            timed_sample(false, 4_200, 800),
-            Sample::Failed,
-            "and a failed method is a failure at any time"
-        );
-        assert_eq!(timed_sample(true, sv_smart::METHOD_BUDGET_MS, 800), Sample::Slow);
-    }
-
     #[test]
     fn resolver_failures_are_absent_only_when_the_family_is_really_empty() {
         use crate::resolve::ResolveError as E;
@@ -5510,7 +5468,7 @@ mod tests {
 
         let fast = serde_json::to_value(family_test(
             Family::V4,
-            timed_sample(true, 12, 800),
+            Sample::Fast,
             Some(addr),
             true,
             Some(12),
@@ -5541,7 +5499,7 @@ mod tests {
         // method is not.
         let failed = serde_json::to_value(family_test(
             Family::V4,
-            timed_sample(true, 4_001, 800),
+            Sample::Failed,
             Some(addr),
             false,
             Some(4_001),
@@ -6377,6 +6335,91 @@ mod tests {
         );
         assert_eq!(stored.tunnel, sv_smart::TunnelSample::NotMeasured);
         assert_eq!(stored.target, resolve_name(name, &spec.target));
+    }
+
+    /// The §16 verdict travels with the round that measured it: the stored round
+    /// keeps the tunnel sample this round produced, so what the planner and §15.4
+    /// read about the tunnel is the verdict of the row they are looking at.
+    #[cfg(windows)]
+    #[test]
+    fn a_stored_round_keeps_this_rounds_tunnel_verdict() {
+        let name = "record-tunnel.example";
+        let spec = super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "A".to_string(),
+            epoch: 0,
+            families: vec![sv_smart::Family::V4],
+        };
+        let mut updated = Domain::new(name);
+        updated.state = State::Tunnel;
+        updated.exits = Some(Exits::new(vec![sv_smart::Family::V4], true));
+        updated.selection_rev = 3;
+        // A tunnel commit installs the state and withdraws the pin (§4), so its
+        // receipt is verified by the hosts record's **absence**.
+        updated.pin = None;
+        let probes = (
+            ProbeFamily { sample: Sample::Failed, addr: Some("203.0.113.31".into()), method_ms: None, tcp_ms: Some(6), ok: false },
+            ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false },
+        );
+        let withdrawn = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: Vec::new(),
+            ..Default::default()
+        };
+        super::imp::record_committed_round(&spec, &updated, &probes, 7_000, true, &withdrawn, TunnelSample::Validated)
+            .expect("a validated tunnel commit owes no hosts record");
+        let stored = last_probe(name).expect("the round is published");
+        assert_eq!(
+            stored.tunnel,
+            sv_smart::TunnelSample::Validated,
+            "the tunnel verdict this round measured is the one stored with it"
+        );
+        assert!(
+            stored.selected.is_none(),
+            "a tunnel commit has no direct exit to name"
+        );
+
+        // The next round moves the row back to a direct pin without re-measuring
+        // the tunnel; it records its own (absent) verdict instead of inheriting
+        // the older `Validated`.
+        updated.state = State::ForceV4;
+        updated.selection_rev = 4;
+        updated.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.31".into()],
+            source: "probe".into(),
+            at_ms: 9_000,
+            target: String::new(),
+            rev_stamp: 4,
+        });
+        let probes = (
+            ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.31".into()), method_ms: Some(13), tcp_ms: Some(6), ok: true },
+            ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false },
+        );
+        let landed = crate::hosts_file::Outcome {
+            applied: true,
+            written_pins: vec![crate::hosts_file::WrittenPin {
+                domain: name.into(),
+                ip: "203.0.113.31".into(),
+            }],
+            ..Default::default()
+        };
+        super::imp::record_committed_round(&spec, &updated, &probes, 9_000, true, &landed, TunnelSample::NotMeasured)
+            .expect("the record confirms the direct commit");
+        let stored = last_probe(name).expect("the newer round replaces it");
+        assert_eq!(stored.at_ms, 9_000);
+        assert_eq!(
+            stored.tunnel,
+            sv_smart::TunnelSample::NotMeasured,
+            "a round that did not measure the tunnel does not inherit the old verdict"
+        );
     }
 
     /// A pin this round did not install must not borrow this round's timings:
