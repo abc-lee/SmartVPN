@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `16956`（`0.2.7`，构建自 `70ff61a`），`tun:true`；未发布 Release。**
+> **当前：V9 选择/换路重构已上线；源码 `master`（已推送，HEAD 见 `git log`），live PID `12088`（`0.2.7`，构建自 `1b9abb1`），`tun:true`；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -10,9 +10,9 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `16956`（`0.2.7`，构建自 `70ff61a`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `12088`（`0.2.7`，构建自 `1b9abb1`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「四十三、已接受的选择与换路契约（2026-11-29）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十四、压缩前状态（2026-11-29）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-29
 
@@ -1472,3 +1472,29 @@ target\release\smartvpn.exe repair
   policy/hosts/routes、未跑真机弱网验收。线上进程仍是 `70ff61a` 构建，上面这些行为要用户批准的
   重启或更新才生效；发布与 72 小时弱网/漫游数据积累仍未做。
 
+
+
+## 四十四、压缩前状态（2026-11-29）
+
+- 源码：`master`，`origin/master` 已同步；工作区干净（HEAD 见 `git log`）。
+- live：PID `12088`，`0.2.7`，构建自 `1b9abb1`，`tun:true`，IPv6 up；
+  `1b9abb1` 之后只有 Skill 文档提交，无需重建二进制。
+- 内存快照（重启后约 9 分钟）：Private 35.2 MB，Working Set 57.1 MB，
+  Handles 521，Threads 52；Virtual 约 4.45 GB 是保留地址空间。
+- Skill：源码/安装 `0.6.22`；第三阶段统一称“阶段三「策略路由」”，并记录首次
+  运行 seed：`GEOIP: CN -> direct`、`ANY: -> tunnel 0`、`default: tunnel 0`。
+- 订阅：自动成功/失败重试均 ≥1h；手动刷新仍允许 10 分钟后重试。
+- UI：智能路由「配置」按钮为主操作（`btn sm pri`）；阶段三标题为
+  `策略路由（逐条 first-match）`。
+- 全量模块切片代码质量审查已做 14 个切片；workspace 29/29 `test result: ok`，
+  0 failed。审查后修复了 join-set、tunnel verdict、pool 上限、coordinator panic、
+  control `selection_rev`、测试隔离等 P2。
+- **仍开放、需要设计裁决的 P2**：
+  1. stage-three 行每轮花最多 13s 做隧道验证，但 `update_live` 无 commit，
+     verdict 不记录/不发布。
+  2. smart pass 的 `Tunnel` 回答受 `identity.node=None` 限制，§17 顺序检查
+     无法关闭流。
+- 其余 P3：marked flow 在 leave_round 后失去 `Committed`；node dropped intent
+  无 re-arm；`HostsFailed` 未写入；若干测试覆盖缺口。
+- 发布：仍未发布；未跑 72h soak/弱网漫游。
+- 禁止：未获批准不要重启/停止 live、不要起第二个 serve、不要跑 `repair`。
