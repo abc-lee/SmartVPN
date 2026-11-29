@@ -114,13 +114,33 @@ restore_search_list() {
     search_list_added=0
 }
 
-if [ ! -f "$keychain" ]; then
+# Every command below must be able to run without a dialog: a build script may
+# not stop and ask for a password. The one order that guarantees it is unlock
+# first, then change settings - `set-keychain-settings` on a locked keychain is
+# what makes macOS raise the "security wants to use your keychain" prompt (it did
+# once, which is why this comment exists).
+if [ -f "$keychain" ]; then
+    if ! security unlock-keychain -p "$keychain_password" "$keychain" 2>/dev/null; then
+        echo "package-mac: cannot unlock $keychain without a prompt; refusing to continue" >&2
+        exit 1
+    fi
+else
     security create-keychain -p "$keychain_password" "$keychain"
 fi
 # Unlocked for six hours: long enough for any packaging run, short enough that
 # the throwaway keychain does not stay open after the working day.
 security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
+
+# An identity the import half-finished (or a keychain recreated empty by an
+# interrupted run) would make `codesign` ask for permission instead of failing:
+# start from a clean keychain in that case, still without prompting.
+if [ -f "$keychain" ] && ! security find-identity -p codesigning "$keychain" 2>/dev/null | grep -q .; then
+    security delete-keychain "$keychain" 2>/dev/null || true
+    security create-keychain -p "$keychain_password" "$keychain"
+    security set-keychain-settings -lut 21600 "$keychain"
+    security unlock-keychain -p "$keychain_password" "$keychain"
+fi
 
 if ! security find-identity -p codesigning "$keychain" 2>/dev/null | grep -q "\"$identity\""; then
     work=$(mktemp -d)
@@ -153,6 +173,10 @@ EOF
         -P "$keychain_password" -T /usr/bin/codesign -A
     security set-key-partition-list \
         -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+    if ! security find-identity -p codesigning "$keychain" 2>/dev/null | grep -q "\"$identity\""; then
+        echo "package-mac: the identity did not import; refusing to sign (codesign would prompt)" >&2
+        exit 1
+    fi
     rm -rf "$work"
     work=
     echo "identity: created '$identity' in $keychain"
