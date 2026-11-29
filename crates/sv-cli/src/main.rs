@@ -1592,6 +1592,18 @@ struct EngineState {
 /// sv-net so the panel cannot drift from the forwarder. `rx_dropped` is the
 /// bounded Wintun→netstack queue's counter: non-zero means netstack could not
 /// keep up and captured frames were dropped instead of queued without bound.
+/// The managed hosts block belongs to the account that owns `/etc/hosts`: in the
+/// product that is the root launchd engine. A user-level run records why it is
+/// not written instead of surfacing an EACCES as a failure with an endless
+/// retry behind it.
+fn sync_hosts_if_allowed() {
+    if sv_model::paths::is_root() || std::env::var_os("SMARTVPN_HOSTS").is_some() {
+        sync_hosts_if_allowed();
+    } else {
+        sv_net::hosts_sync::note_unprivileged();
+    }
+}
+
 #[cfg(windows)]
 fn relay_counters() -> (u32, u32) {
     (sv_net::relay::rx_dropped(), sv_net::relay::syn_dropped())
@@ -2392,7 +2404,7 @@ fn startup_hosts(
         // The startup sync's outcome is not a commit receipt: no probe round
         // is waiting on it. The writer reports it on the card either way.
         || {
-            sv_net::hosts_sync::sync_now();
+            sync_hosts_if_allowed();
         },
     )
 }

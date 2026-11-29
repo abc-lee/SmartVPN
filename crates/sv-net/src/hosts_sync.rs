@@ -378,6 +378,23 @@ pub fn last_outcome() -> Option<Outcome> {
     last_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Records that the managed block was not attempted because this process cannot
+/// own the system hosts file.
+///
+/// Writing `/etc/hosts` needs the account that owns it, and in the product that
+/// is the launchd engine running as root. A user-level panel run is not a
+/// failure of the block: it is a build that has no engine allowed to write it,
+/// so the panel gets a warning with the reason instead of an error that reads
+/// like a bug and a retry timer that can never succeed.
+pub fn note_unprivileged() {
+    let mut outcome = Outcome::default();
+    outcome.warnings.push(PinWarning {
+        domain: String::new(),
+        reason: "需要管理员引擎（launchd）维护 /etc/hosts；当前进程非 root，本次未写入".to_string(),
+    });
+    *last_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+}
+
 /// Feeds one outcome's pins to the macOS name tables through the same path the
 /// startup seed uses. Only a round that actually wrote the block owns its
 /// names: a failed write leaves the tables describing the block still on disk,
@@ -583,6 +600,22 @@ pub fn shutdown() -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    /// A run that cannot own `/etc/hosts` must say so as a warning with a
+    /// reason, not as an error: nothing is broken and there is nothing to retry.
+    #[test]
+    fn an_unprivileged_run_reports_why_the_block_is_not_written() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::note_unprivileged();
+        let outcome = super::last_outcome().expect("an outcome");
+        assert!(!outcome.applied);
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(
+            outcome.warnings.iter().any(|w| w.reason.contains("管理员引擎")),
+            "{outcome:?}"
+        );
+    }
+
+
     use super::*;
     use sv_smart::{Domain, Pin, Smart};
 
