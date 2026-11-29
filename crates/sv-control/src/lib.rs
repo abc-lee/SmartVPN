@@ -1022,7 +1022,7 @@ fn nodegroups_path() -> Option<std::path::PathBuf> {
     // exists, otherwise the per-user one. Two files meant the panel edited
     // groups the relay never read. macOS always answers the machine-wide path —
     // the engine is root and must not write a user's home.
-    sv_model::paths::shared_file("nodegroups.json")
+    sv_model::paths::state_file("nodegroups.json")
 }
 
 fn node_names(dash: &Arc<dyn Dashboard>) -> Vec<String> {
@@ -1207,7 +1207,7 @@ fn smart_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("SMARTVPN_SMART") {
         return Some(std::path::PathBuf::from(p));
     }
-    sv_model::paths::machine_file_or_default("smart.json")
+    sv_model::paths::state_file("smart.json")
 }
 
 /// The one message a caller gets when the platform has no machine-wide store:

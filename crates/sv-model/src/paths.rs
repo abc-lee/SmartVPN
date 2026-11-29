@@ -139,6 +139,59 @@ pub fn machine_file_or_default(name: &str) -> Option<PathBuf> {
     machine_dir_or_default().map(|dir| dir.join(name))
 }
 
+/// Whether a directory accepts a file right now.
+///
+/// Existence is not enough: `/Library/Application Support/SmartVPN` can exist
+/// and belong to root, and a user-level run that picked it could neither read
+/// nor save. The probe is created and removed; a directory that refuses it is
+/// not this process's store.
+pub fn dir_accepts_writes(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The store this process owns.
+///
+/// macOS: the machine directory only when this process can write it - the
+/// engine runs as root and owns `/Library/Application Support/SmartVPN`, while
+/// a user-level panel run must use its own directory instead of being pointed
+/// at a store it can never save to. (Both are the platform's convention: the
+/// per-user Application Support directory, not a dotfile in `$HOME`.)
+///
+/// Windows keeps exactly what it had: the machine store, chosen the same way.
+#[cfg(target_os = "macos")]
+pub fn state_dir() -> Option<PathBuf> {
+    if let Some(dir) = machine_dir_or_default() {
+        if dir_accepts_writes(&dir) {
+            return Some(dir);
+        }
+    }
+    user_dir()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn state_dir() -> Option<PathBuf> {
+    machine_dir_or_default()
+}
+
+/// `name` under [`state_dir`].
+pub fn state_file(name: &str) -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join(name))
+}
+
 /// `name` under [`user_dir`].
 pub fn user_file(name: &str) -> Option<PathBuf> {
     user_dir().map(|dir| dir.join(name))
@@ -277,6 +330,32 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
+    /// A directory this process cannot write must never be chosen as its store.
+    /// The check is a real write, not an existence test: root-owned state
+    /// directories exist and are readable by name.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_directory_is_not_a_store_this_process_owns() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores the mode, so the assertion only means something for a
+        // normal user; skip instead of lying.
+        if super::is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sv-paths-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::dir_accepts_writes(&dir), "a fresh directory accepts writes");
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o500);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        assert!(!super::dir_accepts_writes(&dir), "0500 must be refused");
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
     use super::*;
     use std::ffi::OsStr;
     use std::path::Path;

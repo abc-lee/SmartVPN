@@ -2143,7 +2143,7 @@ fn smart_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("SMARTVPN_SMART") {
         return Some(std::path::PathBuf::from(p));
     }
-    sv_model::paths::machine_file_or_default("smart.json")
+    sv_model::paths::state_file("smart.json")
 }
 
 /// A previous build kept adaptive curves beside `smart.json`. The file is dead
@@ -2562,7 +2562,7 @@ fn watch_smart(path: &std::path::Path, mut watch: LiveWatch) {
 /// `None` means this platform has no machine-wide base; there is nothing to
 /// publish and no endpoint to discover.
 fn publish_path() -> Option<std::path::PathBuf> {
-    sv_model::paths::machine_file_or_default("engine.json")
+    sv_model::paths::state_file("engine.json")
 }
 
 /// The control token's own file, beside the endpoint file: `0600`, owned by the
