@@ -54,6 +54,9 @@ const BOOT_WAIT: Duration = Duration::from_secs(10);
 /// the control plane after the relay, so the pid and the endpoint are two
 /// different moments.
 const PANEL_WAIT: Duration = Duration::from_secs(5);
+/// How long `bootout` gets for `launchctl print` to stop listing the job before
+/// uninstall treats the release as a failure and leaves everything in place.
+const BOOTOUT_WAIT: Duration = Duration::from_secs(5);
 /// How long a stopped engine gets to leave before uninstall says so out loud.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
@@ -273,9 +276,58 @@ pub fn install(app_binary: &Path) -> Result<Summary, String> {
     Ok(summary)
 }
 
+/// What `bootout` and its confirming `print` proved about the job. A successful
+/// `bootout` alone is not enough: `print` must stop listing the job before
+/// anything is removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JobGone {
+    /// launchd has no such job (it left, or was never loaded).
+    Gone,
+    /// launchd refused the bootout; the string is its own stderr.
+    Refused(String),
+    /// `print` still names the job after [`BOOTOUT_WAIT`]; this is what it said.
+    Lingering(String),
+}
+
+/// What uninstall may do after `bootout`. Pure: `uninstall` only executes this
+/// decision, and a test can check the order without root, `launchctl`, or an
+/// engine.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    remove_plist: bool,
+    stop_engine: bool,
+    /// Set when launchd still owns the job: the run reports and exits non-zero.
+    detail: Option<String>,
+}
+
+fn plan_after_bootout(gone: &JobGone, plist_present: bool) -> Plan {
+    match gone {
+        JobGone::Gone => Plan {
+            remove_plist: plist_present,
+            stop_engine: true,
+            detail: None,
+        },
+        // A `KeepAlive` job still owned by launchd restarts the engine the
+        // moment it is stopped, and the plist is the only handle the next
+        // attempt has. Nothing after `bootout` is allowed in this case.
+        JobGone::Refused(detail) | JobGone::Lingering(detail) => Plan {
+            remove_plist: false,
+            stop_engine: false,
+            detail: Some(detail.clone()),
+        },
+    }
+}
+
+/// The hosts block and the endpoint files belong to whoever is running: sweep
+/// them only when no engine is left to own them.
+fn may_sweep(engine_left: bool) -> bool {
+    !engine_left
+}
+
 /// Reverse the install: the job out of launchd, its plist gone, any engine still
 /// running stopped, the endpoint files removed, and the managed hosts section
-/// cleared when no engine is left to own it.
+/// cleared when no engine is left to own it. Every step is gated by the one
+/// before it: a job that launchd refuses to release keeps its plist.
 pub fn uninstall() -> Result<Summary, String> {
     require_root("uninstall")?;
     let mut summary = Summary::default();
@@ -283,20 +335,31 @@ pub fn uninstall() -> Result<Summary, String> {
     // `launchctl print` to ask, and a process that ignores launchd's signal
     // needs a name to signal itself.
     let daemon_pid = engine_pid("system");
-
-    bootout("system", DAEMON_LABEL, &mut summary);
     let plist = PathBuf::from(DAEMON_PLIST);
-    match fs::remove_file(&plist) {
-        Ok(()) => summary.removed.push(plist),
-        Err(why) if why.kind() == ErrorKind::NotFound => {}
-        Err(why) => summary.note(format!("cannot remove {}: {why}", plist.display())),
+    let plan = plan_after_bootout(&bootout("system", DAEMON_LABEL, &mut summary), plist.exists());
+
+    if let Some(detail) = plan.detail {
+        summary.pid = engine_pid("system");
+        summary.report();
+        return Err(format!("launchd did not release {DAEMON_LABEL}: {detail}"));
     }
 
-    stop_engine(daemon_pid, &mut summary);
+    if plan.remove_plist {
+        match fs::remove_file(&plist) {
+            Ok(()) => summary.removed.push(plist),
+            Err(why) if why.kind() == ErrorKind::NotFound => {}
+            Err(why) => summary.note(format!("cannot remove {}: {why}", plist.display())),
+        }
+    }
+
+    if plan.stop_engine {
+        stop_engine(daemon_pid, &mut summary);
+    }
 
     // Only when nothing is left running: a live engine rebuilds the section on
     // its next sync, and sweeping under it would delete records it still owns.
-    if crate::published_engine().is_none() && engine_pid("system").is_none() {
+    let engine_left = crate::published_engine().is_some() || engine_pid("system").is_some();
+    if may_sweep(engine_left) {
         let outcome = sv_net::hosts_sync::clear_now();
         match &outcome.error {
             Some(error) => summary.note(format!("hosts cleanup: {error}")),
@@ -309,6 +372,12 @@ pub fn uninstall() -> Result<Summary, String> {
         );
     }
     summary.pid = engine_pid("system");
+    if engine_left {
+        summary.report();
+        return Err(format!(
+            "an engine is still running after {DAEMON_LABEL} was removed; the managed hosts section and the endpoint were left to it"
+        ));
+    }
     Ok(summary)
 }
 
@@ -515,17 +584,73 @@ fn sync_dir(dir: &Path) -> Result<(), String> {
         .map_err(|why| format!("{} written but fsync failed: {why}", dir.display()))
 }
 
-/// Take a job out of launchd. Not being loaded is success: `install` calls this
-/// before its own bootstrap, and `uninstall` calls it on machines where the
-/// engine was never booted.
-fn bootout(domain: &str, label: &str, summary: &mut Summary) {
+/// Take a job out of launchd, then require `print` to stop listing it. Not
+/// being loaded is success: `install` calls this before its own bootstrap, and
+/// `uninstall` calls it on machines where the engine was never booted. A
+/// refusal is returned instead of noted away: the caller keeps the plist.
+fn bootout(domain: &str, label: &str, summary: &mut Summary) -> JobGone {
     let (code, text) = run_launchctl(&["bootout", &format!("{domain}/{label}")], label);
     match code {
         0 => summary.launchd.push(format!("bootout {domain}/{label}")),
         _ if is_absent(&text) => summary
             .launchd
             .push(format!("bootout {domain}/{label}: not loaded")),
-        _ => summary.note(format!("launchctl bootout {domain}/{label} failed: {text}")),
+        _ => {
+            summary
+                .launchd
+                .push(format!("bootout {domain}/{label}: failed"));
+            summary.note(format!("launchctl bootout {domain}/{label} failed: {text}"));
+            return JobGone::Refused(text);
+        }
+    }
+    wait_until_gone(domain, label, summary)
+}
+
+/// What `launchctl print` says about a job: a loaded job is printed whether or
+/// not it has a pid — that distinction is why `engine_pid` cannot confirm a
+/// bootout.
+enum JobState {
+    Loaded,
+    Gone,
+    Unknown(String),
+}
+
+fn job_state(domain: &str, label: &str) -> JobState {
+    let (code, text) = run_launchctl(&["print", &format!("{domain}/{label}")], "print");
+    if code == 0 {
+        JobState::Loaded
+    } else if is_absent(&text) {
+        JobState::Gone
+    } else {
+        JobState::Unknown(text)
+    }
+}
+
+/// `bootout` can return before a `KeepAlive` job has finished leaving. Wait out
+/// that short window, then report the job as still owned unless `print` no
+/// longer lists it.
+fn wait_until_gone(domain: &str, label: &str, summary: &mut Summary) -> JobGone {
+    let deadline = Instant::now() + BOOTOUT_WAIT;
+    loop {
+        let text = match job_state(domain, label) {
+            JobState::Gone => {
+                summary
+                    .launchd
+                    .push(format!("print {domain}/{label}: not loaded"));
+                return JobGone::Gone;
+            }
+            JobState::Loaded => "job is still listed by launchctl print".to_string(),
+            JobState::Unknown(text) => text,
+        };
+        if Instant::now() >= deadline {
+            summary.launchd.push(format!(
+                "print {domain}/{label}: still listed after {}s",
+                BOOTOUT_WAIT.as_secs()
+            ));
+            summary.note(format!("launchctl print {domain}/{label}: {text}"));
+            return JobGone::Lingering(text);
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -975,5 +1100,52 @@ mod tests {
             plist_xml(&bin, &publish()).contains(&format!("<string>{}</string>", bin.display())),
             "the plist names the resolved path"
         );
+    }
+
+    /// The teardown order is a decision, not a side effect: a refused bootout
+    /// keeps the plist and skips the later steps, because `KeepAlive` would
+    /// restart the engine under a deleted file. Pure, so this needs no root,
+    /// `launchctl`, or running engine.
+    #[test]
+    fn a_refused_bootout_keeps_the_plist_and_skips_every_later_step() {
+        let stderr = "Boot-out failed: 5: Input/output error";
+        assert_eq!(
+            plan_after_bootout(&JobGone::Refused(stderr.into()), true),
+            Plan {
+                remove_plist: false,
+                stop_engine: false,
+                detail: Some(stderr.into()),
+            },
+            "the job is still launchd's: keep the plist, stop nothing, report the stderr"
+        );
+        let lingering = plan_after_bootout(
+            &JobGone::Lingering("job is still listed by launchctl print".into()),
+            true,
+        );
+        assert!(!lingering.remove_plist, "a lingering job is still loaded");
+        assert!(!lingering.stop_engine, "there is nothing to gain by stopping it");
+        assert!(lingering.detail.is_some(), "the wait's evidence is reported");
+
+        assert_eq!(
+            plan_after_bootout(&JobGone::Gone, true),
+            Plan {
+                remove_plist: true,
+                stop_engine: true,
+                detail: None,
+            },
+            "a released job lets the plist go first, then the engine"
+        );
+        assert_eq!(
+            plan_after_bootout(&JobGone::Gone, false),
+            Plan {
+                remove_plist: false,
+                stop_engine: true,
+                detail: None,
+            },
+            "an already absent plist does not block the engine stop"
+        );
+
+        assert!(may_sweep(false), "with no engine left the records are ours");
+        assert!(!may_sweep(true), "a live engine owns its hosts block and endpoint");
     }
 }
