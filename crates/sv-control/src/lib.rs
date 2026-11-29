@@ -615,7 +615,7 @@ async fn reload(State(ctx): State<Arc<Ctx>>, body: Option<Json<Value>>) -> Respo
 ///
 /// A failure before the swap restores the previous text, so the file again names
 /// the group the engine is still running. After the swap the new group stays
-/// live: [`sv_net::routing::activate`] logs the curve and hosts errors it does
+/// live: [`sv_net::routing::activate`] logs the hosts errors it does
 /// not roll back, and the hosts block keeps its own retry schedule.
 async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Response {
     let Some(raw) = body.get("group").and_then(|v| v.as_str()) else {
@@ -627,9 +627,6 @@ async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Resp
     }
     let policy_path = sv_rules::policy::resolve_path();
     let Some(store) = smart_path() else {
-        return no_smart_store_response();
-    };
-    let Some(baseline) = baseline_path() else {
         return no_smart_store_response();
     };
     let outcome = sv_model::config_lock::with_config_lock(
@@ -673,7 +670,7 @@ async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Resp
                     format!("{}: {e}", policy_path.display()),
                 ));
             }
-            match sv_net::routing::activate(pipeline, &file, &group, &store, &baseline) {
+            match sv_net::routing::activate(pipeline, &file, &group, &store) {
                 Ok(epoch) => Ok(epoch),
                 Err(problem) => {
                     // Pre-swap refusal: the previous text goes back, so the file
@@ -702,8 +699,8 @@ async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Resp
 }
 
 /// Retired: `active:` used to move through a name-only write, which left the
-/// smart profile, the learned curves and the managed hosts block belonging to the
-/// group it replaced. One path does that swap now.
+/// smart profile, the failure counters and the managed hosts block belonging to
+/// the group it replaced. One path does that swap now.
 async fn policy_activate_retired(Json(_body): Json<Value>) -> Response {
     (
         StatusCode::GONE,
@@ -975,8 +972,8 @@ fn empty_profile(group: &str) -> sv_smart::Profile {
 
 /// One domain as a copy takes it: the probe configuration — name, aliases,
 /// method, request, interval, thresholds — and none of the runtime state. The
-/// new group has measured nothing, so its state is free and the pin, the
-/// samples, the counters, the manual lock and the learned curves all stay with
+/// new group has measured nothing, so its state is free and the pin, the last
+/// samples, the failure counters and the manual lock all stay with
 /// the group that earned them. `auto_http` is derived from the request string,
 /// the same rule the save path uses, so a copied URL row is still a URL row.
 fn copied_domain(source: &sv_smart::Domain) -> sv_smart::Domain {
@@ -1213,16 +1210,6 @@ fn smart_path() -> Option<std::path::PathBuf> {
     sv_model::paths::machine_file_or_default("smart.json")
 }
 
-/// The curve file lives beside `smart.json`, so a test or a second install gets
-/// its own for free; `SMARTVPN_BASELINE` is the explicit escape hatch. Same rule
-/// as the engine's own helper, so the two of them name one file.
-fn baseline_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("SMARTVPN_BASELINE") {
-        return Some(std::path::PathBuf::from(p));
-    }
-    smart_path().map(|path| path.with_file_name("smart-baseline.json"))
-}
-
 /// The one message a caller gets when the platform has no machine-wide store:
 /// silence would make the panel look like a failed save.
 fn no_smart_store() -> String {
@@ -1297,8 +1284,8 @@ fn active_group() -> Option<String> {
 /// The rule `/api/reload` and `PUT /api/policy` share: a submitted policy text
 /// has to name the group the engine already runs. Switching groups is a
 /// confirmed activation, so a reload or a stage edit that moves `active:` is
-/// refused rather than silently swapping the profile the probe rows, the learned
-/// curves and the managed hosts block all belong to.
+/// refused rather than silently swapping the profile the probe rows, the failure
+/// counters and the managed hosts block all belong to.
 ///
 /// With nothing installed and no readable policy there is no server-side active
 /// to preserve, so the write is left to the caller's own validation. A text that
@@ -1323,7 +1310,7 @@ fn active_conflict(text: &str) -> Option<String> {
 
 /// The other half of the PUT guard. The editor changes the stage bodies of the
 /// groups that exist; the **set** of group names is the identity of a profile —
-/// `smart.json` keys its slot, learned curves, pins and hosts records by it —
+/// `smart.json` keys its slot, learned state, pins and hosts records by it —
 /// so adding, deleting or renaming a group belongs to `POST /api/groups` and
 /// `DELETE /api/groups`, which write the policy group and its profile together
 /// inside one config-lock region. A PUT that renamed a group would leave that
@@ -1506,20 +1493,40 @@ async fn smart(
                     let Some(entry) = entry.as_object_mut() else {
                         continue;
                     };
+                    // The probe layer owns these: state, pin and the
+                    // hysteresis bookkeeping are engine values, and a save has
+                    // to carry them back rather than reset them. The selection
+                    // rev (§6) belongs to the same set — a row that loses its
+                    // rev on a save turns every live decision into a legacy one,
+                    // and the planner would then refuse it. So does the round
+                    // receipt (§7): it names whether the engine's last answer
+                    // was a confirmed commit, and it never belongs in the file.
+                    // Neither does the `round` object — the slot facts behind
+                    // that word are the probe layer's, not editable model.
                     for key in [
                         "state",
                         "generation",
+                        "selection_rev",
+                        "receipt",
+                        "round",
                         "manual",
                         "next_check_at",
                         "last",
                         "pin",
-                        "baseline",
                     ] {
                         if let Some(value) = row.get(key) {
                             entry.insert(key.into(), value.clone());
                         }
                     }
                 }
+            }
+            // §23: the pool/reaper counters are live engine state, and only
+            // meaningful for the profile the engine actually routes. They ride
+            // the card root for display — into the `smart` edit base they
+            // never go, or the next save would hand engine numbers back as
+            // user-editable fields.
+            if let Some(value) = runtime.get("diagnostics") {
+                out.insert("diagnostics".into(), value.clone());
             }
         }
     }
@@ -1595,6 +1602,55 @@ async fn smart(
         );
     }
     Json(Value::Object(out)).into_response()
+}
+
+/// Re-stamp one submitted row with the engine-owned numbers (§6): the row's
+/// `selection_rev`, and the `rev_stamp` of a pin it carries. The caller's
+/// values are never consulted — a panel echoing the live card, or a hand-built
+/// request, must not lower or invent a rev, because a live round, a hosts
+/// record and a flow are all only honored while they match the row's live
+/// number. The live row wins (it is what the engine's own comparisons read),
+/// then the stored slot's row of the same name, then 0 for a row neither has.
+fn keep_engine_revs(
+    row: &mut sv_smart::Domain,
+    live: Option<&sv_smart::Smart>,
+    stored_body: Option<&Value>,
+) {
+    let name = row.domain.trim_end_matches('.');
+    let same_name = |candidate: &str| candidate.trim_end_matches('.').eq_ignore_ascii_case(name);
+    let live_row =
+        live.and_then(|smart| smart.domains.iter().find(|entry| same_name(&entry.domain)));
+    let stored_row = stored_body
+        .and_then(|body| body.get("domains"))
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter().find(|entry| {
+                entry
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .is_some_and(|domain| same_name(domain))
+            })
+        });
+    row.selection_rev = live_row
+        .map(|entry| entry.selection_rev)
+        .or_else(|| {
+            stored_row
+                .and_then(|entry| entry.get("selection_rev"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    if let Some(pin) = row.pin.as_mut() {
+        pin.rev_stamp = live_row
+            .and_then(|entry| entry.pin.as_ref())
+            .map(|stored_pin| stored_pin.rev_stamp)
+            .or_else(|| {
+                stored_row
+                    .and_then(|entry| entry.get("pin"))
+                    .and_then(|pin| pin.get("rev_stamp"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(0);
+    }
 }
 
 /// `PUT /api/smart` takes one profile payload (`{group, resolvers, domains}`),
@@ -1673,12 +1729,16 @@ async fn smart_put(
         Ok(model) => model,
         Err(problems) => return smart_problems(StatusCode::BAD_REQUEST, problems),
     };
-    let profile = sv_smart::Profile {
+    let mut profile = sv_smart::Profile {
         group: group.clone(),
         resolvers: model.resolvers,
         domains: model.domains,
     };
     let domains = profile.domains.len();
+    // The live rows this write could regress: only when this group is the one
+    // the engine actually runs, and then the snapshot is the same live state
+    // the probe layer compares its rounds against.
+    let live_smart = live.then(|| sv_net::routing::routing_snapshot().smart.clone());
     let written = sv_model::config_lock::with_config_lock(
         || -> Result<(), (StatusCode, Vec<String>)> {
             let mut file = match read_smart_file() {
@@ -1687,6 +1747,10 @@ async fn smart_put(
             };
             if scoped.is_some() && !known_group(&file, &group) {
                 return Err((StatusCode::BAD_REQUEST, vec![format!("没有名为 {group:?} 的组")]));
+            }
+            let stored_body = file.for_group(&group).map(|slot| slot.body.clone());
+            for row in &mut profile.domains {
+                keep_engine_revs(row, live_smart.as_deref(), stored_body.as_ref());
             }
             file.upsert(profile.clone());
             write_smart_file(&file)
@@ -2336,15 +2400,25 @@ mod tests {
                 v4: sv_net::probe::ProbeFamily {
                     sample: sv_smart::Sample::Fast,
                     addr: Some("203.0.113.7".into()),
-                    ms: Some(23),
+                    method_ms: Some(23),
+                    tcp_ms: Some(9),
                     ok: true,
                 },
                 v6: sv_net::probe::ProbeFamily {
                     sample: sv_smart::Sample::Absent,
                     addr: None,
-                    ms: None,
+                    method_ms: None,
+                    tcp_ms: None,
                     ok: false,
                 },
+                selected: Some(sv_net::probe::Selected {
+                    family: sv_smart::Family::V4,
+                    addr: "203.0.113.7".into(),
+                    method_ms: Some(23),
+                    tcp_ms: Some(9),
+                }),
+                selection_rev: 3,
+                tunnel: sv_smart::TunnelSample::NotMeasured,
             },
         );
 
@@ -2362,12 +2436,24 @@ mod tests {
         assert_eq!(root["probe"]["at_ms"], 1_700_000_000_000u64);
         assert_eq!(root["probe"]["v4"]["sample"], "fast");
         assert_eq!(root["probe"]["v4"]["addr"], "203.0.113.7");
-        assert_eq!(root["probe"]["v4"]["ms"], 23);
+        assert_eq!(root["probe"]["v4"]["method_ms"], 23);
+        assert_eq!(root["probe"]["v4"]["tcp_ms"], 9);
         assert_eq!(root["probe"]["v6"]["sample"], "absent");
         assert!(
-            root["probe"]["v6"].get("addr").is_none(),
-            "an absent family has no address: {root}"
+            root["probe"]["v6"].get("addr").is_none()
+                && root["probe"]["v6"].get("method_ms").is_none()
+                && root["probe"]["v6"].get("tcp_ms").is_none(),
+            "an absent family has no address and no measurement: {root}"
         );
+        // §4: the round the planner is allowed to use — the committed address,
+        // the rev it was published at, and what the round learned about the
+        // tunnel.
+        assert_eq!(root["probe"]["selection_rev"], 3u64, "{root}");
+        assert_eq!(root["probe"]["tunnel"], "not_measured", "{root}");
+        assert_eq!(root["probe"]["selected"]["family"], "v4", "{root}");
+        assert_eq!(root["probe"]["selected"]["addr"], "203.0.113.7", "{root}");
+        assert_eq!(root["probe"]["selected"]["method_ms"], 23, "{root}");
+        assert_eq!(root["probe"]["selected"]["tcp_ms"], 9, "{root}");
         // A probe in the edit base would be saved back into smart.json by the
         // panel's next PUT.
         assert!(
@@ -2381,6 +2467,466 @@ mod tests {
         // Leave the process-wide snapshot empty: an install with entries makes
         // the next `install` rebuild the Arc (hysteresis carry-over), and
         // another test's identity assertion would then depend on test order.
+        install(Arc::new(sv_smart::Smart::default()), "A");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A card whose live rows carry a selection rev. This is the shape
+    /// `EngineState::smart_json` sends (sv-cli builds it from the live snapshot);
+    /// the fixture keeps it to the one row and the keys the merge reads, so what
+    /// is under test is the merge, not the engine.
+    struct RevCard {
+        rows: Value,
+        diagnostics: Value,
+    }
+
+    impl Dashboard for RevCard {
+        fn state_json(&self) -> Value {
+            json!({"tun": false, "plan_rev": 1})
+        }
+        fn nodes_json(&self) -> Value {
+            json!([])
+        }
+        fn connections_json(&self) -> Value {
+            json!([])
+        }
+        fn smart_json(&self) -> Value {
+            json!({
+                "enabled": true,
+                "group": "A",
+                "live": true,
+                "hits": {"total": 0, "direct": 0, "tunnel": 0},
+                "domains": self.rows,
+                "diagnostics": self.diagnostics,
+            })
+        }
+    }
+
+    /// §6: the rev belongs to the live row, so the card's live view has to carry
+    /// it — a panel that cannot see a row's rev cannot tell its current decision
+    /// from a stale one. The edit base stays exactly what the file says: the
+    /// engine's number is never handed back as a user field.
+    #[tokio::test]
+    async fn the_live_view_carries_the_selection_rev_the_edit_base_does_not() {
+        let _serial = SMART_ENV.lock().await;
+        let dir = smart_temp_dir("selection-rev");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::env::set_var("SMARTVPN_SMART", &path);
+        std::env::set_var("SMARTVPN_POLICY", dir.join("policy.txt"));
+        std::fs::write(
+            dir.join("policy.txt"),
+            "# SmartVPN routing policy\nactive = \"A\"\n",
+        )
+        .unwrap();
+        // The stored row has no rev of its own: the file was written before the
+        // engine moved this row three times.
+        std::fs::write(
+            &path,
+            json!({
+                "version": 2,
+                "profiles": [{
+                    "group": "A",
+                    "resolvers": [],
+                    "domains": [{"domain": "example.com"}],
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        install(Arc::new(sv_smart::Smart::default()), "A");
+
+        let h = ControlHost::start(
+            ControlConfig {
+                token: "t0k".into(),
+                port: 0,
+                idle: Duration::from_secs(30),
+            },
+            Arc::new(RevCard {
+                rows: json!([{
+                    "domain": "example.com",
+                    "state": "force_v4",
+                    "generation": 1,
+                    "selection_rev": 7,
+                    "manual": false,
+                    "next_check_at": 1_234,
+                    "last": {"v4": "fast", "v6": "absent"},
+                    "pin": null,
+                }]),
+                diagnostics: json!({
+                    "superseded_pool": {"entries": 0, "oldest_silence_ms": 0},
+                    "reaper": {
+                        "scans": 0, "closed": 0,
+                        "deferred_by_cap": 0, "dropped_ended": 0, "panics": 0
+                    },
+                }),
+            }),
+        )
+        .unwrap();
+        let base = format!("http://{}", h.addr);
+        let c = reqwest::Client::new();
+        let card: Value = c
+            .get(format!("{base}/api/smart"))
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            card["domains"][0]["selection_rev"],
+            7u64,
+            "the live view follows the engine: {card}"
+        );
+        assert_eq!(
+            card["domains"][0]["state"], "force_v4",
+            "the rev joins the other engine-owned keys, it does not replace them: {card}"
+        );
+        assert_eq!(
+            card["smart"]["domains"][0]["selection_rev"],
+            0u64,
+            "the edit base stays the file's bytes: {card}"
+        );
+
+        h.shutdown();
+        install(Arc::new(sv_smart::Smart::default()), "A");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// True when `key` appears nowhere in the value's object tree.
+    fn no_key(value: &Value, key: &str) -> bool {
+        match value {
+            Value::Object(map) => {
+                !map.contains_key(key) && map.values().all(|v| no_key(v, key))
+            }
+            Value::Array(items) => items.iter().all(|v| no_key(v, key)),
+            _ => true,
+        }
+    }
+
+    /// §7/§23: the row's round receipt and the pool/reaper counters ride the
+    /// live card so the panel can see which decision was confirmed and what the
+    /// grace machinery is holding. They never enter the edit base: a number the
+    /// engine owns must not come back as a field the panel can save, and a save
+    /// that echoes the live rows must still write only the file's own fields.
+    #[tokio::test]
+    async fn the_receipt_and_counters_ride_the_card_never_the_edit_base() {
+        let _serial = SMART_ENV.lock().await;
+        let dir = smart_temp_dir("receipt-diagnostics");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::env::set_var("SMARTVPN_SMART", &path);
+        std::env::set_var("SMARTVPN_POLICY", dir.join("policy.txt"));
+        std::fs::write(
+            dir.join("policy.txt"),
+            "# SmartVPN routing policy\nactive = \"A\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "version": 2,
+                "profiles": [{
+                    "group": "A",
+                    "resolvers": [],
+                    "domains": [{"domain": "example.com"}],
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        install(Arc::new(sv_smart::Smart::default()), "A");
+
+        let h = ControlHost::start(
+            ControlConfig {
+                token: "t0k".into(),
+                port: 0,
+                idle: Duration::from_secs(30),
+            },
+            Arc::new(RevCard {
+                rows: json!([{
+                    "domain": "example.com",
+                    "state": "force_v4",
+                    "generation": 1,
+                    "selection_rev": 7,
+                    "receipt": "verified",
+                    "round": {
+                        "outcome": "alternative",
+                        "base_rev": 4,
+                        "validated_rev": 7,
+                        "joined": 2,
+                        "age_ms": 120
+                    },
+                    "manual": false,
+                    "next_check_at": 1_234,
+                    "last": {"v4": "fast", "v6": "absent"},
+                    "pin": null,
+                }]),
+                diagnostics: json!({
+                    "superseded_pool": {"entries": 3, "oldest_silence_ms": 1_500},
+                    "reaper": {
+                        "scans": 41, "closed": 3,
+                        "deferred_by_cap": 0, "dropped_ended": 1, "panics": 0
+                    },
+                }),
+            }),
+        )
+        .unwrap();
+        let base = format!("http://{}", h.addr);
+        let c = reqwest::Client::new();
+        let card: Value = c
+            .get(format!("{base}/api/smart"))
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // The live view carries the engine's numbers…
+        assert_eq!(
+            card["domains"][0]["receipt"], "verified",
+            "the row shows whether its last round's commit was confirmed: {card}"
+        );
+        assert_eq!(
+            card["domains"][0]["round"]["outcome"], "alternative",
+            "the row names the round that owns its slot: {card}"
+        );
+        assert_eq!(card["domains"][0]["round"]["base_rev"], 4u64, "{card}");
+        assert_eq!(card["domains"][0]["round"]["validated_rev"], 7u64, "{card}");
+        assert_eq!(card["domains"][0]["round"]["joined"], 2u64, "{card}");
+        assert_eq!(card["domains"][0]["round"]["age_ms"], 120u64, "{card}");
+        assert_eq!(
+            card["diagnostics"]["superseded_pool"]["entries"], 3u64,
+            "the pool size rides the card root: {card}"
+        );
+        assert_eq!(
+            card["diagnostics"]["superseded_pool"]["oldest_silence_ms"],
+            1_500u64,
+            "{card}"
+        );
+        assert_eq!(
+            card["diagnostics"]["reaper"]["scans"], 41u64,
+            "the reaper counters too: {card}"
+        );
+        // …and the edit base stays exactly the file's model — no receipt, no
+        // counters, and no baseline/suppression state either.
+        assert!(
+            card["smart"]["domains"][0].get("receipt").is_none(),
+            "a receipt in the edit base would be saved back into smart.json: {card}"
+        );
+        assert!(
+            card["smart"]["domains"][0].get("round").is_none(),
+            "a round object in the edit base would be saved back too: {card}"
+        );
+        assert!(
+            card["smart"].get("diagnostics").is_none(),
+            "counters in the edit base would be editable engine state: {card}"
+        );
+        for forbidden in ["baseline", "suppression", "suppressed"] {
+            assert!(
+                no_key(&card, forbidden),
+                "{forbidden} has no place on the card: {card}"
+            );
+        }
+
+        // A save that echoes the whole live row (a dumb panel, a copy-paste)
+        // still writes only the fields the model owns.
+        let (status, out) = put_smart(
+            &c,
+            &base,
+            None,
+            &json!({
+                "domains": [{
+                    "domain": "example.com",
+                    "state": "force_v4",
+                    "manual": false,
+                    "selection_rev": 7,
+                    "receipt": "verified",
+                    "round": {
+                        "outcome": "alternative",
+                        "base_rev": 4,
+                        "validated_rev": 7,
+                        "joined": 2,
+                        "age_ms": 120
+                    },
+                }],
+                "diagnostics": {
+                    "superseded_pool": {"entries": 99, "oldest_silence_ms": 9}
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        assert!(
+            out["smart"]["domains"][0].get("receipt").is_none(),
+            "the PUT response's edit base omits the echoed keys: {out}"
+        );
+        assert!(
+            out["smart"]["domains"][0].get("round").is_none(),
+            "the round object is dropped like the receipt: {out}"
+        );
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        for forbidden in ["receipt", "round", "diagnostics", "baseline", "suppression"] {
+            assert!(
+                !on_disk.contains(forbidden),
+                "the file never learned the echoed engine keys ({forbidden}): {on_disk}"
+            );
+        }
+        // And the next GET keeps the live row whole while the file stays clean.
+        let get = get_smart(&c, &base, None).await;
+        assert_eq!(
+            get["domains"][0]["receipt"], "verified",
+            "the live row still carries the receipt after a save: {get}"
+        );
+        assert_eq!(
+            get["domains"][0]["round"]["outcome"], "alternative",
+            "and the round facts: {get}"
+        );
+        assert!(
+            get["smart"]["domains"][0].get("receipt").is_none(),
+            "the save preserved the edit base's purity: {get}"
+        );
+
+        h.shutdown();
+        install(Arc::new(sv_smart::Smart::default()), "A");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// §6: `selection_rev` (and the pin's `rev_stamp`) are the engine's. A PUT
+    /// that lowers or invents one turns every live round and hosts decision
+    /// into a stale one, so the write path must take the number from the live
+    /// row (active group) or the stored row (inactive group) — never from the
+    /// submitted body. A row neither side knows gets 0.
+    #[tokio::test]
+    async fn a_put_cannot_move_the_selection_rev_the_engine_owns() {
+        let _serial = SMART_ENV.lock().await;
+        let dir = smart_temp_dir("rev-ownership");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("smart.json");
+        std::env::set_var("SMARTVPN_SMART", &path);
+        std::env::set_var("SMARTVPN_POLICY", dir.join("policy.txt"));
+        std::fs::write(
+            dir.join("policy.txt"),
+            "# SmartVPN routing policy\nactive = \"A\"\n",
+        )
+        .unwrap();
+        // The file lags the engine: A's row moved to 7 in memory (installed
+        // below) while the last persisted rev is 3. B is not live, so its
+        // stored rev 4 is all any save may preserve.
+        std::fs::write(
+            &path,
+            json!({
+                "version": 2,
+                "profiles": [
+                    {"group": "A", "resolvers": [], "domains": [{
+                        "domain": "example.com",
+                        "selection_rev": 3,
+                        "pin": {"family": "v4", "ips": ["203.0.113.1"], "source": "x",
+                                "at_ms": 10, "target": "", "rev_stamp": 5},
+                    }]},
+                    {"group": "B", "resolvers": [], "domains": [
+                        {"domain": "b.example.com", "selection_rev": 4},
+                    ]},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The engine runs A with the row already at rev 7 and a pin stamped 6.
+        let mut live_row = sv_smart::Domain::new("example.com");
+        live_row.selection_rev = 7;
+        live_row.pin = Some(sv_smart::Pin {
+            family: sv_smart::Family::V4,
+            ips: vec!["203.0.113.1".into()],
+            source: "x".into(),
+            at_ms: 10,
+            target: String::new(),
+            rev_stamp: 6,
+        });
+        install(
+            Arc::new(sv_smart::Smart {
+                version: sv_smart::VERSION,
+                resolvers: Vec::new(),
+                domains: vec![live_row],
+            }),
+            "A",
+        );
+
+        let h = start(Duration::from_secs(30));
+        let base = format!("http://{}/api/smart", h.addr);
+        let c = reqwest::Client::new();
+
+        // A save for the live group invents a rev and restamps the pin.
+        let (status, out) = put_smart(
+            &c,
+            &format!("http://{}", h.addr),
+            None,
+            &json!({
+                "domains": [{
+                    "domain": "example.com",
+                    "selection_rev": 1,
+                    "pin": {"family": "v4", "ips": ["203.0.113.1"], "source": "x",
+                            "at_ms": 10, "target": "", "rev_stamp": 99},
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(
+            out["smart"]["domains"][0]["selection_rev"], 7u64,
+            "the accepted profile keeps the live row's rev: {out}"
+        );
+        assert_eq!(
+            out["smart"]["domains"][0]["pin"]["rev_stamp"], 6u64,
+            "and the live pin's stamp: {out}"
+        );
+
+        // A save for the inactive group tries to zero a stored rev and mint
+        // one for a brand-new row.
+        let (status, out) = put_smart(
+            &c,
+            &format!("http://{}", h.addr),
+            Some("B"),
+            &json!({
+                "domains": [
+                    {"domain": "b.example.com", "selection_rev": 0},
+                    {"domain": "new.example.com", "selection_rev": 42},
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        let b_domains = out["smart"]["domains"].as_array().cloned().unwrap();
+        assert_eq!(b_domains[0]["selection_rev"], 4u64, "{out}");
+        assert_eq!(b_domains[1]["selection_rev"], 0u64, "{out}");
+
+        // What lands on disk is what the next engine reload reads.
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let profiles = on_disk["profiles"].as_array().cloned().unwrap();
+        let a = profiles.iter().find(|p| p["group"] == "A").unwrap();
+        assert_eq!(
+            a["domains"][0]["selection_rev"], 7u64,
+            "the file keeps the live rev, not the submitted 1: {on_disk}"
+        );
+        assert_eq!(
+            a["domains"][0]["pin"]["rev_stamp"], 6u64,
+            "and the live pin's stamp, not the submitted 99: {on_disk}"
+        );
+        let b = profiles.iter().find(|p| p["group"] == "B").unwrap();
+        assert_eq!(
+            b["domains"][0]["selection_rev"], 4u64,
+            "a stored rev survives a save that zeroed it: {on_disk}"
+        );
+        assert_eq!(
+            b["domains"][1]["selection_rev"], 0u64,
+            "a row neither the file nor the engine knows starts at 0: {on_disk}"
+        );
+
+        h.shutdown();
         install(Arc::new(sv_smart::Smart::default()), "A");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2677,8 +3223,11 @@ ANY:  -> tunnel 1
         assert_eq!(live.profile, "B", "the profile half moved");
         assert_eq!(live.pipeline.first.name, "b", "the policy half moved with it");
         assert!(
-            sv_net::smart::baseline_views(0).contains_key("b.example.com"),
-            "the card now reads B's domains"
+            live.smart
+                .domains
+                .iter()
+                .any(|row| row.domain == "b.example.com"),
+            "the live model now reads B's domains"
         );
 
         h.shutdown();
@@ -2764,9 +3313,10 @@ ANY:  -> tunnel 1
 
     /// The editor changes the stage bodies of the groups that exist. The set of
     /// group names is the profile identity — `smart.json` keys the domains,
-    /// curves, pins and hosts records by it — so adding, deleting or renaming a
-    /// group is what the group endpoints are for: they write both files as a
-    /// unit. A PUT that only renamed a group would orphan the profile.
+    /// learned state, pins and hosts records by it — so adding, deleting or
+    /// renaming a group is what the group endpoints are for: they write both
+    /// files as a unit. A PUT that only renamed a group would orphan the
+    /// profile.
     #[tokio::test]
     async fn policy_put_cannot_add_delete_or_rename_a_group() {
         let _serial = SMART_ENV.lock().await;
@@ -2904,7 +3454,7 @@ ANY:  -> tunnel 1
         {"group":"A","resolvers":["8.8.8.8"],"domains":[
             {"domain":"a.example.com","aliases":["www.a.example.com"],"method":"http",
              "request":"https://a.example.com/","auto_http":false,"interval_s":120,
-             "thresholds":{"slow_ms":200,"stall_pct":30,"min_samples":5},
+             "thresholds":{"slow_ms":200},
              "exits":{"families":["v4"],"tunnel":true},
              "state":"tunnel","manual":true,"generation":7,"state_since_ms":1234,
              "next_check_ms":5678,
@@ -3061,7 +3611,7 @@ ANY:  -> tunnel 1
         assert_eq!(row["interval_s"], 120);
         assert_eq!(
             row["thresholds"],
-            json!({"slow_ms": 200, "stall_pct": 30, "min_samples": 5})
+            json!({"slow_ms": 200})
         );
         // The switch is derived from the request, exactly as the save path
         // derives it: a copied URL row is a URL row.
@@ -3949,7 +4499,7 @@ ANY:  -> tunnel 1
                     "request": "GET /v1/models HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
                     "auto_http": false,
                     "interval_s": 300,
-                    "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
+                    "thresholds": {"slow_ms": 900},
                     "state": "force_v4",
                     "manual": true,
                     "pin": {"family": "v4", "ips": ["203.0.113.9"], "source": "probe-direct", "at_ms": 1700000000000u64},
@@ -4110,7 +4660,7 @@ ANY:  -> tunnel 1
                     "method": "tls",
                     "interval_s": 300,
                     "exits": {"families": ["v4"], "tunnel": false},
-                    "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
+                    "thresholds": {"slow_ms": 900},
                 }]
             }]
         }))
@@ -4245,7 +4795,7 @@ ANY:  -> tunnel 1
                     "domain": "example.com",
                     "method": "tls",
                     "interval_s": 300,
-                    "thresholds": {"slow_ms": 900, "stall_pct": 25, "min_samples": 4},
+                    "thresholds": {"slow_ms": 900},
                 }]
             }]
         }))

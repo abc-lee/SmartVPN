@@ -101,6 +101,10 @@ h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font
 .gcard p{margin:3px 0 0;font-size:12px;color:var(--tx3);line-height:1.45}
 .gcard .tag{position:absolute;right:8px;top:8px;font-size:12px;letter-spacing:.1em;color:var(--px);display:none}
 .gcard.on .tag{display:block}
+.gcard .actbtn{position:absolute;right:7px;top:6px;font:inherit;font-size:12px;line-height:1.5;
+  padding:1px 8px;border:1px solid #2a5a52;background:#102522;color:#7fd0c0;border-radius:2px;cursor:pointer}
+.gcard .actbtn:hover{background:#16332e;border-color:#3b7d70}
+.gcard b{padding-right:52px}
 /* 激活但没在看的组也要标出来：高亮是「查看中」，不是「激活」。 */
 .gcard.act:not(.on) .tag{display:block;color:var(--tx3)}
 .gcard .num{display:flex;gap:9px;margin-top:6px;font-family:var(--mono);font-size:12px;color:var(--tx3)}
@@ -123,13 +127,13 @@ h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font
 .smartcard .sright{margin-left:auto;justify-content:flex-end;text-align:right;overflow:hidden}
 .smartcard .sleft .pill{flex:none}
 /* min-width:0 才有省略号：默认 min-width:auto 会让 note 撑到整段文字宽，
-   一行不缩反而溢出。右栏里 hosts 结论先让位，基线那段最后让位 ——
-   它的开头就是「当前」，14em 够显示当前值与倍率。 */
+   一行不缩反而溢出。右栏（引擎结论 + 选择诊断）的 flex-shrink 最大，面板窄时它先缩，
+   省略号又只吃文字尾巴，所以先没的是诊断尾巴。但收缩是按权重分摊的，不是只有右栏动：
+   headless 实测 1200px 最挤的一行连名字和左注也被削 4~7px。 */
 .smartcard .sleft .note,.smartcard .sright .note{min-width:0;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 .smartcard .sright .note{flex:0 1 auto}
-.smartcard .sright .note:not(.sbase){flex-shrink:3}
-.smartcard .sright .sbase{flex-shrink:1;min-width:14em}
+.smartcard .sright .note{flex-shrink:3}
 .smartcard .sname{font-family:var(--mono);font-size:12.5px;color:var(--tx);min-width:0;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .smartcard .snote{padding:7px 12px;font-size:12px;color:var(--tx3);border-top:1px solid #1a2b33;
@@ -451,9 +455,7 @@ html{color-scheme:dark}
     <span class="tun" id="tunBadge"><i></i><span id="tunText">连接控制面…</span></span>
     <span class="tunwarn" id="v6Warn" hidden></span></div>
   <div class="grpchip"><span>查看中</span><b id="gname">—</b><span class="gdiv">/</span>
-    <span>当前激活</span><b id="gact">—</b>
-    <button class="btn sm pri" data-act="actgrp" id="actBtn" hidden
-      title="把查看中的组设为激活组：会同时切换策略与智能路由">激活</button></div>
+    <span>当前激活</span><b id="gact">—</b></div>
   <div class="hstats">
     <span class="hs"><i>连接</i><b data-stat="conns">0</b></span>
     <span class="hs"><i>包</i><b data-stat="pkts">0</b></span>
@@ -923,7 +925,9 @@ function renderRail(){
   document.getElementById("rail").innerHTML=`
   <h4 class="sect">判定策略组</h4>
   ${GROUPS.map(g=>`<div class="gcard ${g.id===VIEW?"on":""} ${g.id===ACTIVE?"act":""}" data-act="grp" data-id="${esc(g.id)}">
-    <span class="tag">${g.id===VIEW?(g.id===ACTIVE?"查看中 · 激活":"查看中"):"激活"}</span><b>${esc(g.name)}</b><p>${railNote(g)}</p>
+    ${g.id===ACTIVE?`<span class="tag">${g.id===VIEW?"查看中 · 激活":"当前激活"}</span>`
+      :`<button class="actbtn" data-act="actgrp" data-id="${esc(g.id)}"
+        title="把组「${esc(g.name)}」设为激活组：会同时切换策略与智能路由">激活</button>`}<b>${esc(g.name)}</b><p>${railNote(g)}</p>
     <div class="num"><span>条目 ${(g.s1.entries.length+g.s2.entries.length+g.s3.entries.length)}</span>
       <span>未命中走 ${esc(destLabel(MISS))}</span></div>
     <button class="del" data-act="delgrp" data-id="${esc(g.id)}" title="删除该组">删除</button></div>`).join("")}
@@ -937,8 +941,6 @@ function renderRail(){
   </div>`;
   document.getElementById("gname").textContent=group().name;
   document.getElementById("gact").textContent=activeGroup().name;
-  // 查看中的组不是激活组时，表头才出现「激活」：换组走确认弹窗，绝不静默切。
-  document.getElementById("actBtn").hidden=liveView();
 }
 
 /* ================= 渲染：通道 ================= */
@@ -988,7 +990,7 @@ function stageBlock(idx){
    /api/smart 在旧引擎上不存在（404）→ SMART=null → 一个字都不渲染。 */
 let SMART=null;
 let SMART_LIVE=false;                           // 这份 SMART 是不是引擎正在跑的那组（有实时状态可显示）
-let SMARTSIG="";                                 // 2s 轮询：内容没变就不动 DOM
+let SMARTSIG="";                                 // 2s 轮询：内容没变就不动 DOM（槽龄不算变，见 renderSmartCard）
 let SMART_DLG_OPEN=false;                        // 只影响卡片上的「只读」徽标
 let SMART_DLG_SEQ=0;                             // 取消/重开时作废还在路上的读取
 let SMART_EDIT=null;                             // 对话框里的草稿，取消即丢
@@ -998,6 +1000,39 @@ const SMART_STATES=["free","force_v4","force_v6","tunnel"];
 const SMART_STATE={free:["直连","k-direct"],force_v4:["直连 v4","k-go"],
   force_v6:["直连 v6","k-go"],tunnel:["隧道","k-proxy"]};
 const SMART_METHOD={tls:"TLS 握手",http:"HTTP 请求"};
+/* 选择诊断：回执是 §7 那一轮有没有拿到确认提交的回执；round 是现在占着这个
+   名字槽位的那一轮自己说的话 —— 结论、开轮时的 rev、确认落地的 rev（0 = 没有）、
+   它覆盖了几条流、槽位在探测时钟上多老。全是引擎已经发布的字段：旧引擎没有
+   receipt/round 就整段不画，绝不替引擎猜一个状态。 */
+const SMART_RECEIPT_ZH={verified:"回执已确认",inconclusive:"回执不确定",none:"无回执"};
+const SMART_ROUND_ZH={alternative:"有更优",tunnel:"走隧道","no-alternative":"无更优",
+  inconclusive:"不确定",running:"测量中"};
+// 引擎发的是整数：只有真的是数字才算有值。缺字段或 null 一律省掉那一段 ——
+// Number(null) 是 0，会把「不知道」画成「rev 0」「槽龄 0ms」这种引擎没说过的话。
+const smartNum=v=>typeof v==="number"&&Number.isFinite(v)?Math.trunc(v):null;
+const smartAge=v=>v<1000?v+"ms":v<60000?(v/1000).toFixed(1)+"s"
+  :Math.floor(v/60000)+"m"+String(Math.floor(v%60000/1000)).padStart(2,"0")+"s";
+function smartDiag(d){
+  const bits=[];
+  const rc=SMART_RECEIPT_ZH[typeof d.receipt==="string"?d.receipt:""];
+  if(rc)bits.push(rc);
+  const r=(d.round&&typeof d.round==="object")?d.round:null;
+  if(r){
+    const base=smartNum(r.base_rev),val=smartNum(r.validated_rev);
+    // rev 是引擎的整数序号：缺哪一半就只说知道的那一半，不编造箭头另一端。
+    const rev=base===null?"":` r${base}${val===null?"":val>0?`→r${val}`:"→未确认"}`;
+    const oc=SMART_ROUND_ZH[String(r.outcome)]||"";
+    // 「轮」开头标明这是占槽那一轮的结论，不是行首那个状态徽标。
+    if(oc||rev)bits.push(`轮${oc}${rev}`);
+    const joined=smartNum(r.joined);
+    if(joined!==null&&joined>0)bits.push(`${joined} 条流`);
+  }
+  // 槽龄单独交出去：它每个轮询周期都在涨，重画整张卡片不值得（见 renderSmartCard）。
+  const age=r?smartNum(r.age_ms):null;
+  const ageText=age!==null&&age>=0?`槽龄 ${smartAge(age)}`:"";
+  const text=bits.join(" · ");
+  return text||ageText?{text,age:ageText}:null;
+}
 function smartCard(){
   if(!SMART)return "";
   // 查看的不是激活组：这份答案只有已存配置（live:false），引擎的命中计数、
@@ -1029,7 +1064,7 @@ function smartCard(){
       ${hostsErr?`<span class="pill bad" title="托管 hosts 写入失败：${esc(hostsErr)}">hosts 失败: ${esc(hostsErr)}</span>`:""}
       ${hostsPending!==null?'<span class="pill" title="失败的 hosts 写入已排期重试">hosts 待重试</span>':""}
       <span class="mini mono" style="margin-left:auto">${ds.length} 个域名</span>
-      <button class="btn sm" data-act="smartcfg" title="添加/修改监测域名与解析来源">配置</button></div>`;
+      <button class="btn sm pri" data-act="smartcfg" title="添加/修改监测域名与解析来源">配置</button></div>`;
   const nameEq=(v,name)=>typeof v==="string"&&v.toLowerCase()===name.toLowerCase();
   const rows=ds.map(d=>{
     const st=SMART_STATE[d.state]||[String(d.state||"未知"),""];
@@ -1068,12 +1103,12 @@ function smartCard(){
     for(const fam of (live?["v4","v6"]:[])){
       const f=pr[fam];
       if(!f||typeof f!=="object")continue;
-      // absent/inconclusive/not_measured 都不是地址结论，绝不能显示 addr。
+      // absent/inconclusive/not_measured/failed 都不是可用地址结论，绝不能显示 addr。
       if(f.sample!=="fast"&&f.sample!=="slow")continue;
       // ok=false 表示方法探测失败：地址可能只是 TCP 可达，不是可用出口。
       if(f.ok!==true)continue;
       if(typeof f.addr!=="string"||!f.addr)continue;
-      const ms=(typeof f.ms==="number"&&Number.isFinite(f.ms))?` ${Math.trunc(f.ms)}ms`:"";
+      const ms=(typeof f.method_ms==="number"&&Number.isFinite(f.method_ms))?` ${Math.trunc(f.method_ms)}ms`:"";
       probeBits.push(`${fam} ${f.addr}${ms}`);
     }
     // 先写选中地址，再逐条列出 hosts 结论与错误：任一成立都要画出来，
@@ -1087,45 +1122,27 @@ function smartCard(){
     if(d.state==="tunnel")hostBits.push("隧道（出口由阶段三决定）");
     else if(d.state==="free"&&probeBits.length&&!wrote&&!conflicted&&!skipped&&!hostsErr)
       hostBits.push("探测最快："+probeBits.join(" / "));
-    // 只读基线行：当前本地分钟上的曲线值、本轮实测值与倍率、连续 breach 桶数
-    // （2 个就触发一次真实探测）。没有可编辑输入。
-    const bl=(live&&d.baseline&&typeof d.baseline==="object")?d.baseline:null;
-    let baselineLine="";
-    if(bl){
-      const value=(typeof bl.value_ms==="number"&&Number.isFinite(bl.value_ms))?bl.value_ms:800;
-      const initial=bl.initial===true;
-      const burst=Math.max(0,Math.min(2,Math.trunc(Number(bl.burst)||0)));
-      const sample=(typeof bl.sample_ms==="number"&&Number.isFinite(bl.sample_ms)&&bl.sample_ms>0)?bl.sample_ms:null;
-      // sample_ms 只有基线自己那一轮测量才有；引擎没测（或本轮没落盘）时，
-      // 「当前」退回本轮探测实测的那一族：优先 v4，其次 v6。两个都没有就
-      // 只报基线，不编一个当前值。
-      const famMs=fam=>{
-        const f=pr[fam];
-        if(!f||typeof f!=="object")return null;
-        if(f.sample!=="fast"&&f.sample!=="slow")return null;
-        if(f.ok!==true)return null;
-        return (typeof f.ms==="number"&&Number.isFinite(f.ms))?f.ms:null;
-      };
-      const current=sample!==null?sample:(famMs("v4")!==null?famMs("v4"):famMs("v6"));
-      // 「当前」排在最前：右栏窄到要省略时，先被吃掉的是基线/突发，
-      // 用户最关心的当前值与倍率不会被截掉。
-      const bits=[];
-      if(current!==null)
-        bits.push(`当前 ${Math.round(current)}ms（${(current/Math.max(1,value)).toFixed(1)}×）`);
-      bits.push(initial?`基线 ${Math.round(value)}ms（初始）`:`基线 ${hhmm(bl.minute)} ${Math.round(value)}ms`);
-      bits.push(`突发 ${burst}/2`);
-      if(bl.degraded===true)bits.push("持续异常");
-      baselineLine=`<span class="note mono sbase">${esc(bits.join(" · "))}</span>`;
+    // 选择诊断只有实时行才有：非激活组没有轮槽可查；旧引擎不发布 receipt/round 时
+    // smartDiag 返回 null，一个字都不画，不替它编一个状态。诊断接在同一句引擎结论的
+    // 末尾，不另起一段也不加卡片。实测（headless 逐段量 scrollWidth）：面板窄时 flex 把
+    // 整行按权重分摊收缩，1200px 最挤的一行连名字和左注也被削 4~7px，只是省略落在尾巴上，
+    // 先掉的是诊断；整段全文挂在 title 上，省略后悬停仍读得到。
+    const dg=live?smartDiag(d):null;
+    const rightBits=hostBits.map(t=>esc(t));
+    if(dg){
+      // 槽龄是自己的一个 <span>：轮询时只换它的文字，不重排整张卡片。
+      const dt=esc(dg.text)+(dg.age?`${dg.text?" · ":""}<span class="sage">${esc(dg.age)}</span>`:"");
+      if(dt)rightBits.push(dt);
     }
+    const rightHtml=rightBits.join(" · ");
     // 一行放完：左边是「这条配置是什么」（名字、状态、方式、间隔、样本），
-    // 右边靠右对齐是「引擎现在把它放到哪」（选中地址/hosts 结论、基线曲线）。
+    // 右边靠右对齐是「引擎现在把它放到哪」（选中地址/hosts 结论 + 选择诊断）。
     return `<div class="srow">
       <span class="sleft"><span class="sname">${esc(d.domain)}</span>
         <span class="pill ${st[1]}">${esc(st[0])}</span>
         <span class="pill" title="这一行允许的出口">出口 ${esc(exitText)}</span>
         <span class="note">${esc(method)} · ${esc(when)} · ${esc(samples)}</span></span>
-      <span class="sright">${hostBits.length?`<span class="note mono">${esc(hostBits.join(" · "))}</span>`:""}
-        ${baselineLine}</span></div>`;
+      <span class="sright">${rightHtml?`<span class="note mono">${rightHtml}</span>`:""}</span></div>`;
   }).join("");
   const body=ds.length?rows:`<div class="srow"><span class="note">尚未添加监测域名</span></div>`;
   // 命中计数是激活组的运行时账：非激活组没有这本账，只能说明这里只有配置。
@@ -1138,12 +1155,27 @@ function smartCard(){
       :"这个组不是当前激活组：这里的域名只是存好的配置，正在跑的仍是激活组那份。"}</div></div>`;
 }
 /* 轮询只换这一张卡片：下面的阶段里可能有正在输入的名字/条目，不能整条通道重画。 */
+const SMART_AGE_SPAN=/<span class="sage">([^<]*)<\/span>/g;
+/* 卡片有两条重画路：2s 轮询走 renderSmartCard，整条通道重画走 renderLane。
+   两条必须用同一个口径：签名里抹掉槽龄（lane 若写全文，轮询一比就不等 → 每 2s 白重排一次），
+   重画后都要补 title（lane 补不上就没有悬停全文，暂停刷新时更是永久没有）。 */
+const smartSig=h=>h.replace(SMART_AGE_SPAN,'<span class="sage"></span>');
+const smartTitles=root=>{for(const n of root.querySelectorAll(".sright .note"))n.title=n.textContent};
 function renderSmartCard(){
   const el=document.getElementById("smartCard");
   if(!el)return;
   const html=smartCard();
-  if(html===SMARTSIG)return;
-  SMARTSIG=html;el.innerHTML=html;
+  // 签名里抹掉槽龄：槽龄每个周期都在涨，只有它变了就不重排整张卡片（按钮和读者的
+  // 选区都留在原地），只换那几个文字节点。sage 里只有数字和「槽龄」，没有需要反转义的字符。
+  const sig=smartSig(html);
+  if(sig===SMARTSIG){
+    const ages=[...html.matchAll(SMART_AGE_SPAN)].map(m=>m[1]);
+    [...el.querySelectorAll(".sage")].forEach((n,i)=>{
+      if(ages[i]!==undefined&&n.textContent!==ages[i])n.textContent=ages[i];
+    });
+  }else{ SMARTSIG=sig;el.innerHTML=html; }
+  // 这一段被省略号截短时，title 给全文（含刚换上的槽龄）。
+  smartTitles(el);
 }
 /* 卡片和对话框都跟着「查看中」的组走：读写一律带 ?group=VIEW。策略里有这个组但
    smart.json 里还没槽位，服务端就答一份空 profile（live:false），第一次保存建槽位；
@@ -1165,11 +1197,11 @@ async function pollSmart(){
 /* ---- 智能路由配置对话框：打开时读一次 /api/smart ---- */
 let SMART_SAVING=false;
 const smartPick=(v,d)=>typeof v==="number"&&Number.isFinite(v)?v:d;
-const SMART_SAMPLES=["fast","slow","absent","inconclusive","not_measured"];
-const SMART_SAMPLE_ZH={fast:"快",slow:"慢",absent:"无地址",inconclusive:"不可信",not_measured:"未测"};
+const SMART_SAMPLES=["fast","slow","failed","absent","inconclusive","not_measured"];
+const SMART_SAMPLE_ZH={fast:"快",slow:"慢",failed:"失败",absent:"无地址",inconclusive:"不可信",not_measured:"未测"};
 function smartNewDomain(){
   return {domain:"",aliases:[],method:"tls",request:"",auto_http:false,interval_s:600,
-    thresholds:{slow_ms:800,stall_pct:20,min_samples:3},
+    thresholds:{slow_ms:800},
     exits:{families:["v4","v6"],tunnel:false},
     state:"free",manual:false,
     generation:0,state_since_ms:0,next_check_ms:0,pin:null,last:{v4:"absent",v6:"absent"}};
@@ -1218,9 +1250,7 @@ function smartDraftFrom(raw){
       auto_http: d.auto_http===true,
       interval_s: Math.max(60,Math.trunc(smartPick(d.interval_s,600))),
       thresholds: {
-        slow_ms: smartPick(th.slow_ms,800),
-        stall_pct: smartPick(th.stall_pct,20),
-        min_samples: smartPick(th.min_samples,3)
+        slow_ms: smartPick(th.slow_ms,800)
       },
       state: SMART_STATES.includes(d.state)?d.state:"free",
       exits: smartExits(d),
@@ -1350,7 +1380,7 @@ function appendSmartRow(d,focus){
   row._smart={
     request: typeof d.request==="string"?d.request:"",
     auto_http: d.auto_http===true,
-    thresholds: d.thresholds||{slow_ms:800,stall_pct:20,min_samples:3},
+    thresholds: d.thresholds||{slow_ms:800},
     exits: smartExits(d),
     state: SMART_STATES.includes(d.state)?d.state:"free",
     generation: smartPick(d.generation,0),
@@ -1412,8 +1442,8 @@ function smartTestFamilyText(f){
   const label=(f&&f.family==="v6")?"v6":"v4";
   const sample=(f&&typeof f.sample==="string")?(SMART_SAMPLE_ZH[f.sample]||"不可信"):"不可信";
   const bits=[label+" "+sample];
-  if(f&&typeof f.connect_ms==="number"&&Number.isFinite(f.connect_ms))
-    bits.push(Math.trunc(f.connect_ms)+"ms");
+  if(f&&typeof f.method_ms==="number"&&Number.isFinite(f.method_ms))
+    bits.push("方法 "+Math.trunc(f.method_ms)+"ms");
   if(f&&typeof f.chosen==="string"&&f.chosen)bits.push(f.chosen);
   return bits.join(" ");
 }
@@ -1464,7 +1494,7 @@ function smartTestRender(box,report){
       const status=!a.tested
         ? (a.reason||"未测/取消")
         : (a.ok
-          ? (a.accepted?"通过 · 选中":"通过 · 超阈值")
+          ? (a.chosen?"通过 · 选中":"通过 · 未选中")
           : ("失败"+(a.reason?" · "+a.reason:"")));
       item.textContent=source+" → "+addr+" → "+status+" → "+ms;
       detail.append(item);
@@ -1659,7 +1689,7 @@ function collectSmartDraft(live){
       request,
       auto_http:autoHttp,
       interval_s:every,
-      thresholds: extra.thresholds||{slow_ms:800,stall_pct:20,min_samples:3},
+      thresholds: extra.thresholds||{slow_ms:800},
       exits:{families,tunnel},
       manual:false,
       state_since_ms: Math.max(0,Math.trunc(smartPick(extra.state_since_ms,0))),
@@ -1753,13 +1783,15 @@ async function saveSmartDialog(){
 function renderLane(){
   const g=group(),DEF=g.s3.def||"direct",defKind=destKind(DEF);
   const card=smartCard();
-  SMARTSIG=card;
+  // 签名口径与轮询一致：槽龄不算内容变化，否则这里写全文、轮询比抹过槽龄的签名，
+  // 两边永远不相等，卡片每 2s 被重排一次。
+  SMARTSIG=smartSig(card);
   document.getElementById("laneIn").innerHTML=
     `<div id="smartCard">${card}</div>`+
     stageBlock(0)+stageBlock(1)+`
     <div class="stage" style="border-top:2px solid #2c3b49">
       <div class="sthd"><span class="stix">阶段三</span>
-        <span class="stname" style="padding:0">访问列表（逐条 first-match）</span>
+        <span class="stname" style="padding:0">策略路由（逐条 first-match）</span>
         <span class="note">自上而下第一条命中决定去向；条目自带去向</span>
         <span class="mini mono" style="margin-left:auto">条目 ${g.s3.entries.length}</span></div>
       <div class="ents">${g.s3.entries.map((e,i)=>entRow(e,i,2)).join("")||
@@ -1782,6 +1814,9 @@ function renderLane(){
       <span class="hits"><s><b data-stat="d|c">0</b><u>次</u></s><s><span data-stat="d|p">0</span><u>包</u></s><s><span data-stat="d|b">0</span></s></span></div>`;
   syncStats();
   renderHitRow();
+  // 卡片这一段被省略号截短时要靠 title 给全文：lane 这条路也重画了它，得补上。
+  const laneCard=document.getElementById("smartCard");
+  if(laneCard)smartTitles(laneCard);
 }
 /* 「命中」行按分流阶段各条目的服务端计数汇总（entries["2:序号"]） */
 function renderHitRow(){
@@ -2667,7 +2702,7 @@ document.addEventListener("click",ev=>{
       // 组已经落盘：读回失败不能谎称「创建被拒」——框留着，错误摆在眼前。
       try{
         await reloadPolicy();
-        // 新组只是草稿：ACTIVE 一个字都不动，把 VIEW 换过去，等用户按表头「激活」。
+        // 新组只是草稿：ACTIVE 一个字都不动，把 VIEW 换过去，等用户按组卡片右上角「激活」。
         if(GROUPS.some(g=>g.id===nm))VIEW=nm;
         renderAll();
         await pollSmart();
@@ -2681,6 +2716,11 @@ document.addEventListener("click",ev=>{
     }).finally(()=>{btn.disabled=false});
     return}
   if(a==="actgrp"){
+    const id=t.dataset.id;
+    if(id&&id!==VIEW){
+      if(!GROUPS.some(g=>g.id===id))return;
+      setView(id);
+    }
     if(liveView())return;
     document.getElementById("actName").textContent=group().name;
     document.getElementById("actModal").classList.remove("hidden");

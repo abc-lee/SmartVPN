@@ -2,8 +2,8 @@
 // (in-flight bytes frozen), and sustained RTT above the mode threshold.
 
 use crate::live::LiveBytes;
-use crate::tcpinfo::{established, TcpSample};
-use std::collections::HashMap;
+use crate::tcpinfo::{established, tcp_established, TcpSample};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::os::windows::io::RawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
+pub use crate::flow_identity::*;
 
 pub const NO_PROGRESS: Duration = Duration::from_secs(60);
 pub const RTT_SUSTAIN: Duration = Duration::from_secs(30);
@@ -20,8 +21,27 @@ pub const IP_ONLY_RTT_MS: u32 = 300;
 pub const RETRANS_STALL_BYTES: u64 = 1024;
 
 /// One reset pass never closes more than this many flows: a stall that is
-/// really the peer's fault must not take the whole tunnel down at once.
+/// really the peer's fault must not take the whole tunnel down at once. The same
+/// bound is the only thing that can hold a due pool entry back (§10.3 step 4).
 pub const RESET_CAP: usize = 32;
+
+/// How long a superseded direct flow may stay silent before the reaper closes
+/// it (§25, §26 item 1). Below [`NO_PROGRESS`] on purpose: the route move is
+/// already validated evidence, so what is being waited for is only the
+/// application going quiet on a socket the routing table no longer uses.
+pub const SUPERSEDED_GRACE_MS: u64 = 20_000;
+
+/// How often the reaper loop scans the pool. One loop, one timer, and the scan
+/// being frequent is what makes `RESET_CAP` a safe bound rather than a delay
+/// (§10.3, owner rule 4).
+pub const REAPER_SCAN_MS: u64 = 1_000;
+
+/// How long a latched-but-open flow may sit before §19.3's residency sweep may
+/// close it. Distinct from the grace above: this is capacity housekeeping for
+/// flows the pool does not own, not a route-change verdict. It is the bound for
+/// every terminal latch and for a **marked** `ProbePending` flow; the unmarked
+/// `ProbePending` row ages on [`PROBE_PENDING_MAX_MS`] (90 s) instead.
+pub const LATCHED_FLOW_MAX_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode { Node, SmartDirect, IpDirect }
@@ -186,64 +206,6 @@ impl Watchdog {
 
 // ---- Flow registry, reset scope, reset gate, guarded copy ----
 
-/// What a flow is, as far as recovery is concerned. `id` is filled in by
-/// [`register_flow`]; callers pass 0 and never choose it themselves, so the
-/// registry can never be keyed by a placeholder.
-#[derive(Debug, Clone)]
-pub struct FlowMeta {
-    pub id: u64,
-    pub key: String,
-    pub domain: Option<String>,
-    pub state: Option<sv_smart::State>,
-    /// The policy group the flow was opened under. A domain name alone does not
-    /// identify a route: the same name can exist in two profiles.
-    pub profile: String,
-    /// The route the flow was actually dialling — the model's state plus the
-    /// address the hosts block published for the name. `None` when the flow is
-    /// not smart-managed, or when the model had no route for it at that moment.
-    /// The routing epoch is deliberately absent: it moves on every install,
-    /// including the ones that change nothing about the route.
-    pub route: Option<crate::smart::RouteId>,
-    pub node: Option<String>,
-    pub endpoint_fp: u64,
-    pub peer: Option<SocketAddr>,
-    pub target: SocketAddr,
-    pub via: &'static str,
-}
-
-/// The set of flows a reset may disturb. A node reset names the exact endpoint
-/// (node + fingerprint + peer), so a second connection to a different node or a
-/// different IP on the same node is untouched; when the flow is smart-managed it
-/// also carries that flow's domain/state, so a neighbour multiplexed onto the
-/// same endpoint is not taken down by it. A smart reset names the route: the
-/// domain, the profile that owns the row, and the route identity the flow was
-/// opened under.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResetScope {
-    Node { node: String, endpoint_fp: u64, peer: SocketAddr,
-           domain: Option<String>, state: Option<sv_smart::State> },
-    Smart { domain: String, profile: String, route: crate::smart::RouteId },
-    Target(SocketAddr),
-}
-
-impl FlowMeta {
-    pub fn matches(&self, scope: &ResetScope) -> bool {
-        match scope {
-            ResetScope::Node { node, endpoint_fp, peer, domain, state } =>
-                self.node.as_deref() == Some(node.as_str())
-                    && self.endpoint_fp == *endpoint_fp
-                    && self.peer == Some(*peer)
-                    && domain.as_ref().map_or(true, |d| self.domain.as_deref() == Some(d.as_str()))
-                    && state.map_or(true, |s| self.state == Some(s)),
-            ResetScope::Smart { domain, profile, route } =>
-                self.domain.as_deref() == Some(domain.as_str())
-                    && self.profile == *profile
-                    && self.route == Some(*route),
-            ResetScope::Target(addr) => self.target == *addr,
-        }
-    }
-}
-
 /// Cancellation handle for one open flow.
 pub struct FlowControl {
     pub meta: FlowMeta,
@@ -253,9 +215,10 @@ pub struct FlowControl {
     /// never stick for a flow nobody is watching yet.
     _cancel_rx: watch::Receiver<bool>,
     /// Cleared the first time the watchdog breaches on this flow. A stalled
-    /// flow is not evidence that the route is fine, so it must stop counting
-    /// towards the probe gate. One-way on purpose: a quiet second proves
-    /// nothing, so this never goes back to `true`.
+    /// flow is not evidence that the route is fine, so [`Self::is_healthy`]
+    /// reports it as unhealthy from then on, and it is the flow
+    /// [`cancel_unhealthy_scope`] is allowed to close. One-way on purpose: a quiet
+    /// second proves nothing, so this never goes back to `true`.
     healthy: AtomicBool,
     /// What this flow is blamed for *right now*: the newest breach, cleared by
     /// the first tick that finds nothing. The flow record's `state` is read
@@ -265,6 +228,21 @@ pub struct FlowControl {
     /// breach, and the copy can be stopped a whole tick after the tick that
     /// recorded it, so this is what the flow reports as its reset reason.
     last_trigger: Mutex<Option<Trigger>>,
+    /// §14.1: the latch and the supersession mark, in one locked struct. The
+    /// commit site writes all three mark fields in a single acquisition; every
+    /// reader takes one clone of the whole snapshot.
+    grace: Mutex<GraceState>,
+    /// §10.3 (S1): the newest application-payload instant in **either**
+    /// direction, mirrored off [`crate::live::LiveBytes`] by this flow's own
+    /// 1 s tick. The payload clocks themselves are private to [`Watchdog`], which
+    /// the copy task owns and the registry never sees, so the reaper can only
+    /// read them through here.
+    payload_at: Mutex<Option<Instant>>,
+    /// The last readable TCP_INFO sample reported `TCPSTATE_ESTABLISHED` — state
+    /// only, no RTT term (§10.3, B1). It starts `true`: the copy loop only exists
+    /// once a socket is connected, so a leg that cannot answer TCP_INFO still
+    /// owes the client an answer and counts as live.
+    established: AtomicBool,
 }
 
 impl FlowControl {
@@ -297,9 +275,212 @@ impl FlowControl {
 
     /// A tick that blames nothing. The flow stops reading as stalled; the
     /// probe-gate latch stays down, because one quiet tick is not evidence that
-    /// the route recovered.
+    /// the route recovered. This does **not** re-arm the recovery latch either
+    /// (§14.6): a quiet tick never lets a `ProbePending` or terminal flow ask
+    /// again.
     pub fn clear_current(&self) {
         *self.current_trigger.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// One clone of the whole grace state, taken under the lock (§14.1): the
+    /// tick, the reaper, the admission test and the panel all evaluate *this*
+    /// snapshot and never read two fields in separate acquisitions.
+    pub fn grace(&self) -> GraceState {
+        self.grace.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// §14.1: the commit site's mark. `supersede_reason`, `superseded_at` and
+    /// `latch = Superseded` are written in **one** acquisition, which is what
+    /// makes the invariant `supersede_reason.is_some() == superseded_at.is_some()`
+    /// true at every point a reader can observe. The returned snapshot is what
+    /// the pool entry copies its `superseded_at` from, so entry and field cannot
+    /// disagree (Task 12).
+    ///
+    /// A later commit at a new rev re-writes all three; whether a re-mark at the
+    /// *same* rev leaves `superseded_at` alone is the pool's rule to apply,
+    /// because only the pool entry carries that rev (§10.3).
+    ///
+    /// This labels; it never closes. The only superseded close is Task 12's
+    /// independent reaper, so a mark on its own leaves the socket running.
+    pub fn mark_superseded(&self, reason: SupersedeReason, now: Instant) -> GraceState {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        g.supersede_reason = Some(reason);
+        g.superseded_at = Some(now);
+        g.latch = FlowLatch::Superseded;
+        if g.latched_at.is_none() {
+            g.latched_at = Some(now);
+        }
+        g.clone()
+    }
+
+    /// The mirrored application-payload clock, either direction; `None` while
+    /// this flow has never carried payload, in which case the grace times from
+    /// the mark alone.
+    pub fn payload_at(&self) -> Option<Instant> {
+        *self.payload_at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The owning tick's write of that mirror (§10.3's write rule). Exactly one
+    /// writer per flow — the reaper and the sweep only ever read it.
+    pub fn note_payload_at(&self, at: Option<Instant>) {
+        *self.payload_at.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
+    /// Is this still a live established connection, as the last readable
+    /// TCP_INFO sample reported? State only (§10.3, B1): the grace pool asks
+    /// whether there is still a socket, which carries no RTT requirement — the
+    /// incident's five sockets had `rtt_us == 0` precisely because the app never
+    /// put a request on the wire.
+    pub fn established(&self) -> bool {
+        self.established.load(Ordering::Relaxed)
+    }
+
+    /// The owning tick's write, from [`crate::tcpinfo::tcp_established`]. A
+    /// sample that could not be read leaves the previous answer alone.
+    pub fn note_established(&self, on: bool) {
+        self.established.store(on, Ordering::Relaxed);
+    }
+
+    /// Has a cancel already been issued for this flow? §10.3's step 1 reads the
+    /// handle's own watch value: a flow that is on its way out is removed from
+    /// the pool, not closed again.
+    pub fn cancel_issued(&self) -> bool {
+        *self.cancel_tx.borrow()
+    }
+
+    /// §14.5's first two columns: may this flow emit an intent, and if so the
+    /// latch moves to `ProbePending` before the send. A `Superseded` flow may
+    /// emit, and the emit does **not** clear, move or re-stamp its mark — the
+    /// flow stays a reaper candidate throughout.
+    pub fn arm_probe(&self, now: Instant) -> bool {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(g.latch, FlowLatch::Normal | FlowLatch::Superseded) {
+            return false;
+        }
+        g.latch = FlowLatch::ProbePending;
+        g.latched_at = Some(now);
+        g.pending_dropped = false;
+        true
+    }
+
+    /// The channel refused this flow's intent (§14.6). The flow keeps
+    /// `ProbePending`; only the next round-outcome publication re-arms it, and
+    /// past its residency bound — [`PROBE_PENDING_MAX_MS`] (90 s), or the pool's
+    /// silence clock on [`LATCHED_FLOW_MAX_MS`] once the flow is marked — it
+    /// becomes sweep-eligible instead of retrying on its own tick.
+    pub fn note_dropped_intent(&self) {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        if g.latch == FlowLatch::ProbePending {
+            g.pending_dropped = true;
+        }
+    }
+
+    /// §15.2's terminal verdict for a flow whose request no longer matches the
+    /// live row: the user edited the request, port or method between the dial and
+    /// the reset, so this flow's evidence is about a different connection. The
+    /// pass is abandoned with **no gate step**.
+    ///
+    /// §14.6: an **already terminal** latch is untouched, the way
+    /// [`Self::note_outcome`] treats it. `Abandoned` over `Committed` would deny a
+    /// close that did happen, and a re-stamped `latched_at` would restart the
+    /// 300 s residency clock §19.3 measures on a flow that has been resting since
+    /// its first verdict — the guard is under the same lock, so the verdict and
+    /// its clock cannot be split by a concurrent label.
+    pub fn abandon(&self, now: Instant) -> GraceState {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.latch.terminal() {
+            g.latch = FlowLatch::Abandoned;
+            g.latched_at = Some(now);
+        }
+        g.clone()
+    }
+
+    /// §15.4/§17: the verdict one failure pass or node pass reached **for this
+    /// flow**. The pass owns the label of every flow that joined the round it
+    /// waited on, which is what keeps `ProbePending` from becoming a resting
+    /// state once an answer exists: the publication wake deliberately leaves a
+    /// covered flow where it is, because the arm is the pass's to run.
+    ///
+    /// `NoAlternative` and `Normal` are never applied to a marked flow (§14.5's
+    /// second invariant): it goes back to its mark, because the pool entry — not
+    /// the latch — is what will close it. `Committed` is the exception: a flow the
+    /// pass pooled *and* closed has been closed by that pass, and the residual a
+    /// `RESET_CAP`-bounded pass leaves open is labelled with the pass's verdict
+    /// (§19.3), which is exactly the flow a sweep is allowed to attribute.
+    ///
+    /// §14.6: an **already terminal** latch is untouched — not relabelled, not
+    /// re-stamped. A verdict already recorded for this flow is the answer it was
+    /// given, and a later pass that happens to name the same id may not rewrite
+    /// history: `Committed` over `Abandoned` would claim a close that never
+    /// happened, and a re-stamped `latched_at` would restart the 90 s residency
+    /// clock §19.3 measures. Only a verified commit (`mark_superseded`) or a
+    /// re-mark puts a terminal flow back on the grace path.
+    ///
+    /// Like every other label here, this writes; it never closes and never touches
+    /// the gate.
+    pub fn note_outcome(&self, latch: FlowLatch, now: Instant) -> GraceState {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        if g.latch.terminal() {
+            return g.clone();
+        }
+        let next = if g.marked() && matches!(latch, FlowLatch::NoAlternative | FlowLatch::Normal) {
+            FlowLatch::Superseded
+        } else {
+            latch
+        };
+        if g.latch != next {
+            g.latch = next;
+            g.latched_at = Some(now);
+        }
+        g.clone()
+    }
+
+    /// §19.3's eligibility test for the residency sweep, for the **unmarked**
+    /// case: a `ProbePending` flow that has been resting for the whole 90 s, and
+    /// never a marked one. A marked flow rests on the pool's silence clock
+    /// instead ([`LATCHED_FLOW_MAX_MS`], 300 s), which is what [`sweep_latched`]
+    /// asks of it — and a marked flow can still reach `ProbePending`, because
+    /// [`arm_probe`] keeps the mark (§14.5).
+    pub fn probe_pending_overdue(&self, now: Instant) -> bool {
+        let g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        !g.marked()
+            && g.latch == FlowLatch::ProbePending
+            && g.latched_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(PROBE_PENDING_MAX_MS))
+    }
+
+    /// Applies §14.5's disposition column under the grace lock and returns what
+    /// it decided. The mark fields are never written here: only a verified
+    /// commit writes them (§14.5's first invariant). A published outcome spends
+    /// the flow's one dropped-intent re-arm.
+    pub fn settle_after_round(
+        &self,
+        slot: Option<&crate::probe::RoundOutcome>,
+        now: Instant,
+    ) -> LatchDisposition {
+        let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        let verdict = disposition(&g, &self.meta.identity, slot, now);
+        if slot.is_some_and(|s| s.outcome.is_some()) {
+            // The publication is the re-arm, and it is spent whether the flow
+            // lands back at `Normal` or waits for its arm (§14.6).
+            g.pending_dropped = false;
+        }
+        let next = match verdict {
+            LatchDisposition::Covered
+            | LatchDisposition::Waiting
+            | LatchDisposition::SweepEligible
+            | LatchDisposition::Terminal => None,
+            LatchDisposition::Normal => Some(FlowLatch::Normal),
+            LatchDisposition::Superseded => Some(FlowLatch::Superseded),
+            LatchDisposition::NoAlternative => Some(FlowLatch::NoAlternative),
+        };
+        if let Some(latch) = next {
+            if g.latch != latch {
+                g.latch = latch;
+                g.latched_at = Some(now);
+            }
+        }
+        verdict
     }
 
     /// Resolves once the flow has been cancelled (also if that already happened).
@@ -314,25 +495,53 @@ impl FlowControl {
     }
 }
 
+/// The pool and the panel print a flow, and a raw dump of two mutexes plus a
+/// watch channel would be noise: this is the routing-identity view §19's
+/// `smart-flows` output needs, which is also what a pool log line names.
+impl std::fmt::Debug for FlowControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("FlowControl")
+            .field("id", &self.meta.id)
+            .field("key", &self.meta.key)
+            .field("via", &self.meta.via)
+            .field("route", &self.meta.route)
+            .field("rev", &self.meta.identity.selection_rev)
+            .field("healthy", &self.healthy.load(Ordering::Relaxed))
+            .field("established", &self.established.load(Ordering::Relaxed))
+            .field("carried_payload", &self.payload_at().is_some())
+            .field("latch", &g.latch.label())
+            .field("supersede", &g.supersede_reason.map(|r| r.label()))
+            .finish()
+    }
+}
+
 /// A flow's request that something upstream be reset. The CLI coordinator
 /// (Task 6) confirms with a probe before acting, and the [`ResetGate`] bounds
 /// how often the same scope may be reset.
+///
+/// Every variant carries the emitting flow's [`ProbeIdentity`] (§13): the
+/// coordinator compares the five user-owned fields against the live row and
+/// abandons the pass — latching that flow `Abandoned`, no gate step — when the
+/// user edited the request under it. `intent_at` is stamped at emit and is what
+/// lets §15.2 require the satisfying publication to be newer than the intent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResetIntent {
-    Node(ResetScope),
-    Smart(ResetScope),
+    Node(ResetScope, ProbeIdentity),
+    Smart(ResetScope, ProbeIdentity),
     /// B: the flow sent a request and no upstream byte came back for a whole
-    /// [`NO_PROGRESS`] window. That is the flow's own whole evidence — no other
-    /// node and no route change can confirm or refute it — so the coordinator
-    /// closes the scope straight away instead of looking for a witness. The
-    /// scope is the same route-or-target scope a smart flow would name; B is
-    /// never evidence about a node leg, so this is never a node scope.
-    NoResponse(ResetScope),
+    /// [`NO_PROGRESS`] window. §15/§21 made this probe-first like every other
+    /// breach: the coordinator quarantines what the flow blames, asks the
+    /// scheduler for an alternative and **waits for the round's published
+    /// verdict**, and closes only on a commit it can verify. An all-fail round
+    /// closes nothing. A direct flow names its route or target here; a flow
+    /// sitting on a node names the node instead (§17).
+    NoResponse(ResetScope, ProbeIdentity),
     /// A half-dead stream (retransmits + no upstream application progress).
-    /// Like B it closes immediately, but carries the actual peer so a v4 pin
-    /// cannot hide a bad IPv6 connection (or vice versa).
-    NoResponsePeer(ResetScope, Option<SocketAddr>),
-    Target(ResetScope),
+    /// Probe-first like B, but carries the actual peer so a v4 pin cannot hide a
+    /// bad IPv6 connection (or vice versa).
+    NoResponsePeer(ResetScope, Option<SocketAddr>, ProbeIdentity),
+    Target(ResetScope, ProbeIdentity),
 }
 
 #[derive(Default)]
@@ -417,29 +626,218 @@ impl Drop for FlowGuard {
 pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
     let id = NEXT_FLOW_ID.fetch_add(1, Ordering::Relaxed);
     meta.id = id;
+    // One id, one stamp: the identity that travels with every intent is the
+    // registry's own key, so the coordinator can latch *this* flow (§13).
+    meta.identity.id = id;
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let c = Arc::new(FlowControl {
         meta, cancel_tx, _cancel_rx: cancel_rx, healthy: AtomicBool::new(true),
         current_trigger: Mutex::new(None), last_trigger: Mutex::new(None),
+        grace: Mutex::new(GraceState {
+            latch: FlowLatch::Normal,
+            latched_at: None,
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: false,
+        }),
+        payload_at: Mutex::new(None),
+        established: AtomicBool::new(true),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (FlowGuard(id), c)
 }
 
 fn unregister_flow(id: u64) {
+    // The registry guard is released before the join-set prune: the publication
+    // wake walks the registry while the outcome map is already unlocked, and the
+    // two locks must never nest in the opposite order (§10.3's discipline).
     registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    crate::probe::leave_rounds(id);
 }
 
-/// How many open flows of `domain` are still healthy. The timed probe loop uses
-/// this as its gate: a healthy flow is stronger evidence than a synthetic probe,
-/// a breached one is not.
-pub fn active_domain_count(domain: &str) -> usize {
-    registry()
-        .lock().unwrap_or_else(|e| e.into_inner())
-        .values()
-        .filter(|c| c.is_healthy() && c.meta.domain.as_deref() == Some(domain))
-        .count()
+/// Where a flow's recovery intent currently stands (§14.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowLatch {
+    /// No intent outstanding, no mark.
+    Normal,
+    /// An intent is in flight (or was dropped and not yet re-armed): a round for
+    /// this flow is running, so this flow may not emit again.
+    ProbePending,
+    /// The route moved under a verified commit (§10.2). A *mark*, not a wait: it
+    /// survives every other latch move.
+    Superseded,
+    NoAlternative,
+    Committed,
+    GateRefused,
+    HostsFailed,
+    StaleGeneration,
+    Abandoned,
 }
+
+impl FlowLatch {
+    /// §14.6: a terminal latch never re-arms — no intents, no probes, no gate
+    /// steps from that flow.
+    pub fn terminal(self) -> bool {
+        matches!(
+            self,
+            FlowLatch::NoAlternative
+                | FlowLatch::Committed
+                | FlowLatch::GateRefused
+                | FlowLatch::HostsFailed
+                | FlowLatch::StaleGeneration
+                | FlowLatch::Abandoned
+        )
+    }
+
+    /// Stable name for the panel and the log (§23).
+    pub fn label(self) -> &'static str {
+        match self {
+            FlowLatch::Normal => "normal",
+            FlowLatch::ProbePending => "probe-pending",
+            FlowLatch::Superseded => "superseded",
+            FlowLatch::NoAlternative => "no-alternative",
+            FlowLatch::Committed => "committed",
+            FlowLatch::GateRefused => "gate-refused",
+            FlowLatch::HostsFailed => "hosts-failed",
+            FlowLatch::StaleGeneration => "stale-generation",
+            FlowLatch::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// The four grace fields of one flow, in **one** locked struct (§14.1, P2): the
+/// commit writes the mark and the latch together, and the tick, the reaper and
+/// the admission test all read them, so a reader must never see
+/// `supersede_reason` set while `latch` still names the pre-commit state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraceState {
+    pub latch: FlowLatch,
+    /// `None` until the latch first moves.
+    pub latched_at: Option<Instant>,
+    /// `None` until the flow is marked (P3).
+    pub superseded_at: Option<Instant>,
+    pub supersede_reason: Option<SupersedeReason>,
+    /// The intent this flow emitted could not be queued (§14.6). It is spent by
+    /// the next publication, which re-arms the flow **once**; the flow's own
+    /// tick never re-arms it.
+    pub pending_dropped: bool,
+}
+
+impl GraceState {
+    pub fn marked(&self) -> bool {
+        self.supersede_reason.is_some()
+    }
+
+    /// §14.1 P3: the mark is one fact. There is no state with one of the two
+    /// fields set and the other not, so the silence window never has to guess.
+    pub fn mark_is_whole(&self) -> bool {
+        self.supersede_reason.is_some() == self.superseded_at.is_some()
+    }
+}
+
+/// What §14.5 says to do with a flow when a round outcome is published (or when
+/// the wake finds the flow outside that outcome's reach).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatchDisposition {
+    /// Covered, and the outcome names a route: the flow takes that arm (§15.4).
+    /// The pass owns the next label, so the latch stays put here.
+    Covered,
+    /// §14.4: the round this flow is waiting on is still running, so
+    /// `ProbePending` is a legitimate rest — never `NoAlternative`.
+    Waiting,
+    /// Back to the pre-emit latch: `Normal`.
+    Normal,
+    /// Back to `Superseded`, with the original `superseded_at` (§14.5's last
+    /// column, and the only resting place for a marked `ProbePending` flow).
+    Superseded,
+    /// The covered flow's outcome says the round finished with nothing usable.
+    NoAlternative,
+    /// An unmarked `ProbePending` flow past [`PROBE_PENDING_MAX_MS`] (90 s):
+    /// sweep-eligible (§19.3). A **marked** waiter never reports this — §14.5
+    /// sends it back to `Superseded`, and §19.3 judges it by the pool's silence
+    /// clock ([`LATCHED_FLOW_MAX_MS`], 300 s), not by this 90 s bound.
+    SweepEligible,
+    /// A terminal latch is unchanged by a round outcome (§14.6).
+    Terminal,
+}
+
+/// §14.5, the one transition table's disposition column, as a pure function of
+/// the flow's grace snapshot, its identity and the round slot for its
+/// (profile, domain). Every cell of that table is asserted in the tests; nothing
+/// else in the design states an emitter filter or a join disposition.
+pub fn disposition(
+    state: &GraceState,
+    identity: &ProbeIdentity,
+    slot: Option<&crate::probe::RoundOutcome>,
+    now: Instant,
+) -> LatchDisposition {
+    if state.latch.terminal() {
+        return LatchDisposition::Terminal;
+    }
+    let published = slot.is_some_and(|s| s.outcome.is_some());
+    let overdue = state.latch == FlowLatch::ProbePending
+        && state
+            .latched_at
+            .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(PROBE_PENDING_MAX_MS));
+    // §14.6 first: the channel refused this flow's intent, so the probe was never
+    // told about it. Whatever sits in the join set, that flow owes its own next
+    // intent, and the publication is its one re-arm back to the pre-emit latch —
+    // letting a covering outcome swallow the re-arm would strand the flow in
+    // `ProbePending` until the sweep. A marked flow lands back on its mark.
+    if published && state.latch == FlowLatch::ProbePending && state.pending_dropped {
+        return if state.marked() {
+            LatchDisposition::Superseded
+        } else {
+            LatchDisposition::Normal
+        };
+    }
+    // A marked flow is never covered: its identity rev predates the commit that
+    // marked it while every round starts at the live rev, and no rule re-stamps
+    // it. Checking `marked` first is what keeps that invariant true even for a
+    // fixture whose join set and rev would otherwise line up (§14.5's second
+    // invariant — the authority for the `ProbePending` and `Superseded` cells).
+    // Coverage is also never owed to a flow that is not waiting: only a
+    // `ProbePending` flow takes a covered outcome, the way [`note_scope_outcome`]
+    // filters. A flow already back at its pre-emit latch — re-armed by this same
+    // wake or by a pass whose budget expired — stopped waiting on the round, and
+    // a join set that still remembers it must not hand it that round's verdict
+    // as a terminal label.
+    if published
+        && state.latch == FlowLatch::ProbePending
+        && !state.marked()
+        && slot.is_some_and(|s| identity.covered_by(s))
+    {
+        return match slot.and_then(|s| s.outcome.as_ref()) {
+            Some(crate::probe::Outcome::NoAlternative)
+            | Some(crate::probe::Outcome::Inconclusive) => LatchDisposition::NoAlternative,
+            _ => LatchDisposition::Covered,
+        };
+    }
+    if state.marked() {
+        return LatchDisposition::Superseded;
+    }
+    match state.latch {
+        FlowLatch::ProbePending => {
+            if published {
+                LatchDisposition::Normal
+            } else if overdue {
+                LatchDisposition::SweepEligible
+            } else {
+                LatchDisposition::Waiting
+            }
+        }
+        FlowLatch::Superseded => LatchDisposition::Superseded,
+        _ => LatchDisposition::Normal,
+    }
+}
+
+/// How long an **unmarked** `ProbePending` flow may rest before §19.3's residency
+/// sweep may take it: the same 90 s as a round outcome's TTL, so an uncovered
+/// joiner and a dropped intent both end up closable rather than immortal. Two
+/// other latches age on a different, longer clock — see [`LATCHED_FLOW_MAX_MS`]
+/// (300 s): a `ProbePending` flow that is **marked** is judged by the pool's
+/// silence predicate rather than by this bound, and so is every terminal latch.
+pub const PROBE_PENDING_MAX_MS: u64 = 90_000;
 
 /// Cancels at most `cap` flows in `scope` and reports how many were told.
 pub fn cancel_scope(scope: &ResetScope, cap: usize) -> usize {
@@ -468,6 +866,389 @@ pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
     n
 }
 
+// ---- Task 12: the superseded pool and the 1 s grace reaper (§10.3) ----
+
+/// One superseded flow waiting out its silence deadline.
+///
+/// Membership here — and nothing else — is what makes a flow a reaper candidate.
+/// The `healthy` flag, the latch label, the reason and the gate are never
+/// consulted by the decision: the incident's five sockets were healthy, so any
+/// decision that read a health flag would have reached none of them (§10.3).
+#[derive(Debug, Clone)]
+pub struct SupersededEntry {
+    /// The registry key this entry was taken under.
+    pub id: u64,
+    pub control: Arc<FlowControl>,
+    /// When the commit retired the address this flow was dialling.
+    pub superseded_at: Instant,
+    /// The `rev_new` of that commit, and the only rev the stamp rule compares
+    /// against (§10.2, P2): this design never reads the live row's rev.
+    pub rev: u64,
+    pub reason: SupersedeReason,
+    /// The newest application-payload mirror the reaper has seen. The silence
+    /// clock runs from the later of this and `superseded_at`.
+    pub payload_at: Option<Instant>,
+}
+
+fn pool() -> &'static Mutex<HashMap<u64, SupersededEntry>> {
+    static POOL: OnceLock<Mutex<HashMap<u64, SupersededEntry>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Default)]
+struct ReaperCounters {
+    scans: AtomicU64,
+    closed: AtomicU64,
+    deferred_by_cap: AtomicU64,
+    dropped_ended: AtomicU64,
+    panics: AtomicU64,
+}
+
+fn counters() -> &'static ReaperCounters {
+    static C: OnceLock<ReaperCounters> = OnceLock::new();
+    C.get_or_init(ReaperCounters::default)
+}
+
+/// The engine's reaper counters (§23's `reaper { scans, closed, deferred_by_cap,
+/// panics }`). They are counters, not a log line: a scan that died and a scan
+/// that found nothing must be distinguishable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaperStats {
+    pub scans: u64,
+    pub closed: u64,
+    pub deferred_by_cap: u64,
+    pub dropped_ended: u64,
+    pub panics: u64,
+}
+
+pub fn reaper_stats() -> ReaperStats {
+    let c = counters();
+    ReaperStats {
+        scans: c.scans.load(Ordering::Relaxed),
+        closed: c.closed.load(Ordering::Relaxed),
+        deferred_by_cap: c.deferred_by_cap.load(Ordering::Relaxed),
+        dropped_ended: c.dropped_ended.load(Ordering::Relaxed),
+        panics: c.panics.load(Ordering::Relaxed),
+    }
+}
+
+/// `superseded_pool { entries, oldest_silence_ms }` (§23): the pool's size
+/// against the flow cap, and how long the closest entry has been silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStats {
+    pub entries: usize,
+    pub oldest_silence_ms: u64,
+}
+
+pub fn superseded_pool_stats(now: Instant) -> PoolStats {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    PoolStats {
+        entries: p.len(),
+        oldest_silence_ms: p.values().map(|e| silence_ms(e, now)).max().unwrap_or(0),
+    }
+}
+
+/// How long this entry has carried no application payload, measured from the
+/// later of the mark and the last payload (§10.3's owner wording).
+fn silence_ms(entry: &SupersededEntry, now: Instant) -> u64 {
+    let anchor = entry.payload_at.unwrap_or(entry.superseded_at).max(entry.superseded_at);
+    now.saturating_duration_since(anchor).as_millis() as u64
+}
+
+/// Mark this domain's superseded direct-origin flows and put them in the pool.
+/// It performs **no** `ResetGate` operation — neither `ready()` nor `commit()` —
+/// at any entry count (§10.3 step 0, D32): the `smart:{profile}:{domain}` key
+/// belongs to the §15 emergency pass alone, and a close driven by a validated
+/// route move must never wait behind that pass's cooldown.
+///
+/// `rev_new` is the rev the calling commit published, per §10.2, and
+/// `published` is the route that commit wrote (`smart::route_id_for` of the row
+/// it committed). Both are the commit's own facts rather than a read of the live
+/// row: the netstack's install may not have landed yet, and a mismatch measured
+/// against the old route would call a retired flow current.
+///
+/// Returns the number of entries this commit now holds, which is also the
+/// marking count. Like marking itself, this closes nothing.
+pub fn pool_superseded(
+    profile: &str,
+    domain: &str,
+    rev_new: u64,
+    published: crate::smart::RouteId,
+    reason: SupersedeReason,
+    now: Instant,
+) -> usize {
+    // The pool is keyed by flow id and can only hold flows the registry holds,
+    // and the registry is bounded by the flow gate, so `MAX_CONCURRENT_FLOWS` is
+    // the pool's bound by construction. The bound is still checked on insert so
+    // the refusal path is a code path and not an assumption.
+    pool_superseded_bounded(profile, domain, rev_new, published, reason, now, crate::relay::MAX_CONCURRENT_FLOWS)
+}
+
+fn pool_superseded_bounded(
+    profile: &str,
+    domain: &str,
+    rev_new: u64,
+    published: crate::smart::RouteId,
+    reason: SupersedeReason,
+    now: Instant,
+    cap: usize,
+) -> usize {
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| {
+            c.meta.profile == profile
+                && c.meta.domain.as_deref() == Some(domain)
+                // §10.2: the origin filter is absolute. Only a direct-origin
+                // flow is marked here — never a tunnel flow, never a reject.
+                && c.meta.via == "direct"
+                // Superseded means the route or the rev this flow was dialled
+                // under is not the one the commit published (§10.2's filter, on
+                // `ProbeIdentity`, which is where the dial-time route and rev are
+                // recorded).
+                && (c.meta.identity.route != Some(published)
+                    || c.meta.identity.selection_rev != rev_new)
+        })
+        .cloned()
+        .collect();
+
+    let mut pooled = 0;
+    for c in hits {
+        let id = c.meta.id;
+        let seen = pool().lock().unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|e| (e.rev, e.superseded_at));
+        // §10.2's stamp rule, on the entry's rev and never the live row's: a
+        // receipt at the same rev re-labels without pushing the grace clock out,
+        // only a newer commit restarts it.
+        let stamp = match seen {
+            Some((entry_rev, entry_at)) if rev_new <= entry_rev => {
+                if rev_new < entry_rev {
+                    // A late receipt from an older round changes nothing.
+                    continue;
+                }
+                entry_at
+            }
+            _ => now,
+        };
+        // One lock writes mark + stamp + label (Task 11), and the stamp written
+        // is read back out of that same snapshot, so the field and the entry
+        // cannot disagree.
+        let marked = c.mark_superseded(reason, stamp);
+        let entry = SupersededEntry {
+            id,
+            control: c.clone(),
+            superseded_at: marked.superseded_at.unwrap_or(stamp),
+            rev: rev_new,
+            reason,
+            payload_at: c.payload_at(),
+        };
+        let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        if !p.contains_key(&id) && p.len() >= cap {
+            // P4: the refusal path is closed, not fatal. No entry is added, and
+            // the mark stays: a marked-but-unpooled flow is exactly what §19.3's
+            // silence pass judges on the pool's clock, so a refused socket is
+            // owned by the residency sweep and never left stranded.
+            drop(p);
+            tracing::warn!("watchdog: pool insert refused at bound ({cap}): {domain} flow {id}");
+            continue;
+        }
+        p.insert(id, entry);
+        pooled += 1;
+    }
+    pooled
+}
+
+/// One reaper pass: closes at most `cap` superseded flows and reports how many.
+///
+/// The decision order is §10.3's, and it reads exactly three facts about the
+/// flow: whether the registry still holds it, whether its payload mirror moved,
+/// and whether its TCP state is still ESTABLISHED. `healthy`, the latch label,
+/// the reason and the gate are deliberately not consulted.
+pub fn reap_superseded(now: Instant, cap: usize) -> usize {
+    let entries: Vec<SupersededEntry> = pool()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values().cloned().collect();
+    let alive: HashSet<u64> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .keys().copied().collect();
+
+    let mut gone: Vec<u64> = Vec::new();
+    let mut kept: Vec<(u64, Option<Instant>)> = Vec::new();
+    let mut due: Vec<SupersededEntry> = Vec::new();
+    for entry in entries {
+        // Step 1: the registry is the flow's lifetime. A flow the registry has
+        // lost, or whose cancel is already out, leaves the pool with nothing
+        // decided — the pool keeps no handle for a dead flow.
+        if !alive.contains(&entry.id) || entry.control.cancel_issued() {
+            gone.push(entry.id);
+            continue;
+        }
+        // Step 2: application payload in either direction restarts the silence
+        // clock, and the entry adopts the newest mirror the tick published.
+        let mirror = entry.control.payload_at();
+        if mirror.is_some_and(|p| entry.payload_at.map_or(true, |old| p > old)) {
+            kept.push((entry.id, mirror));
+            continue;
+        }
+        // Step 3: silence since the later of the mark and the last payload, on a
+        // socket that is still ESTABLISHED — state only, no RTT term (B1).
+        if silence_ms(&entry, now) >= SUPERSEDED_GRACE_MS && entry.control.established() {
+            due.push(entry);
+        }
+    }
+
+    // Step 4: the cap is the only thing that holds a due entry back, oldest
+    // supersession first; what it holds back stays pooled, clocks intact.
+    due.sort_by_key(|e| e.superseded_at);
+    let closed = due.len().min(cap);
+    let deferred = due.len() - closed;
+    let dropped = gone.len();
+
+    // Step 5: `cancel()` is the only close in this design and the only thing the
+    // pool ever does to a flow besides holding a handle. `ResetGate` appears
+    // nowhere on this path.
+    let mut close: Vec<u64> = Vec::new();
+    for e in due.into_iter().take(closed) {
+        e.control.cancel();
+        close.push(e.id);
+    }
+    {
+        let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        for id in gone.into_iter().chain(close) { p.remove(&id); }
+        for (id, at) in kept {
+            if let Some(e) = p.get_mut(&id) { e.payload_at = at; }
+        }
+    }
+
+    let c = counters();
+    c.closed.fetch_add(closed as u64, Ordering::Relaxed);
+    c.deferred_by_cap.fetch_add(deferred as u64, Ordering::Relaxed);
+    c.dropped_ended.fetch_add(dropped as u64, Ordering::Relaxed);
+    if closed > 0 {
+        tracing::info!("watchdog: superseded grace expired: closed {closed} stale flow(s)");
+    }
+    closed
+}
+
+/// Has `at` been behind us for at least `limit_ms`?
+fn overdue(at: Option<Instant>, now: Instant, limit_ms: u64) -> bool {
+    at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(limit_ms))
+}
+
+/// The pool's silence predicate read from the live mirror (§19.3, P5). A flow
+/// the pool refused, and a `ProbePending` row that was marked, share one clock
+/// with the pool — [`LATCHED_FLOW_MAX_MS`] (300 s), measured from the mark and
+/// restarted by payload — not the 90 s `ProbePending` bound. A flow that resumed
+/// carrying payload is not swept despite its latch.
+fn silence_expired(control: &FlowControl, superseded_at: Option<Instant>, now: Instant, limit_ms: u64) -> bool {
+    let Some(at) = superseded_at else { return false };
+    let anchor = control.payload_at().map_or(at, |p| at.max(p));
+    now.saturating_duration_since(anchor) >= Duration::from_millis(limit_ms)
+}
+
+/// §19.3's residency pass, run by the reaper's loop: one registry walk per scan
+/// that closes latched-but-open flows which have outstayed their bound.
+///
+/// The pool is exempt — a pooled flow's close is the pool pass's business, and
+/// this pass never reaps one or relabels it — as is `Normal`. A marked flow
+/// outside the pool is judged by the pool's own silence predicate, not by its
+/// latch's residence time.
+pub fn sweep_latched(now: Instant, cap: usize) -> usize {
+    let flows: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values().cloned().collect();
+    let pooled: HashSet<u64> = pool().lock().unwrap_or_else(|e| e.into_inner())
+        .keys().copied().collect();
+
+    let mut victims: Vec<Arc<FlowControl>> = Vec::new();
+    for c in flows {
+        if pooled.contains(&c.meta.id) {
+            continue;
+        }
+        let g = c.grace();
+        let due = match g.latch {
+            FlowLatch::Normal => false,
+            FlowLatch::ProbePending => {
+                if g.marked() {
+                    silence_expired(&c, g.superseded_at, now, LATCHED_FLOW_MAX_MS)
+                } else {
+                    // One rule for the unmarked ProbePending bound: the flow's own
+                    // §19.3 eligibility test, not a second copy of it here.
+                    c.probe_pending_overdue(now)
+                }
+            }
+            FlowLatch::Superseded => silence_expired(&c, g.superseded_at, now, LATCHED_FLOW_MAX_MS),
+            FlowLatch::NoAlternative
+            | FlowLatch::Committed
+            | FlowLatch::GateRefused
+            | FlowLatch::HostsFailed
+            | FlowLatch::StaleGeneration
+            | FlowLatch::Abandoned => overdue(g.latched_at, now, LATCHED_FLOW_MAX_MS),
+        };
+        if due { victims.push(c); }
+    }
+    let n = victims.len().min(cap);
+    for c in victims.into_iter().take(n) { c.cancel(); }
+    if n > 0 {
+        tracing::info!("watchdog: residency sweep closed {n} latched flow(s)");
+    }
+    n
+}
+
+/// One scan's synchronous body: the pool pass, then the residency pass. The
+/// reaper loop calls this; both passes are separately callable because a caller
+/// that wants to prove one of them must not have to arrange the other.
+pub fn reap_and_sweep(now: Instant) {
+    reap_superseded(now, RESET_CAP);
+    sweep_latched(now, RESET_CAP);
+}
+
+/// The reaper loop: one scan every [`REAPER_SCAN_MS`], the whole body inside
+/// `catch_unwind`, and no exit path but shutdown.
+///
+/// This loop is the only thing that closes a superseded socket, so a scan that
+/// unwinds is counted and followed by the next one — the loop is never itself the
+/// thing that dies (P6). A scan's panic may leave an entry in the pool; it does
+/// not corrupt it, and the next scan sees the same clocks.
+pub async fn reaper_loop<F>(body: F)
+where
+    F: Fn(Instant) + Send + 'static,
+{
+    let mut tick = tokio::time::interval(Duration::from_millis(REAPER_SCAN_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        counters().scans.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(now))).is_err() {
+            counters().panics.fetch_add(1, Ordering::Relaxed);
+            tracing::error!("watchdog: superseded scan panicked, continuing");
+        }
+    }
+}
+
+/// The engine's one reaper task, spawned at the same point as the other
+/// background tasks. One loop per process, no per-domain or per-round loop
+/// anywhere.
+pub fn spawn_reaper() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(reaper_loop(reap_and_sweep))
+}
+
+/// Test seam: the pool is one process-wide map with no scope, so every test that
+/// reads it owns one lock and starts from an empty pool. `probe`'s receipt tests
+/// take the same lock, being in the same binary.
+#[cfg(test)]
+pub(crate) fn pool_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn drain_superseded_pool() {
+    pool().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Which reset a trigger asks for. The route alone is not enough: B
 /// (`NoResponse`) means the node leg looked healthy and nothing came back, so
 /// it must never blame the node — a smart-managed flow recovers through a change
@@ -481,11 +1262,21 @@ pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
 /// working, or the route not having moved yet, says nothing about a request that
 /// went unanswered — and waiting for either keeps a flow that is already dead
 /// open for the whole confirmation budget.
-fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
-    // Only C and sustained RTT describe the connection itself, so only they may
-    // name the node leg.
-    if matches!(trigger, Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall)
-        && meta.via == "node"
+fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetIntent {
+    // §13: the identity the flow was dialled under, stamped with the clock its
+    // await orders on. The scope fields and the identity come from the same
+    // registration, so they cannot describe two different flows.
+    let mut identity = meta.identity.clone();
+    identity.intent_at = intent_at;
+    // §17: every breach of a flow sitting on a node names that node's leg,
+    // including B. The old rule sent a `NoResponse` on a node flow into the Smart
+    // scope, where a row that had never published a pin carried `pin_fp` 0 and the
+    // coordinator closed it with nothing to confirm against; the node intent is the
+    // honest scope for it, and §17's node pass is what may close it.
+    if matches!(
+        trigger,
+        Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall
+    ) && meta.via == "node"
     {
         return ResetIntent::Node(ResetScope::Node {
             node: meta.node.clone().unwrap_or_default(),
@@ -495,7 +1286,7 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
             // this endpoint, so the scope stays inside this flow's route.
             domain: meta.domain.clone(),
             state: meta.state,
-        });
+        }, identity);
     }
     let scope = match (meta.domain.clone(), meta.route) {
         (Some(domain), Some(route)) => ResetScope::Smart {
@@ -509,10 +1300,10 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger) -> ResetIntent {
         // The flow itself carried the evidence. Do not wait for a probe or a
         // route confirmation: close it and let the coordinator quarantine the
         // pin and ask for an alternative.
-        Trigger::NoResponse => ResetIntent::NoResponse(scope),
-        Trigger::RetransStall => ResetIntent::NoResponsePeer(scope, meta.peer),
-        _ if matches!(scope, ResetScope::Smart { .. }) => ResetIntent::Smart(scope),
-        _ => ResetIntent::Target(scope),
+        Trigger::NoResponse => ResetIntent::NoResponse(scope, identity),
+        Trigger::RetransStall => ResetIntent::NoResponsePeer(scope, meta.peer, identity),
+        _ if matches!(scope, ResetScope::Smart { .. }) => ResetIntent::Smart(scope, identity),
+        _ => ResetIntent::Target(scope, identity),
     }
 }
 
@@ -527,25 +1318,26 @@ pub enum CopyOutcome {
 }
 
 /// Copies both directions while sampling TCP_INFO once a second. A stall that
-/// the watchdog confirms becomes a [`ResetIntent`], at most one per
-/// [`NO_PROGRESS`] window, and the copy keeps running until the reset path
+/// the watchdog confirms becomes a [`ResetIntent`] — one per flow, and only from
+/// a latch that §14.5 lets emit — and the copy keeps running until the reset path
 /// cancels it or the transfer ends. `intents` is `None` until the CLI
 /// coordinator installs a channel: the copy then runs with no intent at all,
-/// which is a degraded flow, not a dead one. A full intent channel defers the
-/// intent to a later tick; it never blocks the copy. The watchdog is borrowed so
+/// which is a degraded flow, not a dead one. A full intent channel drops the
+/// intent and marks it `pending_dropped`: the flow does **not** retry it on a
+/// later tick (§14.6), and the copy never blocks. The watchdog is borrowed so
 /// the caller keeps it — [`Watchdog::last_sample`] carries the RTT/in-flight
 /// numbers into the flow record. B is judged from the application-payload
 /// counters alone, so it fires even when TCP_INFO cannot be read and stays armed
 /// while the peer answers with nothing but protocol bytes, and any trigger clears
-/// the flow's healthy flag so it stops counting towards [`active_domain_count`],
-/// recording that trigger as the flow's current breach; a tick that finds nothing
-/// clears the current breach without restoring the flag. Every tick also refreshes the
-/// flow record ([`crate::flows::refresh`]) with the newest sample and the
-/// current verdict — `stalled` while a breach is current, `open` once the ticks
-/// stop blaming it: the latch is evidence for the probe gate, not a statement
-/// about this second. The relay only writes that record at dial and at the end,
-/// so the tick is what keeps a flow alive past the record's window. A stop
-/// reports the trigger that blamed the flow ([`FlowControl::last_trigger`]), or
+/// the flow's healthy flag, recording that trigger as the flow's current breach;
+/// a tick that finds nothing clears the current breach without restoring the
+/// flag. Every tick also refreshes the flow record ([`crate::flows::refresh`])
+/// with the newest sample and the current verdict — `stalled` while a breach is
+/// current, `open` once the ticks stop blaming it: the latch and the healthy flag
+/// are evidence for a reset, not a statement about this second. The relay only
+/// writes that record at dial and at the end, so the tick is what keeps a flow
+/// alive past the record's window. A
+/// stop reports the trigger that blamed the flow ([`FlowControl::last_trigger`]), or
 /// [`Trigger::ResetRequested`] when nothing ever did.
 pub async fn copy_with_watchdog<C, U>(
     client: &mut C,
@@ -564,7 +1356,6 @@ where
     let copy = tokio::io::copy_bidirectional(client, upstream);
     tokio::pin!(copy);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let mut intent_sent_at: Option<Instant> = None;
     loop {
         tokio::select! {
             r = &mut copy => return CopyOutcome::Done(r),
@@ -586,34 +1377,77 @@ where
                 let (from_app, to_app) = live.app_totals();
                 let (client_at, upstream_at) = live.app_times();
                 watchdog.note_app_bytes(from_app, to_app, client_at, upstream_at);
+                // §10.3 (S1): the grace pool's payload clock is mirrored here,
+                // beside `healthy`. This is its only writer: the `Watchdog` and
+                // the socket belong to this task, so the reaper and the residency
+                // sweep can reach a flow's payload instants through this mirror
+                // and nothing else.
+                control.note_payload_at(client_at.max(upstream_at));
                 // B is payload-only, not sample-based: it is checked every tick,
                 // whatever the sample says. A socket whose TCP_INFO cannot be read
                 // (or whose RttUs is 0) still owes the client an answer.
                 let b = watchdog.check_no_response(now);
                 let mut trigger = b;
-                if let Ok(sample) = source.sample(socket) {
-                    let t = watchdog.observe(&sample, now);
-                    if b == Trigger::None {
-                        trigger = t;
+                match source.sample(socket) {
+                    Ok(sample) => {
+                        // The liveness mirror asks the state question and nothing
+                        // else (B1): an ESTABLISHED socket that never measured a
+                        // round trip is still a socket, which is exactly the shape
+                        // of the five stale ones. `observe` keeps its own stricter
+                        // test below, because that one is blaming a route.
+                        control.note_established(tcp_established(&sample));
+                        let t = watchdog.observe(&sample, now);
+                        if b == Trigger::None {
+                            trigger = t;
+                        }
                     }
+                    // A leg whose TCP_INFO cannot be read keeps the previous
+                    // answer, and that answer starts `true`: this loop only exists
+                    // once a socket is connected, so an unreadable leg still owes
+                    // the client an answer and stays closable.
+                    Err(_) => {}
                 }
                 if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall) {
-                    // A breached flow stops counting towards the probe gate
-                    // straight away, even inside the intent window, and the
-                    // trigger becomes the breach the flow is living under.
+                    // A breached flow stops counting as healthy straight away,
+                    // even inside the intent window, and the trigger becomes the
+                    // breach the flow is living under.
                     control.mark_breach(trigger);
-                    if intent_sent_at.map_or(true, |at| now.duration_since(at) >= NO_PROGRESS) {
+                    // §15.1 / §14.5: the latch, not a timer, is the one-intent
+                    // bound. Only a `Normal` or `Superseded` flow may ask; a
+                    // `ProbePending` or terminal flow stays silent and waits for
+                    // the publication wake. The join happens before the send, so
+                    // a refused channel still leaves this flow a joiner of the
+                    // round that follows, and it keeps `ProbePending` with
+                    // `pending_dropped` instead of retrying on a later tick
+                    // (§14.6).
+                    if control.arm_probe(now) {
+                        // Only a configured name has a round at all (§14.2/§18):
+                        // a target-only or plain-node flow carries no row, so it
+                        // joins nothing and can only end via §19.3's sweep or the
+                        // app's own timeout. It is still latched here, so it may
+                        // not spam the channel meanwhile.
+                        if !control.meta.identity.domain.is_empty() {
+                            crate::probe::join_round(
+                                &control.meta.identity.profile,
+                                &control.meta.identity.domain,
+                                control.meta.id,
+                            );
+                        }
                         // try_send, never send: a coordinator that stopped
                         // reading must not park this loop, which is also what
                         // notices copy completion and cancel(). With no channel
                         // installed there is nobody to ask, and that is not a
-                        // reason to stop watching the flow. The window is only
-                        // stamped once the intent is actually queued, so a full
-                        // channel is retried on a later tick.
-                        let queued = intents
-                            .is_some_and(|tx| tx.try_send(reset_intent(&control.meta, trigger)).is_ok());
-                        if queued {
-                            intent_sent_at = Some(now);
+                        // reason to stop watching the flow.
+                        let queued = intents.is_some_and(|tx| {
+                            tx.try_send(reset_intent(
+                                &control.meta,
+                                trigger,
+                                crate::probe::now_ms(),
+                            ))
+                            .is_ok()
+                        });
+                        if !queued {
+                            control.note_dropped_intent();
                         }
                     }
                 } else {
@@ -644,6 +1478,208 @@ where
             }
         }
     }
+}
+
+/// §3.1's publication wake: a round outcome just landed for
+/// `(profile, domain)`, so every flow of that domain that is resting on a round
+/// re-reads the table. The registry is walked once and the guard is released
+/// before any latch is touched — the outcome map is already unlocked by then, so
+/// the two locks never nest (§10.3's discipline).
+///
+/// What the wake does, per §14.5:
+/// * an uncovered flow goes back to its pre-emit latch — `Normal`, or
+///   `Superseded` with its original `superseded_at` for a marked flow;
+/// * a covered flow stays `ProbePending`: the pass's arm (§15.4) owns its next
+///   label, and Task 13 runs that arm — except for a pass whose wait expired,
+///   which re-arms its own waiting flows at [`rearm_waiting_flows`];
+/// * a flow whose intent was dropped is re-armed **once** by this wake. Nothing
+///   else re-arms it: not its own tick, and not a second publication.
+///
+/// It closes nothing and spends no gate token. Returns how many flows were
+/// re-evaluated.
+pub fn publication_wake(profile: &str, domain: &str, slot: &crate::probe::RoundOutcome, now: Instant) -> usize {
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| {
+            c.meta.identity.profile == profile
+                && c.meta.identity.domain == domain
+                && c.meta.identity.domain != ""
+        })
+        .cloned()
+        .collect();
+    for c in &hits {
+        c.settle_after_round(Some(slot), now);
+    }
+    hits.len()
+}
+
+/// §14.4/§15.4: the failure pass ran out of budget with its round still running,
+/// and the arm that owns a covered flow's next label went away with it. Left as
+/// it is, that flow sits `ProbePending` with nobody left to label it — even when
+/// the verdict it waited on lands a second later — until §19.3's residency sweep
+/// closes it. The expiry therefore takes the step the wake takes for an
+/// uncovered joiner: back to the **pre-emit latch**, `Normal`, or `Superseded`
+/// with its mark and mark clock untouched for a marked flow.
+///
+/// A budget expiry is not a verdict, so nothing terminal is written, nothing is
+/// closed and no gate token is spent: the flow simply becomes free to ask again,
+/// and a `join_round` for the new intent lands it in the round that is already
+/// running. Keyed by `(profile, domain)` like [`publication_wake`], not by the
+/// pass's scope: a smart scope names one route, while every flow of the row that
+/// joined the round waits on the same answer. A flow whose intent the channel
+/// refused keeps `ProbePending` (§14.6's single publication re-arm), a flow that
+/// was already given a verdict keeps it, and a flow that never asked is not this
+/// pass's to touch. Each flow that goes home also leaves the round's join set
+/// ([`crate::probe::leave_round`]): it stopped waiting on that round, and an id
+/// left in the set stays §14.3-coverable, so the round's late publication would
+/// hand a terminal label to a flow whose wait that pass already ended. Returns
+/// how many flows went home.
+pub fn rearm_waiting_flows(profile: &str, domain: &str, now: Instant) -> usize {
+    // Same discipline as [`publication_wake`]: the registry guard is released
+    // before any latch is read or written.
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| {
+            c.meta.identity.profile == profile
+                && c.meta.identity.domain == domain
+                && !domain.is_empty()
+        })
+        .cloned()
+        .collect();
+    let flows: Vec<Arc<FlowControl>> = hits
+        .into_iter()
+        .filter(|c| {
+            let g = c.grace();
+            g.latch == FlowLatch::ProbePending && !g.pending_dropped
+        })
+        .collect();
+    for c in &flows {
+        // `note_outcome` is the one writer: it maps a marked flow's `Normal` back
+        // onto its mark and never relabels a terminal latch.
+        c.note_outcome(FlowLatch::Normal, now);
+        // The latch is unlocked from the round, so the join set is too — out of
+        // the set before any later wake can read it as coverage.
+        crate::probe::leave_round(profile, domain, c.meta.id);
+    }
+    flows.len()
+}
+
+/// §13: the coordinator's verdict that the live row no longer describes the
+/// request this flow was dialled under. The pass is abandoned with no gate step
+/// and no probe, and the flow is latched `Abandoned` so it stops asking. Returns
+/// whether the flow was still registered. A flow that already has a verdict keeps
+/// it ([`FlowControl::abandon`], §14.6): the return value says it was found, not
+/// that it was relabelled.
+pub fn abandon_flow(id: u64, now: Instant) -> bool {
+    let found = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    match found {
+        Some(c) => { c.abandon(now); true }
+        None => false,
+    }
+}
+
+/// §13/§15.4/§17: the pass's verdict for one flow it knows by registry id —
+/// `Abandoned` for an intent whose request the user edited, `NoAlternative` for a
+/// target-only stall (§18), `GateRefused`/`StaleGeneration` for the arms that
+/// spend nothing. The registry is the only place that maps an id back to a live
+/// flow, so a flow that ended between the emit and the verdict is simply not
+/// found. Returns whether it was still registered.
+pub fn note_flow_outcome(id: u64, latch: FlowLatch, now: Instant) -> bool {
+    let found = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    match found {
+        Some(c) => { c.note_outcome(latch, now); true }
+        None => false,
+    }
+}
+
+/// §15.4: the pass's verdict for the flows it acted on, which is §14.3's coverage
+/// set: the join set of the round it waited on **and** `selection_rev == base_rev`,
+/// i.e. [`ProbeIdentity::covered_by`]. `Committed` after a verified close
+/// (including the flows a `RESET_CAP`-bounded pass left open, which §19.3 then
+/// sweeps), `NoAlternative` when the round finished with nothing usable. A flow
+/// that did not join this round is never labelled by its outcome, and neither is a
+/// joiner whose route was published under a different rev: that round answers
+/// another selection, and handing its verdict to a stale-rev flow invents a verdict
+/// for an intent it never made. A joiner the publication wake has already re-armed
+/// to `Normal` is likewise not covered: it stopped waiting on this round, so a join
+/// set that still remembers its id must not terminalize a resting flow with a pass
+/// it no longer joined — the label path obeys the same rule as [`disposition`]. A
+/// marked flow (`Superseded`) is still covered, and an already terminal flow keeps
+/// its verdict ([`FlowControl::note_outcome`]).
+///
+/// This is a label, not a close: the pass closes through
+/// [`cancel_unhealthy_scope`], and the pool closes what it pooled. Returns how
+/// many of the covered joiners were still registered.
+pub fn note_round_outcome(slot: &crate::probe::RoundOutcome, latch: FlowLatch, now: Instant) -> usize {
+    let covered: Vec<Arc<FlowControl>> = {
+        let r = registry().lock().unwrap_or_else(|e| e.into_inner());
+        slot.join_set
+            .iter()
+            .filter_map(|id| r.get(id).cloned())
+            .filter(|c| c.meta.identity.covered_by(slot))
+            .collect()
+    };
+    // Same discipline as [`note_scope_outcome`]: the registry guard is released
+    // before the grace latch is read, so the registry lock never nests inside a
+    // flow's grace lock. Drop the covered joiners the wake has already returned to
+    // `Normal` — they are no longer waiting on this round, so its verdict is not
+    // theirs. [`disposition`] already refuses to cover such a flow; this is that
+    // rule on the label path. A marked flow (`Superseded`) is kept, so it can still
+    // take the pass's `Committed` (§14.5).
+    let flows: Vec<Arc<FlowControl>> = covered
+        .into_iter()
+        .filter(|c| c.grace().latch != FlowLatch::Normal)
+        .collect();
+    for c in &flows {
+        c.note_outcome(latch, now);
+    }
+    flows.len()
+}
+
+/// §17: the node pass's verdict for the flows resting inside its own scope. The
+/// node pass runs no round, so it has no join set to name its covered flows: it
+/// takes the flows the scope matches that are waiting on a probe, which are the
+/// flows whose intent started this pass. `Committed` is the residual of a pass
+/// that closed what the cap allowed; `NoAlternative` is its stale-order refusal.
+///
+/// Only a `ProbePending` flow is relabelled. A `Normal` flow in the same scope
+/// never asked for anything and is not this pass's to label, and a marked or
+/// terminal flow is left alone. A `ProbePending` flow whose intent the channel
+/// **refused** (`pending_dropped`) is skipped too: no pass ever received that
+/// intent, so this verdict answers nothing the flow asked, and a terminal label
+/// would take away the re-arm §14.6 reserves for a publication — the flow may
+/// never emit again — leaving it no way back except the residency sweep. Same
+/// filter [`disposition`] applies and [`rearm_waiting_flows`] uses. Returns how
+/// many were labelled.
+pub fn note_scope_outcome(scope: &ResetScope, latch: FlowLatch, now: Instant) -> usize {
+    // Same discipline as [`publication_wake`]: the registry guard is released
+    // before any latch is read or written, so the registry lock never nests
+    // inside a flow's grace lock or the other way round.
+    let scope_hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| c.meta.matches(scope))
+        .cloned()
+        .collect();
+    let flows: Vec<Arc<FlowControl>> = scope_hits
+        .into_iter()
+        .filter(|c| {
+            let g = c.grace();
+            g.latch == FlowLatch::ProbePending && !g.pending_dropped
+        })
+        .collect();
+    for c in &flows {
+        c.note_outcome(latch, now);
+    }
+    flows.len()
 }
 
 #[cfg(test)]
@@ -777,6 +1813,7 @@ mod tests {
             profile: "A".into(), route: None,
             node: Some(node.into()), endpoint_fp: fp, peer: Some(target),
             target, via: "node",
+            identity: ProbeIdentity::unmanaged("A", target, Some(node.to_string()), fp),
         }
     }
 
@@ -834,7 +1871,8 @@ mod tests {
         let t = "1.1.1.1:443".parse().unwrap();
         let a = FlowMeta { id: 1, key: "a".into(), domain: None, state: None,
             profile: "A".into(), route: None,
-            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node" };
+            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node",
+            identity: ProbeIdentity::unmanaged("A", t, Some("hk".into()), 7) };
         let b = FlowMeta { id: 2, ..a.clone() };
         let scope = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
             domain: None, state: None };
@@ -853,7 +1891,8 @@ mod tests {
         let smart = FlowMeta { id: 1, key: "a".into(), domain: Some("example.com".into()),
             state: Some(sv_smart::State::Free), profile: "A".into(),
             route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 4 }),
-            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node" };
+            node: Some("hk".into()), endpoint_fp: 7, peer: Some(t), target: t, via: "node",
+            identity: ProbeIdentity::unmanaged("A", t, Some("hk".into()), 7) };
         let neighbour = FlowMeta { domain: Some("other.com".into()), ..smart.clone() };
         let scoped = ResetScope::Node { node: "hk".into(), endpoint_fp: 7, peer: t,
             domain: Some("example.com".into()), state: Some(sv_smart::State::Free) };
@@ -878,7 +1917,8 @@ mod tests {
         let m = FlowMeta { id: 1, key: "d".into(), domain: Some("example.com".into()),
             state: Some(sv_smart::State::Free), profile: "A".into(), route: Some(route),
             node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            identity: ProbeIdentity::unmanaged("A", "1.1.1.1:443".parse().unwrap(), None, 0) };
         let same = ResetScope::Smart { domain: "example.com".into(), profile: "A".into(), route };
         let other_profile = ResetScope::Smart { domain: "example.com".into(), profile: "B".into(), route };
         assert!(m.matches(&same));
@@ -898,7 +1938,8 @@ mod tests {
             state: Some(sv_smart::State::Free), profile: "A".into(),
             route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 0 }),
             node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            identity: ProbeIdentity::unmanaged("A", "1.1.1.1:443".parse().unwrap(), None, 0) };
         assert!(m.matches(&ResetScope::Smart { domain: "example.com".into(), profile: "A".into(),
             route: RouteId { state: sv_smart::State::Free, pin_fp: 0 } }));
         assert!(!m.matches(&ResetScope::Smart { domain: "example.com".into(), profile: "A".into(),
@@ -915,6 +1956,7 @@ mod tests {
             id: 0, key: domain.into(), domain: Some(domain.into()),
             state: Some(sv_smart::State::Free), profile: "A".into(), route: Some(route),
             node: None, endpoint_fp: 0, peer: None, target, via: "direct",
+            identity: ProbeIdentity::unmanaged("A", target, None, 0),
         };
         let old = RouteId { state: sv_smart::State::Free, pin_fp: 1 };
         let (_old_a, a) = register_flow(meta(old));
@@ -942,7 +1984,8 @@ mod tests {
     fn target_scope_matches_the_flow_target_only() {
         let m = FlowMeta { id: 1, key: "d".into(), domain: None, state: None,
             profile: "A".into(), route: None, node: None,
-            endpoint_fp: 0, peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct" };
+            endpoint_fp: 0, peer: None, target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            identity: ProbeIdentity::unmanaged("A", "1.1.1.1:443".parse().unwrap(), None, 0) };
         assert!(m.matches(&ResetScope::Target("1.1.1.1:443".parse().unwrap())));
         assert!(!m.matches(&ResetScope::Target("1.1.1.2:443".parse().unwrap())));
     }
@@ -959,6 +2002,7 @@ mod tests {
     }
 
     fn direct_meta(domain: Option<&str>) -> FlowMeta {
+        let target: SocketAddr = "1.1.1.1:443".parse().unwrap();
         FlowMeta {
             id: 0, key: "d".into(),
             domain: domain.map(str::to_string),
@@ -966,27 +2010,70 @@ mod tests {
             profile: "A".into(),
             route: domain.map(|_| RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 }),
             node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct",
+            target, via: "direct",
+            identity: ProbeIdentity::unmanaged("A", target, None, 0),
         }
     }
 
+    /// How many flows for `domain` the registry is still holding, asked through
+    /// the scope the guard tests register into. This is the registration itself:
+    /// the guard owns the entry, so the entry is the thing the guard tests watch.
+    fn registered_flows(domain: &str) -> usize {
+        let scope = ResetScope::Smart {
+            domain: domain.into(),
+            profile: "A".into(),
+            route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 },
+        };
+        registry()
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| c.meta.matches(&scope))
+            .count()
+    }
+
     #[test]
-    fn no_response_never_names_the_node() {
-        // B means the node leg looked healthy and nothing came back: the only
-        // recovery is closing this flow's own route or target, and it needs no
-        // witness, so it arrives as its own intent.
+    fn no_response_on_a_direct_flow_never_names_the_node() {
+        // B on a direct flow is evidence about this flow's own route or target:
+        // the node leg is not involved, so the scope stays the route. §15 made the
+        // **disposition** probe-first; what it did not change is which scope a
+        // direct stall names.
         assert_eq!(
-            reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse),
+            reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse, 1_000),
             ResetIntent::NoResponse(ResetScope::Smart {
                 domain: "example.com".into(),
                 profile: "A".into(),
-                route: RouteId { state: sv_smart::State::Free, pin_fp: 6 },
-            }),
+                route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 },
+            }, ProbeIdentity { intent_at: 1_000, ..direct_meta(Some("example.com")).identity.clone() }),
         );
         assert_eq!(
-            reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse),
-            ResetIntent::NoResponse(ResetScope::Target("203.0.113.7:443".parse().unwrap())),
+            reset_intent(&direct_meta(None), Trigger::NoResponse, 1_000),
+            ResetIntent::NoResponse(ResetScope::Target("1.1.1.1:443".parse().unwrap()),
+                ProbeIdentity { intent_at: 1_000, ..direct_meta(None).identity.clone() }),
         );
+    }
+
+    /// §17 (test 53): a flow that is sitting on a node **has** node identity, so a
+    /// B on it names that node. The shipped rule sent it into the Smart scope,
+    /// where a row that had never published a pin carries `pin_fp == 0` and the
+    /// coordinator's shortcut closed the flow with nothing to confirm against.
+    #[test]
+    fn a_no_response_on_a_node_flow_names_the_node() {
+        match reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse, 1_000) {
+            ResetIntent::Node(
+                ResetScope::Node { node, endpoint_fp, peer, domain, state },
+                identity,
+            ) => {
+                assert_eq!((node.as_str(), endpoint_fp, peer), ("hk", 9010, "203.0.113.7:443".parse().unwrap()));
+                assert_eq!((domain.as_deref(), state), (Some("example.com"), Some(sv_smart::State::Free)));
+                assert_eq!(identity.intent_at, 1_000, "the stamp rides with the intent (§15.2)");
+            }
+            other => panic!("B on a via=node flow must name the node, got {other:?}"),
+        }
+        // Unmanaged too: the node leg is still the only thing it can accuse.
+        assert!(matches!(
+            reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse, 0),
+            ResetIntent::Node(ResetScope::Node { .. }, _),
+        ));
     }
 
     #[test]
@@ -997,28 +2084,28 @@ mod tests {
         let meta = FlowMeta { route: None, ..direct_meta(Some("example.com")) };
         for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
             assert!(matches!(
-                reset_intent(&meta, trigger),
-                ResetIntent::Target(ResetScope::Target(_)),
+                reset_intent(&meta, trigger, 0),
+                ResetIntent::Target(ResetScope::Target(_), _),
             ), "no route identity + {trigger:?}");
         }
         assert!(matches!(
-            reset_intent(&meta, Trigger::NoResponse),
-            ResetIntent::NoResponse(ResetScope::Target(_)),
+            reset_intent(&meta, Trigger::NoResponse, 0),
+            ResetIntent::NoResponse(ResetScope::Target(_), _),
         ), "no route identity + NoResponse");
         // A node flow with C or sustained RTT still names its own endpoint,
         // route identity or no route identity.
         let node = FlowMeta { route: None, ..smart_node_meta(9014, "hk") };
         assert!(matches!(
-            reset_intent(&node, Trigger::InFlightStall),
-            ResetIntent::Node(ResetScope::Node { .. }),
+            reset_intent(&node, Trigger::InFlightStall, 0),
+            ResetIntent::Node(ResetScope::Node { .. }, _),
         ));
     }
 
     #[test]
     fn stall_and_sustained_rtt_on_a_node_flow_name_the_node() {
         for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
-            match reset_intent(&node_meta(9012, "hk"), trigger) {
-                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, domain, state }) => {
+            match reset_intent(&node_meta(9012, "hk"), trigger, 0) {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, domain, state }, _) => {
                     assert_eq!((node.as_str(), endpoint_fp), ("hk", 9012));
                     assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
                     assert_eq!((domain, state), (None, None), "an unmanaged flow narrows nothing");
@@ -1029,8 +2116,8 @@ mod tests {
         // Evidence about the connection outranks the smart bookkeeping, but a
         // smart-managed flow still intersects the endpoint with its own
         // domain/state so a neighbour on the same node survives.
-        match reset_intent(&smart_node_meta(9013, "hk"), Trigger::InFlightStall) {
-            ResetIntent::Node(ResetScope::Node { domain, state, .. }) => {
+        match reset_intent(&smart_node_meta(9013, "hk"), Trigger::InFlightStall, 0) {
+            ResetIntent::Node(ResetScope::Node { domain, state, .. }, _) => {
                 assert_eq!(domain.as_deref(), Some("example.com"));
                 assert_eq!(state, Some(sv_smart::State::Free));
             }
@@ -1042,26 +2129,26 @@ mod tests {
     fn direct_flows_take_the_smart_scope_or_the_target() {
         for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
             assert!(matches!(
-                reset_intent(&direct_meta(Some("example.com")), trigger),
-                ResetIntent::Smart(ResetScope::Smart { .. }),
+                reset_intent(&direct_meta(Some("example.com")), trigger, 0),
+                ResetIntent::Smart(ResetScope::Smart { .. }, _),
             ), "direct flow + {trigger:?}");
             assert!(matches!(
-                reset_intent(&direct_meta(None), trigger),
-                ResetIntent::Target(ResetScope::Target(_)),
+                reset_intent(&direct_meta(None), trigger, 0),
+                ResetIntent::Target(ResetScope::Target(_), _),
             ), "direct flow + {trigger:?} without domain/state");
         }
         // B keeps the same scope, but arrives as its own intent: the coordinator
         // must not go looking for a route change to confirm it.
         assert!(matches!(
-            reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse),
-            ResetIntent::NoResponse(ResetScope::Smart { .. }),
+            reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse, 0),
+            ResetIntent::NoResponse(ResetScope::Smart { .. }, _),
         ));
         // RetransStall closes immediately and carries the actual peer so the
         // quarantine cannot name a pin the failed flow never used.
         let mut stalled = direct_meta(Some("example.com"));
         stalled.peer = Some("104.21.45.58:443".parse().unwrap());
-        match reset_intent(&stalled, Trigger::RetransStall) {
-            ResetIntent::NoResponsePeer(ResetScope::Smart { .. }, peer) => {
+        match reset_intent(&stalled, Trigger::RetransStall, 0) {
+            ResetIntent::NoResponsePeer(ResetScope::Smart { .. }, peer, _) => {
                 assert!(peer.is_some(), "the live flow peer must travel with the intent");
             }
             other => panic!("retrans-stall must be a peer-carrying no-response, got {other:?}"),
@@ -1123,16 +2210,17 @@ mod tests {
 
     /// The registry must not outlive the flow it describes. Every explicit
     /// `unregister_flow` sat at the end of a long relay arm, so an early return
-    /// or a panic left a dead flow in the table forever: its domain kept
-    /// counting as healthy and the timed probe loop stood down for a socket
-    /// that no longer existed.
+    /// or a panic left a dead flow in the table forever: it kept reading as an
+    /// open flow to every scope cancel and residency sweep, for a socket that no
+    /// longer existed.
     #[test]
     fn dropping_the_flow_guard_unregisters_the_flow() {
-        let (guard, _control) = register_flow(direct_meta(Some("guard-drop.example")));
-        assert_eq!(active_domain_count("guard-drop.example"), 1);
+        let (guard, control) = register_flow(direct_meta(Some("guard-drop.example")));
+        assert!(control.is_healthy(), "a flow nobody has blamed is still healthy");
+        assert_eq!(registered_flows("guard-drop.example"), 1);
         drop(guard);
         assert_eq!(
-            active_domain_count("guard-drop.example"),
+            registered_flows("guard-drop.example"),
             0,
             "the registry must let go the moment the flow's scope ends",
         );
@@ -1145,11 +2233,12 @@ mod tests {
         fn dial_failed(domain: &str) -> bool {
             let (_guard, control) = register_flow(direct_meta(Some(domain)));
             // The copy never started; the arm bails out here.
+            assert_eq!(registered_flows(domain), 1, "registered while the scope runs");
             control.is_healthy()
         }
         assert!(dial_failed("guard-early.example"));
         assert_eq!(
-            active_domain_count("guard-early.example"),
+            registered_flows("guard-early.example"),
             0,
             "an early return must not leave the flow registered",
         );
@@ -1164,13 +2253,13 @@ mod tests {
         std::panic::set_hook(Box::new(|_| {}));
         let unwound = std::panic::catch_unwind(|| {
             let (_guard, _control) = register_flow(direct_meta(Some(domain)));
-            assert_eq!(active_domain_count(domain), 1, "registered while the scope runs");
+            assert_eq!(registered_flows(domain), 1, "registered while the scope runs");
             panic!("the flow task died mid-transfer");
         });
         std::panic::set_hook(quiet);
         assert!(unwound.is_err(), "the fixture must actually panic");
         assert_eq!(
-            active_domain_count(domain),
+            registered_flows(domain),
             0,
             "a panicked flow scope must still leave the registry",
         );
@@ -1182,19 +2271,6 @@ mod tests {
     fn the_flow_guard_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<FlowGuard>();
-    }
-
-    #[test]
-    fn active_domain_count_ignores_unhealthy_flows() {
-        // A stalled flow is evidence for a probe, not evidence against one: the
-        // probe gate must not be held shut by a flow that just breached.
-        let (_guard, c) = register_flow(FlowMeta { id: 0, key: "d".into(),
-            domain: Some("example.com".into()), state: None, profile: "A".into(), route: None,
-            node: None, endpoint_fp: 0, peer: None,
-            target: "1.1.1.1:443".parse().unwrap(), via: "direct" });
-        assert_eq!(active_domain_count("example.com"), 1);
-        c.mark_unhealthy();
-        assert_eq!(active_domain_count("example.com"), 0);
     }
 
     /// The breach a flow is living under right now, and the breach it most
@@ -1218,7 +2294,7 @@ mod tests {
         c.mark_breach(Trigger::RttSustained);
         assert_eq!(c.current(), Some(Trigger::RttSustained), "the newest blame is the current one");
         assert_eq!(c.last_trigger(), Some(Trigger::RttSustained));
-        assert!(!c.is_healthy(), "a breach still latches the probe gate shut");
+        assert!(!c.is_healthy(), "a breach clears the healthy flag for good");
     }
 
     /// A tick that finds nothing wrong is not a clean bill of health: the
@@ -1345,6 +2421,33 @@ mod tests {
         }
     }
 
+    /// A source that answers for the first tick and cannot be read afterwards:
+    /// the mirror rule says a failed sample leaves the last answer alone.
+    struct LosingSource {
+        first: TcpSample,
+        calls: AtomicU64,
+    }
+
+    impl LosingSource {
+        fn new(first: TcpSample) -> Self {
+            Self { first, calls: AtomicU64::new(0) }
+        }
+        fn calls(&self) -> u64 {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl TcpInfoSource for LosingSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                Ok(self.first)
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no TCP_INFO"))
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_cancelled_flow_reports_the_trigger_that_blamed_it() {
         // The coordinator closes a flow because the watchdog blamed it, and the
@@ -1466,7 +2569,7 @@ mod tests {
         );
         assert!(
             !control.is_healthy(),
-            "the probe gate stays shut: a quiet tick is not a clean bill of health",
+            "the healthy flag stays cleared: a quiet tick is not a clean bill of health",
         );
 
         control.cancel();
@@ -1514,8 +2617,12 @@ mod tests {
         assert!(control.is_healthy(), "a finished copy must not mark the flow unhealthy");
     }
 
+    /// What moved in Task 11: the one-intent bound is the **latch**, not a
+    /// 60-second window. The first breach tick emits and latches the flow
+    /// `ProbePending`; every later tick finds the latch closed and stays quiet
+    /// until the publication wake. Sampling is unchanged.
     #[tokio::test]
-    async fn guarded_copy_samples_every_second_and_sends_one_intent_per_window() {
+    async fn guarded_copy_sends_one_intent_per_flow_and_latches_probe_pending() {
         // Seed the watchdog so the stall is already older than NO_PROGRESS:
         // the first real tick then triggers, and every later tick does too.
         let t0 = Instant::now();
@@ -1545,14 +2652,17 @@ mod tests {
 
             assert!(source.calls() >= 3, "expected a sample about every second, got {}", source.calls());
             match rx.try_recv().expect("the stall must emit an intent") {
-                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }) => {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }, identity) => {
                     assert_eq!(node, "hk");
                     assert_eq!(endpoint_fp, 9006);
                     assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
+                    assert_eq!(identity.id, control.meta.id, "the intent names its own flow");
+                    assert!(identity.intent_at > 0, "and carries the await's clock stamp");
                 }
                 other => panic!("a node flow must emit a node intent, got {other:?}"),
             }
-            assert!(rx.try_recv().is_err(), "one intent per 60s window at most");
+            assert!(rx.try_recv().is_err(), "the latch, not a timer, is the one-intent bound");
+            assert_eq!(control.grace().latch, FlowLatch::ProbePending);
 
             control.cancel();
             copy.await
@@ -1581,7 +2691,10 @@ mod tests {
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
         let (_guard, control) = register_flow(node_meta(9007, "hk"));
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(1);
-        let foreign = ResetIntent::Target(ResetScope::Target("198.51.100.9:443".parse().unwrap()));
+        let foreign = ResetIntent::Target(
+            ResetScope::Target("198.51.100.9:443".parse().unwrap()),
+            ProbeIdentity::unmanaged("A", "198.51.100.9:443".parse().unwrap(), None, 0),
+        );
         tx.try_send(foreign.clone()).expect("the channel starts empty");
         let source = FixedSource::new(stuck);
 
@@ -1596,18 +2709,19 @@ mod tests {
         }
         assert!(source.calls() >= 2, "a full channel must not stop the tick loop, got {}", source.calls());
 
-        // Make room: the copy is still being driven, so a later tick retries the
-        // intent that could not go out.
+        // Make room. The dropped intent does **not** go out on a later tick:
+        // §14.6 forbids a flow from re-arming itself, so the loop keeps ticking
+        // and the flow stays `ProbePending` with `pending_dropped` set until the
+        // round-outcome publication re-arms it once (§14.5).
         assert_eq!(rx.try_recv(), Ok(foreign));
         tokio::select! {
             r = &mut copy => panic!("a full channel must not end the copy: {r:?}"),
             _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
         }
+        assert!(source.calls() >= 3, "the tick loop must keep running, got {}", source.calls());
         match rx.try_recv() {
-            Ok(ResetIntent::Node(ResetScope::Node { node, endpoint_fp, .. })) => {
-                assert_eq!((node.as_str(), endpoint_fp), ("hk", 9007));
-            }
-            other => panic!("a full channel must be retried on a later tick, got {other:?}"),
+            Ok(other) => panic!("a dropped intent must not be retried by the flow's own tick, got {other:?}"),
+            Err(_) => {}
         }
 
         control.cancel();
@@ -1648,7 +2762,7 @@ mod tests {
             }
             assert!(source.calls() >= 1, "the tick must still try TCP_INFO, got {}", source.calls());
             match rx.try_recv().expect("B must fire without TCP_INFO") {
-                ResetIntent::NoResponse(ResetScope::Smart { domain, profile, route }) => {
+                ResetIntent::NoResponse(ResetScope::Smart { domain, profile, route }, _) => {
                     assert_eq!(
                         (domain.as_str(), profile.as_str(), route),
                         (
@@ -1723,7 +2837,7 @@ mod tests {
                 _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
             }
             match rx.try_recv() {
-                Ok(ResetIntent::NoResponse(ResetScope::Smart { domain, .. })) => {
+                Ok(ResetIntent::NoResponse(ResetScope::Smart { domain, .. }, _)) => {
                     assert_eq!(domain.as_str(), "r7-handshake.example");
                 }
                 other => panic!("an unanswered request must still fire B, got {other:?}"),
@@ -1882,6 +2996,928 @@ mod tests {
         assert!(w.last_sample().is_some(), "the sample the breach was judged on is kept");
     }
 
+    // ---- Task 11: the per-flow latch, the round outcome and §14.5 ----
+
+    /// Seeds a flow's grace state through the same lock the product writes it
+    /// under, so the table tests exercise the real snapshot without a
+    /// production setter.
+    fn seed_grace(control: &FlowControl, grace: GraceState) {
+        *control.grace.lock().unwrap_or_else(|e| e.into_inner()) = grace;
+    }
+
+    fn fresh_grace(latch: FlowLatch) -> GraceState {
+        GraceState {
+            latch,
+            latched_at: (latch != FlowLatch::Normal).then(Instant::now),
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: false,
+        }
+    }
+
+    /// A smart-managed flow whose identity says: profile `A`, `latch.example`,
+    /// the row rev 7, TLS on 443, `/` over `tls`.
+    fn smart_meta(domain: &str) -> FlowMeta {
+        FlowMeta {
+            identity: ProbeIdentity {
+                id: 0,
+                profile: "A".into(),
+                domain: domain.into(),
+                method: sv_smart::Method::Tls,
+                request: String::new(),
+                target: domain.into(),
+                port: 443,
+                tls: true,
+                selection_rev: 7,
+                route: Some(RouteId { state: sv_smart::State::Free, pin_fp: 4 }),
+                group: None,
+                node: None,
+                endpoint_fp: 0,
+                intent_at: 0,
+            },
+            ..direct_meta(Some(domain))
+        }
+    }
+
+    /// A round-outcome slot, built directly: the map's own rules are tested in
+    /// `probe`, these cells only ask what a published round does to a latch.
+    fn round_slot(base_rev: u64, joined: &[u64], outcome: Option<crate::probe::Outcome>) -> crate::probe::RoundOutcome {
+        crate::probe::RoundOutcome {
+            base_rev,
+            round_gen: 1,
+            validated_rev: 0,
+            join_set: joined.iter().copied().collect(),
+            outcome,
+            at_ms: 1_000,
+        }
+    }
+
+    fn alt() -> crate::probe::Outcome {
+        crate::probe::Outcome::Alternative { route: RouteId { state: sv_smart::State::ForceV4, pin_fp: 9 } }
+    }
+    fn tun() -> crate::probe::Outcome {
+        crate::probe::Outcome::Tunnel {
+            group: 3,
+            node: "hk".into(),
+            route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 },
+        }
+    }
+    fn none() -> crate::probe::Outcome {
+        crate::probe::Outcome::NoAlternative
+    }
+    fn inconclusive() -> crate::probe::Outcome {
+        crate::probe::Outcome::Inconclusive
+    }
+
+    #[test]
+    fn only_a_normal_or_superseded_flow_may_emit_an_intent() {
+        // §14.5's first two columns, one row per latch.
+        let cells = [
+            (FlowLatch::Normal, true),
+            (FlowLatch::ProbePending, false),
+            (FlowLatch::Superseded, true),
+            (FlowLatch::NoAlternative, false),
+            (FlowLatch::Committed, false),
+            (FlowLatch::GateRefused, false),
+            (FlowLatch::HostsFailed, false),
+            (FlowLatch::StaleGeneration, false),
+            (FlowLatch::Abandoned, false),
+        ];
+        for (latch, may_emit) in cells {
+            let (_guard, control) = register_flow(smart_meta("emit.example"));
+            seed_grace(&control, fresh_grace(latch));
+            let before = control.grace();
+            assert_eq!(control.arm_probe(Instant::now()), may_emit, "latch {latch:?} may emit?");
+            if may_emit {
+                let after = control.grace();
+                assert_eq!(after.latch, FlowLatch::ProbePending, "on emit the latch moves");
+                assert!(after.latched_at.is_some(), "and latched_at is stamped");
+            } else {
+                assert_eq!(control.grace(), before, "a flow that may not emit keeps its latch");
+            }
+        }
+    }
+
+    #[test]
+    fn an_emit_from_superseded_keeps_the_mark_untouched() {
+        // §14.5's third row: the emit moves the latch and nothing else.
+        let (_guard, control) = register_flow(smart_meta("mark-emit.example"));
+        let t0 = Instant::now();
+        let marked = control.mark_superseded(SupersedeReason::Failure, t0);
+        assert!(control.arm_probe(t0 + Duration::from_secs(30)));
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::ProbePending);
+        assert_eq!(after.superseded_at, marked.superseded_at, "superseded_at is not re-stamped");
+        assert_eq!(after.supersede_reason, marked.supersede_reason, "nor is the reason");
+    }
+
+    #[tokio::test]
+    async fn a_superseded_mark_never_cancels_a_flow() {
+        // Task 11 stores the mark and nothing else: the close is Task 12's
+        // reaper's, so the label alone must leave the socket running.
+        let (_guard, control) = register_flow(smart_meta("mark-no-close.example"));
+        control.mark_superseded(SupersedeReason::Preference, Instant::now());
+        assert_eq!(control.grace().latch, FlowLatch::Superseded);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), control.cancelled()).await.is_err(),
+            "a marked flow is not cancelled by the mark"
+        );
+    }
+
+    #[test]
+    fn the_mark_is_written_as_one_snapshot() {
+        // §14.1 P2/P3: all three mark fields in one acquisition, and the mark is
+        // never half-set.
+        let (_guard, control) = register_flow(smart_meta("mark-whole.example"));
+        let unmarked = control.grace();
+        assert_eq!(unmarked.latch, FlowLatch::Normal);
+        assert_eq!(unmarked.superseded_at, None, "an unmarked flow has no superseded_at");
+        assert!(unmarked.mark_is_whole());
+
+        let marked = control.mark_superseded(SupersedeReason::Failure, Instant::now());
+        assert_eq!(marked.latch, FlowLatch::Superseded);
+        assert_eq!(marked.supersede_reason, Some(SupersedeReason::Failure));
+        assert!(marked.superseded_at.is_some());
+        assert!(marked.mark_is_whole());
+        // A reader takes one clone, so it can only ever see the whole mark.
+        let read = control.grace();
+        assert_eq!(read, marked, "the snapshot a reader sees is the written one");
+    }
+
+    #[test]
+    fn coverage_needs_membership_and_the_base_rev_together() {
+        // §14.3: both halves or neither.
+        let (_guard, control) = register_flow(smart_meta("cover.example"));
+        let id = control.meta.id;
+        let identity = control.meta.identity.clone();
+        assert!(identity.covered_by(&round_slot(7, &[id], Some(none()))), "member at the base rev");
+        assert!(!identity.covered_by(&round_slot(7, &[id + 1], Some(none()))), "not a member");
+        assert!(
+            !identity.covered_by(&round_slot(9, &[id], Some(none()))),
+            "a joiner at another rev is not covered"
+        );
+    }
+
+    #[test]
+    fn the_disposition_table_is_total() {
+        // §14.5's last two columns, one row per cell.
+        struct Cell {
+            latch: FlowLatch,
+            marked: bool,
+            joined: bool,
+            base_rev: u64,
+            outcome: Option<crate::probe::Outcome>,
+            overdue: bool,
+            want: LatchDisposition,
+        }
+        let id = 42u64;
+        let identity = ProbeIdentity { id, selection_rev: 7, ..smart_meta("cell.example").identity.clone() };
+        let cells = [
+            // Covered: id in the join set at the base rev.
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: Some(alt()), overdue: false, want: LatchDisposition::Covered },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: Some(tun()), overdue: false, want: LatchDisposition::Covered },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::NoAlternative },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: Some(inconclusive()), overdue: false, want: LatchDisposition::NoAlternative },
+            // Still running: never a terminal label (§14.4).
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: None, overdue: false, want: LatchDisposition::Waiting },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 9, outcome: None, overdue: false, want: LatchDisposition::Waiting },
+            // Past PROBE_PENDING_MAX_MS the wait is over even mid-round (§19.3).
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: true, base_rev: 7, outcome: None, overdue: true, want: LatchDisposition::SweepEligible },
+            // Not covered: back to the pre-emit latch.
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Normal },
+            Cell { latch: FlowLatch::ProbePending, marked: true, joined: true, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            Cell { latch: FlowLatch::ProbePending, marked: true, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            Cell { latch: FlowLatch::Superseded, marked: true, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            Cell { latch: FlowLatch::Superseded, marked: true, joined: false, base_rev: 9, outcome: Some(alt()), overdue: false, want: LatchDisposition::Superseded },
+            Cell { latch: FlowLatch::Normal, marked: false, joined: false, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Normal },
+            Cell { latch: FlowLatch::Normal, marked: true, joined: false, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            // A resting flow is not covered by a round it no longer waits on,
+            // even one whose join set still names it (the gate `note_scope_outcome`
+            // applies the same way): the re-arm took it out of the wait.
+            Cell { latch: FlowLatch::Normal, marked: false, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Normal },
+            Cell { latch: FlowLatch::Normal, marked: false, joined: true, base_rev: 7, outcome: Some(alt()), overdue: false, want: LatchDisposition::Normal },
+            // No slot at all (a target-only flow): it waits, then ages out.
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 0, outcome: None, overdue: false, want: LatchDisposition::Waiting },
+            Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 0, outcome: None, overdue: true, want: LatchDisposition::SweepEligible },
+            // Terminal: nothing re-arms it (§14.6).
+            Cell { latch: FlowLatch::NoAlternative, marked: false, joined: true, base_rev: 7, outcome: Some(alt()), overdue: false, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::Committed, marked: false, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::GateRefused, marked: true, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::HostsFailed, marked: false, joined: false, base_rev: 9, outcome: None, overdue: true, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::StaleGeneration, marked: false, joined: false, base_rev: 9, outcome: None, overdue: true, want: LatchDisposition::Terminal },
+            Cell { latch: FlowLatch::Abandoned, marked: false, joined: false, base_rev: 9, outcome: None, overdue: true, want: LatchDisposition::Terminal },
+        ];
+        for cell in cells {
+            let joined: Vec<u64> = if cell.joined { vec![id] } else { vec![] };
+            let slot = (cell.base_rev != 0 || cell.outcome.is_some())
+                .then(|| round_slot(cell.base_rev, &joined, cell.outcome.clone()));
+            let marked_at = Instant::now();
+            let state = GraceState {
+                latch: cell.latch,
+                latched_at: (cell.latch != FlowLatch::Normal).then_some(marked_at),
+                superseded_at: cell.marked.then_some(marked_at),
+                supersede_reason: cell.marked.then_some(SupersedeReason::Failure),
+                pending_dropped: false,
+            };
+            let now = marked_at + Duration::from_millis(if cell.overdue { PROBE_PENDING_MAX_MS + 1 } else { 1_000 });
+            assert_eq!(
+                disposition(&state, &identity, slot.as_ref(), now),
+                cell.want,
+                "latch {:?} marked {} joined {} base_rev {} outcome {:?} overdue {}",
+                cell.latch, cell.marked, cell.joined, cell.base_rev, cell.outcome, cell.overdue,
+            );
+        }
+    }
+
+    #[test]
+    fn a_covering_publication_re_arms_a_dropped_intent_instead_of_covering_it() {
+        // §14.6 with §14.5: the channel refused this flow's intent, so the probe
+        // was never told about it. The next publication is that flow's one
+        // re-arm, and it wins even when the slot's join set names the flow at
+        // its own rev — which would otherwise read as `Covered` and leave the
+        // flow resting in `ProbePending` until the 90 s sweep.
+        let t0 = Instant::now();
+        let id = 42u64;
+        let identity =
+            ProbeIdentity { id, ..smart_meta("rearm.example").identity.clone() };
+        let slot = round_slot(7, &[id], Some(alt()));
+        let dropped = GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(t0),
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: true,
+        };
+        assert_eq!(
+            disposition(&dropped, &identity, Some(&slot), t0 + Duration::from_secs(1)),
+            LatchDisposition::Normal,
+            "the publication re-arms a dropped intent rather than covering it"
+        );
+        let marked = GraceState {
+            superseded_at: Some(t0),
+            supersede_reason: Some(SupersedeReason::Failure),
+            ..dropped.clone()
+        };
+        assert_eq!(
+            disposition(&marked, &identity, Some(&slot), t0 + Duration::from_secs(1)),
+            LatchDisposition::Superseded,
+            "and a marked flow lands back on its mark, not on the outcome"
+        );
+        // Only the dropped flag changes the answer: the same slot with an intent
+        // that reached the probe is coverage as usual.
+        let armed = GraceState { pending_dropped: false, ..dropped.clone() };
+        assert_eq!(
+            disposition(&armed, &identity, Some(&slot), t0 + Duration::from_secs(1)),
+            LatchDisposition::Covered,
+            "an intent that arrived is covered by the round it joined"
+        );
+
+        // The re-arm is spent by that publication, and the flow is back at
+        // `Normal` where its own tick may arm it again.
+        let (_guard, control) = register_flow(smart_meta("rearm.example"));
+        let slot = round_slot(7, &[control.meta.id], Some(alt()));
+        seed_grace(
+            &control,
+            GraceState {
+                latch: FlowLatch::ProbePending,
+                latched_at: Some(t0),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: true,
+            },
+        );
+        assert_eq!(
+            control.settle_after_round(Some(&slot), t0 + Duration::from_secs(1)),
+            LatchDisposition::Normal,
+            "the settle path takes the same branch as the pure table"
+        );
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::Normal, "re-armed, not left pending");
+        assert!(!after.pending_dropped, "the publication spends the one re-arm");
+    }
+
+    #[test]
+    fn settle_after_round_writes_the_disposition_and_keeps_the_mark() {
+        // §14.5 last column for a marked flow: `Superseded` with the ORIGINAL
+        // `superseded_at`, never `Normal`, never `NoAlternative` (test 69).
+        let (_guard, control) = register_flow(smart_meta("rest.example"));
+        let t0 = Instant::now();
+        let marked = control.mark_superseded(SupersedeReason::Failure, t0);
+        let id = control.meta.id;
+        assert!(control.arm_probe(t0 + Duration::from_secs(5)));
+        // A later all-fail round at a newer rev: this flow joined it, but its
+        // identity rev predates the commit that marked it, so it is not covered.
+        let slot = round_slot(9, &[id], Some(none()));
+        assert_eq!(
+            control.settle_after_round(Some(&slot), t0 + Duration::from_secs(10)),
+            LatchDisposition::Superseded
+        );
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::Superseded);
+        assert_eq!(after.superseded_at, marked.superseded_at, "clocks are not re-stamped");
+        assert!(after.mark_is_whole());
+        assert!(!after.pending_dropped, "the publication spends the one re-arm");
+    }
+
+    #[test]
+    fn a_running_round_never_latches_no_alternative() {
+        // §14.4 / test 31: the flow stays `ProbePending` for the late wake.
+        let (_guard, control) = register_flow(smart_meta("running.example"));
+        let t0 = Instant::now();
+        assert!(control.arm_probe(t0));
+        let slot = round_slot(7, &[control.meta.id], None);
+        assert_eq!(control.settle_after_round(Some(&slot), t0), LatchDisposition::Waiting);
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending);
+        // The late publication then lands at a newer rev.
+        let late = round_slot(7, &[control.meta.id], Some(tun()));
+        assert_eq!(
+            control.settle_after_round(Some(&late), t0 + Duration::from_secs(3)),
+            LatchDisposition::Covered
+        );
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending, "the arm owns the next label");
+    }
+
+    /// §15.4 (tests 21/30/41): the pass labels the flows **it acted on**, which is
+    /// the round's join set — §14.3's coverage set. A flow that never joined is
+    /// never labelled by an outcome it did not wait for, and a marked flow is never
+    /// labelled `NoAlternative`: the pool entry is what closes it, and the label
+    /// stays honest (§14.5's second invariant).
+    #[test]
+    fn the_pass_labels_the_flows_that_joined_its_round() {
+        let (_guard, joined) = register_flow(smart_meta("pass-arm.example"));
+        let (_guard, bystander) = register_flow(smart_meta("pass-arm.example"));
+        let (_guard, marked) = register_flow(smart_meta("pass-arm.example"));
+        let t0 = Instant::now();
+        for c in [&joined, &bystander, &marked] {
+            assert!(c.arm_probe(t0), "all three asked");
+        }
+        let marked_state = marked.mark_superseded(SupersedeReason::Failure, t0);
+
+        let slot = round_slot(7, &[joined.meta.id, marked.meta.id], Some(none()));
+        assert_eq!(
+            note_round_outcome(&slot, FlowLatch::NoAlternative, t0),
+            2,
+            "the join set, not every flow of the domain"
+        );
+        assert_eq!(joined.grace().latch, FlowLatch::NoAlternative, "test 21: no re-probe for this flow");
+        assert!(!joined.arm_probe(t0 + Duration::from_secs(5)), "and it cannot ask again");
+        assert_eq!(bystander.grace().latch, FlowLatch::ProbePending, "a joiner of another round is not labelled here");
+        let after = marked.grace();
+        assert_eq!(after.latch, FlowLatch::Superseded, "a marked flow returns to its mark, never NoAlternative");
+        assert_eq!(after.superseded_at, marked_state.superseded_at, "with its clock intact");
+
+        // The same helper carries the commit's verdict: the flows this pass closed,
+        // and the ones `RESET_CAP` left open, become `Committed` (§19.3 sweeps the
+        // residual, never the pool). A flow the earlier arm already latched keeps
+        // that verdict: one flow, one answer (§14.6).
+        assert_eq!(note_round_outcome(&slot, FlowLatch::Committed, t0), 2);
+        assert_eq!(joined.grace().latch, FlowLatch::NoAlternative, "the first verdict stands");
+        assert_eq!(marked.grace().latch, FlowLatch::Committed, "a closed marked flow may take the pass's label");
+    }
+
+    /// §14.3: membership in the join set is only half of coverage. A flow whose
+    /// route was published under another `selection_rev` joined a round that answers
+    /// a different selection, so that round owns no verdict for it — it keeps the
+    /// latch it came with (`ProbePending`, its mark, or `Normal`) until a round at
+    /// its own rev, or the 90 s sweep, decides.
+    #[test]
+    fn a_round_outcome_never_reaches_a_stale_rev_joiner() {
+        let t0 = Instant::now();
+        let (_guard, covered) = register_flow(smart_meta("cover-rev.example"));
+        assert!(covered.arm_probe(t0), "the covered control is waiting on this round");
+        let stale = |latch: Option<FlowLatch>| {
+            let mut meta = smart_meta("cover-rev.example");
+            meta.identity.selection_rev = 5; // dialled under a superseded selection
+            let pair = register_flow(meta);
+            if latch == Some(FlowLatch::ProbePending) {
+                assert!(pair.1.arm_probe(t0));
+            }
+            pair
+        };
+        let (_guard, stale_pending) = stale(Some(FlowLatch::ProbePending));
+        let (_guard, stale_resting) = stale(None);
+        let (_guard, stale_marked) = stale(Some(FlowLatch::ProbePending));
+        let marked = stale_marked.mark_superseded(SupersedeReason::Failure, t0);
+
+        // One round, four ids in the join set — three of them at the wrong rev.
+        let slot = round_slot(
+            7,
+            &[covered.meta.id, stale_pending.meta.id, stale_resting.meta.id, stale_marked.meta.id],
+            Some(none()),
+        );
+        assert_eq!(
+            note_round_outcome(&slot, FlowLatch::NoAlternative, t0),
+            1,
+            "only the joiner at the round's base rev is covered"
+        );
+        assert_eq!(covered.grace().latch, FlowLatch::NoAlternative);
+        assert_eq!(stale_pending.grace().latch, FlowLatch::ProbePending, "its own round has not answered");
+        assert_eq!(stale_resting.grace().latch, FlowLatch::Normal, "and a flow that never asked is not labelled");
+        let after = stale_marked.grace();
+        assert_eq!(after.latch, FlowLatch::Superseded, "a marked flow is never handed another round's verdict");
+        assert_eq!(after.superseded_at, marked.superseded_at, "with its mark clock intact");
+
+        // `Committed` from the same round reaches the covered flow only.
+        assert_eq!(note_round_outcome(&slot, FlowLatch::Committed, t0), 1);
+        assert_eq!(stale_pending.grace().latch, FlowLatch::ProbePending, "no commit for an intent this rev did not make");
+    }
+
+    /// P2: a flow that went back to `Normal` — the wake's re-arm, or a pass whose
+    /// budget expired — is no longer waiting on any round, so a join set that
+    /// still remembers it must not make that round's outcome **its** outcome. The
+    /// label path filters the way [`disposition`] already does: a `Normal` flow is
+    /// never covered, while a still-waiting or marked flow keeps its label.
+    #[test]
+    fn a_resting_flow_is_never_covered_by_a_round_it_no_longer_waits_on() {
+        let (_guard, control) = register_flow(smart_meta("resting-cover.example"));
+        let t0 = Instant::now();
+        let slot = round_slot(7, &[control.meta.id], Some(none()));
+        let state = fresh_grace(FlowLatch::Normal);
+        assert_eq!(
+            disposition(&state, &control.meta.identity, Some(&slot), t0),
+            LatchDisposition::Normal,
+            "a flow that is not waiting is not covered"
+        );
+        assert_eq!(
+            control.settle_after_round(Some(&slot), t0),
+            LatchDisposition::Normal,
+            "the settle path takes the same branch as the pure table"
+        );
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::Normal, "no terminal latch handed to a resting flow");
+        assert_eq!(after.latched_at, None, "and no stamp written either");
+
+        // The label path (`note_round_outcome`) must obey the same rule as the pure
+        // table and the settle path. `control` is a Normal joiner at the round's
+        // base rev, so [`covered_by`] is true, yet it is no longer waiting — the
+        // wake that returned it to Normal already spent the verdict. The pass must
+        // not terminalize a flow it no longer has an intent from.
+        assert_eq!(
+            note_round_outcome(&slot, FlowLatch::Committed, t0),
+            0,
+            "a covered flow already back at Normal is not labelled"
+        );
+        assert_eq!(control.grace().latch, FlowLatch::Normal, "and it stays Normal");
+        assert_eq!(control.grace().latched_at, None, "with no stamp written");
+
+        // The filter is Normal-specific, not "only ProbePending": a covered flow
+        // that is still waiting keeps its path to the pass's commit (§14.5).
+        let (_guard, waiting) = register_flow(smart_meta("resting-cover.example"));
+        assert!(waiting.arm_probe(t0));
+        let waiting_slot = round_slot(7, &[waiting.meta.id], Some(none()));
+        assert_eq!(
+            note_round_outcome(&waiting_slot, FlowLatch::Committed, t0),
+            1,
+            "a ProbePending covered joiner still takes the commit"
+        );
+        assert_eq!(waiting.grace().latch, FlowLatch::Committed);
+    }
+
+    /// §14.6: a terminal latch is the answer a flow was given, and no later pass
+    /// that names the same id may rewrite it. `Committed` over `Abandoned` would
+    /// claim a close that never happened, and a re-stamped `latched_at` would
+    /// restart the 90 s residency clock §19.3 measures.
+    #[test]
+    fn a_terminal_latch_survives_every_later_verdict() {
+        // One binding, so the two sides of every comparison read the same clock.
+        let late = Instant::now() + Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000);
+        let terminal = [
+            FlowLatch::NoAlternative,
+            FlowLatch::Committed,
+            FlowLatch::GateRefused,
+            FlowLatch::HostsFailed,
+            FlowLatch::StaleGeneration,
+            FlowLatch::Abandoned,
+        ];
+        let later = [
+            FlowLatch::Committed,
+            FlowLatch::NoAlternative,
+            FlowLatch::GateRefused,
+            FlowLatch::Normal,
+            FlowLatch::Superseded,
+        ];
+        for existing in terminal {
+            for incoming in later {
+                let (_guard, control) = register_flow(smart_meta("terminal-hold.example"));
+                seed_grace(&control, fresh_grace(existing));
+                let before = control.grace();
+                assert!(before.latch.terminal());
+                let after = control.note_outcome(incoming, late);
+                assert_eq!(after, before, "a {existing:?} flow is not relabelled {incoming:?}, clock included");
+                assert!(!control.arm_probe(late), "and a terminal flow never re-arms");
+            }
+        }
+        // The same helper still labels a flow that has no verdict yet, and stamps
+        // its clock: the guard above is terminal-only, not a frozen latch.
+        let (_guard, control) = register_flow(smart_meta("terminal-hold.example"));
+        let t0 = Instant::now();
+        assert!(control.arm_probe(t0));
+        let after = control.note_outcome(FlowLatch::Committed, late);
+        assert_eq!(after.latch, FlowLatch::Committed);
+        assert_eq!(after.latched_at, Some(late), "a nonterminal flow's stamp moves");
+    }
+
+    /// §17 (test 52): the node pass runs no round, so it has no join set. Its
+    /// verdict reaches the flows through its own scope, and only the ones resting
+    /// on a probe: a `Normal` flow that never asked is not this pass's to label,
+    /// and a terminal one is never re-armed.
+    #[test]
+    fn a_scope_outcome_relabels_only_flows_resting_on_a_probe() {
+        let scope = ResetScope::Node {
+            node: "hk".into(),
+            endpoint_fp: 7_700,
+            peer: "203.0.113.7:443".parse().unwrap(),
+            domain: None,
+            state: None,
+        };
+        let (_guard, waiting) = register_flow(node_meta(7_700, "hk"));
+        let (_guard, resting) = register_flow(node_meta(7_700, "hk"));
+        let (_guard, normal) = register_flow(node_meta(7_700, "hk"));
+        let (_guard, elsewhere) = register_flow(node_meta(7_701, "sg"));
+        let t0 = Instant::now();
+        for c in [&waiting, &resting, &normal] {
+            c.mark_breach(Trigger::NoResponse);
+        }
+        for c in [&waiting, &resting, &elsewhere] {
+            assert!(c.arm_probe(t0));
+        }
+
+        assert_eq!(
+            note_scope_outcome(&scope, FlowLatch::Committed, t0),
+            2,
+            "the two probe-pending flows on this endpoint, not the healthy one, not another node"
+        );
+        assert_eq!(waiting.grace().latch, FlowLatch::Committed);
+        assert_eq!(resting.grace().latch, FlowLatch::Committed);
+        assert_eq!(normal.grace().latch, FlowLatch::Normal, "a flow that never asked is untouched");
+        assert_eq!(elsewhere.grace().latch, FlowLatch::ProbePending, "another endpoint is another scope");
+    }
+
+    /// Review 08 P2: the label set is `ProbePending` **and not dropped**, exactly
+    /// as [`disposition`] filters and [`rearm_waiting_flows`] filters. A flow whose
+    /// intent the channel refused never reached this node pass, so the pass's
+    /// verdict is not an answer to anything it asked: labelling it `Committed`
+    /// claims a close that never happened, and a terminal latch may never re-arm
+    /// (§14.6), so the label would also take away the re-arm the flow keeps for the
+    /// next publication.
+    #[test]
+    fn a_scope_outcome_skips_a_flow_whose_intent_the_channel_refused() {
+        let scope = node_scope(7_702, "hk");
+        let (_guard, queued) = register_flow(node_meta(7_702, "hk"));
+        let (_guard, refused) = register_flow(node_meta(7_702, "hk"));
+        let t0 = Instant::now();
+        for c in [&queued, &refused] {
+            c.mark_breach(Trigger::NoResponse);
+            assert!(c.arm_probe(t0), "both flows asked for a reset");
+        }
+        // One of the two sends found no room in the channel (§14.6).
+        refused.note_dropped_intent();
+        assert!(refused.grace().pending_dropped);
+
+        assert_eq!(
+            note_scope_outcome(&scope, FlowLatch::Committed, t0),
+            1,
+            "only the flow whose intent arrived is this pass's to label"
+        );
+        assert_eq!(queued.grace().latch, FlowLatch::Committed, "the pass acted on that one");
+        let after = refused.grace();
+        assert_eq!(after.latch, FlowLatch::ProbePending, "a refused intent is not answered by a verdict");
+        assert!(after.pending_dropped, "and keeps the marker §14.6's re-arm is keyed on");
+    }
+
+    /// Review 08 P3: the terminal guard (§14.6) belongs to the abandon path as much
+    /// as to `note_outcome`. Rewriting an existing verdict to `Abandoned` denies a
+    /// close that did happen, and re-stamping `latched_at` restarts the residency
+    /// clock §19.3 ages a terminal latch on.
+    #[test]
+    fn abandon_flow_never_rewrites_a_verdict_or_its_clock() {
+        let late = Instant::now() + Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let terminal = [
+            FlowLatch::NoAlternative,
+            FlowLatch::Committed,
+            FlowLatch::GateRefused,
+            FlowLatch::HostsFailed,
+            FlowLatch::StaleGeneration,
+            FlowLatch::Abandoned,
+        ];
+        for existing in terminal {
+            let (_guard, control) = register_flow(smart_meta("abandon-hold.example"));
+            let at = Instant::now() - Duration::from_secs(1);
+            seed_grace(&control, GraceState {
+                latch: existing,
+                latched_at: Some(at),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: false,
+            });
+            let before = control.grace();
+            assert!(abandon_flow(control.meta.id, late), "the flow is still registered");
+            assert_eq!(
+                control.grace(),
+                before,
+                "a {existing:?} flow is not relabelled Abandoned, clock included",
+            );
+        }
+        // The same call still abandons a flow that has no verdict, and stamps its
+        // clock: the guard above is terminal-only, not a frozen latch.
+        let (_guard, waiting) = register_flow(smart_meta("abandon-hold.example"));
+        let t0 = Instant::now();
+        assert!(waiting.arm_probe(t0));
+        assert!(abandon_flow(waiting.meta.id, late));
+        let after = waiting.grace();
+        assert_eq!(after.latch, FlowLatch::Abandoned);
+        assert_eq!(after.latched_at, Some(late), "a nonterminal flow's stamp moves");
+    }
+
+    #[test]
+    fn a_terminal_latch_never_re_arms() {
+        // §14.6 / test 28, 29: no intents, no probes, no gate steps; a quiet
+        // tick does not re-arm and `healthy` stays one-way.
+        let (_guard, control) = register_flow(smart_meta("terminal.example"));
+        control.mark_breach(Trigger::NoResponse);
+        seed_grace(&control, GraceState { latch: FlowLatch::Abandoned, ..fresh_grace(FlowLatch::Abandoned) });
+        for _ in 0..3 {
+            control.clear_current();
+            assert!(!control.arm_probe(Instant::now()), "a terminal latch never emits");
+        }
+        assert!(!control.is_healthy(), "healthy stays one-way");
+        // Only a verified commit puts it back on the grace path (§10.2).
+        control.mark_superseded(SupersedeReason::Preference, Instant::now());
+        assert!(control.arm_probe(Instant::now()), "a re-mark re-arms the grace path, not the intent");
+    }
+
+    #[test]
+    fn the_probe_pending_clock_expires_at_ninety_seconds() {
+        let (_guard, control) = register_flow(smart_meta("pending-clock.example"));
+        let t0 = Instant::now();
+        assert!(!control.probe_pending_overdue(t0), "not pending yet");
+        assert!(control.arm_probe(t0));
+        assert!(!control.probe_pending_overdue(t0 + Duration::from_millis(PROBE_PENDING_MAX_MS - 1)));
+        assert!(control.probe_pending_overdue(t0 + Duration::from_millis(PROBE_PENDING_MAX_MS)));
+    }
+
+    /// The 90 s bound is only the **unmarked** predicate. §14.5 lets a marked
+    /// flow emit without clearing its mark, so a marked waiter really does sit at
+    /// `ProbePending` — and §19.3 ages it on the pool's 300 s silence clock, never
+    /// on this one.
+    #[test]
+    fn a_marked_probe_pending_flow_ignores_the_ninety_second_bound() {
+        let (_guard, control) = register_flow(smart_meta("marked-clock.example"));
+        let t0 = Instant::now();
+        control.mark_superseded(SupersedeReason::Preference, t0);
+        assert!(control.arm_probe(t0), "a marked flow may still emit an intent");
+        let g = control.grace();
+        assert_eq!(g.latch, FlowLatch::ProbePending, "and the emit moved the latch");
+        assert!(g.marked(), "without touching the mark");
+        assert!(
+            !control.probe_pending_overdue(t0 + Duration::from_millis(PROBE_PENDING_MAX_MS)),
+            "the marked waiter never turns overdue on the 90 s clock",
+        );
+    }
+
+    #[test]
+    fn the_publication_wake_rearms_a_dropped_intent_once() {
+        // §14.6 / test 35: the publication is what re-arms it, once.
+        let (_guard, control) = register_flow(smart_meta("wake.example"));
+        let t0 = Instant::now();
+        assert!(control.arm_probe(t0));
+        control.note_dropped_intent();
+        assert!(control.grace().pending_dropped);
+        let slot = round_slot(9, &[], Some(none()));
+        assert_eq!(publication_wake("A", "wake.example", &slot, t0 + Duration::from_secs(4)), 1);
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::Normal, "back to the pre-emit latch");
+        assert!(!after.pending_dropped);
+        assert!(control.arm_probe(t0 + Duration::from_secs(5)), "re-armed: it may ask once more");
+    }
+
+    #[test]
+    fn the_wake_leaves_a_covered_flow_and_other_domains_alone() {
+        let (_guard, control) = register_flow(smart_meta("wake-covered.example"));
+        let (_guard, neighbour) = register_flow(smart_meta("wake-other.example"));
+        let t0 = Instant::now();
+        assert!(control.arm_probe(t0));
+        assert!(neighbour.arm_probe(t0));
+        let slot = round_slot(7, &[control.meta.id], Some(alt()));
+        assert_eq!(publication_wake("A", "wake-covered.example", &slot, t0), 1);
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending, "the pass's arm labels it");
+        assert_eq!(neighbour.grace().latch, FlowLatch::ProbePending, "another domain is untouched");
+    }
+
+    /// §14.4/§15.4: when the pass's wait expires, the arm that would label these
+    /// flows is gone, so the expiry re-arms them itself — back to the pre-emit
+    /// latch, never a verdict, never a close. Without this a covered flow whose
+    /// round answers late stays unlabelled until §19.3 sweeps it closed.
+    #[test]
+    fn a_pass_that_gave_up_on_its_round_rearms_its_waiting_flows() {
+        let domain = "pass-expired.example";
+        let t0 = Instant::now();
+        let mark = t0 - Duration::from_secs(30);
+        let (_guard, waiting) = register_flow(smart_meta(domain));
+        let (_guard, marked) = register_flow(smart_meta(domain));
+        let (_guard, dropped) = register_flow(smart_meta(domain));
+        let (_guard, resting) = register_flow(smart_meta(domain));
+        let (_guard, verdicted) = register_flow(smart_meta(domain));
+        let (_guard, neighbour) = register_flow(smart_meta("pass-expired-neighbour.example"));
+
+        assert!(waiting.arm_probe(t0));
+        assert!(marked.arm_probe(t0));
+        seed_grace(&marked, GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(t0),
+            superseded_at: Some(mark),
+            supersede_reason: Some(SupersedeReason::Failure),
+            pending_dropped: false,
+        });
+        assert!(dropped.arm_probe(t0));
+        dropped.note_dropped_intent();
+        seed_grace(&verdicted, fresh_grace(FlowLatch::NoAlternative));
+        assert!(neighbour.arm_probe(t0));
+        assert_eq!(resting.grace().latch, FlowLatch::Normal, "it never asked");
+
+        let late = t0 + Duration::from_millis(20_000);
+        assert_eq!(
+            rearm_waiting_flows("A", domain, late),
+            2,
+            "the two flows resting on the row's round go back to their pre-emit latch"
+        );
+        assert_eq!(waiting.grace().latch, FlowLatch::Normal, "an expired wait is not a verdict");
+        assert!(waiting.arm_probe(late), "and it is free to ask again");
+        let after = marked.grace();
+        assert_eq!(after.latch, FlowLatch::Superseded, "a marked flow lands back on its mark");
+        assert_eq!(after.superseded_at, Some(mark), "with the mark clock untouched");
+        assert_eq!(
+            dropped.grace().latch,
+            FlowLatch::ProbePending,
+            "§14.6 keeps the dropped intent for its one publication re-arm"
+        );
+        assert_eq!(verdicted.grace().latch, FlowLatch::NoAlternative, "a verdict already given stands");
+        assert_eq!(resting.grace().latch, FlowLatch::Normal, "a flow that never asked is untouched");
+        assert_eq!(neighbour.grace().latch, FlowLatch::ProbePending, "another row is another round");
+    }
+
+    /// P2: the re-arm must be paired with leaving the join set. A re-armed flow
+    /// that stayed in it is §14.3-coverable by the very round it stopped waiting
+    /// on, and that round's late publication then labels it — the wake applies a
+    /// terminal `NoAlternative` to a `Normal` flow, and the pass's own labelling
+    /// walk finds it again. The re-armed id must be gone from the live slot.
+    #[test]
+    fn a_pass_that_gave_up_takes_its_flows_out_of_the_rounds_join_set() {
+        let domain = "rearm-leave.example";
+        let t0 = Instant::now();
+        let (_guard, waiting) = register_flow(smart_meta(domain));
+        let id = waiting.meta.id;
+        assert!(waiting.arm_probe(t0));
+        // A running round the flow joined, seeded the way `join_round` writes it.
+        crate::probe::round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                ("A".to_string(), domain.to_string()),
+                round_slot(7, &[id], None),
+            );
+
+        let late = t0 + Duration::from_millis(crate::probe::PROBE_PASS_BUDGET_MS + 1);
+        assert_eq!(rearm_waiting_flows("A", domain, late), 1);
+        assert_eq!(waiting.grace().latch, FlowLatch::Normal, "the wait is over, so is the coverage");
+        let slot = crate::probe::round_outcome("A", domain).expect("the round keeps running");
+        assert!(!slot.join_set.contains(&id), "the round no longer owes the re-armed flow anything");
+        assert!(slot.running(), "and giving up does not finish the round either");
+
+        // The late verdict lands for real: publication fires the wake, and the
+        // re-armed flow stays resting.
+        let published = crate::probe::publish_round_outcome("A", domain, none(), 0, slot.token())
+            .expect("the running round gets to answer its remaining joiners");
+        assert_eq!(
+            note_round_outcome(&published, FlowLatch::NoAlternative, late),
+            0,
+            "the join-set walk no longer names the re-armed flow"
+        );
+        assert_eq!(waiting.grace().latch, FlowLatch::Normal, "the wake had no coverage to apply");
+        crate::probe::round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&("A".to_string(), domain.to_string()));
+    }
+
+    /// §19.3: two residency clocks, not one. An **unmarked** `ProbePending` row is
+    /// sweep-eligible past `PROBE_PENDING_MAX_MS` (90 s); once the same row is
+    /// marked it ages on the pool's silence clock, `LATCHED_FLOW_MAX_MS` (300 s),
+    /// and the 90 s number says nothing about it.
+    #[test]
+    fn a_marked_probe_pending_row_ages_on_the_300s_clock_not_the_90s_one() {
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        // One clock reading for all three rows: sweeping at a later instant would
+        // reach across the registry into flows other cells are holding open.
+        let t0 = Instant::now();
+        let pending91 = t0 - Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000);
+        let mark301 = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let seed = |control: &FlowControl, latched_at: Instant, marked_at: Option<Instant>| {
+            seed_grace(control, GraceState {
+                latch: FlowLatch::ProbePending,
+                latched_at: Some(latched_at),
+                superseded_at: marked_at,
+                supersede_reason: marked_at.map(|_| SupersedeReason::Failure),
+                pending_dropped: false,
+            });
+        };
+        let (g_unmarked, unmarked) = register_flow(pool_meta("sweep-90s.example", "direct", 7));
+        seed(&unmarked, pending91, None);
+        let (g_recent, recent) = register_flow(pool_meta("sweep-marked-91s.example", "direct", 7));
+        seed(&recent, pending91, Some(pending91));
+        let (g_ancient, ancient) = register_flow(pool_meta("sweep-marked-301s.example", "direct", 7));
+        seed(&ancient, pending91, Some(mark301));
+
+        assert!(sweep_latched(t0, RESET_CAP) >= 2);
+        assert!(unmarked.cancel_issued(), "91 s of unmarked waiting is sweep-eligible");
+        assert!(!recent.cancel_issued(), "91 s of marked waiting is not: its bound is 300 s");
+        assert!(
+            ancient.cancel_issued(),
+            "silent for 301 s since the mark, the pool's clock closes it"
+        );
+        drop((g_unmarked, g_recent, g_ancient));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn identity_move_means_only_the_five_user_fields() {
+        // §13 / test 33, 34: an engine transition moves `selection_rev` alone and
+        // is never an identity move.
+        let base = smart_meta("identity.example").identity.clone();
+        let moves: [(&str, ProbeIdentity, bool); 7] = [
+            ("the engine re-ranked the row", ProbeIdentity { selection_rev: 9, route: Some(RouteId { state: sv_smart::State::ForceV4, pin_fp: 8 }), ..base.clone() }, false),
+            ("the method changed", ProbeIdentity { method: sv_smart::Method::Http, ..base.clone() }, true),
+            ("the request was edited", ProbeIdentity { request: "/api/v2".into(), ..base.clone() }, true),
+            ("the resolved target moved", ProbeIdentity { target: "other.example".into(), ..base.clone() }, true),
+            ("the port changed", ProbeIdentity { port: 8443, ..base.clone() }, true),
+            ("tls was turned off", ProbeIdentity { tls: false, ..base.clone() }, true),
+            ("the node moved under it", ProbeIdentity { node: Some("hk".into()), endpoint_fp: 9, group: Some(3), ..base.clone() }, false),
+        ];
+        for (why, other, moved) in moves {
+            assert_eq!(base.same_user_request(&other), !moved, "{why}");
+        }
+    }
+
+    #[test]
+    fn an_intent_carries_the_identity_it_was_dialled_under() {
+        // §13: every ResetIntent carries the identity, stamped at emit.
+        let (_guard, control) = register_flow(smart_meta("intent-identity.example"));
+        let before = crate::probe::now_ms();
+        let intent = reset_intent(&control.meta, Trigger::NoResponse, before + 5);
+        match intent {
+            ResetIntent::NoResponse(scope, identity) => {
+                assert!(matches!(scope, ResetScope::Smart { .. }), "{scope:?}");
+                assert_eq!(identity.id, control.meta.id);
+                assert_eq!(identity.profile, "A");
+                assert_eq!(identity.domain, "intent-identity.example");
+                assert_eq!(identity.selection_rev, 7);
+                assert_eq!((identity.port, identity.tls), (443, true));
+                assert_eq!(identity.method, sv_smart::Method::Tls);
+                assert_eq!(identity.target, "intent-identity.example");
+                assert_eq!(identity.route, Some(RouteId { state: sv_smart::State::Free, pin_fp: 4 }));
+                assert_eq!(identity.intent_at, before + 5, "intent_at is the emit clock");
+            }
+            other => panic!("expected a no-response smart intent, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_breached_flow_emits_one_intent_and_waits_for_the_round() {
+        // §15.1: the first breach arms the latch and emits; a second breach on
+        // the same flow is silence (§14.5's second row).
+        let t0 = Instant::now();
+        let stuck = sample(10_000, 8192, 100, 200);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(60));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta("one-intent.example"));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let source = FixedSource::new(stuck);
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("a stalled copy stays open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(2_200)) => {}
+        }
+        match rx.try_recv().expect("the stall must emit an intent") {
+            ResetIntent::Smart(ResetScope::Smart { domain, .. }, identity) => {
+                assert_eq!(domain, "one-intent.example");
+                assert!(identity.intent_at > 0, "the intent stamps the clock it waits on");
+            }
+            other => panic!("an in-flight stall on a smart flow must emit a smart intent, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "the latch, not a timer, is the one-per-flow bound");
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending);
+        control.cancel();
+    }
+
     #[test]
     fn the_last_sample_survives_a_byte_only_breach() {
         // The panel wants RTT/in-flight/retransmits when the flow closes, so
@@ -1895,5 +3931,657 @@ mod tests {
         assert_eq!(w.observe(&stuck, t0 + Duration::from_secs(60)), Trigger::NoResponse);
         let s = w.last_sample().expect("the sample is kept for the caller");
         assert_eq!((s.rtt_us, s.bytes_in_flight, s.bytes_retrans), (12_345, 8192, 77));
+    }
+
+    // ---- Task 12: the superseded pool and the 1 s reaper (§10.3) ----
+
+    /// A smart-managed direct flow of profile `A` under `domain`, dialled at row
+    /// rev `rev`, with `via` as the origin filter's input.
+    fn pool_meta(domain: &str, via: &'static str, rev: u64) -> FlowMeta {
+        let mut m = smart_meta(domain);
+        m.via = via;
+        m.identity.selection_rev = rev;
+        m
+    }
+
+    /// The route these cells tell `pool_superseded` a commit published: the
+    /// fixture flow's own dialled identity route. So a flow dialled at the
+    /// commit's rev is current, and the rev half of §10.2's mismatch is what does
+    /// the work here; the route half is exercised by the probe-side cells, where
+    /// the route comes from the row the round committed.
+    fn published_route() -> RouteId {
+        smart_meta("published-route.example").identity.route.expect("the fixture carries its route")
+    }
+
+    /// The pool has no scope — it is one process-wide map keyed by flow id — so
+    /// every test that reads it owns one lock and starts from an empty pool.
+    fn pool_serial() -> std::sync::MutexGuard<'static, ()> {
+        pool_test_lock()
+    }
+
+    fn pool_entry(id: u64) -> Option<SupersededEntry> {
+        pool().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
+    }
+
+    #[test]
+    fn a_verified_commit_pools_the_stale_direct_flows_and_closes_nothing() {
+        // §10.2 + design 39/44: marking is not closing, the origin filter is
+        // absolute, and nothing in the pool path touches the gate.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-mark.example";
+        let t0 = Instant::now();
+        let (g_stale, stale) = register_flow(pool_meta(domain, "direct", 7));
+        let (g_fresh, fresh) = register_flow(pool_meta(domain, "direct", 9));
+        let (g_tunnel, tunnel) = register_flow(pool_meta(domain, "node", 7));
+        let (g_reject, reject) = register_flow(pool_meta(domain, "reject", 7));
+        let (g_other, other) = register_flow(pool_meta("pool-mark-other.example", "direct", 7));
+
+        let gate = ResetGate::default();
+        let key = format!("smart:A:{domain}");
+        assert!(gate.ready(&key, t0), "the ladder starts untouched");
+
+        let n = pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0);
+        assert_eq!(n, 1, "only the stale direct-origin flow of this domain");
+        let grace = stale.grace();
+        assert_eq!(grace.latch, FlowLatch::Superseded);
+        assert_eq!(grace.supersede_reason, Some(SupersedeReason::Failure));
+        assert_eq!(grace.superseded_at, Some(t0), "the mark and its stamp are one snapshot");
+        for c in [&fresh, &tunnel, &reject, &other] {
+            assert!(
+                !c.grace().marked(),
+                "via={} rev={} is outside the marking rule",
+                c.meta.via,
+                c.meta.identity.selection_rev,
+            );
+        }
+
+        let entry = pool_entry(stale.meta.id).expect("the stale flow is pooled");
+        assert_eq!(
+            (entry.id, entry.rev, entry.reason),
+            (stale.meta.id, 9, SupersedeReason::Failure),
+        );
+        assert_eq!(entry.superseded_at, t0);
+        assert_eq!(entry.payload_at, stale.payload_at(), "the entry copies the mirror");
+
+        for c in [&stale, &fresh, &tunnel, &reject, &other] {
+            assert!(!c.cancel_issued(), "no commit site closes a flow");
+        }
+        // §10.3 step 0 (D32): neither `ready()` nor `commit()` is reachable from
+        // the pool, so the domain's cooldown is exactly what it was before.
+        assert!(gate.ready(&key, t0 + Duration::from_secs(1)), "pooling spent no ladder step");
+
+        drop((g_stale, g_fresh, g_tunnel, g_reject, g_other));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn five_stale_established_flows_close_on_one_scan_the_shipped_primitive_cannot() {
+        // §10.1 + design 40/68(c): the five `.10.66` sockets are healthy, idle and
+        // established. `cancel_unhealthy_scope` refuses them; the reaper never
+        // asks, and it needs neither the flow's tick nor a gate token.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-five.example";
+        let t0 = Instant::now();
+        let mut guards = Vec::new();
+        let mut flows = Vec::new();
+        for _ in 0..5 {
+            let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+            guards.push(g);
+            flows.push(c);
+        }
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), 5);
+        let scope = ResetScope::Smart {
+            domain: domain.into(),
+            profile: "A".into(),
+            route: RouteId { state: sv_smart::State::Free, pin_fp: 4 },
+        };
+        assert_eq!(
+            cancel_unhealthy_scope(&scope, RESET_CAP),
+            0,
+            "every one of them is still healthy, so the shipped primitive reaches none",
+        );
+        assert!(flows.iter().all(|c| c.is_healthy()));
+
+        let before = reaper_stats();
+        let closed = reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS), RESET_CAP);
+        assert_eq!(closed, 5, "one scan closes all five, and the cap is not reached");
+        assert!(flows.iter().all(|c| c.cancel_issued()));
+        assert!(pool().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        let after = reaper_stats();
+        assert_eq!(after.closed - before.closed, 5);
+        assert_eq!(after.deferred_by_cap - before.deferred_by_cap, 0);
+        drop(guards);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_stamp_rule_reads_the_entry_rev_not_the_live_row() {
+        // §10.2 (P2): a re-mark at the entry's own rev keeps the grace clock, a
+        // newer rev refreshes it, and an older receipt never overwrites a newer
+        // stamp. Nothing here reads `Domain::selection_rev`.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-rev.example";
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        let t0 = Instant::now();
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Preference, t0), 1);
+        let first = pool_entry(c.meta.id).expect("pooled").superseded_at;
+
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(
+            pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t1),
+            1,
+            "the same rev re-marks the same entry, it does not add a second",
+        );
+        let again = pool_entry(c.meta.id).expect("still one entry");
+        assert_eq!(again.superseded_at, first, "a same-rev re-mark cannot push the grace clock out");
+        assert_eq!(again.rev, 9);
+        assert_eq!(again.reason, SupersedeReason::Failure, "the newer commit names the route change");
+        assert_eq!(c.grace().superseded_at, Some(first), "and the field agrees with the entry");
+
+        let t2 = t0 + Duration::from_secs(12);
+        pool_superseded("A", domain, 11, published_route(), SupersedeReason::Failure, t2);
+        let bumped = pool_entry(c.meta.id).expect("still one entry");
+        assert_eq!((bumped.rev, bumped.superseded_at), (11, t2), "a newer commit restarts the grace");
+
+        let t3 = t0 + Duration::from_secs(20);
+        pool_superseded("A", domain, 10, published_route(), SupersedeReason::Failure, t3);
+        let late = pool_entry(c.meta.id).expect("still one entry");
+        assert_eq!((late.rev, late.superseded_at), (11, t2), "a receipt from an older round changes nothing");
+        assert_eq!(c.grace().superseded_at, Some(t2), "nor does it move the field");
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn payload_progress_keeps_a_pooled_flow_and_moves_its_clock() {
+        // §10.3 decision 2 + design 42/76: application bytes in either direction
+        // restart the silence clock, and the entry keeps the newest mirror.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-progress.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        pool_superseded("A", domain, 9, published_route(), SupersedeReason::Preference, t0);
+        let active_at = t0 + Duration::from_millis(19_000);
+        c.note_payload_at(Some(active_at));
+
+        let closed = reap_superseded(t0 + Duration::from_millis(21_000), RESET_CAP);
+        assert_eq!(closed, 0, "a flow that carried payload after the commit is not due");
+        assert!(!c.cancel_issued());
+        let entry = pool_entry(c.meta.id).expect("still pooled");
+        assert_eq!(entry.payload_at, Some(active_at), "the scan stored the newer mirror");
+
+        let closed = reap_superseded(active_at + Duration::from_millis(SUPERSEDED_GRACE_MS + 1_000), RESET_CAP);
+        assert_eq!(closed, 1, "silence for grace plus one scan closes it, ~t0+40 s");
+        assert!(c.cancel_issued());
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_cap_defers_a_due_flow_to_the_next_scan_and_no_ladder_stands_in_front() {
+        // §10.3 steps 4-5 + design 43/75: the cap is the only thing that holds a
+        // due entry back, the deferred entry stays pooled with its clocks, and a
+        // `smart:` token the emergency pass already spent cannot delay a close.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let older = "pool-cap-a.example";
+        let newer = "pool-cap-b.example";
+        let t0 = Instant::now();
+        let (g_a, a) = register_flow(pool_meta(older, "direct", 7));
+        let (g_b, b) = register_flow(pool_meta(newer, "direct", 7));
+        pool_superseded("A", older, 9, published_route(), SupersedeReason::Failure, t0);
+        pool_superseded("A", newer, 9, published_route(), SupersedeReason::Failure, t0 + Duration::from_secs(3));
+
+        let gate = ResetGate::default();
+        let key = format!("smart:A:{older}");
+        let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 3_001);
+        gate.commit(&key, scan);
+        assert!(!gate.ready(&key, scan), "the §15 pass is inside its cooldown");
+
+        let before = reaper_stats();
+        assert_eq!(reap_superseded(scan, 1), 1, "one close per scan, oldest superseded_at first");
+        assert!(a.cancel_issued(), "the older supersession is the victim, on the domain whose cooldown is spent");
+        assert!(!b.cancel_issued(), "the cap holds this one back");
+        let held = pool_entry(b.meta.id).expect("a deferred entry stays pooled");
+        assert_eq!(held.superseded_at, t0 + Duration::from_secs(3), "with its clocks intact");
+        assert_eq!(reaper_stats().deferred_by_cap - before.deferred_by_cap, 1);
+
+        let next = scan + Duration::from_millis(REAPER_SCAN_MS);
+        assert_eq!(reap_superseded(next, 1), 1, "and it is examined again on the very next scan");
+        assert!(b.cancel_issued(), "a pooled close never waits on a cooldown");
+        assert!(!gate.ready(&key, next), "and the pool path spent nothing on it");
+        drop((g_a, g_b));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn an_ended_or_already_cancelled_flow_leaves_the_pool_without_a_decision() {
+        // §10.3 decision 1 + design 78: an entry leaves by ending or by an
+        // already-issued cancel, and the pool keeps no handle for a dead flow.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let (g_end, ended) = register_flow(pool_meta("pool-cancelled.example", "direct", 7));
+        let (g_gone, _gone) = register_flow(pool_meta("pool-ended.example", "direct", 7));
+        pool_superseded("A", "pool-cancelled.example", 9, published_route(), SupersedeReason::Failure, t0);
+        pool_superseded("A", "pool-ended.example", 9, published_route(), SupersedeReason::Failure, t0);
+        assert_eq!(superseded_pool_stats(t0).entries, 2);
+
+        // The flow's own scope ended: `FlowGuard`'s drop called `unregister_flow`.
+        drop(g_gone);
+        // And this one was closed by an earlier scan.
+        ended.cancel();
+
+        let before = reaper_stats();
+        let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1);
+        assert_eq!(reap_superseded(scan, RESET_CAP), 0, "a gone flow is removed, not decided");
+        assert_eq!(superseded_pool_stats(scan).entries, 0, "the pool holds no Arc for a dead flow");
+        assert!(reaper_stats().dropped_ended - before.dropped_ended >= 2);
+        drop(g_end);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_liveness_test_is_the_tcp_state_and_not_the_rtt() {
+        // §10.3 (B1) + design 68(d): ESTABLISHED with `rtt_us: 0` is the
+        // incident's own shape and is closable; a socket that is no longer
+        // ESTABLISHED is ended by its own copy loop, never by the reaper.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let (g_idle, idle) = register_flow(pool_meta("pool-state4.example", "direct", 7));
+        let (g_closing, closing) = register_flow(pool_meta("pool-state5.example", "direct", 7));
+        let no_rtt = TcpSample {
+            state: 4, rtt_us: 0, bytes_in_flight: 0,
+            bytes_retrans: 0, timeout_episodes: 0, bytes_in: 0, bytes_out: 0,
+        };
+        // `TcpSample::state` is a `TCPSTATE`: 4 = ESTABLISHED, 5 = FIN_WAIT_1.
+        // (`MIB_TCP_STATE`, which numbers ESTABLISHED as 5, is a different enum.)
+        let fin_wait = TcpSample { state: 5, rtt_us: 9_000, ..no_rtt };
+        idle.note_established(crate::tcpinfo::tcp_established(&no_rtt));
+        closing.note_established(crate::tcpinfo::tcp_established(&fin_wait));
+        assert!(
+            !crate::tcpinfo::established(&no_rtt),
+            "the blame path still refuses a sample that measured no RTT",
+        );
+        assert!(idle.established() && !closing.established());
+
+        pool_superseded("A", "pool-state4.example", 9, published_route(), SupersedeReason::Failure, t0);
+        pool_superseded("A", "pool-state5.example", 9, published_route(), SupersedeReason::Failure, t0);
+        let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1);
+        assert_eq!(reap_superseded(scan, RESET_CAP), 1);
+        assert!(
+            idle.cancel_issued(),
+            "state 4 with rtt_us 0 is still a live socket, which is the whole liveness test",
+        );
+        assert!(!closing.cancel_issued(), "FIN_WAIT_1 is not closed by the reaper");
+        assert!(pool_entry(closing.meta.id).is_some(), "a not-due entry stays pooled");
+        drop((g_idle, g_closing));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn a_mirror_that_advanced_since_the_stored_clock_is_kept() {
+        // §10.3 (P7) + design 77: the scan re-reads the mirror at the decision
+        // point, so a payload arrival the entry has not stored yet saves the flow.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-race.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0);
+        let active_at = t0 + Duration::from_millis(19_000);
+        c.note_payload_at(Some(active_at));
+        let scan = t0 + Duration::from_millis(21_000);
+        assert_eq!(
+            reap_superseded(scan, RESET_CAP),
+            0,
+            "no flow whose mirror advanced past the stored instant is closed",
+        );
+        assert_eq!(pool_entry(c.meta.id).expect("kept").payload_at, Some(active_at));
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn a_pool_insert_at_the_bound_keeps_the_mark_for_the_residency_sweep() {
+        // §10.3 (P4) + design 79 + §19.3 (P5): the refusal path is closed, not
+        // fatal. The mark stays, so the marked-but-unpooled flow is owned by the
+        // residency sweep's silence clock — swept at 300 s, never stranded.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-bound.example";
+        // The mark is stamped 301 s behind the wall clock so the sweep calls
+        // below straddle LATCHED_FLOW_MAX_MS against real time, the same way
+        // §19.3's own sweep test does.
+        let t_mark = Instant::now() - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let (g_a, a) = register_flow(pool_meta(domain, "direct", 7));
+        let (g_b, b) = register_flow(pool_meta(domain, "direct", 7));
+        let n = pool_superseded_bounded("A", domain, 9, published_route(), SupersedeReason::Failure, t_mark, 1);
+        assert_eq!(n, 1, "one entry fits");
+        assert_eq!(superseded_pool_stats(t_mark).entries, 1);
+        let refused = if pool_entry(a.meta.id).is_some() { &b } else { &a };
+        assert_eq!(
+            [&a, &b].iter().filter(|c| c.grace().marked()).count(),
+            2,
+            "the refused flow keeps its mark",
+        );
+        let g = refused.grace();
+        assert_eq!(g.latch, FlowLatch::Superseded, "the label stays for the sweep to read");
+        assert_eq!(g.superseded_at, Some(t_mark), "the mark's stamp is the sweep's anchor");
+        assert!(pool_entry(refused.meta.id).is_none(), "and it is not in the pool");
+        assert!(!refused.cancel_issued(), "the refusal itself closes nothing");
+        sweep_latched(t_mark + Duration::from_millis(LATCHED_FLOW_MAX_MS - 1_000), RESET_CAP);
+        assert!(!refused.cancel_issued(), "inside the bound the sweep leaves it open");
+        assert!(sweep_latched(t_mark + Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000), RESET_CAP) >= 1);
+        assert!(refused.cancel_issued(), "silent past LATCHED_FLOW_MAX_MS, the sweep closes it");
+        drop((g_a, g_b));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn thirty_three_silent_entries_take_two_scans_and_the_residual_is_not_relabelled() {
+        // design 71: one scan closes `RESET_CAP` and leaves the 33rd pooled — same
+        // entry, same `superseded_at`, not `Committed`, not swept — and the very
+        // next scan, 1 s later in the real loop, closes that one too.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-cap33.example";
+        let t0 = Instant::now();
+        let mut guards = Vec::new();
+        let mut flows = Vec::new();
+        for _ in 0..RESET_CAP + 1 {
+            let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+            guards.push(g);
+            flows.push(c);
+        }
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Preference, t0), RESET_CAP + 1);
+
+        let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1);
+        let before = reaper_stats();
+        assert_eq!(reap_superseded(scan, RESET_CAP), RESET_CAP, "one scan closes the cap, no more");
+        let closed = flows.iter().filter(|c| c.cancel_issued()).count();
+        assert_eq!(closed, RESET_CAP);
+        let residual = flows.iter().find(|c| !c.cancel_issued()).expect("one flow is left pooled");
+        let held = pool_entry(residual.meta.id).expect("and it stays pooled");
+        assert_eq!(held.superseded_at, t0, "with its clocks intact");
+        assert_eq!(residual.grace().latch, FlowLatch::Superseded, "the cap residual is not relabelled Committed");
+        assert_eq!(reaper_stats().deferred_by_cap - before.deferred_by_cap, 1);
+
+        assert_eq!(reap_superseded(scan + Duration::from_millis(REAPER_SCAN_MS), RESET_CAP), 1);
+        assert!(residual.cancel_issued(), "the next scan closes it");
+        drop(guards);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_pool_stays_inside_the_flow_cap() {
+        // §10.3 / design 79: the pool is keyed by flow id and can only hold
+        // registry-resident flows, so 512 is its bound by construction — and the
+        // defensive refusal keeps the mark, leaving exactly one marked-but-
+        // unpooled flow for §19.3's sweep to own.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-cap512.example";
+        let cap = crate::relay::MAX_CONCURRENT_FLOWS;
+        let t0 = Instant::now();
+        let mut guards = Vec::new();
+        let mut flows = Vec::new();
+        for _ in 0..cap + 1 {
+            let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+            guards.push(g);
+            flows.push(c);
+        }
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), cap);
+        assert_eq!(superseded_pool_stats(t0).entries, cap, "entries.len() <= MAX_CONCURRENT_FLOWS");
+        let pooled = pool().lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            flows.iter().filter(|c| c.grace().marked() && !pooled.contains_key(&c.meta.id)).count(),
+            1,
+            "the refused insert keeps its mark, outside the pool",
+        );
+        drop(pooled);
+        drop(guards);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn the_residency_sweep_closes_latched_flows_and_never_touches_the_pool() {
+        // §19.3 + design 81: one pass per scan, one intent per latch, a cap on
+        // closes, and a pooled flow is the reaper's business only.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let resident = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let pending_old = t0 - Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000);
+        let mut guards = Vec::new();
+        let mut due = Vec::new();
+        for (i, latch) in [
+            FlowLatch::NoAlternative,
+            FlowLatch::Committed,
+            FlowLatch::GateRefused,
+            FlowLatch::HostsFailed,
+            FlowLatch::StaleGeneration,
+            FlowLatch::Abandoned,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (g, c) = register_flow(pool_meta(&format!("sweep-{i}.example"), "direct", 7));
+            seed_grace(&c, GraceState {
+                latch,
+                latched_at: Some(resident),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: false,
+            });
+            guards.push(g);
+            due.push(c);
+        }
+        // Both ProbePending rows: the dropped intent, and the N2 backstop.
+        for dropped in [true, false] {
+            let (g, c) = register_flow(pool_meta(&format!("sweep-pending-{dropped}.example"), "direct", 7));
+            seed_grace(&c, GraceState {
+                latch: FlowLatch::ProbePending,
+                latched_at: Some(pending_old),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: dropped,
+            });
+            guards.push(g);
+            due.push(c);
+        }
+        // Never swept: Normal, a fresh ProbePending, and the pooled flow whose
+        // residency clock is already overdue.
+        let (g_normal, normal) = register_flow(pool_meta("sweep-normal.example", "direct", 7));
+        let (g_young, young) = register_flow(pool_meta("sweep-young.example", "direct", 7));
+        seed_grace(&young, GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(t0 - Duration::from_millis(PROBE_PENDING_MAX_MS - 1_000)),
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: false,
+        });
+        let (g_pooled, pooled) = register_flow(pool_meta("sweep-pooled.example", "direct", 7));
+        pool_superseded("A", "sweep-pooled.example", 9, published_route(), SupersedeReason::Failure, t0);
+        seed_grace(&pooled, GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(pending_old),
+            superseded_at: Some(t0),
+            supersede_reason: Some(SupersedeReason::Failure),
+            pending_dropped: false,
+        });
+
+        let closed = sweep_latched(t0, RESET_CAP);
+        assert!(closed >= due.len(), "the six terminal latches plus both ProbePending rows close, got {closed}");
+        for c in &due {
+            assert!(c.cancel_issued(), "a {} latch past its bound is swept", c.grace().latch.label());
+        }
+        for c in [&normal, &young, &pooled] {
+            assert!(!c.cancel_issued(), "a {} latch is not swept", c.grace().latch.label());
+        }
+        assert_eq!(
+            pooled.grace().latch,
+            FlowLatch::ProbePending,
+            "the sweep never relabels a pooled flow, and never reaps it either",
+        );
+        assert!(pool_entry(pooled.meta.id).is_some(), "the pool still owns it");
+        drop(guards);
+        drop((g_normal, g_young, g_pooled));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn a_marked_but_unpooled_flow_is_swept_on_the_pool_s_silence_predicate() {
+        // §19.3 (P5): the refusal path's flow and the overdue `ProbePending` row
+        // share the pool's clock, so a flow that resumed carrying payload is not
+        // swept despite 90 s of `ProbePending`.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let mark = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let (g_busy, busy) = register_flow(pool_meta("sweep-busy.example", "direct", 7));
+        seed_grace(&busy, GraceState {
+            latch: FlowLatch::ProbePending,
+            latched_at: Some(t0 - Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000)),
+            superseded_at: Some(mark),
+            supersede_reason: Some(SupersedeReason::Failure),
+            pending_dropped: true,
+        });
+        busy.note_payload_at(Some(t0 - Duration::from_millis(1_000)));
+        let (g_quiet, quiet) = register_flow(pool_meta("sweep-quiet.example", "direct", 7));
+        seed_grace(&quiet, GraceState {
+            latch: FlowLatch::Superseded,
+            latched_at: Some(mark),
+            superseded_at: Some(mark),
+            supersede_reason: Some(SupersedeReason::Failure),
+            pending_dropped: false,
+        });
+        assert!(sweep_latched(t0, RESET_CAP) >= 1);
+        assert!(!busy.cancel_issued(), "payload after the mark restarts the silence clock");
+        assert!(quiet.cancel_issued(), "silent past LATCHED_FLOW_MAX_MS, the residency pass closes it");
+        drop((g_busy, g_quiet));
+        drain_superseded_pool();
+    }
+
+    #[tokio::test]
+    async fn one_reaper_loop_survives_a_panicking_scan_and_closes_on_the_next() {
+        // §10.3 (P6) + design 80: this loop is the only thing that closes a
+        // superseded socket, so a scan that unwinds is counted, the entry keeps
+        // its clocks, and the next scan does the close.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-loop.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0);
+
+        let scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = scans.clone();
+        let before = reaper_stats().scans;
+        let handle = tokio::spawn(reaper_loop(move |_: Instant| {
+            // The loop's own body, one call per tick: the first unwinds, the rest
+            // run the real pool pass against a synthetic instant past the grace.
+            if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic!("planted scan fault");
+            }
+            reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1), RESET_CAP);
+        }));
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!c.cancel_issued(), "a panicking scan decides nothing");
+        let held = pool_entry(c.meta.id).expect("the entry survives the panic");
+        assert_eq!((held.rev, held.superseded_at), (9, t0), "with its clocks intact");
+        assert!(reaper_stats().panics >= 1, "a dead scan is a counter, not a log line");
+
+        tokio::time::timeout(Duration::from_secs(5), c.cancelled())
+            .await
+            .expect("the following scan closes the flow");
+        let stats = reaper_stats();
+        assert_eq!(
+            stats.scans - before,
+            scans.load(Ordering::Relaxed) as u64,
+            "exactly one scan counter per tick, whatever the pool holds",
+        );
+        assert!(pool_entry(c.meta.id).is_none(), "a closed flow leaves the pool");
+        handle.abort();
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[tokio::test]
+    async fn the_tick_mirrors_the_payload_clock_and_the_tcp_state() {
+        // §10.3 (S1, B1) + design 68(a),(d): the two mirrors are written by the
+        // flow's own tick, from the values that tick already reads.
+        let live = Arc::new(LiveBytes::default());
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(node_meta(9040, "hk"));
+        assert!(control.established(), "the copy loop only exists after a connected socket");
+        assert_eq!(control.payload_at(), None, "a flow that never carried payload has no clock");
+
+        let no_rtt = TcpSample {
+            state: 4, rtt_us: 0, bytes_in_flight: 0,
+            bytes_retrans: 0, timeout_episodes: 0, bytes_in: 0, bytes_out: 0,
+        };
+        let fin_wait = TcpSample { state: 5, rtt_us: 9_000, ..no_rtt };
+        let source = SwitchSource { first: no_rtt, second: fin_wait, switched: AtomicBool::new(false) };
+        let mut w = Watchdog::new(Mode::Node, 500, Instant::now());
+        let client_at = Instant::now();
+        live.note_app_from_client(3, client_at);
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            live.clone(), &mut w, control.clone(), None,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1_200)) => {}
+        }
+        assert_eq!(control.payload_at(), Some(client_at), "the tick copied the payload clock");
+        assert_eq!(control.payload_at(), live.app_times().0);
+        assert!(control.established(), "state 4 with rtt_us 0 is still ESTABLISHED");
+        assert!(!crate::tcpinfo::established(&no_rtt), "and the blame path still says otherwise");
+
+        let upstream_at = Instant::now();
+        live.note_app_to_client(4, upstream_at);
+        source.switched.store(true, Ordering::Relaxed);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1_200)) => {}
+        }
+        assert_eq!(control.payload_at(), Some(upstream_at), "the newest instant of either direction");
+        assert!(!control.established(), "the tick that saw FIN_WAIT_1 cleared the liveness mirror");
+        control.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_tcp_info_keeps_the_last_liveness_answer() {
+        // §10.3's write rule: `Err` from the sampler leaves `established` alone,
+        // and it starts `true` because the copy loop only exists once a socket is
+        // connected.
+        let live = Arc::new(LiveBytes::default());
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(node_meta(9041, "hk"));
+        let source = LosingSource::new(sample(10_000, 0, 0, 0));
+        let mut w = Watchdog::new(Mode::Node, 500, Instant::now());
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            live, &mut w, control.clone(), None,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(2_200)) => {}
+        }
+        assert!(source.calls() >= 2, "the sampler was asked, and refused");
+        assert!(control.established(), "an unreadable TCP_INFO counts as established");
+        control.cancel();
     }
 }

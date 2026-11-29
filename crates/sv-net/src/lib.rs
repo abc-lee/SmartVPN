@@ -10,6 +10,11 @@ pub mod select;
 pub mod hosts_file;
 pub mod hosts_sync;
 pub mod smart;
+
+/// Decision helpers shared by both data paths, independent of platform state.
+pub mod decision;
+/// Flow identity and scope types shared by the watchdog and the prober.
+pub mod flow_identity;
 /// The packet interface the forwarding path reads and writes. macOS only: the
 /// Windows data path reads `wintun` directly.
 #[cfg(target_os = "macos")]
@@ -33,6 +38,11 @@ pub mod tcpinfo;
 /// so they are built where the sampler exists. Off Windows the relay still
 /// forwards; it just never watches a flow.
 #[cfg(windows)]
+pub mod watchdog;
+/// Without a TCP_INFO sampler there are no flows: the prober still links
+/// against these names, and they answer with the empty-registry result.
+#[cfg(not(windows))]
+#[path = "watchdog_mac.rs"]
 pub mod watchdog;
 pub use routing::{install_routing, routing_snapshot, RoutingSnapshot, RoutingUpdate};
 pub use smart::{route_id, smart_active, smart_snapshot, RouteId};
@@ -214,55 +224,6 @@ pub fn set_egress_if(idx: u32) {
 
 pub fn egress_if() -> u32 {
     EGRESS_IF.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Fingerprint of the physical exit path: interface index plus default
-/// gateway. The baseline is keyed by this, not by a domain's address: a DNS or
-/// pin change is routine, a new gateway means the old curve describes another
-/// network.
-///
-/// Zero means the takeover has not chosen an egress yet and is never used as
-/// evidence that the path changed.
-pub fn egress_fp() -> u64 {
-    let gateway = EXEMPT_GW
-        .get()
-        .and_then(|slot| slot.read().ok())
-        .and_then(|value| value.clone())
-        .unwrap_or_default();
-    fingerprint(egress_if(), &gateway)
-}
-
-fn fingerprint(if_index: u32, gateway: &str) -> u64 {
-    if if_index == 0 && gateway.is_empty() {
-        return 0;
-    }
-    // FNV-1a over the gateway; the interface index is exact.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in gateway.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x1_0000_0000_01b3);
-    }
-    (u64::from(if_index) << 32) | (hash & 0xffff_ffff)
-}
-
-/// Minute of the local day on the wall clock the user reads, with the seconds
-/// as a fraction. The baseline is a time-of-day curve, so UTC would put a
-/// 00:00–08:00 night at the wrong place on the panel for every non-UTC user.
-pub fn local_minute() -> f32 {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-        // SAFETY: GetLocalTime only writes the caller-owned struct.
-        let mut local: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-        unsafe { GetLocalTime(&mut local) };
-        f32::from(local.wHour) * 60.0
-            + f32::from(local.wMinute)
-            + f32::from(local.wSecond) / 60.0
-    }
-    #[cfg(not(windows))]
-    {
-        (probe::now_ms() % 86_400_000) as f32 / 60_000.0
-    }
 }
 
 /// Nodes the forwarder is allowed to dial right now. The engine replaces this
@@ -822,6 +783,12 @@ pub fn set_pinned_names(pins: &[hosts_file::WrittenPin]) {
 #[cfg(windows)]
 pub mod relay;
 
+/// The Windows relay re-exports these helpers; the prober on macOS reaches the
+/// same definitions through the same name.
+#[cfg(not(windows))]
+pub(crate) mod relay {
+    pub(crate) use crate::decision::{resolve_action, MAX_CONCURRENT_FLOWS};
+}
 
 /// The macOS repair: the journal is the only record of the exemption `/32`s a
 /// dead run left on the physical NIC, so the sweep is the repair. Windows keeps
@@ -1531,26 +1498,6 @@ mod nodes_rev_tests {
         let before = nodes_rev();
         set_live_nodes(Vec::new());
         assert!(nodes_rev() > before, "the panel watches this to refetch on rename");
-    }
-
-    #[test]
-    fn egress_fingerprint_covers_both_the_interface_and_the_gateway() {
-        assert_eq!(super::fingerprint(0, ""), 0, "no takeover is not a path");
-        assert_ne!(
-            super::fingerprint(7, "192.168.1.1") & 0xffff_ffff,
-            super::fingerprint(7, "192.168.1.2") & 0xffff_ffff,
-            "a new gateway is a new path"
-        );
-        assert_ne!(
-            super::fingerprint(7, "192.168.1.1") >> 32,
-            super::fingerprint(8, "192.168.1.1") >> 32,
-            "a new interface is a new path"
-        );
-        assert_eq!(
-            super::fingerprint(7, "192.168.1.1"),
-            super::fingerprint(7, "192.168.1.1"),
-            "the same path must be stable across probes"
-        );
     }
 }
 

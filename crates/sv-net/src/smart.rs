@@ -1,10 +1,10 @@
-//! The passive state of smart routing: the windows, the latency curves and the
-//! hit accounting that go with the model the forwarder consults.
+//! The passive state of smart routing: the failure counter and the hit
+//! accounting that go with the model the forwarder consults.
 //!
 //! The model (`sv-smart`) is pure and knows nothing about groups or sockets.
 //! This module is the seam around it: it turns a matched domain into either a
-//! stage-3 request or an explicit direct route, keeps the samples that feed the
-//! two-vote rule, and counts what happened.
+//! stage-3 request or an explicit direct route, counts consecutive failed
+//! flows, and counts what happened.
 //!
 //! The published model itself is one field of [`crate::routing`]'s snapshot —
 //! there is no second copy here, and no second profile name. Zero domains is the
@@ -15,67 +15,98 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use sv_smart::{
-    Baseline, BaselineView, Decision, Observation, Sample, Smart, State, Window, MAX_DOMAINS,
-};
+use sv_smart::{Decision, Smart, State, MAX_DOMAINS};
 
-/// The passive five-minute windows, keyed by the **exact configured domain**.
-/// One entry exists only after a completed flow for a name the current snapshot
-/// manages; a reload drops every entry whose domain disappeared.
-static WINDOWS: OnceLock<Mutex<HashMap<String, Window>>> = OnceLock::new();
-/// The adaptive latency curves, keyed by the exact configured domain. Like the
-/// windows, a reload drops removed names; the key inside each curve also holds
-/// the physical egress fingerprint, so a network change resets the curve.
-static BASELINES: OnceLock<Mutex<HashMap<String, Baseline>>> = OnceLock::new();
-/// Observations accepted since process start, for the persistence cadence.
-static BASELINE_SAMPLES: AtomicU64 = AtomicU64::new(0);
-/// Bumped on every curve mutation. The writer skips a periodic flush when this
-/// has not moved, so a quiet engine does not rewrite the file every five
-/// minutes.
-static BASELINE_REVISION: AtomicU64 = AtomicU64::new(0);
+/// How one flow ended, as far as the passive counter cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The flow completed with an ordinary response.
+    Ok,
+    /// The peer closed the flow. A normal HTTP response also closes, so this
+    /// is only a failure when no response byte ever arrived.
+    Closed,
+    /// The dial succeeded but the peer never sent a response byte.
+    ZeroByte,
+    /// The connection attempt was rejected (refused/reset).
+    Rejected,
+}
+
+/// One finished flow. All durations are milliseconds on the relay's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observation {
+    /// Time to establish the connection.
+    pub dial_ms: u32,
+    /// Time from dial start to flow end.
+    pub total_ms: u32,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub outcome: Outcome,
+}
+
+impl Observation {
+    /// True when the flow ended badly even if the dial itself succeeded. One
+    /// method decides it for every site, so no two paths can disagree about
+    /// whether a flow failed. Latency is not part of the answer: a slow answer
+    /// is an answer, and the watchdog owns the latency question.
+    pub fn failed(&self) -> bool {
+        match self.outcome {
+            Outcome::Rejected | Outcome::ZeroByte => true,
+            Outcome::Closed => self.bytes_in == 0,
+            Outcome::Ok => false,
+        }
+    }
+}
+
+/// How many consecutive failed flows ask for a probe.
+pub const FAILURE_STREAK: u32 = 2;
+/// A failure older than this is not part of the streak: two broken flows from
+/// different patch windows must not add up to an emergency.
+pub const FAILURE_STREAK_HORIZON_MS: u64 = 300_000;
+
+/// One domain's consecutive failures, and whether they may ask again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailStreak {
+    pub fails: u32,
+    pub armed: bool,
+    pub last_fail_ms: u64,
+}
+
+/// The consecutive-failure counters, keyed by the **exact configured domain**.
+/// One entry exists only after a failed flow for a name the current snapshot
+/// manages; a reload drops every entry whose domain disappeared. There is no
+/// profile in the key: exactly one profile is installed at a time, and the
+/// routing-install prune clears every streak, so a profile switch cannot
+/// inherit another group's failures.
+static FAILURE_STREAKS: OnceLock<Mutex<HashMap<String, FailStreak>>> = OnceLock::new();
+/// Failed flows counted since process start (the counter's input).
+static FAIL_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Times the counter asked for a probe.
+static FAIL_TRIGGERS: AtomicU64 = AtomicU64::new(0);
 /// Per-relay blind-spot counter: flows that reached the peek with smart armed
 /// and still produced no name. Hit accounting lives in `sv_rules::runtime`.
 static NO_DOMAIN: AtomicU64 = AtomicU64::new(0);
 
-/// Finished flows that actually landed in a window (an unknown or over-cap
-/// domain is not counted). This is the only way to tell "the relay never
-/// emitted" from "the window was dropped" without a debugger.
-static SAMPLES: AtomicU64 = AtomicU64::new(0);
-
-fn windows() -> &'static Mutex<HashMap<String, Window>> {
-    WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+fn streaks() -> &'static Mutex<HashMap<String, FailStreak>> {
+    FAILURE_STREAKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn baselines() -> &'static Mutex<HashMap<String, Baseline>> {
-    BASELINES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Test-only: holds the passive window lock without touching the map, so a test
-/// can pin the order in which a routing swap publishes and prunes.
+/// Test-only: holds the counter lock without touching the map, so a test can pin
+/// the order in which a routing swap publishes and prunes.
 #[cfg(test)]
-pub(crate) fn lock_windows() -> std::sync::MutexGuard<'static, HashMap<String, Window>> {
-    windows().lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Test-only: whether a domain has a passive window right now.
-#[cfg(test)]
-pub(crate) fn has_window(domain: &str) -> bool {
-    windows()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(domain)
+pub(crate) fn lock_streaks() -> std::sync::MutexGuard<'static, HashMap<String, FailStreak>> {
+    streaks().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Drops the passive state of domains the installed model does not manage: a
-/// window or a curve for a name another profile owns must never decide this
-/// profile's routing. The curve **file** keeps those entries; only memory is
-/// scoped to the profile.
+/// streak for a name another profile owns must never decide this profile's
+/// routing. A new epoch has no evidence, so the swap clears the counters rather
+/// than carrying them over.
 ///
-/// The window lock is taken before the curve lock — the same order [`observe`]
-/// reaches them in — and the caller publishes the new snapshot **before** calling
-/// this, so a flow that finished against the old model can never leave a window
-/// for a domain this swap just removed: the two sides serialize on the window
-/// lock, and whichever runs second sees the other's result.
+/// The counter lock is the same one [`observe`] takes, and the caller publishes
+/// the new snapshot **before** calling this, so a flow that finished against the
+/// old model can never leave a streak for a domain this swap just removed: the
+/// two sides serialize on the lock, and whichever runs second sees the other's
+/// result.
 pub(crate) fn prune_to(smart: &Smart) {
     let managed = |name: &str| {
         smart
@@ -83,10 +114,8 @@ pub(crate) fn prune_to(smart: &Smart) {
             .iter()
             .any(|entry| entry.domain.as_str() == name)
     };
-    let mut windows = windows().lock().unwrap_or_else(|e| e.into_inner());
-    windows.retain(|name, _| managed(name));
-    let mut curves = baselines().lock().unwrap_or_else(|e| e.into_inner());
-    curves.retain(|name, _| managed(name));
+    let mut streaks = streaks().lock().unwrap_or_else(|e| e.into_inner());
+    streaks.retain(|name, _| managed(name));
 }
 
 /// Carries the two-vote bookkeeping across a model swap **within one profile**.
@@ -173,6 +202,23 @@ pub fn smart_snapshot() -> Option<Arc<Smart>> {
         .then(|| Arc::clone(&snapshot.smart))
 }
 
+/// The row's own latency line for one configured name, or the model default when
+/// the name is not in the snapshot. This is the only latency threshold in the
+/// engine: the probe's `Slow` verdict and the direct watchdog's budget both read
+/// it, and nothing learns or adapts it.
+pub fn slow_ms_for(domain: &str) -> u64 {
+    let name = domain.trim().trim_end_matches('.');
+    smart_snapshot()
+        .and_then(|snapshot| {
+            snapshot
+                .domains
+                .iter()
+                .find(|entry| entry.domain.eq_ignore_ascii_case(name))
+                .map(|entry| u64::from(entry.thresholds.slow_ms))
+        })
+        .unwrap_or_else(|| u64::from(sv_smart::Thresholds::default().slow_ms))
+}
+
 /// The route one managed name is on right now: the model's state plus the
 /// address the hosts block publishes for it.
 ///
@@ -232,69 +278,39 @@ fn pin_fp(pin: &sv_smart::Pin) -> u64 {
     h.finish()
 }
 
-/// The window no longer decides latency: the baseline is the one latency
-/// threshold. `u32::MAX` (not the dial budget) because the relay measures a
-/// direct dial around a bounded helper whose outer timeout is budget + 500 ms,
-/// and the budget itself is an env override — any finite value leaves a second
-/// latency decider alive. What remains is the failure channel: rejected,
-/// zero-byte and no-response flows.
-const WINDOW_SLOW_MS: u32 = u32::MAX;
-
-/// Records one finished flow in its domain's five-minute window and, when the
-/// flow really went direct, in the domain's latency baseline.
+/// Records one finished flow in its domain's consecutive-failure counter.
 ///
 /// `domain` must be the **configured** entry name, not the name learned from the
-/// client: the relay passes `snapshot.domains[hit.entry].domain`, so the window
+/// client: the relay passes `snapshot.domains[hit.entry].domain`, so the counter
 /// is keyed by the exact configured name and a flow that did not hit the
 /// snapshot cannot create an entry. An observation for a name the *current*
 /// snapshot does not list (for example, one that finished after a reload
 /// removed it) is ignored.
 ///
-/// `direct` is the flow's actual route: a tunnel dial is a node handshake, not
-/// the domain's latency, so only source B (real direct flows) reaches the
-/// baseline. `dial_ms` is a direct TCP dial there; it is never fed for
-/// `via=node`.
+/// Every finished flow votes, direct or tunnel: a rejected, zero-byte or
+/// no-response flow is a fact about the route the client used. Latency is not
+/// part of it — a slow answer is an answer, and the watchdog judges latency
+/// against an absolute line of its own.
 ///
 /// Returns whether this observation asked [`crate::probe::request_now`] for a
-/// probe (failure verdict or a baseline burst). A tunnel-only row is still
-/// recorded for the read-only card but never triggers: it has no family to
+/// probe: the [`FAILURE_STREAK`]-th consecutive failure, once per streak. A
+/// tunnel-only row is still counted but never triggers: it has no family to
 /// measure.
-pub fn observe(domain: &str, now_ms: u64, obs: Observation, direct: bool) -> bool {
-    // Lock order: windows, then the routing snapshot. `install_routing` publishes
-    // first and prunes in the same order afterwards, which is what makes a
-    // reload's prune and an in-flight flow's insert mutually exclusive. The
-    // baseline lock is taken only after the snapshot Arc is gone.
-    let mut map = windows().lock().unwrap_or_else(|e| e.into_inner());
-    let (stored, probing) = {
-        let snapshot = crate::routing::routing_snapshot();
-        let Some(entry) = snapshot
-            .smart
-            .domains
-            .iter()
-            .find(|entry| entry.domain.as_str() == domain)
-        else {
-            return false;
-        };
-        (
-            push_window(&mut map, domain, entry.thresholds, now_ms, obs),
-            crate::probe::probing_enabled(entry),
-        )
+pub fn observe(domain: &str, now_ms: u64, obs: Observation) -> bool {
+    // Lock order: the counter, then the routing snapshot. `install_routing`
+    // publishes first and prunes in the same order afterwards, which is what
+    // makes a reload's prune and an in-flight flow's insert mutually exclusive.
+    let mut map = streaks().lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = crate::routing::routing_snapshot();
+    let fired = match count(&mut map, &snapshot.smart, domain, now_ms, obs) {
+        None => return false,
+        Some(fired) => fired,
     };
-    drop(map);
-    let Some(window_slow) = stored else {
-        return false;
-    };
-    SAMPLES.fetch_add(1, Ordering::Relaxed);
-
-    let burst = direct
-        && feed_baseline(
-            domain,
-            now_ms,
-            crate::local_minute(),
-            obs.dial_ms as f32,
-            !obs.failed(),
-        );
-    if (window_slow || burst) && probing {
+    if obs.failed() {
+        FAIL_EVENTS.fetch_add(1, Ordering::Relaxed);
+    }
+    if fired {
+        FAIL_TRIGGERS.fetch_add(1, Ordering::Relaxed);
         crate::probe::request_now(domain);
         true
     } else {
@@ -302,45 +318,14 @@ pub fn observe(domain: &str, now_ms: u64, obs: Observation, direct: bool) -> boo
     }
 }
 
-/// Store one sample in the passive ring and answer the failure verdict.
-///
-/// `None` means the domain is not configured (or the map is at `MAX_DOMAINS`
-/// for a new key). The entry's `slow_ms` is deliberately not used: latency is
-/// the baseline's job, and keeping a second 800 ms channel would make the two
-/// mechanisms disagree.
-fn push_window(
-    map: &mut HashMap<String, Window>,
-    domain: &str,
-    thresholds: sv_smart::Thresholds,
-    now_ms: u64,
-    obs: Observation,
-) -> Option<bool> {
-    if !map.contains_key(domain) && map.len() >= MAX_DOMAINS {
-        return None;
-    }
-    let window = map.entry(domain.to_string()).or_default();
-    window.push(now_ms, obs);
-    let failures = sv_smart::Thresholds {
-        slow_ms: WINDOW_SLOW_MS,
-        ..thresholds
-    };
-    Some(window.verdict(&failures, now_ms) == Some(Sample::Slow))
-}
-
-/// Passive samples stored since process start.
-pub fn passive_samples() -> u64 {
-    SAMPLES.load(Ordering::Relaxed)
-}
-
-/// The store half of [`observe`], split out so its keying, cap and probing
+/// The counting half of [`observe`], split out so its keying, cap and probing
 /// rules are testable without publishing a process-wide snapshot.
 ///
 /// `None` means the domain is not configured (or the map is at `MAX_DOMAINS`
-/// for a new key); `Some(trigger)` means the sample was stored and reports
-/// whether the failure channel fired and the row has a family to probe.
-#[cfg(test)]
-fn record(
-    map: &mut HashMap<String, Window>,
+/// for a new key). `Some(true)` means the streak just asked for a probe, and the
+/// caller performs the request.
+fn count(
+    map: &mut HashMap<String, FailStreak>,
     smart: &Smart,
     domain: &str,
     now_ms: u64,
@@ -350,192 +335,71 @@ fn record(
         .domains
         .iter()
         .find(|entry| entry.domain.as_str() == domain)?;
-    let slow = push_window(map, domain, entry.thresholds, now_ms, obs)?;
-    Some(slow && crate::probe::probing_enabled(entry))
-}
-
-/// Replaces the in-memory curves with the ones the active profile owns: a
-/// curve whose domain the current snapshot does not manage belongs to another
-/// group, and it stays in the file instead of in memory. At most
-/// [`MAX_DOMAINS`] curves are installed. Returns how many were installed; the
-/// caller uses the difference against the file to know that other profiles
-/// still have curves stored (the writer merges, it never prunes them away).
-pub fn install_baselines(list: Vec<Baseline>) -> usize {
-    let mut curves = baselines().lock().unwrap_or_else(|e| e.into_inner());
-    curves.clear();
-    let snapshot = crate::routing::routing_snapshot();
-    for mut curve in list {
-        curve.domain = curve
-            .domain
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if curve.domain.is_empty() {
-            continue;
+    if !obs.failed() {
+        // A flow that worked is evidence about the path: the streak is over and
+        // the counter may ask again next time.
+        if let Some(streak) = map.get_mut(domain) {
+            streak.fails = 0;
+            streak.armed = true;
         }
-        if !snapshot
-            .smart
-            .domains
-            .iter()
-            .any(|entry| entry.domain.eq_ignore_ascii_case(&curve.domain))
-        {
-            continue;
-        }
-        if curves.len() >= MAX_DOMAINS {
-            break;
-        }
-        curve.normalize();
-        curve.resume();
-        curves.insert(curve.domain.clone(), curve);
+        return Some(false);
     }
-    curves.len()
-}
-
-/// A clone for the persistence writer, sorted so the file is deterministic.
-pub fn baselines_snapshot() -> Vec<Baseline> {
-    let curves = baselines().lock().unwrap_or_else(|e| e.into_inner());
-    let mut list: Vec<Baseline> = curves.values().cloned().collect();
-    list.sort_by(|a, b| a.domain.cmp(&b.domain));
-    list
-}
-
-/// Serializes the curve-file writers: the periodic flush, the smart watcher and
-/// an activation all do the same read-modify-write on one file. The lock is held
-/// across read and rename, so a slow older write cannot land after a newer one.
-static BASELINE_WRITE: Mutex<()> = Mutex::new(());
-
-/// The one curve-file writer: read the file, fold in the curves memory holds,
-/// write it back atomically.
-///
-/// Memory only ever holds the **active profile's** curves; the file holds one
-/// curve per domain across every profile. So a save reads the file first and
-/// replaces only the domains the engine is holding — rewriting it from memory
-/// would erase the curves of every group that is not active.
-pub fn merge_baseline_file(path: &std::path::Path) -> Result<(), String> {
-    let _writer = BASELINE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut file = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| sv_smart::BaselineFile::parse(&text))
-        .unwrap_or_default();
-    file.merge(baselines_snapshot());
-    let text = file.to_json().map_err(|e| e.to_string())?;
-    sv_model::atomic_file::write(path, text.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// The curves stored on disk. Missing, corrupt or future-versioned means
-/// "rebuild from the initial 800 ms line": the baseline is an optimization,
-/// never a reason to fail a start or block an activation.
-pub fn stored_baselines(path: &std::path::Path) -> Vec<Baseline> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => return Vec::new(),
-    };
-    match sv_smart::BaselineFile::parse(&text) {
-        Some(file) => file.domains,
-        None => {
-            tracing::warn!(
-                "baseline: {} is invalid or from another version; rebuilding from 800ms",
-                path.display()
-            );
-            Vec::new()
-        }
+    if !map.contains_key(domain) && map.len() >= MAX_DOMAINS {
+        return None;
     }
-}
-
-/// One read-only view per configured domain. A domain with no stored curve
-/// reports the initial 800 ms line, so the card never has to guess.
-pub fn baseline_views(minute: u16) -> HashMap<String, BaselineView> {
-    let curves = baselines().lock().unwrap_or_else(|e| e.into_inner());
-    let snapshot = crate::routing::routing_snapshot();
-    let mut views = HashMap::with_capacity(snapshot.smart.domains.len());
-    for entry in &snapshot.smart.domains {
-        let view = match curves.get(&entry.domain) {
-            Some(curve) => curve.view(minute),
-            None => Baseline::new(entry.domain.clone(), 0).view(minute),
-        };
-        views.insert(entry.domain.clone(), view);
-    }
-    views
-}
-
-/// The method-latency budget for one domain: 1.5× the direct baseline, with
-/// both the row's `slow_ms` and a 150 ms floor. The baseline is TCP dial time;
-/// TLS/HTTP probes include handshake/request work, so the row's slow threshold
-/// must participate or a normal HTTPS probe is rejected. Missing curves start
-/// at the 800 ms initial line (→ 1200 ms). No routing snapshot is involved.
-pub fn accept_ms_for(domain: &str, minute: u16) -> u64 {
-    let curves = baselines().lock().unwrap_or_else(|e| e.into_inner());
-    let value = curves
-        .get(domain)
-        .map(|curve| curve.view(minute).value_ms)
-        .unwrap_or(800.0);
-    ((value as f64) * 1.5).max(150.0) as u64
-}
-
-/// Accepted baseline observations since process start.
-pub fn baseline_samples() -> u64 {
-    BASELINE_SAMPLES.load(Ordering::Relaxed)
-}
-
-/// Changes to the stored curves since process start.
-pub fn baseline_revision() -> u64 {
-    BASELINE_REVISION.load(Ordering::Relaxed)
-}
-
-/// Source A: one successful direct probe measurement (the probe's own
-/// `connect_ms`, measured through the physical NIC and never through a node).
-/// Returns true when the bucket roll asked for a probe; the scheduler ignores
-/// it because this sample came from a probe, but the state stays consistent.
-pub fn note_probe_latency(domain: &str, at_ms: u64, minute: f32, connect_ms: u64) -> bool {
-    feed_baseline(domain, at_ms, minute, connect_ms as f32, true)
-}
-
-/// Fold one source-B sample into a domain's curve.
-///
-/// The curve is only created for a domain the current snapshot manages. Its
-/// egress fingerprint is refreshed from the live takeover; a different
-/// non-zero fingerprint resets the curve to 800 ms.
-fn feed_baseline(
-    domain: &str,
-    at_ms: u64,
-    minute: f32,
-    obs_ms: f32,
-    ok: bool,
-) -> bool {
-    let mut curves = baselines().lock().unwrap_or_else(|e| e.into_inner());
-    let configured = {
-        let snapshot = crate::routing::routing_snapshot();
-        snapshot
-            .smart
-            .domains
-            .iter()
-            .find(|entry| entry.domain.as_str() == domain)
-            .map(|entry| entry.domain.clone())
-    };
-    let Some(name) = configured else {
-        return false;
-    };
-    if !curves.contains_key(&name) && curves.len() >= MAX_DOMAINS {
-        return false;
-    }
-    let fingerprint = crate::egress_fp();
-    // The scheduler's real last probe time, not our own trigger bookkeeping.
-    let probe_seen = crate::probe::last_probe(&name)
-        .map(|probe| probe.at_ms)
-        .unwrap_or(0);
-    let curve = curves
-        .entry(name.clone())
-        .or_insert_with(|| Baseline::new(&name, fingerprint));
-    curve.rebind(fingerprint);
-    let update = curve.observe(at_ms, minute, obs_ms, ok, probe_seen);
-    if update.ignored {
-        tracing::warn!("smart baseline: non-finite sample for {name} ignored");
+    let streak = map.entry(domain.to_string()).or_insert(FailStreak {
+        fails: 0,
+        armed: true,
+        last_fail_ms: 0,
+    });
+    // Two failures from different patch windows are not a streak.
+    streak.fails = if now_ms.saturating_sub(streak.last_fail_ms) > FAILURE_STREAK_HORIZON_MS {
+        1
     } else {
-        BASELINE_SAMPLES.fetch_add(1, Ordering::Relaxed);
-        BASELINE_REVISION.fetch_add(1, Ordering::Relaxed);
+        streak.fails.saturating_add(1)
+    };
+    streak.last_fail_ms = now_ms;
+    let fire = streak.fails >= FAILURE_STREAK && streak.armed && crate::probe::probing_enabled(entry);
+    if fire {
+        // Edge-triggered: one request per streak, re-armed by a working flow or
+        // a committed round. The trigger gate in the scheduler still sets the
+        // floor between two probes.
+        streak.armed = false;
     }
-    update.burst
+    Some(fire)
+}
+
+/// Re-arms one domain's passive counter: a round that committed a route is
+/// evidence, so the next pair of failed flows starts a fresh streak instead of
+/// inheriting the one that already asked.
+pub fn rearm_fail_streak(domain: &str) {
+    if let Some(streak) = streaks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(domain)
+    {
+        streak.fails = 0;
+        streak.armed = true;
+    }
+}
+
+/// Failed flows counted since process start.
+pub fn fail_events() -> u64 {
+    FAIL_EVENTS.load(Ordering::Relaxed)
+}
+
+/// Times the passive counter asked the scheduler for a probe.
+pub fn fail_triggers() -> u64 {
+    FAIL_TRIGGERS.load(Ordering::Relaxed)
+}
+
+/// The counter for one configured domain, for the panel's row.
+pub fn fail_streak(domain: &str) -> Option<FailStreak> {
+    streaks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(domain)
+        .copied()
 }
 
 /// A flow with smart routing armed that never produced a name (an IP literal,
@@ -599,17 +463,17 @@ pub fn hit(smart: &Smart, domain: &str) -> Option<Hit> {
     })
 }
 
-/// Tests that publish the process-wide snapshot (and therefore the window and
-/// baseline stores) take this lock; the pure `record` tests do not need it.
-/// `probe::tests` takes it too: a probe test installs a snapshot and installs
-/// curves, so it shares this state.
+/// Tests that publish the process-wide snapshot (and therefore the failure
+/// counter) take this lock; the pure `count` tests do not need it.
+/// `probe::tests` takes it too: a probe test installs a snapshot, so it shares
+/// this state.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sv_smart::{Domain, Outcome, Thresholds};
+    use sv_smart::{Domain, Thresholds};
 
     /// Publishes the snapshot and queues prompts, so it must also exclude the
     /// probe tests that publish a snapshot: they share the process-wide
@@ -635,11 +499,7 @@ mod tests {
 
     fn slow_entry(name: &str) -> Smart {
         let mut model = configured(&[name]);
-        model.domains[0].thresholds = Thresholds {
-            slow_ms: 100,
-            stall_pct: 20,
-            min_samples: 1,
-        };
+        model.domains[0].thresholds = Thresholds { slow_ms: 100 };
         model
     }
 
@@ -669,7 +529,7 @@ mod tests {
 
     /// Publishes a routing snapshot whose smart half is this model, and returns
     /// the new epoch. Every test that touches the process-wide state goes
-    /// through here so the window/curve stores and the snapshot stay in step.
+    /// through here so the failure counter and the snapshot stay in step.
     fn install(smart: Arc<Smart>, profile: &str) -> u64 {
         crate::install_routing(crate::RoutingUpdate::Smart { profile, smart })
     }
@@ -790,6 +650,7 @@ mod tests {
             source: source.into(),
             at_ms,
             target: target.into(),
+            rev_stamp: 0,
         });
         model.domains.push(entry);
         model
@@ -991,82 +852,80 @@ mod tests {
     }
 
     #[test]
-    fn the_window_store_is_keyed_only_by_configured_domains() {
+    fn the_failure_counter_is_keyed_only_by_configured_domains() {
         let model = configured(&["example.com"]);
         let mut map = HashMap::new();
-        let sample = obs(10, 10, 10, Outcome::Closed);
+        let sample = obs(10, 0, 10, Outcome::ZeroByte);
 
         assert_eq!(
-            record(&mut map, &model, "other.example", 1_000, sample),
+            count(&mut map, &model, "other.example", 1_000, sample),
             None,
             "an unmanaged name cannot create an entry"
         );
         assert_eq!(
-            record(&mut map, &model, "www.example.com", 1_000, sample),
+            count(&mut map, &model, "www.example.com", 1_000, sample),
             None,
             "the exact configured name is the key, not the learned subdomain"
         );
         assert!(map.is_empty());
         assert_eq!(
-            record(&mut map, &model, "example.com", 1_000, sample),
+            count(&mut map, &model, "example.com", 1_000, sample),
             Some(false)
         );
         assert_eq!(map.len(), 1);
-        assert_eq!(map["example.com"].len(1_000), 1);
+        assert_eq!(map["example.com"].fails, 1);
     }
 
     #[test]
-    fn the_window_store_is_capped_at_max_domains() {
+    fn the_failure_counter_is_capped_at_max_domains() {
         let names: Vec<String> = (0..=MAX_DOMAINS)
             .map(|index| format!("cap-{index}.example"))
             .collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let model = configured(&refs);
         let mut map = HashMap::new();
-        let sample = obs(10, 10, 10, Outcome::Closed);
+        let sample = obs(10, 0, 10, Outcome::ZeroByte);
         for name in &names {
-            record(&mut map, &model, name, 1_000, sample);
+            count(&mut map, &model, name, 1_000, sample);
         }
         assert_eq!(map.len(), MAX_DOMAINS, "entries beyond the cap are ignored");
         assert!(!map.contains_key(&names[MAX_DOMAINS]));
     }
 
     #[test]
-    fn a_reload_drops_windows_for_removed_domains_and_keeps_the_rest() {
+    fn a_reload_drops_streaks_for_removed_domains_and_keeps_the_rest() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let kept = "kept-passive.example";
         let dropped = "dropped-passive.example";
         install(Arc::new(configured(&[kept, dropped])), "A");
-        let sample = obs(10, 10, 10, Outcome::Closed);
-        assert!(!observe(kept, 1_000, sample, false), "one sample is not enough");
-        assert!(!observe(dropped, 1_000, sample, false), "one sample is not enough");
-        {
-            let map = windows().lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(map.len(), 2);
-        }
+        let sample = obs(10, 0, 10, Outcome::ZeroByte);
+        assert!(!observe(kept, 1_000, sample), "one failure is not a streak");
+        assert!(
+            !observe(dropped, 1_000, sample),
+            "one failure is not a streak"
+        );
+        assert_eq!(fail_streak(kept).map(|s| s.fails), Some(1));
+        assert_eq!(fail_streak(dropped).map(|s| s.fails), Some(1));
 
         install(Arc::new(configured(&[kept])), "A");
-        {
-            let map = windows().lock().unwrap_or_else(|e| e.into_inner());
-            assert!(
-                map.contains_key(kept),
-                "the surviving domain keeps its ring"
-            );
-            assert!(!map.contains_key(dropped), "a removed domain is dropped");
-        }
+        assert_eq!(
+            fail_streak(kept).map(|s| s.fails),
+            Some(1),
+            "the surviving domain keeps its count"
+        );
+        assert_eq!(fail_streak(dropped), None, "a removed domain is dropped");
+
         install(Arc::new(Smart::default()), "A");
-        assert!(
-            windows()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty(),
-            "an empty install clears the store"
+        assert_eq!(
+            fail_streak(kept),
+            None,
+            "a new epoch has no inherited evidence"
         );
     }
 
     #[test]
-    fn a_forced_family_still_gets_a_passive_probe() {
+    fn two_failed_flows_on_a_forced_family_ask_for_a_probe() {
         let name = "manual-force-passive.example";
         let mut model = slow_entry(name);
         model.domains[0].exits =
@@ -1074,77 +933,76 @@ mod tests {
         model.domains[0].state = sv_smart::State::ForceV4;
         let mut map = HashMap::new();
         let sample = obs(10, 0, 10, Outcome::ZeroByte);
-        // The user selected a family, not an address: a failed flow must
-        // still trigger a probe so the pinned address can be refreshed.
-        assert_eq!(record(&mut map, &model, name, 1_000, sample), Some(true));
-        assert_eq!(map[name].len(1_000), 1);
+        // The user selected a family, not an address: consecutive failed flows
+        // must still trigger a probe so the pinned address can be refreshed.
+        assert_eq!(count(&mut map, &model, name, 1_000, sample), Some(false));
+        assert_eq!(count(&mut map, &model, name, 1_002, sample), Some(true));
+        assert_eq!(map[name].fails, FAILURE_STREAK);
     }
 
     #[test]
-    fn a_tunnel_only_row_records_samples_but_never_asks_for_a_probe() {
+    fn a_tunnel_only_row_counts_failures_but_never_asks_for_a_probe() {
         let name = "manual-tunnel-passive.example";
         let mut model = slow_entry(name);
         model.domains[0].exits = Some(sv_smart::Exits::new(vec![], true));
         model.domains[0].state = sv_smart::State::Tunnel;
         let mut map = HashMap::new();
         let sample = obs(10, 0, 10, Outcome::ZeroByte);
-        assert_eq!(record(&mut map, &model, name, 1_000, sample), Some(false));
-        assert_eq!(map[name].len(1_000), 1);
+        assert_eq!(count(&mut map, &model, name, 1_000, sample), Some(false));
+        assert_eq!(count(&mut map, &model, name, 1_002, sample), Some(false));
+        assert_eq!(map[name].fails, FAILURE_STREAK);
     }
 
+    /// The counter answers the failure question only. A flow that answered, however
+    /// slowly, is not evidence of a broken path: the watchdog owns latency.
     #[test]
-    fn a_slow_window_dial_no_longer_requests_a_probe_but_a_failure_does() {
+    fn a_slow_flow_is_not_a_failure_but_a_broken_one_is() {
         let name = "verdict-passive.example";
-        // `slow_ms=100` is the old absolute latency channel. The baseline is
-        // now the only latency authority, so a 900 ms dial must not trigger.
-        let model = slow_entry(name);
-        let mut map = HashMap::new();
-        assert_eq!(
-            record(
-                &mut map,
-                &model,
-                name,
-                1_000,
-                obs(900, 10, 10, Outcome::Closed)
-            ),
-            Some(false),
-            "dial latency is the baseline's job now"
+        let model = slow_entry(name); // slow_ms = 100
+        let mut answered = HashMap::new();
+        for at in [1_000, 1_002, 1_004] {
+            assert_eq!(
+                count(
+                    &mut answered,
+                    &model,
+                    name,
+                    at,
+                    obs(900, 10, 10, Outcome::Closed)
+                ),
+                Some(false),
+                "a 900 ms answer is an answer"
+            );
+        }
+        assert!(
+            answered.is_empty(),
+            "a working flow does not even open a counter"
         );
-        let mut fast = HashMap::new();
+
+        let mut broken = HashMap::new();
         assert_eq!(
-            record(
-                &mut fast,
-                &model,
-                name,
-                1_000,
-                obs(10, 10, 10, Outcome::Closed)
-            ),
-            Some(false)
-        );
-        let mut failed = HashMap::new();
-        assert_eq!(
-            record(
-                &mut failed,
+            count(
+                &mut broken,
                 &model,
                 name,
                 1_000,
                 obs(10, 0, 10, Outcome::ZeroByte)
             ),
-            Some(true),
+            Some(false),
             "a zero-byte flow is a failure even on a fast dial"
         );
+        assert_eq!(broken[name].fails, 1);
     }
 
     #[test]
-    fn a_slow_window_queues_exactly_one_probe_per_domain() {
+    fn a_streak_queues_exactly_one_probe_per_domain() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
         let name = "queue-passive.example";
         crate::probe::clear_pending(name);
         install(Arc::new(slow_entry(name)), "A");
         let sample = obs(10, 0, 10, Outcome::ZeroByte);
-        assert!(observe(name, 1_000, sample, true));
-        assert!(observe(name, 1_001, sample, true));
+        assert!(!observe(name, 1_000, sample));
+        assert!(observe(name, 1_002, sample));
         assert_eq!(
             crate::probe::pending_count(name),
             1,
@@ -1154,31 +1012,76 @@ mod tests {
         crate::probe::clear_pending(name);
     }
 
+    /// One request per streak: the counter cannot become a probe loop while the
+    /// failures keep coming, and it starts a new streak only after evidence that
+    /// the path works — a successful flow or a committed round.
     #[test]
-    fn only_direct_flows_grow_the_baseline_and_a_fresh_view_is_the_800ms_line() {
+    fn a_streak_asks_once_until_evidence_rearms_it() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock();
-        let name = "baseline-direct.example";
+        let name = "edge-passive.example";
+        crate::probe::clear_pending(name);
         install(Arc::new(configured(&[name])), "A");
-        install_baselines(Vec::new());
+        let broken = obs(10, 0, 10, Outcome::Rejected);
+        let working = obs(10, 10, 10, Outcome::Ok);
 
-        let view = baseline_views(360).get(name).copied().expect("configured");
-        assert!(view.initial);
-        assert!((view.value_ms - 800.0).abs() < 0.01);
+        assert!(!observe(name, 1_000, broken));
+        assert!(observe(name, 1_002, broken), "the second failure asks");
+        assert!(
+            !observe(name, 1_004, broken),
+            "a third failure must not ask again"
+        );
+        assert!(
+            !observe(name, 1_006, broken),
+            "the streak keeps counting but stays silent"
+        );
+        assert_eq!(fail_streak(name).map(|s| s.fails), Some(4));
 
-        let before = baseline_samples();
-        // A tunnel flow measures the node handshake, not the domain.
-        observe(name, 1_000, obs(900, 10, 10, Outcome::Closed), false);
-        assert_eq!(baseline_samples(), before, "a tunnel flow never feeds it");
+        assert!(!observe(name, 1_008, working), "a working flow says nothing");
+        assert_eq!(
+            fail_streak(name).map(|s| s.fails),
+            Some(0),
+            "and it ends the streak"
+        );
+        assert!(!observe(name, 1_010, broken));
+        assert!(
+            observe(name, 1_012, broken),
+            "so a new streak may ask again"
+        );
 
-        observe(name, 2_000, obs(120, 10, 10, Outcome::Closed), true);
-        assert_eq!(baseline_samples(), before + 1, "a direct flow is source B");
-        let view = baseline_views(360).get(name).copied().expect("configured");
-        assert!(!view.initial);
-        assert!(view.sample_ms.is_some(), "the card can show current latency");
+        // A committed round re-arms the same way without a flow.
+        crate::smart::rearm_fail_streak(name);
+        assert_eq!(fail_streak(name).map(|s| s.fails), Some(0));
+        assert!(!observe(name, 1_014, broken));
+        assert!(
+            observe(name, 1_016, broken),
+            "the re-armed counter asks again"
+        );
 
         install(Arc::new(Smart::default()), "A");
-        install_baselines(Vec::new());
+        crate::probe::clear_pending(name);
+    }
+
+    /// Two failures from different patch windows are not a streak.
+    #[test]
+    fn failures_outside_the_horizon_start_a_new_streak() {
+        let name = "horizon-passive.example";
+        let model = configured(&[name]);
+        let mut map = HashMap::new();
+        let broken = obs(10, 0, 10, Outcome::ZeroByte);
+        let late = FAILURE_STREAK_HORIZON_MS + 1;
+        assert_eq!(count(&mut map, &model, name, 1_000, broken), Some(false));
+        assert_eq!(
+            count(&mut map, &model, name, 1_000 + late, broken),
+            Some(false),
+            "the older failure has left the window"
+        );
+        assert_eq!(map[name].fails, 1);
+        assert_eq!(
+            count(&mut map, &model, name, 1_000 + late + 1_000, broken),
+            Some(true),
+            "two failures inside the horizon ask"
+        );
     }
 
     #[test]
@@ -1230,6 +1133,7 @@ mod tests {
             source: "probe".into(),
             at_ms: 1,
             target: String::new(),
+            rev_stamp: 0,
         });
         install(Arc::new(first), "A");
 
@@ -1240,17 +1144,27 @@ mod tests {
                 at_ms: 1,
                 target: String::new(),
                 v4: crate::probe::ProbeFamily {
-                    sample: Sample::Fast,
+                    sample: sv_smart::Sample::Fast,
                     addr: Some("203.0.113.9".into()),
-                    ms: Some(9),
+                    method_ms: Some(9),
+                    tcp_ms: Some(9),
                     ok: true,
                 },
                 v6: crate::probe::ProbeFamily {
-                    sample: Sample::NotMeasured,
+                    sample: sv_smart::Sample::NotMeasured,
                     addr: None,
-                    ms: None,
+                    method_ms: None,
+                    tcp_ms: None,
                     ok: false,
                 },
+                selected: Some(crate::probe::Selected {
+                    family: sv_smart::Family::V4,
+                    addr: "203.0.113.9".into(),
+                    method_ms: Some(9),
+                    tcp_ms: Some(9),
+                }),
+                selection_rev: 0,
+                tunnel: sv_smart::TunnelSample::NotMeasured,
             },
         );
         assert!(crate::probe::last_probe(name).is_some());
@@ -1264,6 +1178,7 @@ mod tests {
             source: "probe".into(),
             at_ms: 1,
             target: String::new(),
+            rev_stamp: 0,
         });
         install(Arc::new(changed), "A");
 

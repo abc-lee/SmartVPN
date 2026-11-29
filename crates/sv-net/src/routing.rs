@@ -44,7 +44,7 @@ pub enum RoutingUpdate<'a> {
     /// profile, and a blank name carries no hysteresis and no persistence slot.
     Smart { profile: &'a str, smart: Arc<Smart> },
     /// Installs this policy pipeline; the profile, the model, its pending votes
-    /// and its passive curves stay exactly as they were.
+    /// and its failure counters stay exactly as they were.
     Pipeline(Arc<Pipeline>),
     /// One confirmed activation: the profile and the pipeline move in the **same**
     /// write, so no reader can catch the new profile under the group it is
@@ -86,15 +86,15 @@ pub fn routing_snapshot() -> Arc<RoutingSnapshot> {
 /// install can never publish a snapshot that quietly reverts a concurrent one.
 /// The model half is only re-prepared when it actually moved (a different
 /// `Arc`): [`crate::smart`] carries the two-vote hysteresis **within one
-/// profile** and prunes the passive window/curve stores to the domains the new
+/// profile** and prunes the passive failure counters to the domains the new
 /// profile manages. A pipeline swap therefore leaves the model, its pending
-/// votes and its curves exactly as they were.
+/// votes and its counters exactly as they were.
 ///
 /// The prune runs **after** the new snapshot is live. [`crate::smart::observe`]
-/// reads this slot while it holds the window lock, so once the swap is published
+/// reads this slot while it holds the counter lock, so once the swap is published
 /// an in-flight flow either sees the new model and never records a domain the new
 /// profile does not manage, or recorded it under the old one and is then pruned
-/// by this call — the two sides serialize on the window lock. Pruning before the
+/// by this call — the two sides serialize on the counter lock. Pruning before the
 /// write left the third ordering open: insert after the retain, against a model
 /// that was already gone.
 pub fn install_routing(update: RoutingUpdate<'_>) -> u64 {
@@ -164,28 +164,26 @@ fn prepare_profile(
     (profile, smart, !same)
 }
 
-/// One confirmed activation of a policy group: the pair swap, plus the curve and
-/// hosts work that has to happen around it, in the order that leaves no interval
+/// One confirmed activation of a policy group: the pair swap, plus the hosts
+/// work that has to happen around it, in the order that leaves no interval
 /// where the new group's rules run against the old group's domains.
 ///
 /// The caller holds `sv_model::config_lock::with_config_lock` across the whole
 /// call — the lock is not reentrant, so this function never takes it — and has
 /// already written the new `active:` line. `profile_file` is the store as read
-/// inside that same lock, and the two paths come from the caller because the
-/// store and the curve file are the host's files, not this crate's.
+/// inside that same lock, and `smart_path` comes from the caller because the
+/// store is the host's file, not this crate's.
 ///
-/// Everything before the swap is a refusal: an unusable target profile or an
-/// unwritable curve file returns `Err` and leaves the live pair, the epoch and
-/// the files exactly as they were, which is what lets the caller restore
-/// `active:` and answer 400. After the swap the new group is live: a curve
-/// reload or a hosts failure is logged and left to the existing retry schedule,
-/// never rolled back.
+/// Everything before the swap is a refusal: an unusable target profile returns
+/// `Err` and leaves the live pair, the epoch and the files exactly as they were,
+/// which is what lets the caller restore `active:` and answer 400. After the
+/// swap the new group is live: a hosts failure is logged and left to the
+/// existing retry schedule, never rolled back.
 pub fn activate(
     pipeline: Pipeline,
     profile_file: &sv_smart::SmartFile,
     group: &str,
     smart_path: &Path,
-    baseline_path: &Path,
 ) -> Result<u64, String> {
     let group = group.trim();
     if group.is_empty() {
@@ -206,28 +204,19 @@ pub fn activate(
         }
     };
     let entries = smart.domains.len();
-    // The outgoing profile's learned curves go to disk **before** memory is
-    // scoped to the target: the file keeps one curve per domain across every
-    // profile, and a swap that skipped this step would drop what the group being
-    // replaced had learned.
-    crate::smart::merge_baseline_file(baseline_path)?;
     // Profile and pipeline in one write, one epoch: there is no instant between
     // them for a flow to decide with the new group's rules against the old
-    // group's domains, or the other way round.
+    // group's domains, or the other way around.
     let epoch = install_routing(RoutingUpdate::Activate {
         profile: group,
         smart: Arc::clone(&smart),
         pipeline: Arc::new(pipeline),
     });
-    // Only the target's curves come back into memory: `install_baselines` keeps
-    // the domains the new snapshot manages and leaves every other profile's
-    // curve in the file.
-    let installed = crate::smart::install_baselines(crate::smart::stored_baselines(baseline_path));
     // The managed hosts block follows the new profile now, not on the next probe
     // round: the replaced group's records have to be gone with its routing.
     crate::hosts_sync::sync_now();
     tracing::info!(
-        "activate: profile {group:?} live with {entries} domain(s), {installed} curve(s) loaded (epoch {epoch})"
+        "activate: profile {group:?} live with {entries} domain(s) (epoch {epoch})"
     );
     Ok(epoch)
 }
@@ -263,10 +252,11 @@ pub fn update_smart(expected: &Arc<Smart>, mutate: impl FnOnce(&mut Smart)) -> b
 mod tests {
     use super::*;
     use crate::probe::{update_live, ProbeFamily, ProbeSpec};
-    use sv_smart::{Domain, Method, Observation, Outcome, Sample, State};
+    use crate::smart::{Observation, Outcome};
+    use sv_smart::{Domain, Method, Sample, State, TunnelSample};
 
     /// Installs and excludes the probe/smart tests: they share the process-wide
-    /// snapshot, the window/curve stores and the prompt set.
+    /// snapshot, the failure counter and the prompt set.
     fn lock() -> (
         std::sync::MutexGuard<'static, ()>,
         std::sync::MutexGuard<'static, ()>,
@@ -342,18 +332,20 @@ mod tests {
         let family = ProbeFamily {
             sample: Sample::Fast,
             addr: Some("203.0.113.9".into()),
-            ms: Some(9),
+            method_ms: Some(9),
+            tcp_ms: Some(9),
             ok: true,
         };
         (family.clone(), family)
     }
 
-    fn slow_probes() -> (ProbeFamily, ProbeFamily) {
+    fn failed_probes() -> (ProbeFamily, ProbeFamily) {
         let family = ProbeFamily {
-            sample: Sample::Slow,
+            sample: Sample::Failed,
             addr: Some("203.0.113.9".into()),
-            ms: Some(900),
-            ok: true,
+            method_ms: None,
+            tcp_ms: Some(900),
+            ok: false,
         };
         (family.clone(), family)
     }
@@ -366,7 +358,7 @@ mod tests {
         let old = spec_for("example.com");
         install("B", &["example.com"]);
         assert!(
-            update_live(&old, Sample::Fast, Sample::Fast, ok_probes(), 10, 0).is_none(),
+            update_live(&old, Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, ok_probes(), 10, 0).is_none(),
             "a round for profile A must not touch profile B, same domain or not"
         );
         install("", &[]);
@@ -379,7 +371,7 @@ mod tests {
         install("A", &["epoch-current.example"]);
         let spec = spec_for("epoch-current.example");
         assert!(
-            update_live(&spec, Sample::Fast, Sample::Fast, ok_probes(), 10, 0).is_some(),
+            update_live(&spec, Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, ok_probes(), 10, 0).is_some(),
             "a pin refresh is a change worth committing"
         );
         // The probe updated its own row: the epoch it captured is still live.
@@ -387,9 +379,43 @@ mod tests {
         let epoch = install_routing(RoutingUpdate::Pipeline(pipeline()));
         assert!(epoch > spec.epoch);
         assert!(
-            update_live(&spec, Sample::Fast, Sample::Fast, ok_probes(), 20, 0).is_none(),
+            update_live(&spec, Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, ok_probes(), 20, 0).is_none(),
             "any routing swap makes an in-flight round stale"
         );
+        install("", &[]);
+    }
+
+    /// §3.3 with §16: the same failed direct pair, and the tunnel was never
+    /// measured, measured broken, or measured untrustworthily. Nothing moves — no
+    /// state, so no selection rev, so no receipt, so no flow is told its route
+    /// changed and nothing is closed. This is the guard the old fall-through
+    /// lacked: a direct failure alone used to be enough to land a row on stage three
+    /// and then reset the flow onto a node that was broken too.
+    #[test]
+    fn an_unvalidated_tunnel_cannot_move_a_row_to_stage_three() {
+        let _lock = lock();
+        let name = "unvalidated-tunnel.example";
+        install("A", &[name]);
+        for sample in [
+            TunnelSample::NotMeasured,
+            TunnelSample::Failed,
+            TunnelSample::Inconclusive,
+        ] {
+            assert_eq!(
+                update_live(
+                    &spec_for(name),
+                    Sample::Failed,
+                    Sample::Failed,
+                    sample,
+                    failed_probes(),
+                    1_000,
+                    0,
+                )
+                .map(|entry| entry.state),
+                None,
+                "{sample:?} is not a measured tunnel"
+            );
+        }
         install("", &[]);
     }
 
@@ -402,13 +428,15 @@ mod tests {
         install("A", &[name]);
         let first = spec_for(name);
         assert_eq!(
-            update_live(&first, Sample::Slow, Sample::Slow, slow_probes(), 1_000, 0)
+            // §3.3: the move to stage three needs the tunnel measured in the same
+            // round, so this is a failed direct pair **and** a validated tunnel.
+            update_live(&first, Sample::Failed, Sample::Failed, TunnelSample::Validated, failed_probes(), 1_000, 0)
                 .map(|entry| entry.state),
             Some(State::Tunnel),
             "one failed probe moves directly to the tunnel"
         );
         assert_eq!(
-            update_live(&spec_for(name), Sample::Fast, Sample::Fast, ok_probes(), 2_000, 0)
+            update_live(&spec_for(name), Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, ok_probes(), 2_000, 0)
                 .map(|entry| entry.state),
             Some(State::Free),
             "one successful probe moves back to direct"
@@ -418,20 +446,21 @@ mod tests {
         install("B", &[name]);
         assert_eq!(routing_snapshot().profile, "B");
         assert_eq!(
-            update_live(&spec_for(name), Sample::Slow, Sample::Slow, slow_probes(), 3_000, 0)
+            update_live(&spec_for(name), Sample::Failed, Sample::Failed, TunnelSample::Validated, failed_probes(), 3_000, 0)
                 .map(|entry| entry.state),
             Some(State::Tunnel)
         );
         install("", &[]);
     }
 
-    /// The swap has to be live **before** the window store is pruned: `observe`
-    /// reads the slot while it holds the window lock, so publishing first is what
-    /// makes an in-flight flow's insert serialize behind the retain. Holding the
-    /// window lock here forces that ordering open — if the prune ran first, it
-    /// would block here and the profile would still be the old one.
+    /// The swap has to be live **before** the failure counter is pruned:
+    /// `observe` reads the slot while it holds the counter lock, so publishing
+    /// first is what makes an in-flight flow's insert serialize behind the
+    /// retain. Holding the counter lock here forces that ordering open — if the
+    /// prune ran first, it would block here and the profile would still be the
+    /// old one.
     #[test]
-    fn the_new_profile_is_live_before_the_window_store_is_pruned() {
+    fn the_new_profile_is_live_before_the_failure_counter_is_pruned() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         let name = "prune-order.example";
@@ -439,20 +468,20 @@ mod tests {
         let sample = Observation {
             dial_ms: 10,
             total_ms: 20,
-            bytes_in: 10,
+            bytes_in: 0,
             bytes_out: 10,
-            outcome: Outcome::Closed,
+            outcome: Outcome::ZeroByte,
         };
         assert!(
-            !crate::smart::observe(name, 1_000, sample, false),
-            "one sample is not a trigger, but it opens the window"
+            !crate::smart::observe(name, 1_000, sample),
+            "one failure is not a streak, but it opens the counter"
         );
-        assert!(crate::smart::has_window(name));
+        assert_eq!(crate::smart::fail_streak(name).map(|s| s.fails), Some(1));
 
-        let windows = crate::smart::lock_windows();
+        let streaks = crate::smart::lock_streaks();
         let handle = std::thread::spawn(|| install("B", &[]));
         // The install thread reaches its prune only by way of the publish, and
-        // the prune blocks on the window lock held here. So the new profile has
+        // the prune blocks on the counter lock held here. So the new profile has
         // to become visible while the install has not returned; if the retain ran
         // before the write, that thread would still be blocked and the profile
         // would still be A.
@@ -466,14 +495,15 @@ mod tests {
         }
         assert_eq!(
             live.profile, "B",
-            "the swap is published while its prune is still waiting for the window lock"
+            "the swap is published while its prune is still waiting for the counter lock"
         );
         let epoch = live.epoch;
-        drop(windows);
+        drop(streaks);
         assert_eq!(handle.join().unwrap(), epoch, "the install finished after the publish");
-        assert!(
-            !crate::smart::has_window(name),
-            "a domain the new profile does not manage loses its window on reload"
+        assert_eq!(
+            crate::smart::fail_streak(name),
+            None,
+            "a domain the new profile does not manage loses its counter on reload"
         );
         install("", &[]);
     }
@@ -561,27 +591,20 @@ mod tests {
     }
 
     #[test]
-    fn activating_b_loads_b_curves_after_the_snapshot_swap() {
+    fn activating_b_moves_both_halves_in_one_epoch() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         let _hosts = hosts_seam();
         let dir = activate_dir("round-trip");
         let store = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
         std::fs::write(&store, TWO_PROFILES).unwrap();
         let file = sv_smart::SmartFile::from_json(TWO_PROFILES).expect("a v2 store");
 
-        // Startup state: group A is live and has learned a curve in memory.
+        // Startup state: group A is live.
         install("A", &["a.example.com"]);
-        let mut learned = sv_smart::Baseline::new("a.example.com", 0);
-        for _ in 0..30 {
-            learned.observe(3_600_000, 60.0, 100.0, true, 0);
-        }
-        assert_eq!(crate::smart::install_baselines(vec![learned]), 1);
-        let before = crate::smart::baseline_views(0).len();
         let epoch_before = routing_snapshot().epoch;
 
-        let epoch = activate(marked_pipeline(), &file, "B", &store, &baseline).expect("B activates");
+        let epoch = activate(marked_pipeline(), &file, "B", &store).expect("B activates");
         let live = routing_snapshot();
         assert_eq!(live.epoch, epoch, "the returned epoch is the live one");
         assert_eq!(
@@ -591,21 +614,32 @@ mod tests {
         );
         assert_eq!(live.profile, "B", "the profile half moved");
         assert_eq!(live.pipeline.decide.name, "激活", "the policy half moved with it");
-        let b_views = crate::smart::baseline_views(0);
-        assert!(b_views.contains_key("b.example.com"), "{b_views:?}");
-        assert_eq!(b_views.len(), 1, "only B's curves are in memory");
-        assert!(b_views["b.example.com"].initial, "B has never been measured");
-
-        // And back to A: the learned curve went to the file before the swap, so
-        // the round trip does not lose what A learned.
-        activate(marked_pipeline(), &file, "A", &store, &baseline).expect("A activates");
-        let a_views = crate::smart::baseline_views(0);
-        assert!(a_views.contains_key("a.example.com"), "{a_views:?}");
-        assert_eq!(a_views.len(), before.max(1), "A's curve survived the round trip");
+        assert_eq!(
+            live.smart
+                .domains
+                .iter()
+                .map(|entry| entry.domain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b.example.com"],
+            "the live model is B's, not A's"
+        );
         assert!(
-            !a_views["a.example.com"].initial && a_views["a.example.com"].value_ms < 800.0,
-            "the learned curve came back, not the 800 ms line: {:?}",
-            a_views["a.example.com"]
+            !dir.join("smart-baseline.json").exists(),
+            "an activation writes no legacy curve file"
+        );
+
+        // And back to A: the same single write moves both halves again.
+        activate(marked_pipeline(), &file, "A", &store).expect("A activates");
+        let back = routing_snapshot();
+        assert_eq!(back.profile, "A");
+        assert_eq!(
+            back.smart
+                .domains
+                .iter()
+                .map(|entry| entry.domain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a.example.com"],
+            "A's domains came back with the profile"
         );
 
         install("", &[]);
@@ -622,7 +656,6 @@ mod tests {
         let _hosts = hosts_seam();
         let dir = activate_dir("pair");
         let store = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
         std::fs::write(&store, TWO_PROFILES).unwrap();
         let file = sv_smart::SmartFile::from_json(TWO_PROFILES).expect("a v2 store");
         install("A", &["a.example.com"]);
@@ -631,6 +664,8 @@ mod tests {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mixed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
         let reader = {
             let (stop, samples, mixed) = (
                 Arc::clone(&stop),
@@ -638,6 +673,10 @@ mod tests {
                 Arc::clone(&mixed),
             );
             std::thread::spawn(move || {
+                // Let the test place the reader on the CPU before activation
+                // starts, so a fast activation cannot finish with zero samples.
+                started_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let live = routing_snapshot();
                     samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -651,8 +690,17 @@ mod tests {
                 }
             })
         };
-        let epoch = activate(marked_pipeline(), &file, "B", &store, &baseline)
+        started_rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        while samples.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let before_activation = samples.load(std::sync::atomic::Ordering::Relaxed);
+        let epoch = activate(marked_pipeline(), &file, "B", &store)
             .expect("B activates while the reader samples");
+        while samples.load(std::sync::atomic::Ordering::Relaxed) <= before_activation {
+            std::thread::yield_now();
+        }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         reader.join().unwrap();
 
@@ -671,8 +719,9 @@ mod tests {
     }
 
     /// A target whose stored profile does not validate is refused **before**
-    /// anything moves: the live pair, the epoch and the curve file all stay as
-    /// they were, which is what lets the caller restore `active:` and answer 400.
+    /// anything moves: the live pair, the epoch and the legacy curve file all
+    /// stay as they were, which is what lets the caller restore `active:` and
+    /// answer 400.
     #[test]
     fn an_unusable_target_profile_refuses_the_activation_and_leaves_the_pair_alone() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -680,7 +729,6 @@ mod tests {
         let _hosts = hosts_seam();
         let dir = activate_dir("refuse");
         let store = dir.join("smart.json");
-        let baseline = dir.join("smart-baseline.json");
         std::fs::write(
             &store,
             r#"{"version":2,"profiles":[
@@ -694,13 +742,16 @@ mod tests {
         install("A", &["a.example.com"]);
         let epoch = routing_snapshot().epoch;
 
-        let err = activate(marked_pipeline(), &file, "B", &store, &baseline)
+        let err = activate(marked_pipeline(), &file, "B", &store)
             .expect_err("a broken profile must not become live");
         assert!(err.contains("B"), "the refusal names the group: {err}");
         let live = routing_snapshot();
         assert_eq!(live.profile, "A", "the refusal leaves the live group alone");
         assert_eq!(live.epoch, epoch, "a refusal is not an install");
-        assert!(!baseline.exists(), "a refusal writes no curve file");
+        assert!(
+            !dir.join("smart-baseline.json").exists(),
+            "a refusal writes no legacy curve file"
+        );
 
         install("", &[]);
         std::fs::remove_dir_all(&dir).ok();

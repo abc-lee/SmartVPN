@@ -3,8 +3,9 @@
 
 use sv_smart::{
     classify, Decision, Domain, DomainProblem, Exits, Family, LastSamples, LoadError, Method, Pin,
-    Profile, RequestProblem, Sample, Smart, SmartFile, State, Thresholds, WindowSummary,
-    DEFAULT_INTERVAL_S, MAX_DOMAINS, MIN_INTERVAL_S, TUNNEL_RETRY_S, VERSION,
+    Profile, RequestProblem, Sample, Smart, SmartFile, State, Thresholds, TunnelSample,
+    DEFAULT_INTERVAL_S,
+    MAX_DOMAINS, MIN_INTERVAL_S, TUNNEL_RETRY_S, VERSION,
 };
 
 fn full_domain() -> Domain {
@@ -14,11 +15,7 @@ fn full_domain() -> Domain {
         "GET /v1/models HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".to_string();
     d.auto_http = true;
     d.interval_s = 300;
-    d.thresholds = Thresholds {
-        slow_ms: 900,
-        stall_pct: 25,
-        min_samples: 4,
-    };
+    d.thresholds = Thresholds { slow_ms: 900 };
     d.state = State::ForceV4;
     d.generation = 7;
     d.state_since_ms = 1_700_000_000_000;
@@ -29,6 +26,7 @@ fn full_domain() -> Domain {
         source: "probe-direct".to_string(),
         at_ms: 1_700_000_000_000,
         target: String::new(),
+        rev_stamp: 0,
     });
     d.last = LastSamples {
         v4: Sample::Fast,
@@ -70,17 +68,99 @@ fn check_http(domain: &str, request: &str) -> Result<(), LoadError> {
 
 #[test]
 fn classify_uses_only_selected_families() {
-    use Sample::{Absent, Fast, NotMeasured, Slow};
+    use Sample::{Absent, Failed, Fast, NotMeasured, Slow};
     let v4_only = Exits::new(vec![Family::V4], true);
     let both = Exits::new(vec![Family::V4, Family::V6], true);
     let no_tunnel = Exits::new(vec![Family::V4], false);
 
-    assert_eq!(classify(&v4_only, Fast, NotMeasured), Some(State::ForceV4));
-    assert_eq!(classify(&v4_only, Slow, Fast), Some(State::Tunnel));
-    assert_eq!(classify(&both, Fast, Fast), Some(State::Free));
-    assert_eq!(classify(&both, Fast, Slow), Some(State::ForceV4));
-    assert_eq!(classify(&no_tunnel, Slow, Fast), Some(State::Free));
-    assert_eq!(classify(&v4_only, Absent, Fast), Some(State::Tunnel));
+    assert_eq!(classify(&v4_only, Fast, NotMeasured, TunnelSample::NotMeasured), Some(State::ForceV4));
+    // Only a family that failed to answer votes for the tunnel. A `Slow`
+    // success keeps the row direct, even where the tunnel is allowed.
+    assert_eq!(classify(&v4_only, Failed, Fast, TunnelSample::Validated), Some(State::Tunnel));
+    assert_eq!(classify(&v4_only, Slow, Fast, TunnelSample::NotMeasured), Some(State::ForceV4));
+    assert_eq!(classify(&both, Fast, Fast, TunnelSample::NotMeasured), Some(State::Free));
+    assert_eq!(classify(&both, Fast, Slow, TunnelSample::NotMeasured), Some(State::Free));
+    assert_eq!(classify(&both, Slow, Failed, TunnelSample::NotMeasured), Some(State::ForceV4));
+    assert_eq!(classify(&no_tunnel, Failed, Fast, TunnelSample::NotMeasured), Some(State::Free));
+    assert_eq!(classify(&v4_only, Absent, Fast, TunnelSample::Validated), Some(State::Tunnel));
+}
+
+// ---- §3.3: the tunnel is evidence, not the default fallback (Task 13) ----
+
+/// §3.3 with §16 and §24 test 10: every selected direct family failed **and** the
+/// same round measured the tunnel and got an answer. That pair, and nothing
+/// shorter, is what commits `Tunnel`: the switch is a validated alternative, not
+/// the place a direct failure falls to.
+#[test]
+fn a_direct_failure_reaches_the_tunnel_only_through_a_validated_tunnel() {
+    let exits = Exits::new(vec![Family::V4, Family::V6], true);
+    assert_eq!(
+        classify(&exits, Sample::Failed, Sample::Failed, TunnelSample::Validated),
+        Some(State::Tunnel),
+        "direct failed + tunnel answered = the switch §16 allows"
+    );
+
+    let mut row = Domain::new("tunnel-validated.example.com");
+    row.exits = Some(exits);
+    row.state_since_ms = 0;
+    assert_eq!(
+        row.apply(Sample::Failed, Sample::Failed, TunnelSample::Validated, 0),
+        Some(State::Tunnel),
+        "test 10: direct fail plus a successful tunnel probe moves the row"
+    );
+}
+
+/// §3.3 with §16 and §24 tests 8 and 36: a direct failure on its own is not a
+/// reason to move to stage three. No measurement, a measured failure, and an
+/// untrustworthy measurement all keep the row where it is — state, pin, and the
+/// hosts record derived from the pin.
+#[test]
+fn an_unvalidated_tunnel_never_votes_for_stage_three() {
+    let exits = Exits::new(vec![Family::V4, Family::V6], true);
+    for tunnel in [
+        TunnelSample::NotMeasured,
+        TunnelSample::Failed,
+        TunnelSample::Inconclusive,
+    ] {
+        assert_eq!(
+            classify(&exits, Sample::Failed, Sample::Failed, tunnel),
+            None,
+            "{tunnel:?} is not evidence that the tunnel works"
+        );
+    }
+
+    // A row with no tunnel exit still answers the direct failure with "direct, no
+    // family choice" (§24 test 8): there is nothing to switch to, so the absence
+    // of a tunnel vote is not a reason to say nothing either.
+    assert_eq!(
+        classify(
+            &Exits::new(vec![Family::V4], false),
+            Sample::Failed,
+            Sample::NotMeasured,
+            TunnelSample::NotMeasured,
+        ),
+        Some(State::Free)
+    );
+
+    let mut row = Domain::new("tunnel-unvalidated.example.com");
+    row.exits = Some(exits);
+    row.state = State::ForceV4;
+    row.state_since_ms = 0;
+    row.pin = Some(Pin {
+        family: Family::V4,
+        ips: vec!["203.0.113.9".to_string()],
+        source: "probe-direct".to_string(),
+        at_ms: 0,
+        target: "203.0.113.9".to_string(),
+        rev_stamp: 4,
+    });
+    assert_eq!(
+        row.apply(Sample::Failed, Sample::Failed, TunnelSample::Failed, 0),
+        None,
+        "test 36: the round must not commit a Tunnel it never validated"
+    );
+    assert_eq!(row.state, State::ForceV4, "the row keeps the route it has");
+    assert!(row.pin.is_some(), "and the address behind that route survives");
 }
 
 #[test]
@@ -90,7 +170,7 @@ fn one_failed_probe_moves_immediately_to_tunnel() {
     domain.state_since_ms = 0;
 
     assert_eq!(
-        domain.apply(Sample::Slow, Sample::Slow, 0),
+        domain.apply(Sample::Failed, Sample::Failed, TunnelSample::Validated, 0),
         Some(State::Tunnel)
     );
     assert_eq!(domain.state, State::Tunnel);
@@ -103,7 +183,7 @@ fn one_successful_probe_returns_immediately_to_free() {
     domain.state_since_ms = 0;
 
     assert_eq!(
-        domain.apply(Sample::Fast, Sample::Fast, 0),
+        domain.apply(Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, 0),
         Some(State::Free)
     );
     assert_eq!(domain.state, State::Free);
@@ -119,7 +199,7 @@ fn a_single_fast_family_recovers_from_tunnel() {
     // v6 is inconclusive, but v4 is a selected family and measured fast, so the
     // row goes direct through v4 rather than waiting for both.
     assert_eq!(
-        domain.apply(Sample::Fast, Sample::Inconclusive, 0),
+        domain.apply(Sample::Fast, Sample::Inconclusive, TunnelSample::NotMeasured, 0),
         Some(State::ForceV4)
     );
 }
@@ -131,7 +211,7 @@ fn a_double_absent_probe_tunnels() {
     domain.state_since_ms = 0;
 
     assert_eq!(
-        domain.apply(Sample::Absent, Sample::Absent, 0),
+        domain.apply(Sample::Absent, Sample::Absent, TunnelSample::Validated, 0),
         Some(State::Tunnel)
     );
 }
@@ -141,11 +221,32 @@ fn inconclusive_never_moves_the_state() {
     let mut domain = Domain::new("example.com");
     domain.state_since_ms = 0;
 
-    assert_eq!(
-        domain.apply(Sample::Inconclusive, Sample::Slow, 0),
-        None
-    );
+    // One family failed, the other is untrustworthy: there is no verdict, so
+    // nothing moves.
+    assert_eq!(domain.apply(Sample::Inconclusive, Sample::Failed, TunnelSample::NotMeasured, 0), None);
     assert_eq!(domain.state, State::Free);
+}
+
+/// The point of the `Slow` verdict: a working address that answers slower than
+/// the row's `slow_ms` is a success, not a failure vote. It never becomes a
+/// tunnel transition and never loses its direct route.
+#[test]
+fn a_slow_success_stays_direct_and_never_votes_as_a_failure() {
+    let exits = Exits::new(vec![Family::V4], true);
+    assert_eq!(classify(&exits, Sample::Slow, Sample::NotMeasured, TunnelSample::NotMeasured), Some(State::ForceV4));
+
+    let mut row = Domain::new("slow-direct.example.com");
+    row.exits = Some(Exits::new(vec![Family::V4], true));
+    row.state = State::ForceV4;
+    row.state_since_ms = 0;
+    row.thresholds = Thresholds { slow_ms: 800 };
+    assert_eq!(
+        row.apply(Sample::Slow, Sample::NotMeasured, TunnelSample::NotMeasured, 900),
+        None,
+        "900 ms with slow_ms=800 is Slow: already direct, so no transition"
+    );
+    assert_eq!(row.state, State::ForceV4);
+    assert_eq!(row.last.v4, Sample::Slow, "the sample still says Slow");
 }
 
 #[test]
@@ -156,11 +257,11 @@ fn ipv4_plus_tunnel_falls_back_then_recovers() {
     row.state_since_ms = 0;
 
     assert_eq!(
-        row.apply(Sample::Slow, Sample::NotMeasured, 0),
+        row.apply(Sample::Failed, Sample::NotMeasured, TunnelSample::Validated, 0),
         Some(State::Tunnel)
     );
     assert_eq!(
-        row.apply(Sample::Fast, Sample::NotMeasured, 1),
+        row.apply(Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, 1),
         Some(State::ForceV4)
     );
 }
@@ -173,7 +274,7 @@ fn no_tunnel_never_enters_stage_three() {
     row.state_since_ms = 0;
 
     assert_eq!(
-        row.apply(Sample::Slow, Sample::NotMeasured, 0),
+        row.apply(Sample::Failed, Sample::NotMeasured, TunnelSample::NotMeasured, 0),
         Some(State::Free)
     );
     assert_eq!(row.state, State::Free);
@@ -220,7 +321,7 @@ fn unselected_family_is_not_evidence() {
 
     // v6 is not selected: its sample must not force a tunnel or a recovery.
     assert_eq!(
-        row.apply(Sample::Fast, Sample::Inconclusive, 0),
+        row.apply(Sample::Fast, Sample::Inconclusive, TunnelSample::NotMeasured, 0),
         Some(State::ForceV4)
     );
 }
@@ -231,7 +332,7 @@ fn both_selected_fast_families_stay_direct() {
     row.exits = Some(Exits::new(vec![Family::V4, Family::V6], true));
     row.state = State::Tunnel;
     row.state_since_ms = 0;
-    assert_eq!(row.apply(Sample::Fast, Sample::Fast, 0), Some(State::Free));
+    assert_eq!(row.apply(Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, 0), Some(State::Free));
 }
 
 #[test]
@@ -285,6 +386,7 @@ fn changing_the_probe_target_drops_the_old_pin() {
         source: "probe".into(),
         at_ms: 1,
         target: String::new(),
+        rev_stamp: 0,
     });
 
     let mut same = old.clone();
@@ -307,6 +409,7 @@ fn carry_hysteresis_drops_a_pin_for_a_deselected_family() {
         source: "probe".into(),
         at_ms: 1,
         target: String::new(),
+        rev_stamp: 0,
     });
 
     let mut narrowed = old.clone();
@@ -612,45 +715,82 @@ fn json_round_trip_preserves_every_field() {
     assert!(value["domains"][0].get("streak").is_none());
 }
 
+/// `failed` is its own verdict on disk. A method that never completed inside
+/// the budget is not a slow measurement, and a restart must not blur the two.
 #[test]
-fn passive_window_respects_min_samples_and_thresholds() {
-    let thresholds = Thresholds::default(); // 800 ms / 20% / 3 samples
+fn a_failed_sample_survives_a_json_round_trip() {
+    let mut smart = full_smart();
+    smart.domains[0].last = LastSamples {
+        v4: Sample::Failed,
+        v6: Sample::Absent,
+    };
+    let text = serde_json::to_string_pretty(&smart).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["domains"][0]["last"]["v4"].as_str(), Some("failed"));
+    assert_eq!(Smart::from_json(&text).unwrap(), smart);
+}
 
-    assert!(!WindowSummary {
-        samples: 2,
-        slow_pct: 100,
-        median_ms: 5_000,
-    }
-    .looks_slow(&thresholds));
+/// §6: the selection identity has to survive a save. A row that lost its rev on
+/// a restart would turn every live decision into a legacy one, and the planner
+/// would stop trusting the rounds its own engine recorded.
+#[test]
+fn the_selection_identity_survives_a_save_and_a_reload() {
+    let mut smart = full_smart();
+    smart.domains[0].selection_rev = 4;
+    smart.domains[0].pin.as_mut().unwrap().rev_stamp = 3;
+    let text = serde_json::to_string_pretty(&smart).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["domains"][0]["selection_rev"].as_u64(), Some(4));
+    assert_eq!(
+        value["domains"][0]["pin"]["rev_stamp"].as_u64(),
+        Some(3),
+        "the pin carries which move installed it"
+    );
+    assert_eq!(Smart::from_json(&text).unwrap(), smart);
+}
 
-    // At the boundary both signals are not yet slow.
-    assert!(!WindowSummary {
-        samples: 3,
-        slow_pct: 20,
-        median_ms: 800,
-    }
-    .looks_slow(&thresholds));
+/// A file written before the rev exists still loads: both numbers default to 0,
+/// which is the legacy marker. The first move after an upgrade re-stamps the
+/// installed pin, and that is what lets the planner trust the row again (§8).
+#[test]
+fn a_row_written_before_the_selection_rev_loads_as_legacy() {
+    let text = r#"{"version":1,"domains":[{"domain":"old.example.com","pin":{"family":"v4","ips":["203.0.113.9"],"source":"probe-direct","at_ms":1700000000000}}]}"#;
+    let smart = Smart::from_json(text).expect("a pre-rev file still loads");
+    assert_eq!(smart.domains[0].selection_rev, 0);
+    assert_eq!(smart.domains[0].pin.as_ref().unwrap().rev_stamp, 0);
+    let written = serde_json::to_string(&smart).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(
+        value["domains"][0]["selection_rev"].as_u64(),
+        Some(0),
+        "the loader invents no number, and the writer records the legacy zero"
+    );
+}
 
-    assert!(WindowSummary {
-        samples: 3,
-        slow_pct: 20,
-        median_ms: 801,
-    }
-    .looks_slow(&thresholds));
+/// The passive thresholds are gone from the schema. A file written before their
+/// removal still loads — the extra fields are simply not part of the model —
+/// and the writer never puts them back.
+#[test]
+fn the_removed_threshold_fields_are_ignored_and_never_written() {
+    let text = r#"{"version":1,"domains":[{"domain":"old.example.com","thresholds":{"slow_ms":900,"stall_pct":25,"min_samples":4}}]}"#;
+    let smart = Smart::from_json(text).expect("an old file still loads");
+    assert_eq!(smart.domains[0].thresholds, Thresholds { slow_ms: 900 });
 
-    assert!(WindowSummary {
-        samples: 3,
-        slow_pct: 21,
-        median_ms: 100,
-    }
-    .looks_slow(&thresholds));
-
-    assert!(!WindowSummary {
-        samples: 10,
-        slow_pct: 20,
-        median_ms: 100,
-    }
-    .looks_slow(&thresholds));
+    let written = serde_json::to_string(&smart).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(
+        value["domains"][0]["thresholds"]["slow_ms"].as_u64(),
+        Some(900),
+        "the one remaining threshold is still written"
+    );
+    assert!(
+        value["domains"][0]["thresholds"].get("stall_pct").is_none(),
+        "no passive stall field comes back"
+    );
+    assert!(
+        value["domains"][0]["thresholds"].get("min_samples").is_none(),
+        "no passive sample-count field comes back"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -924,11 +1064,11 @@ fn write_caps_the_domain_count() {
 fn one_measured_fast_family_recovers_when_the_other_is_unmeasured() {
     let both = Exits::new(vec![Family::V4, Family::V6], true);
     assert_eq!(
-        classify(&both, Sample::NotMeasured, Sample::Fast),
+        classify(&both, Sample::NotMeasured, Sample::Fast, TunnelSample::NotMeasured),
         Some(State::ForceV6)
     );
     assert_eq!(
-        classify(&both, Sample::Fast, Sample::NotMeasured),
+        classify(&both, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured),
         Some(State::ForceV4)
     );
 
@@ -937,7 +1077,7 @@ fn one_measured_fast_family_recovers_when_the_other_is_unmeasured() {
     domain.state = State::Tunnel;
     domain.state_since_ms = 0;
     assert_eq!(
-        domain.apply(Sample::NotMeasured, Sample::Fast, 0),
+        domain.apply(Sample::NotMeasured, Sample::Fast, TunnelSample::NotMeasured, 0),
         Some(State::ForceV6)
     );
 }
@@ -947,14 +1087,14 @@ fn a_reload_does_not_require_a_second_vote_to_recover() {
     let mut live = Domain::new("a.example.com");
     live.state = State::Tunnel;
     live.state_since_ms = 0;
-    assert_eq!(live.apply(Sample::Fast, Sample::Fast, 0), Some(State::Free));
+    assert_eq!(live.apply(Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, 0), Some(State::Free));
 
     let mut reloaded = live.clone();
     reloaded.state = State::Tunnel;
     reloaded.state_since_ms = 0;
     reloaded.carry_hysteresis_from(&live);
     assert_eq!(
-        reloaded.apply(Sample::Fast, Sample::Fast, 100_000),
+        reloaded.apply(Sample::Fast, Sample::Fast, TunnelSample::NotMeasured, 100_000),
         Some(State::Free)
     );
 }
@@ -1289,6 +1429,7 @@ fn write_reconciles_a_state_the_exit_set_no_longer_allows() {
         source: "probe".into(),
         at_ms: 5,
         target: String::new(),
+        rev_stamp: 0,
     });
     let saved = smart_with(vec![row]).prepare_for_write().unwrap();
     assert_eq!(saved.domains[0].state, State::Free, "no tunnel, no v6");

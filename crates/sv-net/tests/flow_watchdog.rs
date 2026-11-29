@@ -17,7 +17,7 @@ use sv_net::live::LiveBytes;
 use sv_net::tcpinfo::{TcpInfoSource, TcpSample};
 use sv_net::watchdog::{
     cancel_unhealthy_scope, copy_with_watchdog, register_flow, CopyOutcome,
-    FlowMeta, Mode, ResetScope, Trigger, Watchdog, RESET_CAP,
+    FlowMeta, Mode, ProbeIdentity, ResetScope, Trigger, Watchdog, RESET_CAP,
 };
 
 fn node_meta(target: SocketAddr, node: &str, fp: u64) -> FlowMeta {
@@ -33,6 +33,7 @@ fn node_meta(target: SocketAddr, node: &str, fp: u64) -> FlowMeta {
         peer: Some(target),
         target,
         via: "node",
+        identity: ProbeIdentity::unmanaged("A", target, Some(node.into()), fp),
     }
 }
 
@@ -49,6 +50,7 @@ fn direct_meta(target: SocketAddr) -> FlowMeta {
         peer: None,
         target,
         via: "direct",
+        identity: ProbeIdentity::unmanaged("A", target, None, 0),
     }
 }
 

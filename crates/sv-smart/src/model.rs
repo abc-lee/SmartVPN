@@ -33,6 +33,15 @@ pub const CONSECUTIVE_EVALS: u8 = 1;
 /// to the tunnel on the first failed probe, and the first success moves it back.
 pub const MIN_RESIDENCY_MS: u64 = 0;
 
+/// The one budget a direct candidate gets: TCP connect + TLS + the request and
+/// response head, under a single deadline. It is both the eligibility gate and
+/// the outer edge of `Sample::Slow`: a candidate that finishes the method
+/// inside this budget is a success (and a candidate), whatever its absolute
+/// latency, and one that does not is `Sample::Failed`. The probe reads
+/// `SMARTVPN_DIAL_MS` to override it for a diagnostic run (floor 500 ms); the
+/// constant is what the verdict boundary in this crate is stated against.
+pub const METHOD_BUDGET_MS: u64 = 4000;
+
 /// `smart.json` as a whole.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Smart {
@@ -59,7 +68,8 @@ impl Default for Smart {
 /// One policy group's routing profile inside a v2 file.
 ///
 /// `group` is the identity: it matches a policy group name, and renaming is
-/// not supported (a rename would silently orphan the profile's baselines).
+/// not supported (a rename would silently orphan the profile's rows and every
+/// learned state they carry).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub group: String,
@@ -242,6 +252,14 @@ pub struct Domain {
     pub manual: bool,
     #[serde(default)]
     pub generation: u64,
+    /// The identity of this row's **committed choice** (design §6). One real
+    /// move — a state transition, or a pin family/address change — bumps it; an
+    /// `at_ms`-only re-stamp does not. A hosts record, a pin and (later) a flow
+    /// carry this number so a decision that is no longer live can be refused
+    /// instead of acted on. It is persisted, and it is only ever derived from
+    /// the live entry being mutated, never from a caller's older copy.
+    #[serde(default)]
+    pub selection_rev: u64,
     #[serde(default)]
     pub state_since_ms: u64,
     #[serde(default)]
@@ -274,6 +292,7 @@ impl Domain {
             exits: Some(Exits::new(vec![Family::V4, Family::V6], false)),
             manual: false,
             generation: 0,
+            selection_rev: 0,
             state_since_ms: 0,
             next_check_ms: 0,
             pin: None,
@@ -381,15 +400,29 @@ impl Domain {
     /// Records one evaluation and commits a transition when allowed.
     ///
     /// Returns `Some(new_state)` only on an actual commit. Only the selected
-    /// families vote: `Sample::Fast` on any selected family is direct,
-    /// `Slow`/`Absent` on every selected family is a failure, and
-    /// `NotMeasured`/`Inconclusive` are not evidence at all — they leave the
-    /// current state and the hysteresis streak alone.
+    /// families vote: a method success (`Fast` or `Slow`) on any selected family
+    /// is direct, `Failed`/`Absent` on every selected family is the failure vote,
+    /// and `NotMeasured`/`Inconclusive` are not evidence at all — they leave the
+    /// current state and the hysteresis streak alone. `Slow` is a success: a slow
+    /// address still serves the domain, and it never counts against itself.
+    ///
+    /// `tunnel` is §3.3's fourth vote: what this **same** round's tunnel probe
+    /// (`sv_net::probe::tunnel_probe`, §16) made of the tunnel, already narrowed
+    /// to `TunnelSample`. It only matters once every selected direct family has
+    /// failed, and there it is decisive in the negative direction: `Tunnel` is
+    /// committed on `Validated` alone, because stage three is a route the round
+    /// proved, not the place a direct failure falls to.
     ///
     /// `now_ms` is measured on the caller's clock. Residency is a comparison of
     /// two values from that clock, which is why tests can advance 60 seconds
     /// without sleeping.
-    pub fn apply(&mut self, v4: Sample, v6: Sample, now_ms: u64) -> Option<State> {
+    pub fn apply(
+        &mut self,
+        v4: Sample,
+        v6: Sample,
+        tunnel: TunnelSample,
+        now_ms: u64,
+    ) -> Option<State> {
         // Each selected family updates its own display sample; NotMeasured is
         // "not selected", not a failed measurement.
         if v4 != Sample::NotMeasured {
@@ -399,7 +432,7 @@ impl Domain {
             self.last.v6 = v6;
         }
 
-        let target = classify(&self.exit_set(), v4, v6)?;
+        let target = classify(&self.exit_set(), v4, v6, tunnel)?;
         if target == self.state {
             self.pending = None;
             self.streak = 0;
@@ -429,7 +462,10 @@ impl Domain {
 
     /// The next probe delay: a row that may use the tunnel retries the direct
     /// path quickly while it is in stage 3; every other row keeps the user's
-    /// interval.
+    /// interval. `TUNNEL_RETRY_S` is a ceiling on that wait, nothing more — the
+    /// poll is what notices a recovery, and the probe side's own
+    /// `probe::MIN_GAP_MS` keeps two probes of one row 60 s apart whatever this
+    /// returns.
     pub fn retry_interval_s(&self) -> u64 {
         if self.state == State::Tunnel && self.exit_set().tunnel {
             self.interval_s.min(TUNNEL_RETRY_S)
@@ -477,15 +513,23 @@ impl Default for State {
 
 /// The result of one family's measurement.
 ///
-/// `Absent` is "this name has no address in that family", which is a valid
-/// fact and lets the other family decide alone. `Inconclusive` is "the
-/// measurement is untrustworthy" and must not move anything: a missing physical
-/// adapter or a reload in progress is not evidence about the domain.
+/// `Fast` and `Slow` are the two shapes of **success**: the configured method
+/// completed inside the [`METHOD_BUDGET_MS`] budget, and the row's `slow_ms`
+/// only says which side of the user's latency line it landed on. `Failed` is
+/// the failure vote: candidates existed and none of them completed the method
+/// inside the budget — the probe keeps the address it reached in `addr` when
+/// TCP answered but the method did not, and leaves it empty when no candidate
+/// connected at all. `Absent` is "this name has no address in that family",
+/// which is a valid fact and lets the other family decide alone.
+/// `Inconclusive` is "the measurement is untrustworthy" and must not move
+/// anything: a missing physical adapter or a reload in progress is not evidence
+/// about the domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sample {
     Fast,
     Slow,
+    Failed,
     Absent,
     Inconclusive,
     /// The family was deliberately not measured this round. It is not evidence
@@ -493,44 +537,44 @@ pub enum Sample {
     NotMeasured,
 }
 
+/// What one round knows about the **tunnel** exit (§3.3). It lives here because
+/// `classify`/`Domain::apply` are the only place a tunnel verdict may move the
+/// state, and this crate owns the transition table; `sv-net`'s probe owns the
+/// richer verdict (group, node, method time) and maps it down to these four
+/// values at the `update_live` boundary.
+///
+/// The probe pass that produces `Validated` is the tunnel validation of §16, so
+/// until that pass lands every round reports `NotMeasured`: no direct-only round
+/// has any evidence about the tunnel, and `classify` keeps deciding on families
+/// alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelSample {
+    /// No tunnel measurement was taken this round. Not evidence, never a vote.
+    #[default]
+    NotMeasured,
+    /// A dial through the tunnel reached a node and the method answered: the
+    /// only evidence that may commit `State::Tunnel`.
+    Validated,
+    /// The tunnel was measured and did not answer inside its budget.
+    Failed,
+    /// The measurement is untrustworthy (no usable node, reload in flight).
+    Inconclusive,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thresholds {
-    /// A dial slower than this is the user-visible "stuck" symptom.
+    /// A dial slower than this is the user-visible "stuck" symptom. It is also
+    /// the `Fast`/`Slow` line of a successful method: at or below it the sample
+    /// is `Fast`, above it `Slow`. Both are successes; only a method that did
+    /// not complete inside [`METHOD_BUDGET_MS`] is a failure.
     pub slow_ms: u32,
-    /// Percent of samples with truncation/failure that counts as bad.
-    pub stall_pct: u8,
-    /// Below this many samples the passive window says nothing.
-    pub min_samples: u32,
 }
 
 impl Default for Thresholds {
     fn default() -> Self {
-        Thresholds {
-            slow_ms: 800,
-            stall_pct: 20,
-            min_samples: 3,
-        }
-    }
-}
-
-/// A passive window summary: the relay aggregates raw flow samples, the model
-/// only answers the one question "does this look slow?". Keeping the whole
-/// five-minute ring out of this crate is what lets passive detection stay pure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WindowSummary {
-    pub samples: u32,
-    pub slow_pct: u8,
-    pub median_ms: u32,
-}
-
-impl WindowSummary {
-    /// The spec's slow test: enough samples first, then either signal. Both
-    /// comparisons are strict, so a configured threshold is the boundary and
-    /// not itself a failure.
-    pub fn looks_slow(&self, thresholds: &Thresholds) -> bool {
-        self.samples >= thresholds.min_samples
-            && (self.median_ms > thresholds.slow_ms || self.slow_pct > thresholds.stall_pct)
+        Thresholds { slow_ms: 800 }
     }
 }
 
@@ -554,6 +598,14 @@ pub struct Pin {
     /// means a legacy pin measured for the row's own name.
     #[serde(default)]
     pub target: String,
+    /// The row's [`Domain::selection_rev`] **at the moment this pin was
+    /// committed** (§6). A pin whose stamp no longer matches the live row is not
+    /// the current decision — the row moved without installing a new address —
+    /// so it must not override the client's own destination (§8 step 3). An old
+    /// pin left in place keeps its old stamp for exactly that reason, and an old
+    /// file loads with `0`.
+    #[serde(default)]
+    pub rev_stamp: u64,
 }
 
 impl Default for Pin {
@@ -564,6 +616,7 @@ impl Default for Pin {
             source: String::new(),
             at_ms: 0,
             target: String::new(),
+            rev_stamp: 0,
         }
     }
 }
@@ -642,20 +695,62 @@ impl Smart {
     }
 }
 
+/// The failure half of [`classify`], on its own: every **selected** family
+/// answered `Failed` or `Absent`, and none of them is `Inconclusive` or
+/// `NotMeasured`. That is the round's answer "nothing direct serves this domain",
+/// which is the only situation where a tunnel measurement is worth taking — so
+/// `sv_net`'s probe asks it before spending §16's tunnel budget, and both
+/// questions have one answer here rather than two implementations that can drift.
+///
+/// A row with no selected family at all is not a failure vote: the tunnel is its
+/// only exit regardless of what this round measured (§3.3).
+pub fn direct_failure_vote(exits: &Exits, v4: Sample, v6: Sample) -> bool {
+    use Sample::{Absent, Failed, Inconclusive, NotMeasured};
+    if exits.families.is_empty() {
+        return false;
+    }
+    let v4_failed = !exits.family_enabled(Family::V4) || matches!(v4, Failed | Absent);
+    let v6_failed = !exits.family_enabled(Family::V6) || matches!(v6, Failed | Absent);
+    let unknown = (exits.family_enabled(Family::V4)
+        && matches!(v4, Inconclusive | NotMeasured))
+        || (exits.family_enabled(Family::V6) && matches!(v6, Inconclusive | NotMeasured));
+    v4_failed && v6_failed && !unknown
+}
+
 /// The transition table, filtered by what the row may use.
 ///
-/// Only selected families are evidence. One selected family measured `Fast`
-/// means direct (both fast is `Free`, one is `ForceV4`/`ForceV6`). Every
-/// selected family failing means the tunnel when the user allows it, otherwise
-/// direct with no family choice. Unselected, `NotMeasured` and `Inconclusive`
-/// samples never vote, so `None` means "no opinion, keep the current state".
-pub fn classify(exits: &Exits, v4: Sample, v6: Sample) -> Option<State> {
-    use Sample::{Absent, Fast, Inconclusive, NotMeasured, Slow};
+/// Only selected families are evidence, and the two verdicts of a completed
+/// method are both **successes**: `Fast` and `Slow` differ only in the row's
+/// own latency line, so a row whose sole working address answers in 900 ms with
+/// `slow_ms = 800` stays direct (the pin and the hosts record carry that
+/// address). A success on any selected family means direct — `Free` when both
+/// selected families answered, `ForceV4`/`ForceV6` when only one did. Every
+/// selected family failing (`Failed` or `Absent`) means the tunnel **only when
+/// this same round validated the tunnel** (§3.3, §16) — see below. Unselected,
+/// `NotMeasured` and `Inconclusive` samples never vote, so `None` means "no
+/// opinion, keep the current state".
+///
+/// The all-failed arm is where `tunnel` decides. A direct failure on its own used
+/// to fall through to `State::Tunnel` whenever the user allowed the tunnel, which
+/// is how a row ended up on a node that was also broken: the switch was never
+/// measured, and the flow that prompted the round was killed on the strength of a
+/// guess. `Tunnel` is now committed on `TunnelSample::Validated` alone — the
+/// verdict of a dial that reached a node and got the target method to answer, in
+/// this round. `Failed`, `Inconclusive` and `NotMeasured` keep the row exactly
+/// where it is, pin and hosts record included, and the caller says so to the
+/// flows that asked (§15.4).
+///
+/// A row with **no selected direct family at all** is the exception, and it is not
+/// a switch: the tunnel is its only exit, so the row is on stage three whatever
+/// this round measured, and `decide` sends it there on the exit set rather than on
+/// the state. The tunnel probe for such a row is §17's job.
+pub fn classify(exits: &Exits, v4: Sample, v6: Sample, tunnel: TunnelSample) -> Option<State> {
+    use Sample::{Fast, Slow};
 
-    let v4_fast = exits.family_enabled(Family::V4) && v4 == Fast;
-    let v6_fast = exits.family_enabled(Family::V6) && v6 == Fast;
-    if v4_fast || v6_fast {
-        return Some(match (v4_fast, v6_fast) {
+    let v4_ok = exits.family_enabled(Family::V4) && matches!(v4, Fast | Slow);
+    let v6_ok = exits.family_enabled(Family::V6) && matches!(v6, Fast | Slow);
+    if v4_ok || v6_ok {
+        return Some(match (v4_ok, v6_ok) {
             (true, true) => State::Free,
             (true, false) => State::ForceV4,
             (false, true) => State::ForceV6,
@@ -667,14 +762,14 @@ pub fn classify(exits: &Exits, v4: Sample, v6: Sample) -> Option<State> {
         return exits.tunnel.then_some(State::Tunnel);
     }
 
-    let v4_failed = !exits.family_enabled(Family::V4) || matches!(v4, Slow | Absent);
-    let v6_failed = !exits.family_enabled(Family::V6) || matches!(v6, Slow | Absent);
-    let unknown = (exits.family_enabled(Family::V4)
-        && matches!(v4, Inconclusive | NotMeasured))
-        || (exits.family_enabled(Family::V6) && matches!(v6, Inconclusive | NotMeasured));
-
-    if v4_failed && v6_failed && !unknown {
-        return Some(if exits.tunnel { State::Tunnel } else { State::Free });
+    if direct_failure_vote(exits, v4, v6) {
+        if !exits.tunnel {
+            return Some(State::Free);
+        }
+        return match tunnel {
+            TunnelSample::Validated => Some(State::Tunnel),
+            TunnelSample::NotMeasured | TunnelSample::Failed | TunnelSample::Inconclusive => None,
+        };
     }
     None
 }

@@ -28,6 +28,21 @@ pub fn established(sample: &TcpSample) -> bool {
     sample.state == 4 && sample.rtt_us > 0
 }
 
+/// The liveness question on its own, with no evidence requirement attached:
+/// `state` is a `TCPSTATE`, so this asks only whether the socket is still an
+/// open established connection. (`MIB_TCP_STATE` numbers ESTABLISHED as 5 and is
+/// a different enum; `TcpSample::state` is not one of those.)
+///
+/// [`established`] is the blame question and keeps the `rtt_us > 0` half: a leg
+/// that measured no round trip has no metric to blame a route with. The two must
+/// not be collapsed — the incident's five stale sockets were ESTABLISHED with
+/// `rtt_us == 0`, a keepalive-only connection whose application never put a
+/// request on the wire, so a liveness test that also demanded an RTT would have
+/// refused to close every one of them (§10.3, B1).
+pub fn tcp_established(sample: &TcpSample) -> bool {
+    sample.state == 4
+}
+
 #[cfg(windows)]
 impl TcpInfoSource for WindowsTcpInfo {
     fn sample(&self, socket: RawSocket) -> io::Result<TcpSample> {
@@ -98,5 +113,25 @@ mod tests {
     fn non_established_is_not_a_metric_sample() {
         let s = TcpSample { state: 1, ..Default::default() };
         assert!(!established(&s));
+    }
+
+    /// §10.3 (B1): the two questions are not the same question, and the grace
+    /// pool asks the one that carries no RTT requirement.
+    #[test]
+    fn liveness_is_the_tcp_state_alone() {
+        // The incident's shape: ESTABLISHED, and no measured round trip because
+        // the app never put a request on the wire.
+        let idle = TcpSample { state: 4, rtt_us: 0, ..Default::default() };
+        assert!(tcp_established(&idle), "an idle socket that never measured an RTT is still a socket");
+        assert!(!established(&idle), "while the blame path still needs a measurement");
+
+        let measured = TcpSample { state: 4, rtt_us: 12_000, ..Default::default() };
+        assert!(tcp_established(&measured) && established(&measured));
+
+        // 5 is `TCPSTATE_FIN_WAIT_1` for the enum this field holds. `MIB_TCP_STATE`
+        // numbers ESTABLISHED as 5, and it is **not** what `TcpSample::state`
+        // carries, so the constant must not be "corrected" to match it.
+        let closing = TcpSample { state: 5, rtt_us: 12_000, ..Default::default() };
+        assert!(!tcp_established(&closing) && !established(&closing));
     }
 }

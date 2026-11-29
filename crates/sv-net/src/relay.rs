@@ -50,11 +50,7 @@ pub const RX_QUEUE_CAPACITY: usize = 2048;
 /// run was dropping.
 static RX_DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Concurrent accepted flows. Each one owns a netstack socket with its own TCP
-/// buffers, so this is the second memory ceiling: the socket buffers are small,
-/// but "small × unbounded" is still unbounded. A refused flow costs the client a
-/// reconnect, not the machine.
-pub(crate) const MAX_CONCURRENT_FLOWS: usize = 512;
+pub(crate) use crate::decision::{resolve_action, MAX_CONCURRENT_FLOWS};
 
 /// What the panel reads through `/api/state`: how many captured frames never
 /// reached netstack.
@@ -348,6 +344,122 @@ fn install_startup_groups(path: &std::path::Path) -> usize {
     let n = groups.len();
     crate::select::install_groups(groups);
     n
+}
+
+/// How long one `run_relay` call may live before it tears the machine back down
+/// on its own. The whole contract of the `seconds` argument, stated once:
+///
+/// - `0` — **no deadline.** The run ends only on a real event: an explicit stop
+///   (`quit` → `stop_requested`), the caller's own traffic ceiling (`max_mb`), a
+///   data-plane failure (Wintun receive error, netstack stopped consuming or
+///   sending), the accept stream closing, or a setup failure before there is
+///   anything to forward. This is what the resident engine passes.
+/// - nonzero — a bounded run. The window is evaluated at the top of every
+///   accept-loop iteration and on every idle tick, so a machine that keeps
+///   handing out new connections cannot carry the run past it. That is what the
+///   one-shot `tun-relay` harness relies on: a hand-run probe cannot leave the
+///   machine captured. (`tun-smoke` does not come through here: `sv_net::run`
+///   owns its own, tighter 30 s window.)
+///
+/// A timer here is not a safety net for the engine: the deadline ends the accept
+/// loop, and the tail teardown deletes every route and drops every live flow.
+/// The engine used to pass 3600, so the machine was rebuilt once an hour and
+/// every connection in flight died with it; anything shorter was worse (a 120 s
+/// budget looked like periodic disconnects while browsing). `0` must never be
+/// turned into a one-second or otherwise clamped budget — a clamped zero makes
+/// the engine flap its routes dozens of times a minute.
+pub fn relay_run_budget(seconds: u64) -> Option<Duration> {
+    (seconds != 0).then(|| Duration::from_secs(seconds))
+}
+
+/// Whether the accept loop must stop taking work **this iteration**: an explicit
+/// quit, the caller's traffic ceiling, a dead data plane, or the caller's own
+/// window having elapsed (`None` = no window was asked for).
+///
+/// The loop asks twice per iteration — before waiting for the next stream, and
+/// again on the idle tick — because the arm that *received* a stream is the busy
+/// one. At `406f180` this condition lived only in the timeout arm, so a machine
+/// that produced a new connection every iteration never evaluated it: a
+/// `tun-relay --seconds N` window overran under load, and a quit waited on the
+/// packet path draining rather than on the loop. Asking up front bounds the
+/// delay to one accept wait (500 ms) plus teardown, with no new timer, thread or
+/// allocation. The data-plane flag is also checked after an accepted stream, so
+/// a dead device still stops the loop without waiting for the next tick.
+///
+/// `T` is the loop's clock type, which keeps the rule testable without a runtime.
+fn relay_run_over<T: PartialOrd + Copy>(
+    stop: bool,
+    quit: bool,
+    data_plane_failed: bool,
+    now: T,
+    deadline: Option<T>,
+) -> bool {
+    stop || quit || data_plane_failed || deadline.is_some_and(|d| now >= d)
+}
+
+#[cfg(test)]
+mod run_budget_tests {
+    use super::{relay_run_budget, relay_run_over};
+    use std::time::{Duration, Instant};
+
+    /// The engine's value. Zero means "run until someone says stop": nothing in
+    /// this process may delete the routes on a clock.
+    #[test]
+    fn zero_seconds_arms_no_deadline() {
+        assert_eq!(
+            relay_run_budget(0),
+            None,
+            "0 must mean no deadline, not a clamped one-second run"
+        );
+    }
+
+    /// The one-shot command keeps its bounded window: `tun-relay --seconds 20`
+    /// still comes back on its own, and so does the old hourly value if anyone
+    /// asks for it by hand.
+    #[test]
+    fn nonzero_seconds_stay_bounded() {
+        assert_eq!(relay_run_budget(1), Some(Duration::from_secs(1)));
+        assert_eq!(relay_run_budget(6), Some(Duration::from_secs(6)));
+        assert_eq!(relay_run_budget(20), Some(Duration::from_secs(20)));
+        assert_eq!(relay_run_budget(3600), Some(Duration::from_secs(3600)));
+    }
+
+    /// The arm that **received** a stream used to consult nothing but the
+    /// data-plane flag (false below), so a busy machine — a new TUN connection
+    /// every iteration, which is exactly what a live browser does — never
+    /// evaluated the window, the quit, or the traffic ceiling. The predicate the
+    /// loop now asks at the top of every iteration must answer "over" there.
+    #[test]
+    fn a_busy_accept_iteration_still_honours_window_and_stop() {
+        let t0 = Instant::now();
+        let window = Some(t0 + Duration::from_secs(20));
+        assert!(
+            relay_run_over(false, false, false, t0 + Duration::from_secs(25), window),
+            "25 s into a 20 s window: the iteration that got a stream must end the run"
+        );
+        assert!(
+            relay_run_over(false, true, false, t0, window),
+            "a quit while accepts keep arriving must end the run"
+        );
+        assert!(
+            relay_run_over(true, false, false, t0, window),
+            "the caller's traffic ceiling must end the run whatever the accept stream is doing"
+        );
+        assert!(
+            relay_run_over(false, false, true, t0, None),
+            "a dead data plane ends the run even with no window"
+        );
+        // And the answers must not be "always yes": the engine has no window at
+        // all, and a bounded run must not end before its window.
+        assert!(
+            !relay_run_over(false, false, false, t0 + Duration::from_secs(86_400), None),
+            "the engine runs until someone says stop"
+        );
+        assert!(
+            !relay_run_over(false, false, false, t0 + Duration::from_secs(19), window),
+            "19 s into a 20 s window: a bounded run keeps going"
+        );
+    }
 }
 
 #[cfg(not(windows))]
@@ -2025,11 +2137,33 @@ mod imp {
                 );
             }
 
-            // Honour the caller's budget. Capping it here tore down every live
-            // connection (and the routes) every two minutes, which looked like
-            // periodic disconnects while browsing; the loop already polls
-            // `stop_requested()` every 500 ms, so a long budget is safe.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds.max(1));
+            // The caller's run length, in one place: `0` arms no deadline at all,
+            // nonzero arms a bounded window. Nothing below may reintroduce a
+            // clock — when the deadline fires the tail deletes every route and
+            // drops every connection that was still carrying traffic, which is
+            // exactly the periodic disconnect the engine must never do.
+            let deadline =
+                super::relay_run_budget(seconds).map(|b| tokio::time::Instant::now() + b);
+            // The one question that ends this loop: an explicit quit
+            // (`stop_requested()` — without it the shutdown tail waited while the
+            // routes stayed installed, a captured machine with no visible app),
+            // the caller's traffic ceiling (`stop`), a dead data plane, and the
+            // caller's own window when it asked for one (the engine passes 0, so
+            // for it that term is never true). Asked at the top of every
+            // iteration **and** on the idle tick: the arm that received a stream
+            // is the busy one, so checking only when the accept wait times out
+            // would let a machine that keeps producing new connections postpone a
+            // quit and overrun a bounded window. Worst case now: one 500 ms
+            // accept wait, then teardown.
+            let run_over = || {
+                super::relay_run_over(
+                    stop.load(Ordering::Relaxed),
+                    crate::stop_requested(),
+                    data_plane_failed.load(Ordering::Relaxed),
+                    tokio::time::Instant::now(),
+                    deadline,
+                )
+            };
             let mut next_v6_dns_check = tokio::time::Instant::now() + Duration::from_secs(5);
             // Concurrent flows are the other half of the memory ceiling: every
             // accepted socket carries its own TCP buffers, so an unbounded
@@ -2038,6 +2172,11 @@ mod imp {
             let flow_slots = Arc::new(tokio::sync::Semaphore::new(super::MAX_CONCURRENT_FLOWS));
             let refuse_log = std::sync::Mutex::new(None::<std::time::Instant>);
             loop {
+                // Ask before waiting for the next stream, or a stream that never
+                // idles would postpone the answer indefinitely.
+                if run_over() {
+                    break;
+                }
                 // Poll in slices so a traffic-ceiling stop can end the loop and
                 // let the normal cleanup path run.
                 let accept =
@@ -2080,18 +2219,16 @@ mod imp {
                 }
                 let stream = match accept {
                     Ok(Some((stream, _a, _b))) => stream,
+                    // The accept stream closed by itself (netstack stopped handing
+                    // out streams): nothing further can be accepted, so the run
+                    // ends and the tail puts the machine back. This is not a
+                    // clock — with `seconds == 0` there is no deadline to reach.
                     Ok(None) => break,
                     Err(_) => {
-                        // `stop` is the traffic-ceiling flag; the global one is
-                        // what the tray's 退出 sets. Without this the join in
-                        // `serve` waited for the full budget (an hour) while the
-                        // routes stayed installed — the machine was captured
-                        // with no visible app.
-                        if stop.load(Ordering::Relaxed)
-                            || crate::stop_requested()
-                            || data_plane_failed.load(Ordering::Relaxed)
-                            || tokio::time::Instant::now() >= deadline
-                        {
+                        // Idle tick: the same question as at the top of the loop
+                        // (`run_over` — quit, traffic ceiling, dead data plane,
+                        // and the caller's own window when it asked for one).
+                        if run_over() {
                             break;
                         }
                         continue;
@@ -2522,10 +2659,9 @@ mod imp {
                                             token,
                                             peer,
                                             target,
-                                            passive_domain.as_deref(),
-                                            smart_entry.map(|entry| entry.state),
+                                            smart_entry,
+                                            Some(group as u32),
                                             &routing.profile,
-                                            smart_entry.map(crate::smart::route_id_for),
                                         );
                                         let (_flow_guard, control) =
                                             crate::watchdog::register_flow(meta);
@@ -2621,7 +2757,6 @@ mod imp {
                                             a,
                                             b,
                                             false,
-                                            false,
                                         );
                                         // The flow stops counting towards the probe
                                         // gate when this scope ends: the registry
@@ -2656,7 +2791,6 @@ mod imp {
                                     0,
                                     0,
                                     true,
-                                    false,
                                 );
                             }
                         }
@@ -2732,18 +2866,44 @@ mod imp {
                                     // moves where the name goes without moving its
                                     // state), and a reset may only disturb the
                                     // route this flow is actually using.
+                                    // §13: the same snapshot stamps the identity
+                                    // every intent carries. The five user-owned
+                                    // fields and the resolved name come from the
+                                    // row this decision matched; a flow with no
+                                    // row carries its own target and no rev, so
+                                    // the coordinator has nothing to compare and
+                                    // no round to wait on. The scope fields below
+                                    // are derived **from** that identity, so the
+                                    // two cannot describe different requests.
+                                    let identity = match smart_entry {
+                                        Some(row) => crate::watchdog::ProbeIdentity::for_row(
+                                            row,
+                                            &routing.profile,
+                                            None,
+                                            None,
+                                            0,
+                                        ),
+                                        None => crate::watchdog::ProbeIdentity::unmanaged(
+                                            &routing.profile,
+                                            target,
+                                            None,
+                                            0,
+                                        ),
+                                    };
                                     let meta = crate::watchdog::FlowMeta {
                                         id: 0,
                                         key: target.to_string(),
-                                        domain: passive_domain.clone(),
+                                        domain: (!identity.domain.is_empty())
+                                            .then(|| identity.domain.clone()),
                                         state: smart_entry.map(|entry| entry.state),
-                                        profile: routing.profile.clone(),
-                                        route: smart_entry.map(crate::smart::route_id_for),
+                                        profile: identity.profile.clone(),
+                                        route: identity.route,
                                         node: None,
                                         endpoint_fp: 0,
                                         peer: upstream.peer_addr().ok(),
                                         target,
                                         via: "direct",
+                                        identity,
                                     };
                                     let (_flow_guard, control) =
                                         crate::watchdog::register_flow(meta);
@@ -2820,7 +2980,6 @@ mod imp {
                                         a,
                                         b,
                                         false,
-                                        true,
                                     );
                                     // The flow stops counting towards the probe
                                     // gate when this scope ends: the registry guard
@@ -2866,7 +3025,6 @@ mod imp {
                                         super::elapsed_ms(t_flow),
                                         0,
                                         0,
-                                        true,
                                         true,
                                     );
                                 }
@@ -4263,31 +4421,31 @@ fn http_host_of(buf: &[u8]) -> Option<String> {
     None
 }
 
-/// Classifies one completed smart-managed flow for the passive window.
+/// Classifies one completed smart-managed flow for the passive failure counter.
 ///
 /// `from_client`/`to_client` are the relay's own counters: `from_client` is
 /// client→upstream (the request side) and `to_client` is upstream→client (the
 /// response side). A zero-response flow is therefore `to_client == 0` with a
 /// request byte present. A policy `Reject` never reaches this helper; the only
 /// `Rejected` observation is the tunnel dial failure branch.
-fn passive_outcome(rejected: bool, from_client: u64, to_client: u64) -> sv_smart::Outcome {
+fn passive_outcome(rejected: bool, from_client: u64, to_client: u64) -> crate::smart::Outcome {
     if rejected {
-        sv_smart::Outcome::Rejected
+        crate::smart::Outcome::Rejected
     } else if to_client == 0 && from_client > 0 {
-        sv_smart::Outcome::ZeroByte
+        crate::smart::Outcome::ZeroByte
     } else {
-        sv_smart::Outcome::Closed
+        crate::smart::Outcome::Closed
     }
 }
 
-/// Delivers one passive sample at a flow end. `domain` is the configured entry
+/// Delivers one finished flow at a flow end. `domain` is the configured entry
 /// (not the learned ClientHello name); `None` means the flow was not smart
 /// managed and nothing is recorded.
 ///
-/// `direct` is the route the flow actually took. The passive window sees every
-/// flow (a tunnel rejection is still a real failure); the latency baseline only
-/// sees direct ones, because a node dial measures the handshake, not the
-/// domain.
+/// The route the flow took is not part of the observation: the counter asks only
+/// whether the flow failed, and a rejected or zero-response tunnel dial is a real
+/// failure of the route the client used. Latency never enters here — the
+/// watchdog judges that against an absolute line.
 ///
 /// Timers: `dial_ms` is the relay's existing per-dial `Instant`; `total_ms` is
 /// the task's `t_flow` clock (accept → end). No existing timer records the
@@ -4300,7 +4458,6 @@ fn note_passive(
     from_client: u64,
     to_client: u64,
     rejected: bool,
-    direct: bool,
 ) {
     let Some(domain) = domain else {
         return;
@@ -4308,14 +4465,13 @@ fn note_passive(
     crate::smart::observe(
         domain,
         now_ms,
-        sv_smart::Observation {
+        crate::smart::Observation {
             dial_ms,
             total_ms,
             bytes_in: to_client,
             bytes_out: from_client,
             outcome: passive_outcome(rejected, from_client, to_client),
         },
-        direct,
     );
 }
 
@@ -4397,38 +4553,6 @@ fn smart_family_selected(entry: &sv_smart::Domain, target: std::net::SocketAddr)
         exits.family_enabled(sv_smart::Family::V4)
     } else {
         exits.family_enabled(sv_smart::Family::V6)
-    }
-}
-
-/// Turns a decision into what the relay does with the flow. A proxy stays a
-/// proxy only while the group has a non-empty dial order in the list it is
-/// given: the list has to be non-empty, the group has to exist, and at least
-/// one of its nodes has to be unparked. That is a precondition, not a promise
-/// — a dialled node can still fail, and the flow then walks the rest of the
-/// order. An empty order sends the flow out directly: an empty tunnel is a
-/// dead flow, not a safer route. Both the smart path and the normal pipeline
-/// go through here, so a stage-3 proxy degrades the same way whichever asked
-/// for it.
-fn resolve_action(
-    decision: &sv_rules::pipeline::Decision,
-    nodes: &[sv_model::Node],
-    groups: &[crate::groups::Cfg],
-) -> sv_rules::Action {
-    match decision {
-        sv_rules::pipeline::Decision::Direct => sv_rules::Action::Direct,
-        sv_rules::pipeline::Decision::Block => sv_rules::Action::Reject,
-        sv_rules::pipeline::Decision::Tunnel(group) => {
-            let index = *group as usize;
-            let usable = !nodes.is_empty()
-                && groups.get(index).is_some_and(|_| {
-                    !crate::select::flow_order_from(index, nodes).is_empty()
-                });
-            if usable {
-                sv_rules::Action::Proxy(*group)
-            } else {
-                sv_rules::Action::Direct
-            }
-        }
     }
 }
 
@@ -4545,14 +4669,16 @@ fn direct_dial_budget() -> std::time::Duration {
     std::time::Duration::from_millis(ms.max(500))
 }
 
-/// The RTT budget the direct flow's watchdog judges against. A smart domain has
-/// a time-of-day baseline, so it gets its own budget (1.5× the baseline, 150 ms
-/// floor); an IP-only flow has no curve to read, so it gets the flat line the
-/// watchdog documents. The threshold only decides when a flow is *suspect*: the
-/// recovery decision is the coordinator's, not the relay's.
+/// The RTT budget the direct flow's watchdog judges against: the row's own
+/// latency line, floored at the absolute line an IP-only flow gets. There is no
+/// learned budget — the watchdog's number and the probe's `Slow` threshold are
+/// the same configured number, so a flow is never suspect by day and acceptable
+/// by night. The threshold only decides when a flow is *suspect*: the recovery
+/// decision is the coordinator's, not the relay's.
 fn direct_threshold(domain: Option<&str>) -> u32 {
     match domain {
-        Some(name) => crate::smart::accept_ms_for(name, crate::local_minute() as u16) as u32,
+        Some(name) => crate::smart::slow_ms_for(name)
+            .max(u64::from(crate::watchdog::IP_ONLY_RTT_MS)) as u32,
         None => crate::watchdog::IP_ONLY_RTT_MS,
     }
 }
@@ -4571,23 +4697,38 @@ fn node_meta(
     endpoint_fp: u64,
     peer: std::net::SocketAddr,
     target: std::net::SocketAddr,
-    domain: Option<&str>,
-    state: Option<sv_smart::State>,
+    row: Option<&sv_smart::Domain>,
+    group: Option<u32>,
     profile: &str,
-    route: Option<crate::smart::RouteId>,
 ) -> crate::watchdog::FlowMeta {
+    // §13: everything that identifies *which request* this flow answers comes
+    // from the row this decision matched — the name, method, request, port, tls
+    // and the row's current `selection_rev` — and everything that identifies the
+    // dial comes from the decision: group, node, fingerprint. The scope fields
+    // below are then derived **from** that identity, so a flow can never carry a
+    // scope that describes one request and an identity that describes another.
+    let identity = match row {
+        Some(row) => crate::watchdog::ProbeIdentity::for_row(row, profile, Some(name.to_string()), group, endpoint_fp),
+        None => crate::watchdog::ProbeIdentity::unmanaged(
+            profile,
+            target,
+            Some(name.to_string()),
+            endpoint_fp,
+        ),
+    };
     crate::watchdog::FlowMeta {
         id: 0,
         key: target.to_string(),
-        domain: domain.map(str::to_string),
-        state,
+        domain: (!identity.domain.is_empty()).then(|| identity.domain.clone()),
+        state: row.map(|row| row.state),
         profile: profile.to_string(),
-        route,
+        route: identity.route,
         node: Some(name.to_string()),
         endpoint_fp,
         peer: Some(peer),
         target,
         via: "node",
+        identity,
     }
 }
 
@@ -4636,14 +4777,65 @@ fn flow_verdict(
 
 #[cfg(test)]
 mod direct_threshold_tests {
-    #[test]
-    fn ip_only_direct_uses_300ms() {
-        assert_eq!(super::direct_threshold(None), 300);
-    }
+    use std::sync::Arc;
+    use sv_smart::{Domain, Smart, Thresholds};
 
+    /// The watchdog's line and the probe's `Slow` line are one configured number:
+    /// the row's `slow_ms`, floored at the absolute line an IP-only flow gets.
+    /// A row that allows 900 ms must not have its direct flows declared suspect at
+    /// 300 ms, and a row with a tiny line still gets the floor. Nothing is learned.
     #[test]
-    fn smart_direct_uses_the_baseline_floor() {
-        assert!(super::direct_threshold(Some("example.com")) >= 150);
+    fn a_smart_row_sets_the_budget_and_the_floor_holds() {
+        // The routing snapshot is process-wide and the probe's prompt set is
+        // consulted through it: serialize with both families, `PROMPT_TEST_LOCK`
+        // first, the same order `policy_watch_tests` takes them in.
+        let _probe = crate::probe::PROMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::smart::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let install = |name: &str, slow_ms: u32| {
+            let mut model = Smart::default();
+            let mut entry = Domain::new(name);
+            entry.thresholds = Thresholds { slow_ms };
+            model.domains.push(entry);
+            crate::install_routing(crate::RoutingUpdate::Smart {
+                profile: "A",
+                smart: Arc::new(model),
+            });
+        };
+
+        assert_eq!(
+            super::direct_threshold(None),
+            300,
+            "an IP-only flow gets the flat line"
+        );
+
+        install("wide.example.com", 900);
+        assert_eq!(
+            super::direct_threshold(Some("wide.example.com")),
+            900,
+            "the row's own line is the budget"
+        );
+
+        install("tight.example.com", 100);
+        assert_eq!(
+            super::direct_threshold(Some("tight.example.com")),
+            300,
+            "a line below the IP-only floor still gets the floor"
+        );
+
+        assert_eq!(
+            super::direct_threshold(Some("absent.example.com")),
+            Thresholds::default().slow_ms as u32,
+            "a name the snapshot does not list falls back to the model default"
+        );
+
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::new(Smart::default()),
+        });
     }
 }
 
@@ -4741,16 +4933,18 @@ mod node_meta_tests {
     /// disturb every node in it, and the panel would show a name nobody dialed.
     #[test]
     fn a_node_flow_records_the_actual_endpoint_not_the_group() {
-        let route = crate::smart::RouteId { state: sv_smart::State::Tunnel, pin_fp: 7 };
+        let mut row = sv_smart::Domain::new("example.com");
+        row.state = sv_smart::State::Tunnel;
+        row.selection_rev = 5;
+        let route = crate::smart::route_id_for(&row);
         let meta = super::node_meta(
             "hk-1",
             42,
             "2.2.2.2:443".parse().unwrap(),
             "1.1.1.1:443".parse().unwrap(),
-            Some("example.com"),
-            Some(sv_smart::State::Tunnel),
+            Some(&row),
+            Some(7),
             "A",
-            Some(route),
         );
         assert_eq!(meta.node.as_deref(), Some("hk-1"));
         assert_eq!(meta.endpoint_fp, 42);
@@ -4767,6 +4961,60 @@ mod node_meta_tests {
         assert_eq!(meta.key, "1.1.1.1:443");
         // `register_flow` owns the id; a caller must never invent one.
         assert_eq!(meta.id, 0);
+        // §13: the same snapshot also stamps the identity every intent carries.
+        // The five user-owned fields come from the row, the three dial fields from
+        // this decision, and the scope fields above are derived from the identity,
+        // so the two halves cannot describe different requests.
+        let identity = &meta.identity;
+        assert_eq!(identity.profile, "A");
+        assert_eq!(identity.domain, "example.com");
+        assert_eq!(identity.selection_rev, 5, "the rev this flow was dialled under");
+        assert_eq!(identity.node.as_deref(), Some("hk-1"));
+        assert_eq!(identity.group, Some(7), "the group this decision routed through");
+        assert_eq!(identity.endpoint_fp, 42);
+        assert_eq!(identity.route, Some(route));
+        assert_eq!(
+            identity.target, "example.com",
+            "the name the row's probe resolves and sends SNI for, not the dial target"
+        );
+    }
+
+    /// The no-row branch: a flow dialled through a node the snapshot has no
+    /// smart row for still records the dial facts — the node name and the
+    /// endpoint fingerprint — but carries no domain, no route and no state for
+    /// a reset scope to match against.
+    #[test]
+    fn a_flow_with_no_row_records_the_dial_facts_and_no_scope() {
+        let meta = super::node_meta(
+            "hk-1",
+            42,
+            "2.2.2.2:443".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+            None,
+            Some(7),
+            "A",
+        );
+        assert_eq!(meta.node.as_deref(), Some("hk-1"));
+        assert_eq!(meta.endpoint_fp, 42);
+        assert_eq!(meta.peer, Some("2.2.2.2:443".parse().unwrap()));
+        assert_eq!(meta.domain, None, "no row means no domain scope");
+        assert_eq!(meta.route, None, "no row means no route scope");
+        assert_eq!(meta.state, None, "no row means no smart state");
+        // The unmanaged identity: profile and dial facts only — no request name,
+        // no rev, and `unmanaged` itself drops the group.
+        let identity = &meta.identity;
+        assert_eq!(identity.profile, "A");
+        assert_eq!(identity.domain, "", "an unmanaged identity carries no request name");
+        assert_eq!(identity.node.as_deref(), Some("hk-1"));
+        assert_eq!(identity.route, None);
+        assert_eq!(identity.group, None);
+        assert_eq!(identity.endpoint_fp, 42);
+        assert_eq!(identity.selection_rev, 0);
+        assert_eq!(
+            identity.target, "1.1.1.1",
+            "with no row the identity carries the client's own target"
+        );
+        assert_eq!(identity.port, 443);
     }
 }
 
@@ -5490,7 +5738,7 @@ mod http_host_tests {
 #[cfg(test)]
 mod passive_tests {
     use super::passive_outcome;
-    use sv_smart::Outcome;
+    use crate::smart::Outcome;
 
     #[test]
     fn a_flow_is_zero_byte_only_when_a_request_got_no_response_byte() {
@@ -5504,6 +5752,27 @@ mod passive_tests {
     fn a_failed_tunnel_dial_is_the_only_rejected_end() {
         assert_eq!(passive_outcome(true, 0, 0), Outcome::Rejected);
         assert_eq!(passive_outcome(true, 10, 10), Outcome::Rejected);
+    }
+
+    /// The one question the passive counter asks, decided in one place: latency
+    /// never makes a flow a failure, only a broken end does.
+    #[test]
+    fn a_slow_answer_is_never_a_failure() {
+        let flow = |outcome, bytes_in, bytes_out| crate::smart::Observation {
+            dial_ms: 900,
+            total_ms: 1_000,
+            bytes_in,
+            bytes_out,
+            outcome,
+        };
+        assert!(flow(Outcome::ZeroByte, 0, 10).failed());
+        assert!(flow(Outcome::Rejected, 0, 0).failed());
+        assert!(
+            flow(Outcome::Closed, 0, 10).failed(),
+            "closed with no response byte"
+        );
+        assert!(!flow(Outcome::Closed, 1, 10).failed());
+        assert!(!flow(Outcome::Ok, 0, 0).failed());
     }
 }
 
@@ -5949,7 +6218,7 @@ mod policy_watch_tests {
     #[test]
     fn a_hand_moved_active_line_does_not_move_the_live_pipeline() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // The routing snapshot, the curve store and the prompt set are
+        // The routing snapshot, the failure counters and the prompt set are
         // process-wide: serialize with the tests that publish one.
         let _probe = crate::probe::PROMPT_TEST_LOCK
             .lock()

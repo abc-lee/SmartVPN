@@ -1,6 +1,12 @@
 # Per-flow TCP watchdog — design
 
-Status: draft for review. No implementation yet.
+> **Superseded 2026-11-28.** This draft assumes the adaptive direct baseline and
+> the TCP acceptance gate; both are removed. The accepted selection/reconnect
+> contract is recorded in `docs/STATUS.md` section 四十三, including the
+> superseded pool/reaper, per-flow latch and `selection_rev`. Read this file as
+> history only.
+
+Status: historical draft; superseded by `docs/STATUS.md` section 四十三.
 
 ## Goal
 

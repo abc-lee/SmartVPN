@@ -1,17 +1,20 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：netstack SYN/半开 socket 生命周期修复已上线；live PID `21888`，`tun:true`；未发布 Release。**
+> **当前：V9 选择/换路重构已上线；源码 `master`（已推送，HEAD 见 `git log`），live PID `21892`（`0.2.7`，构建自 `0677087`），`tun:true`；未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
-> 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog。
+> 当前已合并：单 EXE/单任务/单进程、出口集合、全地址探测、坏 pin 隔离、`retrans-stall` watchdog；
+> 按完整请求时间（`method_ms`）选路、`Failed`/`Slow` 分离、定时轮不因健康 flow 停摆、
+> 换路前先评测并用该行自己的请求验证隧道、被淘汰直连连接进池由 1s 清理器在静默 ≥20s 时关闭、
+> 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `21888`，`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `21892`（`0.2.7`，构建自 `0677087`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「三十八、netstack socket 生命周期修复（2026-11-27）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十四、压缩前状态（2026-11-29）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
-最后更新：2026-11-27
+最后更新：2026-11-29
 
 ## 一、现在能做什么（已实测）
 
@@ -67,8 +70,8 @@ ANY:  -> tunnel 0
 
 ## 二点二、订阅拉取策略（2026-11-20 定稿）
 
-- **每 10 分钟最多拉一次**：`RefreshPolicy` 的 interval / floor / empty_retry 全部 600 s，
-  退避 600/1200/1800/3600 s。手动刷新同样受 600 s 地板限制。
+- **每小时拉取，失败也按小时重试**：`RefreshPolicy` 的 interval / empty_retry / after_giveup
+  均为 3600 s，退避 3600/7200/14400/28800 s。手动刷新受 600 s（10 分钟）地板限制。
 - **落盘缓存**：`%LOCALAPPDATA%\SmartVPN\sub-cache.yaml`（测试可用 `SV_CACHE_DIR` 覆盖）。
   以文件 mtime 作为拉取时间，重启不会提前拉取；写入走临时文件 + rename，崩了也不会留半截。
 - **只有解析成功的响应才写缓存**：限流返回的 `订阅过于频繁` / `No nodes were found!`
@@ -392,7 +395,8 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
 ### 代码审查（2026-11-22，四路并行）已修
 
 - 引擎监督循环：`run_relay` 每 120 秒正常返回一次，旧代码把“正常结束”算成一次中断，六次后（约 12 分钟）
-  永久放弃转发。现在成功返回会清零重试计数。
+  永久放弃转发。现在成功返回会清零重试计数。（**已过时**：清零只是把每小时一次的拆机容忍下来，引擎后来传的是
+  3600；2026-11-28 起引擎传 `0`，根本没有时钟 —— 见 §四十）
 - `measure()` 旧实现把参数 `nodes` 用整份订阅覆盖，所以“只探一个节点”实际探了全部 58 个，`probe_ok()`
   还取第一个完成的节点结果；现在只探传入的列表，`probe_ok` 按名字取行。
 - `dial_out` 在被 TUN 接管时不再回退到普通 `connect`（那会连进自己的 netstack，死节点探测成“通”）。
@@ -436,7 +440,8 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
   `engine.json` / `panel.url` / `engine.log` 并驱动 SYSTEM 引擎。单用户机器上可接受，多用户机器需要
   收紧 ACL（只给 SYSTEM + 当前用户）或把控制面改成命名管道 + 用户 SID 校验。
 - 引擎监督循环原来把“正常运行到时间预算”当失败，六次后放弃转发；已在 `report.ok` 分支清零（连带把
-  `run_relay` 的 120 秒硬上限去掉，它每两分钟会掐断所有连接）。
+  `run_relay` 的 120 秒硬上限去掉，它每两分钟会掐断所有连接）。（**已过时**：那条“去掉”只是换成 3600，
+  机器仍然每小时被拆一次；现在 `seconds = 0`，生产路径上没有任何 deadline —— 见 §四十）
 
 ### 退出与清理（实测）
 
@@ -502,7 +507,7 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
 - 「测试」按钮已接线：每行立即双栈探测，显示两族 kind/建连耗时/选中地址与可展开候选表（`来源 → 地址 → 建连ms → 选中/未选中`）；`POST /api/smart/test` 复用调度器的 resolve/rank/method 探测与预算，不写 `smart.json`、不调用 `Domain::apply`。路由单测覆盖 200/400 与只读性；真实接管下的双栈实测留给整机验收。
 - 节点组缺失时卡片显示「节点组缺失 → 直连」。
 
-### 域基线（2026-11-24，未提交）
+### 域基线（2026-11-24，未提交；**2026-11-28 已作废并整条删除**，见文末「四十二」）
 
 - 每个智能域名一条**自适应分段折线**：`t`=本地当天分钟，初始单段 800ms 水平线；`α=0.05`；只存控制点（≤32），不存样本数组。
 - 只喂真实直连流的 `dial_ms`；探测的 TLS/HTTP 往返（method 总耗时）和隧道节点握手都不进曲线。
@@ -742,7 +747,7 @@ target\release\smartvpn.exe repair
 - 节点 dial 未用 `IP_UNICAST_IF` 硬绑物理网卡；靠 /32 豁免 + 失败不拨号。
 - `syn_dropped` 计入被拒 SYN 的重传，数值会高于“被拒连接数”。
 - 适配器删除尽力而为；强杀/断电不执行用户态清理，路由易失、重启自动消失；hosts 托管段由下次启动清理。
-- `smart-baseline.json` 的互斥写入与面板保存互不影响。
+- `smart-baseline.json` 的互斥写入与面板保存互不影响。（**已作废**：该文件不再写；启动时尽力删除残留，见文末「四十二」。）
 
 ### 下一步（压缩后第一个话题）
 
@@ -859,12 +864,12 @@ target\release\smartvpn.exe repair
 - 删除 TCP 预排名、旧 `resolve::rank` 智能探测路径；`packet-test` 仍保留 rank 作为只读首包诊断。
 - DNS 每族返回多少唯一地址，就全部并发跑选定 TLS/HTTP（无 4/16 上限）。
 - 一次探测同时采：`tcp_ms`（TCP 建连）与 `method_ms`（TLS/HTTP 完整方法）。
-- 选路只看 `tcp_ms`：`accept_ms = max(150ms, 直连基线×1.5)`；第一个**方法成功**用其 `tcp_ms` 判定，通过就选中并取消其余，超过就失败并取消其余。
-- `method_ms` 只作服务响应参考；4 秒方法超时视为不可用（防火墙内容过滤排队）。
+- 选路只看 `tcp_ms`：`accept_ms = max(150ms, 直连基线×1.5)`；第一个**方法成功**用其 `tcp_ms` 判定，通过就选中并取消其余，超过就失败并取消其余。（**2026-11-28 作废**：自适应基线与 TCP 接受门已删除，选路改看完整请求时间 `method_ms`，`tcp_ms` 只做并列时的次级判据，见文末「四十二」。）
+- `method_ms` 只作服务响应参考；4 秒方法超时视为不可用（防火墙内容过滤排队）。（**2026-11-28 作废**：`method_ms` 已是选路的排序键，不再是参考值；4 秒是连接 + 完整方法的唯一预算，预算内没跑完就是 `Failed`，见文末「四十二」。）
 - 取消的候选 `tested=false`；超时的候选 `tested=true, reason="方法超时"`；面板显示 `TCP xms / 方法 yms`。
 - 真机：GitHub `tcp_ms=89`、`method_ms=357`、`accepted=true`；opencode.ai `tcp_ms=209`、`method_ms=655`、`accepted=true`；失败/取消候选明确列出。
 - 自动挡一次探测失败→tunnel，成功→free/强制族；自动 tunnel 60 秒重探；manual 锁死；Inconclusive 不投票。
-- 基线只来自真实直连流量，探测不回喂。
+- 基线只来自真实直连流量，探测不回喂。（**2026-11-28 已作废**：自适应基线整体删除，没有回喂对象；被动侧只剩连续失败计数，见文末「四十二」。）
 
 ### 质量 / 测试
 
@@ -953,7 +958,7 @@ target\release\smartvpn.exe repair
 - 新增 `flows::refresh(key, rtt_ms, retrans, in_flight, state, via, now)`：只改 `last_activity`、RTT、重传、在途、`state`；`dial_ms`/`outcome`/`ttfb_ms`/`reset_reason`/`at` 一个都不动，`via` 只在插入那一行写（拨号路径已经说过是哪条腿，采样不覆盖它）。行已经过期但流还活着时被救回（不是替换），行不存在时插一条最小记录（`dial_ms: None`、`via` 取这条流自己的腿、`outcome:"open"`），不假装测过拨号。`Some(0)` 与 `None` 不合并：测到 0 是测量，读不到是不报。
 - `FlowStat.dial_ms` 是 `Option<u32>`：只有真的拨过的路径写 `Some(dial_ms)`，被策略拒绝的流和采样器自己开的行是 `None`；`flow_json` 没测过就不输出 `dial_ms` 键，面板的毫秒芯片只渲染拿到的数字 —— 绝不出现「0 ms 握手」这种假测量。
 - 注册表不再泄漏：`register_flow` 返回 `(FlowGuard, Arc<FlowControl>)`，`FlowGuard` 的 `Drop` 就是注销；中继的节点流与直连流各持一个 guard 直到收尾写入，之后早退、`?`、panic 都不会把死流留在表里。旧写法在 arm 末尾显式 `unregister_flow(flow_id)`，早退就漏，漏掉的域永远压制该域的定时探测。`FlowGuard` 是 `Send`（中继任务跨 await 点搬线程）。
-- 非 Windows：`tcpinfo`/`watchdog` 按 `#[cfg(windows)]` 声明（采样器是 `TCP_INFO_v0`，句柄是 Windows `SOCKET`），`probe::timed_probe_suppressed` 在非 Windows 返回 `false`，CLI 的重置协调器同样只在 Windows 编译。中继里仍有未门控的 Windows 代码（`connect_via_if`、`best_route`、`tun_index` 以及 `direct_threshold`/`node_meta`/`node_blames_endpoint`），所以 sv-net 整体在非 Windows 仍编不过 —— 那是另一件事，本机也装不上交叉 target 验证（rustup 镜像 404）。
+- 非 Windows：`tcpinfo`/`watchdog` 按 `#[cfg(windows)]` 声明（采样器是 `TCP_INFO_v0`，句柄是 Windows `SOCKET`），`probe::timed_probe_suppressed` 在非 Windows 返回 `false`（**历史记录**：这个函数与它的调度作用已删除，定时轮不再被健康 flow 抑制，见文末「四十三」），CLI 的重置协调器同样只在 Windows 编译。中继里仍有未门控的 Windows 代码（`connect_via_if`、`best_route`、`tun_index` 以及 `direct_threshold`/`node_meta`/`node_blames_endpoint`），所以 sv-net 整体在非 Windows 仍编不过 —— 那是另一件事，本机也装不上交叉 target 验证（rustup 镜像 404）。
 - 这条刷新是「活过 5 分钟的流」唯一的续命来源：TTL 从 `last_activity` 起算 300 秒，而中继只在拨号和收尾两处写记录 —— 之前一条长流在第五分钟会从面板上掉下去（延迟芯片先没），socket 却还在传数据。
 - 看门狗把「这一秒判定什么」和「曾经判定过什么」分开记：`FlowControl` 有 `current_trigger` 与 `last_trigger`，`mark_breach(trigger)` 同时写下两者并把探测闸门拉下（单向闩，永不复位），一个不判定的 tick 只 `clear_current()`。流记录的 `state` 读 current：流量重新动起来，下一个 tick 就回到 `open`。之前 `state` 读的是那个闩，一条流只要停滞过一次就永远挂着「停滞」，旁边的 RTT/重传芯片说的却是反话。
 - 被重置关闭的流带的是**真正判定它的那个触发器**：`copy_with_watchdog` 被 cancel 时回报 `last_trigger()`，只有从没被判定过的流才回退到 `reset-requested`；`CopyOutcome::Stopped(trigger)` 直接进 `reset_reason`。旧写法一律写 `reset-requested`，面板「已重置」后面永远只有「收到重置请求」，看不见是 B、C 还是 RTT 要走了这次重置。
@@ -1059,7 +1064,9 @@ target\release\smartvpn.exe repair
   只有未配置的临时域名才测双栈。
 - 已知未修：真实长连接卡死时，watchdog 仍可能判定 `flow_state=open`
   （`in_flight=0`、历史回包、RTT 未持续超阈值），随后 `timed_probe_suppressed`
-  又会抑制定时探测；该检测缺口见本节后续工作。
+  又会抑制定时探测；该检测缺口见本节后续工作。（**历史记录**：`timed_probe_suppressed`
+  连同它的调度作用已删除，勾选了地址族的行一律按自己的间隔评测，健康 flow 不再让它停轮，
+  见文末「四十三」；上面那半条采样缺口不在本次范围。）
 
 - 真实业务流失败时隔离当前 pin；下一轮探测排除该地址，替代地址成功后才清除。
 - 新增 watchdog `retrans-stall`：累计重传 ≥ 1024 字节且 60 秒没有新的上游应用数据，即判定半死长连接（累计值可持平）；
@@ -1280,3 +1287,215 @@ target\release\smartvpn.exe repair
   - `oversized_log_is_truncated_at_runtime`（持有 append 写句柄时截断后继续写）
   - live 重启后 PID `21888`，`run.log` 大小/时间戳保持不变，`tun:true`
 - 旧的 `run.log` 不会被自动删除；需要清理时由用户删除。
+
+## 四十、引擎不再按时钟拆机（B1，2026-11-28）
+
+- 问题：`serve` 的转发监督循环把 `run_relay` 的 `seconds` 传成 **3600**（更早是 120）。到点之后 accept
+  循环退出，尾巴上的 `teardown` 删掉**全部**路由并丢掉当时正在跑的所有连接，监督循环 200 ms 后又把机器
+  装回去。于是每小时一次「断网」；120 s 那版就是用户报的「每两分钟断一次」。
+- 契约现在写死在一处：`sv_net::relay::relay_run_budget(seconds)`（`crates/sv-net/src/relay.rs`）。
+  - `0` = **没有 deadline**。引擎传 `ENGINE_RELAY_SECONDS = 0`，只会因为这些原因结束：用户退出
+    （`stop_requested()`）、调用方自己要的流量上限（引擎传 `None`，所以引擎永远不走这条）、
+    数据面死了（Wintun 接收失败 / netstack 不再收包 / `Offer::Closed`）、accept 流自己关掉、
+    或者订阅/adapter/会话在启动阶段失败。
+  - 这条判断（`relay_run_over`）在 **每一轮 accept 循环开头**和空转拍各问一次。以前只在
+    「等流超时」那条分支问：机器每秒都在建新连接时那一支永远不超时，于是 `tun-relay --seconds N`
+    会在负载下超窗，退出请求也要等包路径排空才被看见。现在最坏只多等一次 500 ms 的 accept 等待。
+  - 非 `0` = 有界窗口，给一次性的 `tun-relay` 用。`tun-smoke` 走的是另一个函数（`sv_net::run`，自带
+    30 s 上限），不受这次改动影响，照旧一定有界。
+  - `0` 绝不再被 `.max(1)` 抬成 1 秒：那等于把「每小时拆一次」改成「每秒拆一次」。
+- 监督循环（`crates/sv-cli/src/main.rs`）：没有时钟之后 `run_relay` 自己返回就是真事件，所以「正常结束 →
+  200 ms 后重启」这条老路取消了。现在只有 `ok` 且跑满 `ENGINE_RELAY_MIN_HELD = 60s` 的运行算一次会话
+  （清零退避、200 ms 后重启）；其余全部走 2→4→…→30 s 退避，永不放弃 —— 否则「起来就死」的循环会每秒
+  增删默认路由，比安静地停着更伤机器。等待仍然用 `relay_beating_sleep` 打心跳，watchdog 不会把退避误读成卡死。
+- 判据（纯函数，不碰 TUN，不联网）：
+  - `relay::run_budget_tests::zero_seconds_arms_no_deadline`
+  - `relay::run_budget_tests::nonzero_seconds_stay_bounded`
+  - `tests::the_engine_relay_run_arms_no_deadline` —— 先红过：`ENGINE_RELAY_SECONDS` 还是 3600 时它失败
+  - `tests::only_a_run_that_held_the_machine_restarts_promptly` —— 先红过：老实现只看 `ok`，不看时长
+- 验证：`cargo test -p sv-net -p sv-cli` 与 `cargo test --workspace` 全绿。**未**重启/停止 live，**未**跑
+  `repair`，**未**起第二个 boot，**未**改 policy/hosts/routes。本条只改代码与文档，线上进程要拿到它需要
+  用户自己批准的重启。
+
+## 四十一、压缩前状态（2026-11-28）
+
+- live：PID `16956`，`0.2.7`，`tun:true`；构建自 `70ff61a`（B1+B2），
+  SHA256 `302c241946436223de4f507e161a8a171e959cefa3a65db682712976d687f80c`。
+  默认日志关闭；`run.log` 冻结在 1,384,744 字节。
+- 13:05 内存：private 52.8MB，WS 48.5MB，virtual 4.46GB，
+  resident_sockets 25，connections 54，handles 617，threads 52。
+- 分支 `fix/audit-blockers`：文档提交后的 HEAD（见 `git log`），远端分支 `70ff61a`；
+  后续提交未推送。工作区有 13 个 Task A（基线删除 + 方法延迟选路）未提交文件。
+  当前 `sv-smart` 测试通过、`sv-net` lib check 通过，但 `sv-net --all-targets`
+  仍有 41 个测试编译错误；sv-cli/workspace/UI 未迁移；**未提交**。
+- 已提交并复审：B1 无定时拆 relay（`98390b8`/`d5e228b`）、B2 隔离 TTL/
+  fallback（`67471d0`/`70ff61a`）、B2b pin_fp=0（`72b8f5f`）、
+  sv-cli 测试截断修复（`2c23487`）。
+- 设计 v9 已批准：自适应基线全删；完整请求 `method_ms` 选路；`Failed` 与
+  `Slow` 分离；4.2s=Failed；probe-first；全失败不切/reset/关闭；隧道用同一
+  请求验证；正常优选择不立即 reset；旧 direct flow 进 bounded
+  SupersededPool，独立 1s reaper 在静默 ≥20s 且 Established 时关闭；有应用
+  进展不关闭；tunnel-origin 永不因 direct 恢复关闭；pool 不碰 ResetGate；
+  每个 `rev_new` 最多一次 charge。共 81 个设计测试。
+- 当前 live 仍是旧 TCP-only 选路；opencode 五条 `.10.66` Established 无进展
+  连接需要 v9 的 pool/reaper，尚未实现。`timed_probe_suppressed` 仍会冻结
+  健康 flow 的定时轮询，v9 删除。（**2026-11-28 快照，已过时**：选路核心见「四十二」，
+  池/清理器/probe-first/隧道同请求验证/`timed_probe_suppressed` 删除与选择诊断见「四十三」；
+  线上进程仍是 `70ff61a` 构建，要用户批准的重启才拿到这些改动。）
+- 控制台闪窗：live 生产 `Command::new` 均有 `no_window`；抓到的 conhost
+  父进程是 `gh.exe`/`git.exe`/`NETSTAT.EXE`/`Strata-LAN.bat`，不是
+  `smartvpn.exe`。Wintun 内部 `run_command` 未加标志，但当前未调用其
+  set_address/set_mtu/set_dns/set_name。
+- 文档：Skill/README 已更新为正向操作说明；Skill 源码 `0.6.19`，
+  安装目录仍为 `0.6.18`，构建/重启后才同步。
+- 下一步：完成 Task A 并复审 → 实现 v9 的
+  probe/tunnel/latch/selection_rev 与 SupersededPool/reaper → Task5 v6/AAAA、
+  Task4 watcher → 72h soak。未重启 live，未跑 repair。
+
+## 四十二、自适应基线全删：按完整请求时间选路（2026-11-28，Task A，已提交 `41182d7` + `e39f7fd`）
+
+作废的旧契约（前面「域基线」「探测 / 智能路由（v0.2.2）」两节的对应条目已标作废）：
+自适应分段折线、`accept_ms = max(150ms, 直连基线×1.5)` 的 TCP 接受门、
+`stall_pct`/`min_samples` 被动阈值、`smart-baseline.json` 持久化。
+
+- 删除：`crates/sv-smart/src/baseline.rs`、`src/window.rs` 及其两个测试文件；
+  `Thresholds` 只剩 `slow_ms`；`WindowSummary`/`looks_slow`/`egress_fp`/`local_minute`
+  全部消失；`Observation`/`Outcome` 从被删的 `window.rs` 移到 `sv-net::smart`。
+- 选路（一个预算，无自适应门）：连接与完整方法共用 `METHOD_BUDGET_MS = 4000`
+  （`SMARTVPN_DIAL_MS`，地板 500）。只有**在预算内跑完选定方法**的候选才有资格；
+  胜出按 `method_ms` 最小，并列时看 `tcp_ms`；`tcp_ms` 永不作为门槛或判定。
+  成功按 `slow_ms` 标 `Fast`/`Slow`（两边都承载流量，900ms 的可用地址仍走直连），
+  预算内没跑完就是 `Failed`（4.2s 是 `Failed`，不是 `Slow`）；`Inconclusive`/
+  `NotMeasured` 不投票。`ProbeFamily`/`FamilyOutcome`/attempt 字段改成
+  `method_ms` + `tcp_ms`，attempt 标 `chosen`；hosts 发布的是本轮最快完整请求的地址。
+- 被动侧改成 §11 的失败计数：`FAILURE_STREAK = 2` 次连续失败流程（300s 视野）
+  触发一次带 `TriggerGate` 的探测，流程提交或 `rearm_fail_streak` 重新装填；
+  不再有窗口、样本数或倍率。直连 watchdog 的 RTT 线就是该行 `slow_ms`，地板 300ms。
+- 迁移：`smart.json` 里带 `stall_pct`/`min_samples` 的老行照样加载（未知字段被忽略），
+  写入只回 `slow_ms`；启动时尽力删除残留的 `smart-baseline.json`（失败只 warn），
+  并断言它不再被重建：探测提交（sv-net `persist_merges_only_engine_owned_fields`）、
+  激活（`activating_b_moves_both_halves_in_one_epoch`）与被拒绝的激活
+  （`an_unusable_target_profile_refuses_the_activation_and_leaves_the_pair_alone`）、
+  watcher 重载（sv-cli `a_pipeline_only_install_never_anchors_a_real_edit_away`）。
+  写入者本身已删除，重建只剩“代码里不存在”这一层保证。
+- 面板：删掉基线一行与 `.sbase`、删掉 `stall_pct`/`min_samples` 两个输入；
+  候选行显示 `TCP xms / 方法 yms` 与「通过 · 选中 / 通过 · 未选中」。
+- 面板补 `failed` 样本（`e39f7fd`）：`SMART_SAMPLES` 加 `failed`、`SMART_SAMPLE_ZH` 加
+  「失败」。缺这条时面板保存走整份 `PUT`，`smartDraftFrom` 会把实时的
+  `last.v4/v6 = failed` 悄悄改写成 `absent`，行上也不再显示这一族的结论。
+  取证：对提交前的面板源码求值 `smartDraftFrom` 得 `{"v4":"absent","v6":"absent"}`、
+  中文标签 `undefined`；修复后得 `{"v4":"failed","v6":"absent"}`、标签「失败」。
+  同一轮复跑：四个 crate 558 passed、`cargo test --workspace` 728 passed，0 failed。
+- 判据（示例）：`choice_ranks_by_the_full_method_not_the_tcp_leg`（172 的 TCP 更快、
+  方法更慢 → 输给 104）、`sample_mapping_is_strict_at_the_threshold_and_the_budget`
+  （4000→`Slow`、4001/4200→`Failed`）、`a_slow_success_stays_direct_and_never_votes_as_a_failure`、
+  `the_removed_threshold_fields_are_ignored_and_never_written`、
+  `startup_removes_a_legacy_curve_file`、`hosts_is_never_null_and_probe_overlays_only_the_root_domains`
+  （卡片只出 `method_ms`/`tcp_ms`）。
+- 验证（只跑测试与静态检查，**未**触碰 live、**未**跑 repair、**未**起第二个 boot）：
+  `cargo test -p sv-smart -p sv-net -p sv-cli -p sv-control` → 11 个 run 全部
+  `test result: ok`（sv-cli 90、sv-control 40、sv-net 346+3+1、sv-smart 12+66）；
+  `cargo test --workspace` → 28 个 run 全部 `test result: ok`，0 failed；
+  `scripts/check-test-result.ps1 -Package sv-cli` → ok（1/1 有最终 summary）；
+  `cd ui && node build.mjs` + `node scripts/check-page.mjs crates/sv-control/ui-dist/policy.html`
+  → 通过，`cmp` 源文件与产物一致。
+- 符号 grep（`\bWindow\b`、`WindowSummary`、`Window::`、`Baseline[A-Za-z_]*`、`\bbaseline\b`、
+  `accept_ms`、`smart-baseline`、`stall_pct`、`min_samples`、`looks_slow`、`egress_fp`、
+  `local_minute`）在 `crates/**/*.rs`、两份 `policy.html`、`skill/SKILL.md`、`README.md`、
+  `AGENTS.md` 上只剩三类：迁移必需的 `smart-baseline.json` 文件名字面量共 6 处 ——
+  启动删除调用 `crates/sv-cli/src/main.rs:3361`、它的测试夹具 `main.rs:4854`，
+  加上**四条**「不再产生」断言 `main.rs:5331`（watcher 重载）、
+  `crates/sv-net/src/probe.rs:4143`（探测提交）、`crates/sv-net/src/routing.rs:585`
+  （激活）与 `routing.rs:708`（拒绝激活）；上面那条老格式加载测试里的两个已删字段名
+  （`sv-smart/tests/model.rs:656,668,672`）；以及 CSS 的 `align-items:baseline`
+  （源文件与产物各三处）。没有任何 `Baseline*`/`WindowSummary`/`accept_ms`/`looks_slow`/
+  `egress_fp`/`local_minute` 标识符残留。
+- 仍未实现（后续任务，非本条）：probe-first 的 reset/tunnel/node 归属、
+  latch/`selection_rev` 提交回执、SupersededPool 与 1s reaper、`timed_probe_suppressed`
+  的删除。本条只完成选路核心；线上进程仍是旧构建，要到用户批准的重启才拿到这些改动。
+  （**历史记录**：这几项已在「四十三」列出的提交里落地，本段只保留当时的进度。）
+
+## 四十三、已接受的选择与换路契约（2026-11-29，代码已进 `9b72ecd`；本条为文档收口）
+
+下面这份是已接受且已在源码里的现行行为，README「智能路由」、「它解决什么问题」、
+`skill/SKILL.md`（`0.6.20`）与 AGENTS §5 都按它写；判据与逐条复审记录在
+`.superpowers/sdd/smartvpn-audit/` 的 brief/report/review patch 与对应 commit message 里。
+
+- **选路**：一轮把该行选定的 TLS/HTTP 方法跑遍解析出的每个地址，全部跑完才排名；
+  `method_ms`（完整请求时间）最小者胜出，并列才看 `tcp_ms`（只用于并列与诊断，永不做门槛）。
+  连接与方法共用 `METHOD_BUDGET_MS = 4000`：预算内跑完是成功，按该行 `slow_ms` 标
+  `Fast`/`Slow`（两边都承载流量），跑不完是 `Failed`；`Inconclusive`/`NotMeasured` 不投票。
+  （`41182d7` + `e39f7fd`，见「四十二」）
+- **定时轮不停摆**：勾选了地址族的行按自己的 `interval_s` 照常评测，一条健康的活流不会把它的
+  轮次推后 —— 结论晚一秒落地也能给这次换路覆盖到的流打标签。due/cap 选择移进
+  `probe::due_domains`；`MIN_GAP_MS` 60s、`TUNNEL_RETRY_S` 60s 不变；`timed_probe_suppressed`
+  随两个 cfg 变体一起删除，`active_domain_count` 先只剩「一次重置读到几条健康流」的计数、
+  随后整个删除。（`375536a`、`fef1a02`）
+- **换路先评测（probe-first）**：真实流失败 → 隔离它用的地址、走 prompt 通道开一轮 → 协调器等
+  **那一轮自己发布的结论**（`PROBE_PASS_BUDGET_MS = 19250`）→ 用 `probe::round_commit` 核对
+  （结论的 rev、它点名的路由与实时行三者一致）→ 才把被淘汰路由上的直连流放进池 → 才走闸门，
+  只关看门狗点名的流。一个 `rev_new` 最多消耗一级退避（60→300s，`RESET_CAP = 32`）。收尾分四种：
+  **全失败**（这一轮没有可用替代）——不提交、不改 pin/hosts、不关流，覆盖到的流闩 `no-alternative`，
+  现有连接照原路径活到 TCP 或应用自己超时；**提交已确认但闸门还在退避里**（`gate-refused`）——路由已经
+  落地，只有这次的关闭被拒：换成直连地址的那次提交改过 pin/hosts，也把被淘汰路由上的直连流放进了池；
+  隧道结论反过来，不写 pin 也不进池（阶段三是撤掉 pin 而不是换地址，没有可与条目 `rev` 相比的
+  `rev_new`）；覆盖到的流闩 `gate-refused`，进池的连接仍由 20 秒静默扫描关闭而不是退回 300 秒清扫，
+  这一分退避也不消耗；**预算内轮还没跑完**——不写、不关、不下终闩，等这一轮的流回到发意图前的闩；
+  **结论比实时行旧**——`stale-generation`，同样一分不消耗。（`aa6fd06`、`ef0ead3`、`e2ac74e`、`c305838`、
+  `a79af91`、`506455c`、`918984c`、`d0894b0`、`0427339`、`2ecd936`、`feb96b8`）
+- **隧道切换用该行自己的请求验证**：勾选族全部失败且该行允许隧道时，同一轮把该行的 TLS/HTTP 请求
+  走隧道跑一遍（`https`/tls 行在隧道流上再套 TLS，plain http 保持明文），`TUNNEL_PROBE_CAP_MS =
+  13000` 之内含节点地址豁免检查那一腿（`NODE_ADDR_CHECK_MS = 2500`）；只有验证过的结论能把行切到
+  `tunnel`，没拿到预算就没起跑的那条腿记 `Inconclusive`，既不投隧道的票也不 park 没测过的节点。
+  （`e2ac74e`、`a79af91`）
+- **被淘汰的直连连接**：只有拿到 §7 提交回执、且路由被这次提交换掉的 direct-origin 流进池；
+  1 秒一轮的 reaper 在「静默 ≥ `SUPERSEDED_GRACE_MS`（20s）且仍 ESTABLISHED」时关闭，有应用负载
+  进展就不关，`RESET_CAP` 放不下的下一拍再关；隧道 origin 的连接永不因直连恢复被关，池也不碰
+  `ResetGate`。（`bb815b9`）
+- **pin / hosts**：没有赢家的轮保住上一次确认的地址与 hosts 记录（全族 `Absent` 算失败测量，
+  不撤回记录），被重测采纳的 pin 连它的 `rev_stamp` 一起持久化。（`4c8c83a`）
+- **选择诊断（只读）**：`/api/smart` 每行带 `selection_rev`、`receipt`（`verified` / `inconclusive` /
+  `none`）与 `round`（`outcome` ∈ `running`/`alternative`/`tunnel`/`no-alternative`/`inconclusive`、
+  `base_rev`、`validated_rev`、`joined`、`age_ms`）；卡片根带 `diagnostics`
+  （`superseded_pool{entries, oldest_silence_ms}`、`reaper{scans, closed, deferred_by_cap,
+  dropped_ended, panics}`）。两者都是引擎实时状态：不进编辑基座、不落 `smart.json`，`PUT` 回显也
+  不写。面板把它们接在该行结论末尾，只画 live 行，缺字段就不画那一段。每流闩
+  （`normal`/`probe-pending`/`superseded`/`no-alternative`/`committed`/`gate-refused`/`hosts-failed`/
+  `stale-generation`/`abandoned`）没有 API 字段，只在 `log.cfg` = `info` 的 `run.log` 里读。
+  （`eb69d3d`、`954b6a0`、`65afbd1`、`3b857cc`、`9b72ecd`）
+- 文档：`skill/SKILL.md` `0.6.19` → `0.6.20`（新增「Reading one selection round」一节、行级
+  `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics` 的字段说明、probe-first/隧道验证/全失败
+  不关流/永不停轮的行为描述与对应误读纠正）；README 补「不会停轮」与面板选择诊断一段；AGENTS §5
+  补 poll/probe-first/隧道验证/reaper/诊断五条。历史章节里 `timed_probe_suppressed` 的四处提法
+  （二十七、三十一、四十一，以及四十二那条「仍未实现」）已标历史记录，正文一字未改写。
+- 本条只改文档：未跑构建或测试、未重启或停止 live、未跑 `repair`、未起第二个 boot、未动
+  policy/hosts/routes、未跑真机弱网验收。线上进程仍是 `70ff61a` 构建，上面这些行为要用户批准的
+  重启或更新才生效；发布与 72 小时弱网/漫游数据积累仍未做。
+
+
+
+## 四十四、压缩前状态（2026-11-29）
+
+- 源码：`master`，`origin/master` 已同步；工作区干净（HEAD 见 `git log`）。
+- live：PID `21892`，`0.2.7`，构建自 `0677087`（策略组激活按钮移到组卡片右上角），`tun:true`，IPv6 up。
+- 重启前（PID 12088，43.3 分钟）：Private 39.2 MB，Working Set 23.6 MB，
+  Handles 547，Threads 57。
+- 重启后（PID 21892，2.3 分钟）：Private 40.1 MB，Working Set 79.2 MB，
+  Handles 569，Threads 61；Virtual 约 4.45 GB 是保留地址空间。
+- Skill：源码/安装 `0.6.22`；第三阶段统一称“阶段三「策略路由」”，并记录首次
+  运行 seed：`GEOIP: CN -> direct`、`ANY: -> tunnel 0`、`default: tunnel 0`。
+- 订阅：自动成功/失败重试均 ≥1h；手动刷新仍允许 10 分钟后重试。
+- UI：智能路由「配置」按钮为主操作（`btn sm pri`）；阶段三标题为
+  `策略路由（逐条 first-match）`。
+- 全量模块切片代码质量审查已做 14 个切片；workspace 29/29 `test result: ok`，
+  0 failed。审查后修复了 join-set、tunnel verdict、pool 上限、coordinator panic、
+  control `selection_rev`、测试隔离等 P2。
+- **仍开放、需要设计裁决的 P2**：
+  1. stage-three 行每轮花最多 13s 做隧道验证，但 `update_live` 无 commit，
+     verdict 不记录/不发布。
+  2. smart pass 的 `Tunnel` 回答受 `identity.node=None` 限制，§17 顺序检查
+     无法关闭流。
+- 其余 P3：marked flow 在 leave_round 后失去 `Committed`；node dropped intent
+  无 re-arm；`HostsFailed` 未写入；若干测试覆盖缺口。
+- 发布：仍未发布；未跑 72h soak/弱网漫游。
+- 禁止：未获批准不要重启/停止 live、不要起第二个 serve、不要跑 `repair`。
