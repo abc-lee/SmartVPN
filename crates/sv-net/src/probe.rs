@@ -1437,7 +1437,11 @@ impl RoundOutcome {
     }
 }
 
-fn round_outcomes() -> &'static Mutex<HashMap<(String, String), RoundOutcome>> {
+/// The slot map itself. `pub(crate)` so the watchdog's join-set lifetime test
+/// can seed a running round directly — seeding through `join_round` would drag a
+/// routing install into the unit-test binary, which the round-outcome rules
+/// already keep out (`tests/round_outcomes.rs`).
+pub(crate) fn round_outcomes() -> &'static Mutex<HashMap<(String, String), RoundOutcome>> {
     static ROUNDS: OnceLock<Mutex<HashMap<(String, String), RoundOutcome>>> = OnceLock::new();
     ROUNDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -1684,7 +1688,9 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
             at_ms: now,
         });
     // The join set is bounded by the flow cap; a flow can only join once, and it
-    // leaves the set when it unregisters ([`leave_rounds`]).
+    // leaves the set when it unregisters ([`leave_rounds`]) or when a failure
+    // pass gives up on the round and re-arms it
+    // ([`crate::watchdog::rearm_waiting_flows`] via [`leave_round`]).
     if slot.join_set.len() < crate::relay::MAX_CONCURRENT_FLOWS {
         slot.join_set.insert(flow_id);
     }
@@ -1801,11 +1807,35 @@ pub fn leave_rounds(flow_id: u64) -> usize {
     left
 }
 
+/// §14.2: a flow left **one** round. This is the keyed counterpart of
+/// [`leave_rounds`]: a flow whose failure pass ran out of budget is re-armed to
+/// its pre-emit latch ([`crate::watchdog::rearm_waiting_flows`]) and stops
+/// waiting on this round, so §14.3's coverage must stop naming it — otherwise a
+/// publication of the still-running round applies its outcome, `NoAlternative`
+/// included, to a flow that no longer owes this round an intent. The id comes
+/// out of this key's join set; the round itself keeps running for its other
+/// joiners, and the flow's next intent joins the live round afresh. Neither the
+/// owner token nor `base_rev` moves.
+///
+/// Returns whether the id was in that key's join set.
+pub fn leave_round(profile: &str, domain: &str, flow_id: u64) -> bool {
+    if domain.is_empty() {
+        return false;
+    }
+    let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
+    map
+        .get_mut(&(profile.to_string(), domain.to_string()))
+        .is_some_and(|slot| slot.join_set.remove(&flow_id))
+}
+
 /// §15.2: is this slot the answer to that intent? It must be published (a
 /// publication means the round finished), it must have started at the intent's
-/// rev or later, and it must have been published **after** the intent existed: an
-/// entry left by an earlier round inside its 90 s TTL is never this intent's
-/// result, and the TTL is not extended to make it one.
+/// rev or later, and it must have been published at the intent's millisecond or
+/// later: `at_ms` and `intent_at` are read from one millisecond clock, and a
+/// round woken by an intent may finish inside the intent's own millisecond, so a
+/// strict `>` would refuse the very round that intent triggered. What the bound
+/// does reject is an entry left by an **earlier** round inside its 90 s TTL —
+/// published before the intent existed — and the TTL is not extended to make one.
 fn satisfying_round(
     profile: &str,
     domain: &str,
@@ -1813,7 +1843,7 @@ fn satisfying_round(
     intent_at: u64,
 ) -> Option<RoundOutcome> {
     let slot = round_outcome(profile, domain)?;
-    (slot.published() && slot.base_rev >= from_rev && slot.at_ms > intent_at).then_some(slot)
+    (slot.published() && slot.base_rev >= from_rev && slot.at_ms >= intent_at).then_some(slot)
 }
 
 /// The coordinator's wait for one failure pass: the publication for
@@ -7578,6 +7608,82 @@ mod tests {
         let mut map = round_outcomes().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&key);
         map.remove(&other_key);
+    }
+
+    #[test]
+    fn a_publication_in_the_intents_own_millisecond_answers_it() {
+        // §15.2: `intent_at` and `at_ms` are read from the same millisecond
+        // clock, and a round woken by an intent can publish inside the
+        // intent's own millisecond. `at_ms > intent_at` refused exactly that
+        // round and made the pass wait for a verdict that had already landed.
+        // The refusal has to stay for an intent that postdates the verdict.
+        let profile = "same-ms";
+        let name = "same-ms.example";
+        let key = (profile.to_string(), name.to_string());
+        let at = now_ms();
+        round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key.clone(),
+                RoundOutcome {
+                    base_rev: 5,
+                    round_gen: 9,
+                    validated_rev: 0,
+                    join_set: HashSet::new(),
+                    outcome: Some(Outcome::NoAlternative),
+                    at_ms: at,
+                },
+            );
+        assert!(
+            satisfying_round(profile, name, 5, at).is_some(),
+            "an intent stamped in the publication's own millisecond is satisfied by it"
+        );
+        assert!(
+            satisfying_round(profile, name, 5, at + 1).is_none(),
+            "an intent born after the verdict is still a stale one"
+        );
+        round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    /// §14.2: a flow that stopped waiting on a round must also leave its join
+    /// set. A budget-expired pass re-arms its flows
+    /// ([`crate::watchdog::rearm_waiting_flows`]); until the id is out of the
+    /// set, §14.3's coverage still names that flow, and the round's late
+    /// publication reaches it.
+    #[test]
+    fn leave_round_takes_one_id_out_of_one_slots_join_set() {
+        let profile = "leave-one";
+        let name = "leave-one.example";
+        let key = (profile.to_string(), name.to_string());
+        round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key.clone(),
+                RoundOutcome {
+                    base_rev: 4,
+                    round_gen: 6,
+                    validated_rev: 0,
+                    join_set: HashSet::from([41u64, 42u64]),
+                    outcome: None,
+                    at_ms: now_ms(),
+                },
+            );
+        assert!(leave_round(profile, name, 41), "the id leaves the slot it joined");
+        assert!(!leave_round(profile, name, 41), "and leaving again is already done");
+        assert!(!leave_round(profile, "leave-none.example", 42), "no slot, nothing to leave");
+        let slot = round_outcome(profile, name).expect("the round itself survives");
+        assert_eq!(slot.join_set, HashSet::from([42u64]), "the other joiner stays");
+        assert_eq!(slot.round_gen, 6, "a departure never moves the owner token");
+        assert!(slot.running(), "and never finishes the round either");
+        round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 
     // ---- Task 12: marking at the §7 receipt (§10.2, §10.3) ----

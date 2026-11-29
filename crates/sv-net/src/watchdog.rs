@@ -1016,7 +1016,17 @@ pub fn disposition(
     // it. Checking `marked` first is what keeps that invariant true even for a
     // fixture whose join set and rev would otherwise line up (§14.5's second
     // invariant — the authority for the `ProbePending` and `Superseded` cells).
-    if published && !state.marked() && slot.is_some_and(|s| identity.covered_by(s)) {
+    // Coverage is also never owed to a flow that is not waiting: only a
+    // `ProbePending` flow takes a covered outcome, the way [`note_scope_outcome`]
+    // filters. A flow already back at its pre-emit latch — re-armed by this same
+    // wake or by a pass whose budget expired — stopped waiting on the round, and
+    // a join set that still remembers it must not hand it that round's verdict
+    // as a terminal label.
+    if published
+        && state.latch == FlowLatch::ProbePending
+        && !state.marked()
+        && slot.is_some_and(|s| identity.covered_by(s))
+    {
         return match slot.and_then(|s| s.outcome.as_ref()) {
             Some(crate::probe::Outcome::NoAlternative)
             | Some(crate::probe::Outcome::Inconclusive) => LatchDisposition::NoAlternative,
@@ -1739,7 +1749,11 @@ pub fn publication_wake(profile: &str, domain: &str, slot: &crate::probe::RoundO
 /// joined the round waits on the same answer. A flow whose intent the channel
 /// refused keeps `ProbePending` (§14.6's single publication re-arm), a flow that
 /// was already given a verdict keeps it, and a flow that never asked is not this
-/// pass's to touch. Returns how many flows went home.
+/// pass's to touch. Each flow that goes home also leaves the round's join set
+/// ([`crate::probe::leave_round`]): it stopped waiting on that round, and an id
+/// left in the set stays §14.3-coverable, so the round's late publication would
+/// hand a terminal label to a flow whose wait that pass already ended. Returns
+/// how many flows went home.
 pub fn rearm_waiting_flows(profile: &str, domain: &str, now: Instant) -> usize {
     // Same discipline as [`publication_wake`]: the registry guard is released
     // before any latch is read or written.
@@ -1764,6 +1778,9 @@ pub fn rearm_waiting_flows(profile: &str, domain: &str, now: Instant) -> usize {
         // `note_outcome` is the one writer: it maps a marked flow's `Normal` back
         // onto its mark and never relabels a terminal latch.
         c.note_outcome(FlowLatch::Normal, now);
+        // The latch is unlocked from the round, so the join set is too — out of
+        // the set before any later wake can read it as coverage.
+        crate::probe::leave_round(profile, domain, c.meta.id);
     }
     flows.len()
 }
@@ -3367,6 +3384,11 @@ mod tests {
             Cell { latch: FlowLatch::Superseded, marked: true, joined: false, base_rev: 9, outcome: Some(alt()), overdue: false, want: LatchDisposition::Superseded },
             Cell { latch: FlowLatch::Normal, marked: false, joined: false, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Normal },
             Cell { latch: FlowLatch::Normal, marked: true, joined: false, base_rev: 9, outcome: Some(none()), overdue: false, want: LatchDisposition::Superseded },
+            // A resting flow is not covered by a round it no longer waits on,
+            // even one whose join set still names it (the gate `note_scope_outcome`
+            // applies the same way): the re-arm took it out of the wait.
+            Cell { latch: FlowLatch::Normal, marked: false, joined: true, base_rev: 7, outcome: Some(none()), overdue: false, want: LatchDisposition::Normal },
+            Cell { latch: FlowLatch::Normal, marked: false, joined: true, base_rev: 7, outcome: Some(alt()), overdue: false, want: LatchDisposition::Normal },
             // No slot at all (a target-only flow): it waits, then ages out.
             Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 0, outcome: None, overdue: false, want: LatchDisposition::Waiting },
             Cell { latch: FlowLatch::ProbePending, marked: false, joined: false, base_rev: 0, outcome: None, overdue: true, want: LatchDisposition::SweepEligible },
@@ -3592,6 +3614,32 @@ mod tests {
         assert_eq!(stale_pending.grace().latch, FlowLatch::ProbePending, "no commit for an intent this rev did not make");
     }
 
+    /// P2: a flow that went back to `Normal` — the wake's re-arm, or a pass whose
+    /// budget expired — is no longer waiting on any round, so a join set that
+    /// still remembers it must not make that round's outcome **its** outcome.
+    /// Only a `ProbePending` flow takes a covered label, the way
+    /// [`note_scope_outcome`] already filters.
+    #[test]
+    fn a_resting_flow_is_never_covered_by_a_round_it_no_longer_waits_on() {
+        let (_guard, control) = register_flow(smart_meta("resting-cover.example"));
+        let t0 = Instant::now();
+        let slot = round_slot(7, &[control.meta.id], Some(none()));
+        let state = fresh_grace(FlowLatch::Normal);
+        assert_eq!(
+            disposition(&state, &control.meta.identity, Some(&slot), t0),
+            LatchDisposition::Normal,
+            "a flow that is not waiting is not covered"
+        );
+        assert_eq!(
+            control.settle_after_round(Some(&slot), t0),
+            LatchDisposition::Normal,
+            "the settle path takes the same branch as the pure table"
+        );
+        let after = control.grace();
+        assert_eq!(after.latch, FlowLatch::Normal, "no terminal latch handed to a resting flow");
+        assert_eq!(after.latched_at, None, "and no stamp written either");
+    }
+
     /// §14.6: a terminal latch is the answer a flow was given, and no later pass
     /// that names the same id may rewrite it. `Committed` over `Abandoned` would
     /// claim a close that never happened, and a re-stamped `latched_at` would
@@ -3797,6 +3845,50 @@ mod tests {
         assert_eq!(verdicted.grace().latch, FlowLatch::NoAlternative, "a verdict already given stands");
         assert_eq!(resting.grace().latch, FlowLatch::Normal, "a flow that never asked is untouched");
         assert_eq!(neighbour.grace().latch, FlowLatch::ProbePending, "another row is another round");
+    }
+
+    /// P2: the re-arm must be paired with leaving the join set. A re-armed flow
+    /// that stayed in it is §14.3-coverable by the very round it stopped waiting
+    /// on, and that round's late publication then labels it — the wake applies a
+    /// terminal `NoAlternative` to a `Normal` flow, and the pass's own labelling
+    /// walk finds it again. The re-armed id must be gone from the live slot.
+    #[test]
+    fn a_pass_that_gave_up_takes_its_flows_out_of_the_rounds_join_set() {
+        let domain = "rearm-leave.example";
+        let t0 = Instant::now();
+        let (_guard, waiting) = register_flow(smart_meta(domain));
+        let id = waiting.meta.id;
+        assert!(waiting.arm_probe(t0));
+        // A running round the flow joined, seeded the way `join_round` writes it.
+        crate::probe::round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                ("A".to_string(), domain.to_string()),
+                round_slot(7, &[id], None),
+            );
+
+        let late = t0 + Duration::from_millis(crate::probe::PROBE_PASS_BUDGET_MS + 1);
+        assert_eq!(rearm_waiting_flows("A", domain, late), 1);
+        assert_eq!(waiting.grace().latch, FlowLatch::Normal, "the wait is over, so is the coverage");
+        let slot = crate::probe::round_outcome("A", domain).expect("the round keeps running");
+        assert!(!slot.join_set.contains(&id), "the round no longer owes the re-armed flow anything");
+        assert!(slot.running(), "and giving up does not finish the round either");
+
+        // The late verdict lands for real: publication fires the wake, and the
+        // re-armed flow stays resting.
+        let published = crate::probe::publish_round_outcome("A", domain, none(), 0, slot.token())
+            .expect("the running round gets to answer its remaining joiners");
+        assert_eq!(
+            note_round_outcome(&published, FlowLatch::NoAlternative, late),
+            0,
+            "the join-set walk no longer names the re-armed flow"
+        );
+        assert_eq!(waiting.grace().latch, FlowLatch::Normal, "the wake had no coverage to apply");
+        crate::probe::round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&("A".to_string(), domain.to_string()));
     }
 
     /// §19.3: two residency clocks, not one. An **unmarked** `ProbePending` row is
