@@ -208,6 +208,110 @@ fn failure_line(log: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Cli, Cmd};
+    use clap::Parser as _;
+
+    /// The one authorization runs the engine, not an installer, and hands it
+    /// this process's pid to watch. The token set is the CLI's own: the same
+    /// tokens parse, so a flag this code invented would be caught here.
+    #[test]
+    fn the_authorized_command_is_the_engine_and_watches_this_app() {
+        let publish = std::path::Path::new("/Library/Application Support/SmartVPN/engine.json");
+        let args = engine_args(publish, 4242);
+        assert_eq!(
+            args,
+            "serve --tun --idle 0 --publish '/Library/Application Support/SmartVPN/engine.json' --watch-parent 4242"
+        );
+        for forbidden in ["--boot", "--tray", "--install", "--url"] {
+            assert!(!args.contains(forbidden), "{args}");
+        }
+        let parsed = Cli::try_parse_from([
+            "smartvpn",
+            "serve",
+            "--tun",
+            "--idle",
+            "0",
+            "--publish",
+            "/Library/Application Support/SmartVPN/engine.json",
+            "--watch-parent",
+            "4242",
+        ])
+        .expect("the app's engine command line parses");
+        assert!(matches!(
+            parsed.cmd,
+            Some(Cmd::Serve {
+                tun: true,
+                idle: 0,
+                tray: false,
+                watch_parent: Some(4242),
+                ..
+            })
+        ));
+        let helper = Path::new("/Applications/SmartVPN.app/Contents/Helpers/smartvpn-engine");
+        let command = engine_command(helper, publish, 4242);
+        assert_eq!(command.get_program(), helper.as_os_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![
+                std::ffi::OsStr::new("serve"),
+                std::ffi::OsStr::new("--tun"),
+                std::ffi::OsStr::new("--idle"),
+                std::ffi::OsStr::new("0"),
+                std::ffi::OsStr::new("--publish"),
+                publish.as_os_str(),
+                std::ffi::OsStr::new("--watch-parent"),
+                std::ffi::OsStr::new("4242"),
+            ]
+        );
+    }
+
+    /// The line detaches, logs, and records the child's pid. Each of the three
+    /// is a failure mode this rewrite was written for: a dialog that never
+    /// returns, a start that leaves nothing behind, a wait with no reason.
+    #[test]
+    fn the_start_line_detaches_the_engine_and_names_its_log() {
+        let exe = platform_mac::sh_quote("/Applications/SmartVPN.app/Contents/MacOS/smartvpn");
+        let args = engine_args(
+            std::path::Path::new("/Library/Application Support/SmartVPN/engine.json"),
+            4242,
+        );
+        let line = engine_start_line(&exe, &args);
+        assert_eq!(
+            line,
+            "/bin/echo \"== smartvpn engine start $(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) ==\" \
+             >>/var/log/smartvpn-engine.log; env SMARTVPN_LOG=info \
+             '/Applications/SmartVPN.app/Contents/MacOS/smartvpn' serve --tun --idle 0 \
+             --publish '/Library/Application Support/SmartVPN/engine.json' --watch-parent 4242 \
+             </dev/null >/dev/null 2>>/var/log/smartvpn-engine.log & /bin/echo \
+             \"== smartvpn engine pid=$! ==\" >>/var/log/smartvpn-engine.log"
+        );
+        // The engine is backgrounded, so the dialog's shell returns at once.
+        assert!(line.contains("& /bin/echo"), "{line}");
+        // The child's stderr lands in the log the menu names; its verbose
+        // stdout stream does not (that one is the root-only run.log).
+        assert!(line.contains("2>>/var/log/smartvpn-engine.log &"), "{line}");
+        assert!(line.contains(">/dev/null"), "{line}");
+        assert_eq!(
+            line.matches("/var/log/smartvpn-engine.log").count(),
+            3,
+            "start marker, engine output and pid all name the log: {line}"
+        );
+        assert!(!line.contains("--tray"), "{line}");
+    }
+
+    /// A path with a quote in it must stay one argument through both escaping
+    /// layers the authorization adds.
+    #[test]
+    fn an_odd_path_survives_the_authorization_escaping() {
+        let exe = platform_mac::sh_quote("/tmp/Smart\"VPN\" X");
+        let line = engine_start_line(&exe, "serve --tun");
+        assert!(line.contains(r#"'"'"'"#) || line.contains("/tmp/Smart\"VPN\" X"), "{line}");
+        let script = platform_mac::authorization_script(&line);
+        assert!(script.starts_with("do shell script \""), "{script}");
+        assert!(script.contains("with administrator privileges"), "{script}");
+        assert!(script.ends_with('"'), "{script}");
+    }
+
     #[test]
     fn engine_arguments_are_the_detached_engine_not_the_tray() {
         let path = Path::new("/Library/Application Support/SmartVPN/engine.json");
@@ -221,6 +325,96 @@ mod tests {
         let log = "== smartvpn engine start ==\nengine: ready\nError: utun refused\n";
         assert_eq!(attempt_pid(log), None); assert_eq!(fatal_line(log).as_deref(), Some("Error: utun refused"));
         assert_eq!(failure_line(log), "Error: utun refused");
+    }
+    /// The first failing line, not the loudest one: a panic after two progress
+    /// lines, an anyhow error, and a plain refusal all read as failures.
+    #[test]
+    fn the_first_failing_line_is_the_one_reported() {
+        let log = "tun: thread start (fake=false)\n\
+                   tuning: capturing 203.0.113.0/24\n\
+                   thread 'main' panicked at crates/sv-cli/src/main.rs:1:1:\n\
+                   called `Result::unwrap()` on an `Err` value\n\
+                   note: run with RUST_BACKTRACE=1\n";
+        let line = failure_line(log);
+        assert!(line.starts_with("thread 'main' panicked"), "{line}");
+
+        assert_eq!(
+            failure_line("relay-mac: utun0: Operation not permitted\n"),
+            "relay-mac: utun0: Operation not permitted"
+        );
+        assert_eq!(
+            failure_line("engine: single-instance lock refused\n"),
+            "engine: single-instance lock refused"
+        );
+    }
+
+    /// A log with nothing to blame still names its last line, and a log that
+    /// holds only our marker yields the sentence that says the log is empty —
+    /// never a blank row.
+    #[test]
+    fn no_failing_line_still_gives_the_menu_a_sentence() {
+        assert_eq!(
+            failure_line("engine: start pid=1 tun=true tray=true\n"),
+            "engine: start pid=1 tun=true tray=true"
+        );
+        let empty = format!("{} 是空的", app_state::ENGINE_LOG);
+        assert_eq!(failure_line(""), empty);
+        assert_eq!(failure_line("== smartvpn engine start ==\n"), empty);
+    }
+
+    /// Only a line that means the process is ending fails a start early; an
+    /// engine that merely logs a warning keeps its full budget.
+    #[test]
+    fn only_a_fatal_line_fails_a_start_early() {
+        assert_eq!(
+            fatal_line("panicked at src/main.rs:1:1").as_deref(),
+            Some("panicked at src/main.rs:1:1")
+        );
+        assert_eq!(
+            fatal_line("Error: cannot claim the engine lock").as_deref(),
+            Some("Error: cannot claim the engine lock")
+        );
+        assert_eq!(
+            fatal_line("2026-11-29T00:00:00Z ERROR sv_net: one probe round failed"),
+            None,
+            "a routine tracing error is not a dead process"
+        );
+        assert_eq!(
+            fatal_line("control: port 0 unavailable, picking a fresh one"),
+            None
+        );
+    }
+
+
+    /// The pid marker is read exactly, and it never counts as a reason: it is
+    /// our own line, so `failure_line` skips it like the start marker.
+    #[test]
+    fn the_attempt_pid_is_read_from_its_own_marker() {
+        let log = "== smartvpn engine start 2026-11-29T00:00:00Z ==\n\
+                   == smartvpn engine pid=4242 ==\n\
+                   engine: start pid=4242 tun=true tray=true\n";
+        assert_eq!(attempt_pid(log), Some(4242));
+        assert_eq!(attempt_pid("== smartvpn engine start ==\n"), None);
+        assert_eq!(attempt_pid("== smartvpn engine pid=not-a-pid ==\n"), None);
+        assert_eq!(
+            failure_line(log),
+            "engine: start pid=4242 tun=true tray=true",
+            "the pid marker is ours, not a failing line"
+        );
+    }
+
+    /// One row, not a paragraph: a long or multi-line reason is flattened and
+    /// cut, and the cut is visible.
+    #[test]
+    fn a_reason_is_one_readable_line() {
+        assert_eq!(
+            one_line("relay-mac:  utun0:\n\tOperation    not permitted"),
+            "relay-mac: utun0: Operation not permitted"
+        );
+        let long = "x".repeat(140);
+        let cut = one_line(&long);
+        assert_eq!(cut.chars().count(), 121, "the ellipsis is counted");
+        assert!(cut.ends_with('…'));
     }
 }
 
