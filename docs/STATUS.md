@@ -70,8 +70,8 @@ ANY:  -> tunnel 0
 
 ## 二点二、订阅拉取策略（2026-11-20 定稿）
 
-- **每 10 分钟最多拉一次**：`RefreshPolicy` 的 interval / floor / empty_retry 全部 600 s，
-  退避 600/1200/1800/3600 s。手动刷新同样受 600 s 地板限制。
+- **每小时拉取，失败也按小时重试**：`RefreshPolicy` 的 interval / empty_retry / after_giveup
+  均为 3600 s，退避 3600/7200/14400/28800 s。手动刷新受 600 s（10 分钟）地板限制。
 - **落盘缓存**：`%LOCALAPPDATA%\SmartVPN\sub-cache.yaml`（测试可用 `SV_CACHE_DIR` 覆盖）。
   以文件 mtime 作为拉取时间，重启不会提前拉取；写入走临时文件 + rename，崩了也不会留半截。
 - **只有解析成功的响应才写缓存**：限流返回的 `订阅过于频繁` / `No nodes were found!`

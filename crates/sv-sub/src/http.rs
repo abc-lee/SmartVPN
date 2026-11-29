@@ -78,7 +78,7 @@ impl HttpFetcher {
 pub enum RefreshOutcome {
     Applied(Subscription),
     Failed(FetchError),
-    /// The ten-minute gate refused this attempt; nothing hit the network.
+    /// The refresh gate refused this attempt; nothing hit the network.
     Skipped { next_in: u64 },
 }
 
@@ -204,7 +204,7 @@ mod tests {
             "an HTTP 200 shell must be treated as an invalid body"
         );
         assert_eq!(src.last_good().unwrap().nodes.len(), 3);
-        assert_eq!(src.next_at(), t2 + Duration::from_secs(600));
+        assert_eq!(src.next_at(), t2 + Duration::from_secs(3600));
     }
 
     #[tokio::test]
@@ -223,14 +223,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_error_is_clamped_to_floor() {
+    async fn http_error_retries_after_an_hour() {
         let url = serve_once(503, "nope").await;
         let now = Instant::now();
         let mut src = Source::new(RefreshPolicy::default(), now);
         let outcome = refresh(&mut src, &HttpFetcher::new(), &url, now).await;
         assert!(matches!(outcome, RefreshOutcome::Failed(FetchError::Http(503))));
-        // Failures keep the short retry cadence; only a successful body earns
-        // the 24-hour gate.
-        assert_eq!(src.next_at(), now + Duration::from_secs(600));
+        // A failed fetch retries no sooner than the hourly cadence, never
+        // back-to-back.
+        assert_eq!(src.next_at(), now + Duration::from_secs(3600));
     }
 }

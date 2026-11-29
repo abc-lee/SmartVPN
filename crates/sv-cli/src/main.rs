@@ -1829,7 +1829,7 @@ impl Dashboard for EngineState {
         {
             return json!({ "ok": false, "error": e.to_string() });
         }
-        // A new provider means the old ten-minute gate no longer applies. The
+        // A new provider means the old hourly gate no longer applies. The
         // source mutex is held across a fetch, so remember the request and let
         // the loop apply it once it owns the lock.
         ALLOW_NOW_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4137,7 +4137,7 @@ async fn serve(
             loop {
                 // The provider address can be replaced from the panel; a loop
                 // pinned to the address it started with would fetch the old one
-                // and lock the new provider out for ten minutes.
+                // and lock the new provider out for an hour.
                 let live = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
                     .ok()
                     .map(|t| t.trim().to_string())

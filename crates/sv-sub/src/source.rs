@@ -16,15 +16,18 @@ impl Default for RefreshPolicy {
         Self {
             // The cached file is the source of truth for freshness: fetch once
             // at startup only when it is older than an hour, then hourly. The
-            // provider answers aggressive clients with an empty profile.
+            // provider answers aggressive clients with an empty profile, so
+            // every automatic retry — empty body, network failure, giveup —
+            // also waits at least an hour, doubling up to 8 h. Only a user
+            // pressing refresh may retry inside that window (see `floor`).
             interval: Duration::from_secs(60 * 60),
             floor: Duration::from_secs(600),
-            empty_retry: Duration::from_secs(600),
-            backoff: [600u64, 1200, 1800, 3600]
+            empty_retry: Duration::from_secs(3600),
+            backoff: [3600u64, 7200, 14400, 28800]
                 .iter()
                 .map(|s| Duration::from_secs(*s))
                 .collect(),
-            after_giveup: Duration::from_secs(1800),
+            after_giveup: Duration::from_secs(3600),
         }
     }
 }
@@ -202,7 +205,15 @@ mod tests {
         let p = RefreshPolicy::default();
         assert_eq!(p.interval, Duration::from_secs(60 * 60));
         assert_eq!(p.floor, Duration::from_secs(600));
-        assert_eq!(p.empty_retry, Duration::from_secs(600));
+        assert_eq!(p.empty_retry, Duration::from_secs(3600));
+        assert_eq!(
+            p.backoff,
+            [3600u64, 7200, 14400, 28800]
+                .iter()
+                .map(|s| Duration::from_secs(*s))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(p.after_giveup, Duration::from_secs(3600));
     }
 
     #[test]
@@ -230,16 +241,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_body_retries_after_floor() {
+    fn empty_body_retries_after_an_hour() {
         let now = t0();
         let mut s = Source::new(RefreshPolicy::default(), now);
         s.on_failure(FetchError::NoNodes, now);
-        assert_eq!(s.next_at(), now + Duration::from_secs(600), "empty retry is clamped to the floor");
+        assert_eq!(
+            s.next_at(),
+            now + Duration::from_secs(3600),
+            "the first empty body retries no sooner than an hour"
+        );
         let t2 = s.next_at();
         s.on_failure(FetchError::NoNodes, t2);
         assert_eq!(
             s.next_at(),
-            t2 + Duration::from_secs(1200),
+            t2 + Duration::from_secs(7200),
             "second consecutive empty body falls back to the backoff"
         );
     }
@@ -249,8 +264,8 @@ mod tests {
         let now = t0();
         let mut s = Source::new(RefreshPolicy::default(), now);
         let mut at = now;
-        // Every step is at least the 600 s floor.
-        for (i, secs) in [600u64, 1200, 1800, 3600].iter().enumerate() {
+        // Automatic retries never fire faster than the hourly cadence.
+        for (i, secs) in [3600u64, 7200, 14400, 28800].iter().enumerate() {
             s.on_failure(FetchError::Network("boom".into()), at);
             assert_eq!(s.next_at(), at + Duration::from_secs(*secs), "failure {}", i + 1);
             at = s.next_at();
@@ -258,8 +273,8 @@ mod tests {
         s.on_failure(FetchError::Network("boom".into()), at);
         assert_eq!(
             s.next_at(),
-            at + Duration::from_secs(1800),
-            "5th failure backs off to an hour"
+            at + Duration::from_secs(3600),
+            "after the backoff cap it retries hourly"
         );
     }
 
