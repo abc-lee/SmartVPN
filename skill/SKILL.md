@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes, or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.21"
+  version: "0.6.22"
   draft: true
 ---
 
@@ -621,7 +621,27 @@ The panel is a thin client over these payloads; an agent can do all of it.
 
 ### Policy (`GET`/`PUT /api/policy`, `POST /api/reload`, `POST /api/activate`)
 
-`GET /api/policy` → `{path,text,revision,seeded}`. Keep `revision`; every write
+`GET /api/policy` → `{path,text,revision,seeded}`. On a fresh install, a missing
+policy is seeded and written once; an existing file is never overwritten, and a
+legacy `policy.txt` is adopted first. The seeded policy is a working split:
+
+```text
+[gate] (empty, blacklist)
+[gate] (empty, blacklist)
+[decide] 分流
+GEOIP: CN -> direct
+ANY: -> tunnel 0
+default: tunnel 0
+```
+
+`GEOIP: CN -> direct` keeps domestic destinations direct; everything else,
+including non-CN traffic, goes to `tunnel 0`. The seed is not a minimal blank
+file: if `GEOIP` is unavailable the `ANY` catch-all sends all traffic to the
+tunnel, so keep the CN table present. A user policy with `ANY: -> tunnel 0`
+behaves the same way and shadows `default:`; use explicit `DOMAIN-SUFFIX` /
+`GEOIP` entries plus `default: direct` when only selected traffic should tunnel.
+
+Keep `revision`; every write
 must send it as `base_revision`. `PUT /api/policy {text,base_revision}` parses
 then writes (no reload step); `POST /api/reload {text,base_revision}` writes
 **and** installs atomically under the config lock; `POST /api/reload {}`
