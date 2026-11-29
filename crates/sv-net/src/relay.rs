@@ -372,7 +372,6 @@ fn install_startup_groups(path: &std::path::Path) -> usize {
 /// budget looked like periodic disconnects while browsing). `0` must never be
 /// turned into a one-second or otherwise clamped budget — a clamped zero makes
 /// the engine flap its routes dozens of times a minute.
-#[cfg(any(windows, test))]
 pub fn relay_run_budget(seconds: u64) -> Option<Duration> {
     (seconds != 0).then(|| Duration::from_secs(seconds))
 }
@@ -4823,6 +4822,12 @@ mod direct_threshold_tests {
     /// 300 ms, and a row with a tiny line still gets the floor. Nothing is learned.
     #[test]
     fn a_smart_row_sets_the_budget_and_the_floor_holds() {
+        // The routing snapshot is process-wide and the probe's prompt set is
+        // consulted through it: serialize with both families, `PROMPT_TEST_LOCK`
+        // first, the same order `policy_watch_tests` takes them in.
+        let _probe = crate::probe::PROMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = crate::smart::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -5008,6 +5013,44 @@ mod node_meta_tests {
             identity.target, "example.com",
             "the name the row's probe resolves and sends SNI for, not the dial target"
         );
+    }
+
+    /// The no-row branch: a flow dialled through a node the snapshot has no
+    /// smart row for still records the dial facts — the node name and the
+    /// endpoint fingerprint — but carries no domain, no route and no state for
+    /// a reset scope to match against.
+    #[test]
+    fn a_flow_with_no_row_records_the_dial_facts_and_no_scope() {
+        let meta = super::node_meta(
+            "hk-1",
+            42,
+            "2.2.2.2:443".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+            None,
+            Some(7),
+            "A",
+        );
+        assert_eq!(meta.node.as_deref(), Some("hk-1"));
+        assert_eq!(meta.endpoint_fp, 42);
+        assert_eq!(meta.peer, Some("2.2.2.2:443".parse().unwrap()));
+        assert_eq!(meta.domain, None, "no row means no domain scope");
+        assert_eq!(meta.route, None, "no row means no route scope");
+        assert_eq!(meta.state, None, "no row means no smart state");
+        // The unmanaged identity: profile and dial facts only — no request name,
+        // no rev, and `unmanaged` itself drops the group.
+        let identity = &meta.identity;
+        assert_eq!(identity.profile, "A");
+        assert_eq!(identity.domain, "", "an unmanaged identity carries no request name");
+        assert_eq!(identity.node.as_deref(), Some("hk-1"));
+        assert_eq!(identity.route, None);
+        assert_eq!(identity.group, None);
+        assert_eq!(identity.endpoint_fp, 42);
+        assert_eq!(identity.selection_rev, 0);
+        assert_eq!(
+            identity.target, "1.1.1.1",
+            "with no row the identity carries the client's own target"
+        );
+        assert_eq!(identity.port, 443);
     }
 }
 
