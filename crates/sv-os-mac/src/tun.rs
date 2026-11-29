@@ -636,11 +636,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
 
-        // What arrived is the echo the kernel sent, TEST-NET-3 to TEST-NET-3;
-        // `answer_echo` turns it into the reply in place.
+        // What arrived is the echo the kernel sent: this utun's address to the
+        // TEST-NET-3 target. `answer_echo` reports the *request's* addresses and
+        // swaps them in place, so the reply goes back the other way.
         assert_eq!(
             answer_echo(&mut buf[..len]).expect("an ICMP echo request"),
-            (TARGET, LOCAL)
+            (LOCAL, TARGET)
+        );
+        assert_eq!(
+            Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]),
+            TARGET,
+            "the reply's source is the address that was pinged"
         );
         tun.write_packet(Family::V4, &buf[..len])
             .expect("write the reply into the utun");

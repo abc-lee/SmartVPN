@@ -1516,14 +1516,19 @@ default            192.168.3.1        UGScg                 en0       \n\
     }
 
     /// Needs root and a live utun: `sudo -E cargo test -p sv-os-mac --lib -- --ignored route_round_trip`
+    ///
+    /// TEST-NET-2 (198.51.100.0/24), not the TEST-NET-3 block the ping test
+    /// captures: the two privileged tests run in parallel threads, and a shared
+    /// /24 made the second one fail with "already exists and is not bound to
+    /// <its own utun>".
     #[test]
     #[ignore]
     fn route_round_trip() {
         use crate::tun::Utun;
         let tun = Utun::open().expect("open utun (run as root)");
-        tun.configure(Ipv4Addr::new(203, 0, 113, 1), 32).unwrap();
+        tun.configure(Ipv4Addr::new(198, 51, 100, 1), 32).unwrap();
         let name = tun.name();
-        let prefix = Ipv4Addr::new(203, 0, 113, 0);
+        let prefix = Ipv4Addr::new(198, 51, 100, 0);
 
         let (absent, absent_path) = present_via(prefix, 24, name).unwrap();
         assert!(!absent, "prefix must start absent (via {absent_path:?})");
@@ -1546,7 +1551,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         // the interface. It has to be findable by the maskless lookup and has to
         // come back out with the same shape the add sent — a masked add/delete
         // pair leaves the route behind while the kernel answers `ESRCH`.
-        let host = Ipv4Addr::new(203, 0, 113, 7);
+        let host = Ipv4Addr::new(198, 51, 100, 7);
         let (host_absent, _) = present_via(host, 32, name).unwrap();
         assert!(!host_absent, "{host}/32 must start absent");
         let host_add = add_via(host, 32, name).unwrap();
