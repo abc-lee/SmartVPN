@@ -2948,6 +2948,17 @@ fn process_image_path(_pid: u32) -> Option<String> {
 /// Path equality the way Windows reports paths: case-insensitive, and the
 /// `\\?\` prefix the image API sometimes adds is not part of the identity.
 fn same_path(a: &str, b: &std::path::Path) -> bool {
+    // Resolve symlinks first: macOS reports an executable under /private/... for
+    // a build tree reached through /tmp, and a literal compare would then refuse
+    // to recognise the engine as this program.
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(std::path::Path::new(a)),
+        std::fs::canonicalize(b),
+    ) {
+        if a == b {
+            return true;
+        }
+    }
     let norm = |s: &str| {
         s.trim_start_matches("\\\\?\\")
             .replace('\\', "/")
