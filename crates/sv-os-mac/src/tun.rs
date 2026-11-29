@@ -654,7 +654,9 @@ mod tests {
         let output = ping.wait_with_output().expect("wait for ping");
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(output.status.success(), "ping was answered: {text}");
-        assert!(text.contains("1 received"), "ping said: {text}");
+        // macOS's ping prints "1 packets received", not "1 received": the run
+        // itself proved the reply came back, this only pins the count.
+        assert!(text.contains("1 packets received"), "ping said: {text}");
 
         crate::route::delete_net(PREFIX, 24, &name).expect("remove the capture route");
         tun.destroy().expect("destroy removes the interface");
