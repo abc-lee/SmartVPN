@@ -2629,22 +2629,32 @@ mod imp {
         // is waiting on any more.
         if let Some(token) = round {
             let measured = v4_sample != Sample::NotMeasured || v6_sample != Sample::NotMeasured;
-            let (outcome, validated_rev) =
-                round_publication(updated.as_ref(), receipt.as_ref(), verdict.as_ref(), measured);
-            match publish_round_outcome(
-                &spec.profile,
-                &spec.domain,
-                outcome.clone(),
-                validated_rev,
-                token,
+            match round_publication(
+                &spec,
+                updated.as_ref(),
+                receipt.as_ref(),
+                verdict.as_ref(),
+                measured,
             ) {
-                Some(slot) => tracing::debug!(
-                    "smart probe: {} round -> {outcome:?} (rev {validated_rev}, {} joined)",
-                    spec.domain,
-                    slot.join_set.len()
-                ),
+                Some((outcome, validated_rev)) => match publish_round_outcome(
+                    &spec.profile,
+                    &spec.domain,
+                    outcome.clone(),
+                    validated_rev,
+                    token,
+                ) {
+                    Some(slot) => tracing::debug!(
+                        "smart probe: {} round -> {outcome:?} (rev {validated_rev}, {} joined)",
+                        spec.domain,
+                        slot.join_set.len()
+                    ),
+                    None => tracing::debug!(
+                        "smart probe: {} round superseded by a newer one; verdict dropped",
+                        spec.domain
+                    ),
+                },
                 None => tracing::debug!(
-                    "smart probe: {} round superseded by a newer one; verdict dropped",
+                    "smart probe: {} round measured a routing that is no longer live; nothing published",
                     spec.domain
                 ),
             }
@@ -2756,6 +2766,23 @@ mod imp {
         // dials (the head rule applies) or of a candidate the pass chose.
         let candidate = forced;
         let forced = forced.is_some();
+        // The row's own target decides whether there is a request shape to
+        // measure at all. `Kind::Invalid` (a URL the parser refused, a port of 0)
+        // is what makes the direct families answer `Inconclusive` without ever
+        // dialling (`family_attempt`); through a node it would dial port 0 and
+        // send the mis-typed text as a request, then report `Failed` against a
+        // healthy node — and §17's pass would spend candidates, and park nodes,
+        // over a row that can never answer. Nothing to measure, so `Unavailable`
+        // like the missing route below — and it is decided before any address
+        // check, resolution or socket touches a node.
+        let spec_target = target_of(&identity.domain, &identity.request, identity.method);
+        if let Kind::Invalid(why) = &spec_target.kind {
+            tracing::debug!(
+                "smart probe: {} has an invalid target ({why}); tunnel leg skipped, no node dialled",
+                identity.domain
+            );
+            return TunnelVerdict::Unavailable;
+        }
         let (group, node) = match (tunnel_route(identity), candidate) {
             (Some((group, _)), Some(node)) => (group, node.clone()),
             (Some((group, node)), None) => (group, node),
@@ -2870,8 +2897,8 @@ mod imp {
         // Leg 3: the configured method, over the tunnel, with the same TLS-or-plain
         // choice and the same head-only rule the direct probe uses (§3.2: a `HEAD`
         // never waits for a body, and a 5xx answer is a failure), and with only the
-        // time the cap still leaves it.
-        let spec_target = target_of(&identity.domain, &identity.request, identity.method);
+        // time the cap still leaves it. `spec_target` was parsed at the top of this
+        // function — the same value that refused an invalid row before the dial.
         let spent = measured.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let method_budget = leg_budget(spent, method_budget_ms());
         let started = Instant::now();
@@ -3148,13 +3175,35 @@ mod imp {
     ///   is `Inconclusive`. An unconfirmed commit is not an answer: the state may
     ///   have moved while the hosts record or the file did not, and a flow told to
     ///   drop on that basis dies either way.
+    ///
+    /// The gate before any of that: the round must still be measuring the routing
+    /// that is live. If the profile or epoch moved on — the same check
+    /// [`update_live`] used to drop this round's samples — the round has nothing
+    /// to say and publishes nothing (`None`, no outcome, no wake). A
+    /// `NoAlternative` minted for dropped samples would latch every joiner
+    /// terminally onto a routing the engine no longer owns. A genuine no-change
+    /// round — same profile, same epoch, `update_live` returned `None` because
+    /// nothing moved — keeps publishing as before.
     pub(crate) fn round_publication(
+        spec: &ProbeSpec,
         committed: Option<&Domain>,
         receipt: Option<&CommitReceipt>,
         verdict: Option<&TunnelVerdict>,
         measured: bool,
-    ) -> (Outcome, u64) {
-        match (committed, receipt) {
+    ) -> Option<(Outcome, u64)> {
+        let live = crate::routing::routing_snapshot();
+        if spec.profile != live.profile || spec.epoch != live.epoch {
+            tracing::info!(
+                "smart probe: {} round measured profile {:?} epoch {}, live routing is {:?} epoch {}; nothing published",
+                spec.domain,
+                spec.profile,
+                spec.epoch,
+                live.profile,
+                live.epoch
+            );
+            return None;
+        }
+        Some(match (committed, receipt) {
             (Some(row), Some(receipt)) => {
                 if row.state == sv_smart::State::Tunnel {
                     match verdict {
@@ -3180,7 +3229,7 @@ mod imp {
             (Some(_), None) => (Outcome::Inconclusive, 0),
             (None, _) if measured => (Outcome::NoAlternative, 0),
             (None, _) => (Outcome::Inconclusive, 0),
-        }
+        })
     }
 
     /// Whether a refreshed pin is a real change. `at_ms` is stamped on every
@@ -8076,6 +8125,65 @@ mod tests {
         );
     }
 
+    /// A row whose own target the parser refused (`Kind::Invalid`: a port of 0,
+    /// text that is neither an http(s) URL nor a GET/HEAD line) has no request
+    /// shape to measure, direct or through a node. The direct families refuse it
+    /// without dialling (`family_attempt`); if the tunnel leg dialled anyway it
+    /// would send port 0 and the mis-typed text, report `Failed` against a
+    /// healthy node, and let §17's pass consume its candidates and park nodes
+    /// for a row that can never answer. The refusal must therefore happen before
+    /// any node is touched — and this fixture makes that checkable: with a live
+    /// stage-three route, a live node and an installed group, the old probe
+    /// would have reached the dial instead.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_invalid_target_is_refused_before_any_node_is_dialled() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "tun-invalid.example";
+        let node = node_named("tun-bad-node", "198.51.100.21", 443);
+        let prev_nodes = crate::live_nodes();
+        let prev_groups = crate::select::installed_groups();
+        crate::set_live_nodes(vec![node.clone()]);
+        crate::select::install_groups(vec![crate::groups::Cfg {
+            id: "A".into(),
+            members: vec![node.name.clone()],
+            ..Default::default()
+        }]);
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![Domain::new(name)];
+        // Stage three for every domain: the route this row would take exists and
+        // names `node`, so only the target itself can stop the probe now.
+        crate::install_routing(crate::RoutingUpdate::Activate {
+            profile: "A",
+            smart: std::sync::Arc::new(model),
+            pipeline: std::sync::Arc::new(stage3_pipeline()),
+        });
+
+        let request = "not a url at all";
+        let identity = http_identity(name, request);
+        assert!(
+            matches!(target_of(name, request, sv_smart::Method::Http).kind, Kind::Invalid(_)),
+            "the fixture row is one the parser refused (dial port {})",
+            identity.port
+        );
+
+        // §17: the pass's forced candidate is refused before it is spent.
+        assert_eq!(
+            super::imp::tunnel_probe(&identity, Some(&node)).await,
+            TunnelVerdict::Unavailable,
+            "the candidate is neither consumed nor blamed for a row that can never answer"
+        );
+        // §16: the scheduled head leg gets the same refusal.
+        assert_eq!(
+            super::imp::tunnel_probe(&identity, None).await,
+            TunnelVerdict::Unavailable,
+            "the head route is refused for the same reason"
+        );
+
+        crate::set_live_nodes(prev_nodes);
+        crate::select::install_groups(prev_groups);
+    }
+
     /// §17 (test 52): the node pass's candidates are the group's own dial order
     /// with the blamed node removed, capped at two. The blamed node is never its
     /// own replacement, and a serial coordinator never walks past the cap — the
@@ -8453,6 +8561,26 @@ mod tests {
     #[test]
     fn a_round_answers_with_what_it_actually_committed() {
         use sv_smart::{Exits, Family, State};
+        // The publication gate compares the spec against the live routing, so
+        // pin the snapshot this test owns first: the gate then finds the very
+        // profile and epoch the spec names.
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![Domain::new("publish-cell.example")];
+        let epoch = install(model, "publish-cell-profile");
+        let spec = super::imp::ProbeSpec {
+            domain: "publish-cell.example".to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of("publish-cell.example", "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "publish-cell-profile".to_string(),
+            epoch,
+            families: vec![Family::V4],
+        };
         let row = |state: State| {
             let mut row = Domain::new("publish-cell.example");
             row.state = state;
@@ -8475,11 +8603,13 @@ mod tests {
         };
 
         let (outcome, rev) = super::imp::round_publication(
+            &spec,
             Some(&row(State::ForceV4)),
             Some(&direct),
             None,
             true,
-        );
+        )
+        .expect("the round measured the live routing");
         assert_eq!(rev, 7, "the receipt's rev, not the round's base rev");
         assert_eq!(
             outcome,
@@ -8494,11 +8624,13 @@ mod tests {
             method_ms: 90,
         };
         let (outcome, rev) = super::imp::round_publication(
+            &spec,
             Some(&row(State::Tunnel)),
             Some(&tunnel_receipt),
             Some(&validated),
             true,
-        );
+        )
+        .expect("the round measured the live routing");
         assert_eq!(rev, 8);
         assert_eq!(
             outcome,
@@ -8513,30 +8645,91 @@ mod tests {
         // A row that reached stage three without a measured tunnel (a tunnel-only
         // row) is not a promise the failing flows can bank on.
         assert_eq!(
-            super::imp::round_publication(Some(&row(State::Tunnel)), Some(&tunnel_receipt), None, true),
-            (Outcome::Inconclusive, 0),
+            super::imp::round_publication(&spec, Some(&row(State::Tunnel)), Some(&tunnel_receipt), None, true),
+            Some((Outcome::Inconclusive, 0)),
             "no §16 verdict, no tunnel answer"
         );
 
         // A move the receipt did not confirm is not an answer either.
         assert_eq!(
-            super::imp::round_publication(Some(&row(State::ForceV4)), None, None, true),
-            (Outcome::Inconclusive, 0),
+            super::imp::round_publication(&spec, Some(&row(State::ForceV4)), None, None, true),
+            Some((Outcome::Inconclusive, 0)),
             "the state moved but the hosts record or the file did not"
         );
 
         // Nothing moved and the round measured: an answer, and a fact.
         assert_eq!(
-            super::imp::round_publication(None, None, None, true),
-            (Outcome::NoAlternative, 0),
+            super::imp::round_publication(&spec, None, None, None, true),
+            Some((Outcome::NoAlternative, 0)),
             "test 24: nothing better, so the flow latches and keeps its connection"
         );
         // Nothing moved and nothing trustworthy was measured.
         assert_eq!(
-            super::imp::round_publication(None, None, None, false),
-            (Outcome::Inconclusive, 0),
+            super::imp::round_publication(&spec, None, None, None, false),
+            Some((Outcome::Inconclusive, 0)),
             "an empty round is not evidence that there is no alternative"
         );
+    }
+
+    /// A round whose samples `update_live` dropped because the live routing moved
+    /// past its profile/epoch must publish nothing at all: its `NoAlternative`
+    /// would terminally latch every joiner in the slot onto a routing the engine
+    /// no longer owns. A genuine no-change round — same profile, same epoch —
+    /// keeps publishing exactly as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_round_for_a_routing_that_is_no_longer_live_publishes_nothing() {
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "stale-round.example";
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![Domain::new(name)];
+        let epoch = install(model, "stale-profile");
+        let make_spec = |profile: &str, epoch: u64| super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: profile.to_string(),
+            epoch,
+            families: vec![sv_smart::Family::V4],
+        };
+
+        // Same profile, same epoch, nothing committed: `update_live` returned
+        // `None` because the row did not move, and that stays a publishable
+        // answer.
+        assert_eq!(
+            super::imp::round_publication(&make_spec("stale-profile", epoch), None, None, None, true),
+            Some((Outcome::NoAlternative, 0)),
+            "a real no-change round still answers the joiners"
+        );
+
+        // The round measured a routing that is no longer live — the profile was
+        // swapped, or a new install bumped the epoch. Its samples were dropped,
+        // so it owes the slot nothing: no outcome, no wake.
+        for (why, spec) in [
+            ("the profile was swapped out", make_spec("gone-profile", epoch)),
+            ("a new install moved the epoch", make_spec("stale-profile", epoch + 1)),
+        ] {
+            assert_eq!(
+                super::imp::round_publication(&spec, None, None, None, true),
+                None,
+                "{why}: dropped samples are not a NoAlternative"
+            );
+            assert_eq!(
+                super::imp::round_publication(&spec, None, None, None, false),
+                None,
+                "{why}: not even an Inconclusive for a routing nobody owns"
+            );
+            assert_eq!(
+                super::imp::round_publication(&spec, Some(&Domain::new(name)), None, None, true),
+                None,
+                "{why}: a move against the old routing publishes no answer either"
+            );
+        }
     }
 }
 
@@ -8644,6 +8837,9 @@ mod packet_tests {
         let _hosts_serial = crate::hosts_sync::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // This test installs routing and reads the snapshot back; every other
+        // test that installs routing holds this lock.
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut model = Smart::default();
         model.domains = vec![Domain::new("packet-readonly.example")];
         crate::install_routing(crate::routing::RoutingUpdate::Smart {
