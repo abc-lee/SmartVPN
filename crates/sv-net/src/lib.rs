@@ -30,12 +30,12 @@ pub mod os;
 /// them. macOS only: `repair` on that platform is this sweep.
 #[cfg(target_os = "macos")]
 pub mod route_journal;
-/// Windows-only: the sampler is `TCP_INFO_v0` through `WSAIoctl`, so its socket
-/// argument is a Windows `SOCKET`. Nothing on another platform can call it.
-#[cfg(windows)]
+/// Per-socket TCP telemetry: `TCP_INFO_v0` on Windows and
+/// `TCP_CONNECTION_INFO` on macOS.
+#[cfg(any(windows, target_os = "macos"))]
 pub mod tcpinfo;
-/// The flow registry, reset gate and guarded copy on Windows; off Windows the
-/// same module exposes the prober's truthful empty-registry answers.
+/// The shared flow registry, reset gate, reaper and guarded copy. Platforms
+/// without a TCP sampler expose the prober's truthful empty-registry answers.
 pub mod watchdog;
 pub use routing::{install_routing, routing_snapshot, RoutingSnapshot, RoutingUpdate};
 pub use smart::{route_id, smart_active, smart_snapshot, RouteId};

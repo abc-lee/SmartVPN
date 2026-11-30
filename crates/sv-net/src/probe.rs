@@ -1807,7 +1807,7 @@ pub fn publish_round_outcome(
     // Both wakes run with the map unlocked: the registry must never be walked
     // while the outcome map is held, or `unregister_flow`'s prune inverts the
     // order and deadlocks (§10.3).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::watchdog::publication_wake(profile, domain, &published, std::time::Instant::now());
     round_wake().notify_waiters();
     Some(published)
@@ -4825,7 +4825,7 @@ pub use imp::spawn;
 /// §17: the node pass's probe side. The coordinator owns the pass because it is
 /// the only place that holds the flow's identity; these are the three calls that
 /// need the node list, the selector's order and the dial.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use imp::{node_candidates, node_order_fixed, node_probe};
 
 #[cfg(all(test, windows))]

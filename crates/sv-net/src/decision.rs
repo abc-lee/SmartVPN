@@ -330,9 +330,9 @@ mod passive_tests {
         assert!(!flow(Outcome::Ok, 0, 0).failed());
     }
 
-    /// The macOS leg has no guarded copy, so its verdict comes straight from the
-    /// copy's own ending: bytes moved is `ok`, nothing moved or a broken copy is
-    /// `closed`, and neither claims a `stopped` nobody measured.
+    /// The transport-only verdict is the shared base. A guarded copy layers its
+    /// watchdog `stopped` verdict on top; an unguarded copy never claims a stop
+    /// nobody measured.
     #[test]
     fn a_copy_that_carried_bytes_is_ok_and_one_that_did_not_is_closed() {
         let moved = Ok((4, 9));

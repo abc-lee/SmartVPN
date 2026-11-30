@@ -3320,6 +3320,8 @@ async fn handle_flow(
             &nodes,
             capture,
             passive_domain.as_deref(),
+            smart_entry,
+            &routing.profile,
             t_flow,
             &mut trace,
             shared,
@@ -3331,6 +3333,8 @@ async fn handle_flow(
                 target,
                 dial,
                 passive_domain.as_deref(),
+                smart_entry,
+                &routing.profile,
                 t_flow,
                 &mut trace,
                 shared,
@@ -3408,6 +3412,112 @@ fn in_prefix(scope: ScopedPrefix, addr: Ipv4Addr) -> bool {
     inside_prefix(scope.addr, scope.len, addr)
 }
 
+
+/// The direct flow's identity is the same routing-snapshot row the decision
+/// matched, never a fresh lookup that could observe a later pin or profile.
+fn direct_meta(
+    target: SocketAddr,
+    peer: Option<SocketAddr>,
+    row: Option<&sv_smart::Domain>,
+    profile: &str,
+) -> crate::watchdog::FlowMeta {
+    let identity = match row {
+        Some(row) => crate::watchdog::ProbeIdentity::for_row(row, profile, None, None, 0),
+        None => crate::watchdog::ProbeIdentity::unmanaged(profile, target, None, 0),
+    };
+    crate::watchdog::FlowMeta {
+        id: 0,
+        key: target.to_string(),
+        domain: (!identity.domain.is_empty()).then(|| identity.domain.clone()),
+        state: row.map(|row| row.state),
+        profile: profile.to_string(),
+        route: identity.route,
+        node: None,
+        endpoint_fp: 0,
+        peer,
+        target,
+        via: "direct",
+        identity,
+    }
+}
+
+/// A node flow names the exact endpoint it dialled, so a confirmed reset cannot
+/// reach another node or another address of the same configured endpoint.
+fn node_meta(
+    node: &sv_model::Node,
+    peer: SocketAddr,
+    target: SocketAddr,
+    row: Option<&sv_smart::Domain>,
+    group: u16,
+    profile: &str,
+) -> crate::watchdog::FlowMeta {
+    let endpoint_fp = crate::health::endpoint_fp(node);
+    let identity = match row {
+        Some(row) => crate::watchdog::ProbeIdentity::for_row(
+            row,
+            profile,
+            Some(node.name.clone()),
+            Some(u32::from(group)),
+            endpoint_fp,
+        ),
+        None => crate::watchdog::ProbeIdentity::unmanaged(
+            profile,
+            target,
+            Some(node.name.clone()),
+            endpoint_fp,
+        ),
+    };
+    crate::watchdog::FlowMeta {
+        id: 0,
+        key: target.to_string(),
+        domain: (!identity.domain.is_empty()).then(|| identity.domain.clone()),
+        state: row.map(|row| row.state),
+        profile: profile.to_string(),
+        route: identity.route,
+        node: Some(node.name.clone()),
+        endpoint_fp,
+        peer: Some(peer),
+        target,
+        via: "node",
+        identity,
+    }
+}
+
+fn direct_threshold(domain: Option<&str>) -> u32 {
+    match domain {
+        Some(name) => crate::smart::slow_ms_for(name)
+            .max(u64::from(crate::watchdog::IP_ONLY_RTT_MS)) as u32,
+        None => crate::watchdog::IP_ONLY_RTT_MS,
+    }
+}
+
+/// One finalize rule for direct and node guarded copies: a watchdog stop is
+/// distinct from a transport EOF/error and carries the trigger that caused it.
+fn flow_verdict(
+    outcome: &crate::watchdog::CopyOutcome,
+    from_client: u64,
+    to_client: u64,
+) -> (&'static str, &'static str, Option<&'static str>) {
+    match outcome {
+        crate::watchdog::CopyOutcome::Stopped(trigger) => {
+            ("stopped", "stopped", Some(trigger.label()))
+        }
+        crate::watchdog::CopyOutcome::Done(copied) => {
+            let (state, outcome) = crate::decision::copy_verdict(copied, from_client, to_client);
+            (state, outcome, None)
+        }
+    }
+}
+
+fn node_blames_endpoint(
+    outcome: &crate::watchdog::CopyOutcome,
+    from_client: u64,
+    to_client: u64,
+) -> bool {
+    from_client == 0
+        && to_client == 0
+        && matches!(outcome, crate::watchdog::CopyOutcome::Done(Ok(_)))
+}
 /// Dials the client's destination and copies both ways until one side closes.
 ///
 /// The leg answers with the bytes it carried, so the caller books the flow's
@@ -3417,6 +3527,8 @@ async fn direct_leg<S>(
     target: SocketAddr,
     dial: SocketAddr,
     passive_domain: Option<&str>,
+    smart_entry: Option<&sv_smart::Domain>,
+    profile: &str,
     t_flow: std::time::Instant,
     trace: &mut sv_rules::pipeline::Trace,
     shared: Arc<Shared>,
@@ -3508,8 +3620,8 @@ where
             ttfb_ms: None,
             outcome: "open",
             at,
-            // Nothing sampled yet: the flow has only just been dialled. This leg
-            // has no TCP_INFO sampler, so it reports an absence, never zeroes.
+            // Nothing sampled yet: the shared watchdog publishes the first
+            // TCP_CONNECTION_INFO measurement on its one-second tick.
             rtt_ms: None,
             retrans: None,
             in_flight: None,
@@ -3523,24 +3635,56 @@ where
         "relay-mac: direct {target} via {dial} (egress ifindex {})",
         crate::egress_if()
     );
-    // The flow is registered while it runs — that is the live byte total the panel
-    // reads — and the guard takes it out of the registry when this leg ends.
+    // Both registries live for exactly this copy: live bytes feed the panel's
+    // throughput, and the watchdog guard makes the flow visible to confirmed
+    // resets and the superseded-flow reaper until finalize completes.
     let (live_id, live) = crate::live::register();
     let _live = crate::live::LiveGuard::new(live_id);
     let mut stream = crate::live::Counted::new(stream, live.clone());
-    // A reset mid-copy is ordinary internet weather, not a relay failure: the
-    // flow is over and the client's app decides what to do about it.
-    let copied = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
-    match &copied {
-        Ok((from_client, to_client)) => tracing::debug!(
-            "relay-mac: direct {target} done, in={from_client} out={to_client}"
-        ),
-        Err(e) => tracing::debug!("relay-mac: direct {target} ended: {e}"),
-    }
-    // One finalize for both endings. The bytes come from `live`, not from the
-    // copy, and the verdict is the shared one the node leg uses too.
+    use std::os::fd::AsRawFd;
+    let raw = upstream.as_raw_fd();
+    let meta = direct_meta(target, upstream.peer_addr().ok(), smart_entry, profile);
+    let (_flow_guard, control) = crate::watchdog::register_flow(meta);
+    let mode = if passive_domain.is_some() {
+        crate::watchdog::Mode::SmartDirect
+    } else {
+        crate::watchdog::Mode::IpDirect
+    };
+    let mut watchdog = crate::watchdog::Watchdog::new(
+        mode,
+        direct_threshold(passive_domain),
+        std::time::Instant::now(),
+    );
+    let intents = crate::watchdog::intents();
+    let copy_outcome = crate::watchdog::copy_with_watchdog(
+        &mut stream,
+        &mut upstream,
+        raw,
+        &crate::tcpinfo::MacTcpInfo,
+        live.clone(),
+        &mut watchdog,
+        control,
+        intents.as_ref(),
+    )
+    .await;
+    // A reset mid-copy is ordinary internet weather, not a relay failure: close
+    // the client side and let its app reconnect. Totals come from the live
+    // counters because a watchdog stop has no copy tuple of its own.
     let (from_client, to_client) = live.totals();
-    let (state, outcome) = crate::decision::copy_verdict(&copied, from_client, to_client);
+    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+    let (state, outcome, reset_reason) = flow_verdict(&copy_outcome, from_client, to_client);
+    match &copy_outcome {
+        crate::watchdog::CopyOutcome::Done(Ok((a, b))) => tracing::debug!(
+            "relay-mac: direct {target} done, in={a} out={b}"
+        ),
+        crate::watchdog::CopyOutcome::Done(Err(e)) => {
+            tracing::debug!("relay-mac: direct {target} ended: {e}")
+        }
+        crate::watchdog::CopyOutcome::Stopped(trigger) => tracing::debug!(
+            "relay-mac: direct {target} stopped by watchdog: {trigger:?}"
+        ),
+    }
+    let sample = watchdog.last_sample();
     let at = std::time::Instant::now();
     crate::flows::note(
         target.to_string(),
@@ -3550,12 +3694,12 @@ where
             ttfb_ms: None,
             outcome,
             at,
-            rtt_ms: None,
-            retrans: None,
-            in_flight: None,
+            rtt_ms: sample.map(|s| s.rtt_us / 1000),
+            retrans: sample.map(|s| s.bytes_retrans),
+            in_flight: sample.map(|s| s.bytes_in_flight),
             last_activity: at,
             state,
-            reset_reason: None,
+            reset_reason,
         },
     );
     crate::decision::note_passive(
@@ -3567,6 +3711,7 @@ where
         to_client,
         false,
     );
+    drop(_live);
     (from_client, to_client)
 }
 
@@ -3753,6 +3898,8 @@ async fn tunnel_leg<S>(
     nodes: &[sv_model::Node],
     capture: Capture,
     passive_domain: Option<&str>,
+    smart_entry: Option<&sv_smart::Domain>,
+    profile: &str,
     t_flow: std::time::Instant,
     trace: &mut sv_rules::pipeline::Trace,
     shared: Arc<Shared>,
@@ -3794,8 +3941,8 @@ where
                 ttfb_ms: None,
                 outcome: "open",
                 at,
-                // A node tunnel is not our own TCP endpoint and this build has no
-                // sampler for it, so there is no kernel sample to report.
+                // The TLS stream sits on our real TCP socket; the shared
+                // watchdog samples that socket on its one-second tick.
                 rtt_ms: None,
                 retrans: None,
                 in_flight: None,
@@ -3804,32 +3951,67 @@ where
                 reset_reason: None,
             },
         );
-        // The flow is registered while it runs, and the guard takes it out of the
-        // live registry when this leg ends, whichever way it ended.
+        // The node leg is a real TCP connection we own beneath TLS. Sampling
+        // its descriptor is the only kernel evidence about this endpoint.
         let (live_id, live) = crate::live::register();
         let _live = crate::live::LiveGuard::new(live_id);
         let mut stream = crate::live::Counted::new(stream, live.clone());
-        let copied = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        use std::os::fd::AsRawFd;
+        let tcp = upstream.get_ref().0.as_raw_fd();
+        let peer = upstream.get_ref().0.peer_addr().unwrap_or(target);
+        let (_flow_guard, control) = crate::watchdog::register_flow(node_meta(
+            node,
+            peer,
+            target,
+            smart_entry,
+            group,
+            profile,
+        ));
+        let mut watchdog = crate::watchdog::Watchdog::new(
+            crate::watchdog::Mode::Node,
+            max_ms,
+            std::time::Instant::now(),
+        );
+        let intents = crate::watchdog::intents();
+        let copy_outcome = crate::watchdog::copy_with_watchdog(
+            &mut stream,
+            &mut upstream,
+            tcp,
+            &crate::tcpinfo::MacTcpInfo,
+            live.clone(),
+            &mut watchdog,
+            control,
+            intents.as_ref(),
+        )
+        .await;
+        let (from_client, to_client) = live.totals();
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+        let (state, outcome, reset_reason) = flow_verdict(&copy_outcome, from_client, to_client);
         // A copy error is recorded, not blamed: a browser closing the tab also
-        // surfaces as a broken pipe, and parking a healthy node costs more than
-        // missing one bad flow.
-        if let Err(e) = &copied {
+        // surfaces as a broken pipe. A watchdog stop is the coordinator's
+        // evidence to confirm, never an endpoint verdict by itself.
+        if let crate::watchdog::CopyOutcome::Done(Err(e)) = &copy_outcome {
             trace.steps.push(format!("节点 {} 传输中断：{e}", node.name));
         }
-        match &copied {
-            Ok((from_client, to_client)) => tracing::debug!(
-                "relay-mac: tunnel {target} via {} done, in={from_client} out={to_client}",
+        match &copy_outcome {
+            crate::watchdog::CopyOutcome::Done(Ok((a, b))) => tracing::debug!(
+                "relay-mac: tunnel {target} via {} done, in={a} out={b}",
                 node.name
             ),
-            Err(e) => tracing::debug!(
+            crate::watchdog::CopyOutcome::Done(Err(e)) => tracing::debug!(
                 "relay-mac: tunnel {target} via {} ended: {e}",
                 node.name
             ),
+            crate::watchdog::CopyOutcome::Stopped(trigger) => tracing::debug!(
+                "relay-mac: tunnel {target} via {} stopped by watchdog: {trigger:?}",
+                node.name
+            ),
         }
-        // One finalize for both endings. The bytes come from `live`, not from the
-        // copy, and the verdict is the shared one the direct leg uses too.
-        let (from_client, to_client) = live.totals();
-        let (state, outcome) = crate::decision::copy_verdict(&copied, from_client, to_client);
+        if node_blames_endpoint(&copy_outcome, from_client, to_client) {
+            crate::health::note_fail(&node.name, crate::health::endpoint_fp(node));
+            crate::health::bump_trouble_for(&node.name);
+        }
+        let sample = watchdog.last_sample();
         let at = std::time::Instant::now();
         crate::flows::note(
             target.to_string(),
@@ -3839,12 +4021,12 @@ where
                 ttfb_ms: None,
                 outcome,
                 at,
-                rtt_ms: None,
-                retrans: None,
-                in_flight: None,
+                rtt_ms: sample.map(|s| s.rtt_us / 1000),
+                retrans: sample.map(|s| s.bytes_retrans),
+                in_flight: sample.map(|s| s.bytes_in_flight),
                 last_activity: at,
                 state,
-                reset_reason: None,
+                reset_reason,
             },
         );
         crate::decision::note_passive(
@@ -3856,6 +4038,7 @@ where
             to_client,
             false,
         );
+        drop(_live);
         return (from_client, to_client);
     }
     // Every candidate's dial failed, so the flow is a real path rejection for this
@@ -7132,6 +7315,8 @@ default            192.168.3.1        UGScg                 en0       \n\
                 target,
                 dial,
                 None,
+                None,
+                "A",
                 std::time::Instant::now(),
                 &mut trace,
                 Arc::new(Shared::default()),
@@ -7157,9 +7342,20 @@ default            192.168.3.1        UGScg                 en0       \n\
             (4, 4),
             "the running flow is counted in the shared live registry"
         );
+        // Keep the real direct socket open through a watchdog tick, then move
+        // more application bytes. The panel row must carry measured transport
+        // fields while the flow is still running, not only after finalize.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        app.write_all(b"pong").await.expect("the second request");
+        app.read_exact(&mut got).await.expect("the second echo");
+        let row = crate::flows::get(&target.to_string()).expect("the live row");
+        assert!(row.rtt_ms.is_some_and(|rtt| rtt > 0), "{row:?}");
+        assert!(row.retrans.is_some(), "{row:?}");
+        assert!(row.in_flight.is_some(), "{row:?}");
+        assert_eq!(row.state, "open", "{row:?}");
         drop(app);
         let (from_client, to_client) = leg.await.expect("the leg task must not panic");
-        assert_eq!((from_client, to_client), (4, 4));
+        assert_eq!((from_client, to_client), (8, 8));
         assert_eq!(
             crate::live::totals(),
             base,
@@ -7209,6 +7405,8 @@ default            192.168.3.1        UGScg                 en0       \n\
                 &nodes,
                 capture,
                 None,
+                None,
+                "A",
                 std::time::Instant::now(),
                 &mut trace,
                 Arc::new(Shared::default()),
@@ -7228,6 +7426,12 @@ default            192.168.3.1        UGScg                 en0       \n\
             live.1 > base.1,
             "the node's answer passed through the shared live registry: {live:?}"
         );
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let row = crate::flows::get(&target.to_string()).expect("the live node row");
+        assert!(row.rtt_ms.is_some_and(|rtt| rtt > 0), "{row:?}");
+        assert!(row.retrans.is_some(), "{row:?}");
+        assert!(row.in_flight.is_some(), "{row:?}");
+        assert_eq!(row.state, "open", "{row:?}");
         drop(app);
         let (from_client, to_client) = leg.await.expect("the leg task must not panic");
         assert_eq!(from_client, 0, "this test sent no request byte");
@@ -7373,7 +7577,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         let _state = state_lock(); let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let dial = listener.local_addr().unwrap();
         let echo = tokio::spawn(async move { let (stream, _) = listener.accept().await.unwrap(); let (mut r, mut w) = stream.into_split(); tokio::io::copy(&mut r, &mut w).await.unwrap(); });
         let (client, mut app) = tokio::io::duplex(1024); let target: SocketAddr = "203.0.113.77:443".parse().unwrap(); let base = crate::live::totals();
-        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Direct, visited: vec![], smart: None }; direct_leg(client, target, dial, None, Instant::now(), &mut trace, Arc::new(Shared::default())).await });
+        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Direct, visited: vec![], smart: None }; direct_leg(client, target, dial, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
         app.write_all(b"ping").await.unwrap(); let mut got = [0; 4]; app.read_exact(&mut got).await.unwrap(); assert_eq!(&got, b"ping");
         let row = row_for(&target.to_string()).await; assert_eq!((row.via, row.state, row.outcome), ("direct", "open", "open")); assert!(row.dial_ms.is_some());
         assert_eq!((crate::live::totals().0 - base.0, crate::live::totals().1 - base.1), (4, 4)); drop(app); assert_eq!(leg.await.unwrap(), (4, 4)); assert_eq!(crate::live::totals(), base);
@@ -7385,7 +7589,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         let _groups = GroupsGuard::install(vec![crate::groups::Cfg { id: "fake".into(), members: vec![node.name.clone()], ..Default::default() }]); let nodes = vec![node.clone()];
         let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap()); let target: SocketAddr = "203.0.113.78:443".parse().unwrap(); let (client, app) = tokio::io::duplex(1024);
         let base = crate::live::totals(); let health_before = crate::health::snapshot();
-        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Tunnel(0), visited: vec![], smart: None }; tunnel_leg(client, target, 0, &nodes, capture, None, Instant::now(), &mut trace, Arc::new(Shared::default())).await });
+        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Tunnel(0), visited: vec![], smart: None }; tunnel_leg(client, target, 0, &nodes, capture, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
         let row = row_for(&target.to_string()).await; assert_eq!((row.via, row.state), ("node", "open")); assert!(crate::live::totals().1 > base.1);
         drop(app); let (from_client, to_client) = leg.await.unwrap(); assert_eq!(from_client, 0); assert!(to_client > 0); assert_eq!(crate::live::totals(), base);
         let health_after = crate::health::snapshot(); let sample = health_after.get(&node.name).expect("dial health sample"); let before = health_before.get(&node.name);

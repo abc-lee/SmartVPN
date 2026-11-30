@@ -1519,12 +1519,14 @@ target\release\smartvpn.exe repair
 - `命中 DOMAIN-SUFFIX: google.com → 走节点`、`智能路由: 命中 github.com → 直连 v4`，
   `tunnel_ok node=🇭🇰 香港 I0A`；
 - baidu / example / api.github.com / cloudflare 均 200；
+- 逐流遥测：`TCP_CONNECTION_INFO` 采样，`/api/connections` 实测 `rtt_ms` 199/39/66、
+  `retrans`/`in_flight`/`flow_state`；`/api/runtime` 的 `live.bytesIn/bytesOut` 与真实下载一致
+  （8 MB 下载 → `bytesOut 8,036,124`）；
 - 退出：路由 0、hosts 托管段 0、进程 0，网络不受影响；
-- `cargo test --workspace`：803 passed / 0 failed。
+- `cargo test --workspace`：906 passed / 0 failed。
 
-**已知限制：** macOS 没有 `TCP_INFO` 采样器，逐流 RTT/重传显示为空而不是伪造 0；进程归因来自
-libproc 连接表（无按进程流量字节）；`DNS 缓存刷新` 只用 `dscacheutil`，`killall -HUP mDNSResponder`
-在新系统上不可用。
+**已知限制：** 进程归因来自 libproc 连接表（无按进程流量字节）；`DNS 缓存刷新` 只用
+`dscacheutil`，`killall -HUP mDNSResponder` 在新系统上不可用。
 
 **合并注意：** `relay.rs` 的三个纯函数（`resolve_action`、`degrade_to_direct`、`MAX_FLOW_NODE_ATTEMPTS`）
 已搬到共享 `decision.rs`，Windows 侧只改成 `use`，行为不变；合并时由主仓确认这一处。

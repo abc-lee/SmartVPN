@@ -1,7 +1,7 @@
 //! The identity facts a flow carries and the route that retired it.
 //!
-//! These are shared by the Windows watchdog and the prober. On platforms
-//! without a flow registry they still describe rows and requests; only the
+//! These are shared by the flow watchdog and the prober. On platforms without
+//! a flow registry they still describe rows and requests; only the
 //! registry-owned state (the id stamp, the latch) lives in the watchdog.
 
 use std::net::SocketAddr;

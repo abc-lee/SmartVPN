@@ -1319,7 +1319,7 @@ fn round_receipt(profile: &str, domain: &str) -> &'static str {
 /// flows waiting out their silence deadline and the reaper counters that walk
 /// it. They are read from the same getters the reaper pass itself reports, so
 /// the card cannot drift from the machinery's own numbers.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn selection_diagnostics() -> Value {
     let pool = sv_net::watchdog::superseded_pool_stats(Instant::now());
     let reaper = sv_net::watchdog::reaper_stats();
@@ -1338,10 +1338,9 @@ fn selection_diagnostics() -> Value {
     })
 }
 
-/// The macOS data path never watches a flow, so there is no pool and no reaper
-/// to read: the card reports no counters at all, rather than zeros that would
-/// read as an idle but healthy one.
-#[cfg(not(windows))]
+/// Platforms without a forwarding flow registry report no watchdog counters,
+/// rather than zeros that would read as an idle but healthy engine.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn selection_diagnostics() -> Value {
     json!({})
 }
@@ -3954,7 +3953,7 @@ fn relay_run_was_held(ok: bool, held: Duration) -> bool {
 /// The cooldown key for a scope: the endpoint or the route it names, never a
 /// fingerprint or a route *identity* — both move every time the route does, and
 /// a key that moves with them restarts the backoff ladder on every refresh.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn reset_gate_key(scope: &sv_net::watchdog::ResetScope) -> String {
     use sv_net::watchdog::ResetScope;
     match scope {
@@ -3969,7 +3968,7 @@ fn reset_gate_key(scope: &sv_net::watchdog::ResetScope) -> String {
 /// blamed inside `scope`. The cooldown is spent only if something really
 /// closed, so a pass that found nothing leaves the ladder exactly where it was.
 /// `None` means the gate refused this pass.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn close_after_gate(
     gate: &sv_net::watchdog::ResetGate,
     key: &str,
@@ -3987,7 +3986,7 @@ fn close_after_gate(
 
 /// What one §15 failure pass decided, so the verdict is testable apart from a
 /// live model and a TUN, and the coordinator only has to turn it into a log line.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug)]
 enum SmartPass {
     /// The round's commit **verified**: `pooled` direct-origin flows left on the
@@ -4044,7 +4043,7 @@ enum SmartPass {
 /// any entry count (§10.3 step 0). Pool **then** gate is deliberate (P4): a refusal
 /// leaves the flows step (a) pooled to the 20 s grace scan rather than the 300 s
 /// sweep, and still charges nothing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn smart_reset_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -4143,7 +4142,7 @@ async fn smart_reset_pass(
 /// §15.4's verification against the installed model, and §17's order check against
 /// the live node list. The budget is the coordinator's, and it is the only owner of
 /// that timeout (§3.1).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_smart_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -4184,7 +4183,7 @@ async fn run_smart_pass(
 }
 
 /// What one §17 node pass decided.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug)]
 enum NodePass {
     /// A candidate answered the stalled flow's **own request**, the blamed node is
@@ -4220,7 +4219,7 @@ enum NodePass {
 /// It pools nothing, bumps no `selection_rev` and returns no §7 receipt. The flows
 /// it closes are the unhealthy ones inside its own `node:{node}` scope, and it
 /// remains the only closer of a stale **tunnel** flow (§10.2, owner rule 6).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn node_reset_pass<F>(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -4290,7 +4289,7 @@ where
 /// The node pass wired to the live process: the candidates are the group's own dial
 /// order behind the blamed node, and each measurement is the stalled identity's
 /// request through that node (§16's probe, forced).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_node_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -4341,7 +4340,7 @@ async fn run_node_pass(
 /// With no target canary nothing can tell a dead destination from an application
 /// that stopped talking, and a flow with no row has no configured request to
 /// re-measure. The latch is what keeps it from spamming the channel.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn target_stall(scope: &sv_net::watchdog::ResetScope, identity: &sv_net::watchdog::ProbeIdentity) {
     let latched = sv_net::watchdog::note_flow_outcome(
         identity.id,
@@ -4363,7 +4362,7 @@ fn target_stall(scope: &sv_net::watchdog::ResetScope, identity: &sv_net::watchdo
 /// `selection_rev` alone and belongs to §6/§15, never to this check, and a name
 /// with no live row in this profile has no configured request to compare
 /// against, so it is not a move either.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn abandon_if_identity_moved(identity: &sv_net::watchdog::ProbeIdentity) -> bool {
     let live = match sv_net::watchdog::ProbeIdentity::live(&identity.domain) {
         Some(live) if live.profile == identity.profile => live,
@@ -4387,7 +4386,7 @@ fn abandon_if_identity_moved(identity: &sv_net::watchdog::ProbeIdentity) -> bool
 /// The channel is installed once, into [`sv_net::watchdog::intents`], and nothing
 /// replaces it: this task is the only reader it will ever have, so what it must never
 /// be is the thing that dies. See [`reset_coordinator`].
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spawn_reset_coordinator() {
     let (tx, rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
     sv_net::watchdog::set_intent_sender(tx);
@@ -4408,7 +4407,7 @@ fn spawn_reset_coordinator() {
 /// [`sv_net::watchdog::reaper_loop`]'s per-scan catch. A dead pass leaves its own
 /// flows `ProbePending`, which is the documented resting state for an unanswered
 /// intent, not a leak.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog::ResetIntent>) {
     let gate = std::sync::Arc::new(sv_net::watchdog::ResetGate::default());
     let mut lost = 0u64;
@@ -4446,7 +4445,7 @@ async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog:
 /// before any measurement: a §17 probe dials with the flow's own request, so an
 /// intent for a request the user has since edited abandons the pass, latches its flow
 /// `Abandoned` and spends nothing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watchdog::ResetIntent) {
     match intent {
         sv_net::watchdog::ResetIntent::Node(scope, identity) => {
@@ -4488,7 +4487,7 @@ async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watc
 
 /// The arm and the scope of one intent, in the few words a panic log needs. The pass
 /// itself is the thing that died, so this has to be said without running it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn intent_label(intent: &sv_net::watchdog::ResetIntent) -> String {
     let (arm, scope) = match intent {
         sv_net::watchdog::ResetIntent::Node(scope, _) => ("node", scope),
@@ -4503,10 +4502,8 @@ fn intent_label(intent: &sv_net::watchdog::ResetIntent) -> String {
     }
 }
 
-/// On a non-Windows build the relay never starts, so there is no flow registry to
-/// feed: no channel means no flow can report itself unhealthy, and no reset is ever
-/// asked for.
-#[cfg(not(windows))]
+/// On a build with no forwarding flow registry there is no channel to install.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn spawn_reset_coordinator() {}
 
 /// §15.2's probe-side half, for whatever the scope can name: quarantine the address
@@ -4517,7 +4514,7 @@ fn spawn_reset_coordinator() {}
 /// route. A scope with no name of its own (a bare target, or a node) has neither a pin
 /// to quarantine nor a route to move; §17 penalises a node endpoint through
 /// `health::park`, on its own measurement.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn reprobe_scope(scope: &sv_net::watchdog::ResetScope, peer: Option<std::net::SocketAddr>) {
     let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, route } = *scope else {
         return;
@@ -4533,7 +4530,7 @@ fn reprobe_scope(scope: &sv_net::watchdog::ResetScope, peer: Option<std::net::So
 
 /// The name a scope can name, for a log line. A bare target has none: it was never a
 /// configured row, which is the whole reason §18 defers it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn scope_domain(scope: &sv_net::watchdog::ResetScope) -> Option<&str> {
     match scope {
         sv_net::watchdog::ResetScope::Smart { domain, .. } => Some(domain),
@@ -4561,7 +4558,7 @@ fn scope_domain(scope: &sv_net::watchdog::ResetScope) -> Option<&str> {
 /// **close** stays scope-wide: a reset that does run is a reaction to the breach on
 /// this endpoint, and every unhealthy flow sitting on it is inside the blast radius
 /// ([`sv_net::watchdog::cancel_unhealthy_scope`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn no_response_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -4585,7 +4582,7 @@ fn no_response_pass(
 /// (§15.4's three rows): a **node** scope is §17's leg of the same stall, a **smart**
 /// route goes through §15.4's verified arm like any other `Smart` intent, and a bare
 /// **target** has nothing to round-trip and goes straight to the ladder.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_no_response_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -4611,7 +4608,7 @@ async fn run_no_response_pass(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn log_smart_pass(scope: &sv_net::watchdog::ResetScope, pass: SmartPass) {
     let domain = scope_domain(scope).unwrap_or("?");
     match pass {
@@ -4635,7 +4632,7 @@ fn log_smart_pass(scope: &sv_net::watchdog::ResetScope, pass: SmartPass) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn log_node_pass(scope: &sv_net::watchdog::ResetScope, pass: NodePass) {
     let sv_net::watchdog::ResetScope::Node { node, .. } = scope else {
         return;
@@ -4659,12 +4656,12 @@ fn log_node_pass(scope: &sv_net::watchdog::ResetScope, pass: NodePass) {
 /// nor the confirmation loop (which only exists while a round is in flight), and
 /// it must not become either: the grace window is sampled by this timer alone
 /// (§10.3). One task per engine, no per-domain or per-round loop anywhere.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spawn_flow_reaper() {
     sv_net::watchdog::spawn_reaper();
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn spawn_flow_reaper() {}
 
 /// A resident relay must report its own footprint: a memory spiral left
@@ -6192,7 +6189,7 @@ mod tests {
     /// measured in minutes, and the confirmation loop only exists while a round is
     /// in flight, so neither can sample a 20 s grace window: if this spawn is
     /// dropped, a retired direct socket stays open forever.
-    #[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn the_engine_starts_the_superseded_reaper() {
         let before = sv_net::watchdog::reaper_stats().scans;

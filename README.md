@@ -230,7 +230,7 @@ flowchart TD
 
 ## 已知限制
 
-- Windows x64 使用 Wintun + Win32 路由/WFP；macOS 使用 utun + PF_ROUTE，两者的接管能力各自实现，其余代码共用一套。
+- Windows x64 使用 Wintun + Win32 路由/WFP；macOS 使用 utun + PF_ROUTE，两者的接管能力各自实现；逐流 RTT/重传/在途字节采样与半死流看门狗共用同一套规则。
 - 智能路由只匹配确切主机名，不做通配，也不枚举子域。
 - 不自建 DNS；如果系统解析器本身被污染，hosts 只能修应用侧。
 - 路由是易失的；进程被强杀后残留路由需重启或 `repair` 清理。
