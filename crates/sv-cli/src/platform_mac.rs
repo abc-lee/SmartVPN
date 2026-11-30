@@ -79,22 +79,6 @@ fn classify_answer(success: bool, said: &str, code: Option<i32>) -> Result<Ask, 
     })
 }
 
-/// Starts this executable again with administrator rights and waits for the
-/// command to finish: the operator's one-shot elevation, for the platforms
-/// whose no-argument start is exactly that relaunch. macOS never uses it — its
-/// app launch is [`crate::app_launch_mac`], which starts an engine and leaves
-/// it running.
-#[cfg(not(target_os = "macos"))]
-pub fn relaunch_elevated(args: &str) -> Result<bool, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let line = if args.trim().is_empty() {
-        exe.display().to_string()
-    } else {
-        format!("{} {}", exe.display(), args)
-    };
-    Ok(ask_for_admin(&line)? == Ask::Authorized)
-}
-
 /// The shell-quoted form of one argument, for the line `osascript` runs through
 /// `sh -c`. The publish path lives under `/Library/Application Support`, so it
 /// always needs quoting; a quote inside it must not end the argument.
@@ -174,8 +158,9 @@ pub fn kill_stalled_engine(pid: u32, wait: std::time::Duration) -> Result<(), St
 /// The live queue counters of the macOS engine in this process. `sv-net`
 /// updates them at the drop site and clears them when the run ends, so the
 /// panel reads pressure while it exists and zero once it stops.
-pub fn relay_counters() -> (u32, u32) {
-    sv_net::relay_counters()
+pub fn relay_counters() -> (u64, u64) {
+    let (rx_dropped, syn_dropped) = sv_net::relay_counters();
+    (u64::from(rx_dropped), u64::from(syn_dropped))
 }
 
 #[cfg(test)]

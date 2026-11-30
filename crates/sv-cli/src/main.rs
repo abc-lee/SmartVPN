@@ -35,7 +35,7 @@ mod app_state;
 #[cfg(target_os = "macos")]
 mod app_launch_mac;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 mod platform_mac;
 
 use sv_sub::http::{refresh, HttpFetcher, RefreshOutcome};
@@ -424,6 +424,7 @@ const PARENT_POLL: Duration = Duration::from_secs(2);
 
 /// Whether the app that started this engine is gone: its pid is dead, or a
 /// different program has taken the number.
+#[cfg(target_os = "macos")]
 fn parent_watch_decision(alive: bool, same_image: bool) -> bool {
     !alive || !same_image
 }
@@ -449,6 +450,7 @@ fn app_image_for_parent_watch() -> Option<std::path::PathBuf> {
     Some(exe)
 }
 
+#[cfg(target_os = "macos")]
 fn spawn_parent_watch(parent: u32) {
     tokio::spawn(async move {
         // The engine may be the bundled helper, whose own path differs from the
@@ -1813,11 +1815,11 @@ fn sync_hosts_if_allowed() {
 }
 
 #[cfg(windows)]
-fn relay_counters() -> (u32, u32) {
+fn relay_counters() -> (u64, u64) {
     (sv_net::relay::rx_dropped(), sv_net::relay::syn_dropped())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use platform_mac::relay_counters;
 
 fn tun_state_json(tun_note: &str) -> Value {
@@ -2310,10 +2312,6 @@ fn running_as_admin() -> bool {
 /// Asks the host to start this executable again with administrator rights and
 /// waits for that command. Windows uses it for the logon-task install; macOS
 /// does not, because its app launch runs in place ([`start_app`]).
-#[cfg(all(not(windows), not(target_os = "macos")))]
-fn relaunch_elevated(args: &str) -> Result<bool> {
-    platform_mac::relaunch_elevated(args).map_err(anyhow::Error::msg)
-}
 
 #[cfg(windows)]
 fn relaunch_elevated(args: &str) -> Result<bool> {
@@ -3246,7 +3244,7 @@ fn pid_is_our_engine(pid: u32) -> Result<(), String> {
 /// Ends a stalled engine by its verified pid, then waits (bounded) for the pid
 /// to really go. A failure is reported as a failure: no sweep follows, because
 /// sweeping under a live engine would take down routes it still owns.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn kill_stalled_engine(pid: u32) -> Result<(), String> {
     platform_mac::kill_stalled_engine(pid, KILL_WAIT)
 }
@@ -7874,6 +7872,7 @@ mod tests {
     /// and cannot be identified for a kill. Sweeping its routes and hosts under
     /// it leaves the machine captured while looking clean, so the sweep is
     /// refused outright.
+    #[cfg(target_os = "macos")]
     #[test]
     fn repair_refuses_to_sweep_under_a_live_engine_that_published_no_token() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

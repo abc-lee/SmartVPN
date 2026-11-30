@@ -4610,7 +4610,7 @@ fn flow_verdict(
     match outcome {
         crate::watchdog::CopyOutcome::Stopped(t) => ("stopped", "stopped", Some(t.label())),
         crate::watchdog::CopyOutcome::Done(copied) => {
-            let (state, verdict) = super::copy_verdict(copied, from_client, to_client);
+            let (state, verdict) = copy_verdict(copied, from_client, to_client);
             (state, verdict, None)
         }
     }

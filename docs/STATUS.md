@@ -1527,6 +1527,7 @@ target\release\smartvpn.exe repair
 
 **已知限制：** 进程归因来自 libproc 连接表（无按进程流量字节）；`DNS 缓存刷新` 只用
 `dscacheutil`，`killall -HUP mDNSResponder` 在新系统上不可用。
+- `policy.cfg` 与 `nodegroups.json` 的带外磁盘编辑在 macOS 上不会由转发层轮询热重载；只经 `sv-control` 的 `/api/reload` 与 `/api/nodegroups` 保存接口生效（否则重启引擎）。
 
 **合并注意：** `relay.rs` 的三个纯函数（`resolve_action`、`degrade_to_direct`、`MAX_FLOW_NODE_ATTEMPTS`）
 已搬到共享 `decision.rs`，Windows 侧只改成 `use`，行为不变；合并时由主仓确认这一处。
