@@ -1071,6 +1071,11 @@ mod tests {
     fn an_exit_change_lands_on_the_prompt_channel() {
         let _guard = lock();
         let name = "state-prompt.example";
+        // A parallel test may have left a non-empty profile-A snapshot behind.
+        // `carry_hysteresis` would then treat this name as new and queue a
+        // prompt before the assertion. Start from a blank profile so the first
+        // install is true first-install behavior, not another test's residue.
+        install(Arc::new(Smart::default()), "A");
         crate::probe::clear_prompt(name);
         crate::probe::clear_pending(name);
         install(Arc::new(configured(&[name])), "A");
