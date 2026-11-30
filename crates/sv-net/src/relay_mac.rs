@@ -3385,6 +3385,7 @@ async fn handle_flow(
                 stream,
                 target,
                 dial,
+                real_direct_setup,
                 passive_domain.as_deref(),
                 smart_entry,
                 &routing.profile,
@@ -3568,10 +3569,25 @@ where
 ///
 /// The leg answers with the bytes it carried, so the caller books the flow's
 /// record and the runtime's counters from the same numbers the live registry saw.
+/// Turning a dialled socket into a stream the runtime can drive. A parameter
+/// rather than a hidden call: a test has to be able to refuse the step and see
+/// `direct_leg` book the failure it hit, or the wiring stays unproven.
+type DirectSetup = fn(std::net::TcpStream) -> Result<tokio::net::TcpStream, String>;
+
+/// The production setup: non-blocking, then registered with this runtime.
+fn real_direct_setup(socket: std::net::TcpStream) -> Result<tokio::net::TcpStream, String> {
+    prepare_direct_stream(
+        socket,
+        |stream| stream.set_nonblocking(true),
+        tokio::net::TcpStream::from_std,
+    )
+}
+
 async fn direct_leg<S>(
     stream: S,
     target: SocketAddr,
     dial: SocketAddr,
+    setup: DirectSetup,
     passive_domain: Option<&str>,
     smart_entry: Option<&sv_smart::Domain>,
     profile: &str,
@@ -3614,11 +3630,7 @@ where
     };
     // A socket the runtime will not take is still a direct flow that failed,
     // and the record says which setup step refused it.
-    let mut upstream = match prepare_direct_stream(
-        upstream,
-        |stream| stream.set_nonblocking(true),
-        tokio::net::TcpStream::from_std,
-    ) {
+    let mut upstream = match setup(upstream) {
         Ok(stream) => stream,
         Err(step) => {
             note_direct_dial_failure(
@@ -7309,6 +7321,7 @@ default            192.168.3.1        UGScg                 en0       \n\
                 client,
                 target,
                 dial,
+                real_direct_setup,
                 None,
                 None,
                 "A",
@@ -7711,7 +7724,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         let _state = state_lock(); let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let dial = listener.local_addr().unwrap();
         let echo = tokio::spawn(async move { let (stream, _) = listener.accept().await.unwrap(); let (mut r, mut w) = stream.into_split(); tokio::io::copy(&mut r, &mut w).await.unwrap(); });
         let (client, mut app) = tokio::io::duplex(1024); let target: SocketAddr = "203.0.113.77:443".parse().unwrap(); let base = crate::live::totals();
-        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Direct, visited: vec![], smart: None }; direct_leg(client, target, dial, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
+        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Direct, visited: vec![], smart: None }; direct_leg(client, target, dial, real_direct_setup, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
         app.write_all(b"ping").await.unwrap(); let mut got = [0; 4]; app.read_exact(&mut got).await.unwrap(); assert_eq!(&got, b"ping");
         let row = row_for(&target.to_string()).await; assert_eq!((row.via, row.state, row.outcome), ("direct", "open", "open")); assert!(row.dial_ms.is_some());
         assert_eq!((crate::live::totals().0 - base.0, crate::live::totals().1 - base.1), (4, 4)); drop(app); assert_eq!(leg.await.unwrap(), (4, 4)); assert_eq!(crate::live::totals(), base);
@@ -7885,6 +7898,73 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// that never completed: an error line naming the step, a `dial_failed`
     /// row in the flow table, and — for a smart domain — one failed passive
     /// observation.
+    #[test]
+    /// The seam above proves the pieces; this proves the wiring: `direct_leg`
+    /// itself, with the setup step refusing, has to leave the row, the trace and
+    /// the error list behind. Removing the booking call from `direct_leg` makes
+    /// this test red and the seam test still green, which is the difference the
+    /// review asked for.
+    #[test]
+    fn a_direct_leg_that_cannot_register_books_its_failure() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+        let _state = state_lock();
+        let _routing = RoutingGuard::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local listener");
+        let dial: SocketAddr = listener.local_addr().expect("the listener's address");
+        let target: SocketAddr = "203.0.113.93:443".parse().expect("a flow target");
+        let (client, _app) = tokio::io::duplex(1024);
+        let shared = Arc::new(Shared::default());
+        let mut trace = sv_rules::pipeline::Trace {
+            steps: vec![],
+            decision: sv_rules::pipeline::Decision::Direct,
+            visited: vec![],
+            smart: None,
+        };
+        let refused: DirectSetup = |_socket| Err("test seam: from_std".to_string());
+        let carried = direct_leg(
+            client,
+            target,
+            dial,
+            refused,
+            None,
+            None,
+            "b003",
+            Instant::now(),
+            &mut trace,
+            shared.clone(),
+        )
+        .await;
+        assert_eq!(carried, (0, 0), "a refused setup carries nothing");
+        let row = crate::flows::get(&target.to_string()).expect("a failed setup leaves its row");
+        assert_eq!(
+            (row.via, row.outcome, row.state),
+            ("direct", "dial_failed", "closed"),
+            "the row records the refused direct setup"
+        );
+        assert!(
+            row.dial_ms.is_some(),
+            "the refused setup still carries the dial cost"
+        );
+        assert!(
+            trace.steps.iter().any(|seen| seen.contains("test seam")),
+            "the trace names the refused step: {:?}",
+            trace.steps
+        );
+        assert!(
+            shared
+                .report()
+                .errors
+                .iter()
+                .any(|seen| seen.contains("test seam")),
+            "the error list names the refused step"
+        );
+        });
+    }
+
     #[test]
     fn a_direct_dial_that_cannot_be_registered_still_books_its_failure() {
         let _state = state_lock();
