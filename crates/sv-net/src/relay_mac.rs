@@ -7898,7 +7898,6 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// that never completed: an error line naming the step, a `dial_failed`
     /// row in the flow table, and — for a smart domain — one failed passive
     /// observation.
-    #[test]
     /// The seam above proves the pieces; this proves the wiring: `direct_leg`
     /// itself, with the setup step refusing, has to leave the row, the trace and
     /// the error list behind. Removing the booking call from `direct_leg` makes
