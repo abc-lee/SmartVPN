@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：v0.3.0 macOS 端口已合并并上线；源码 `master` @ `ac001d9`（已推送），live PID `15684`（`0.3.0`，构建自该合并源码），`tun:true`；未打 tag、未发布 Release。**
+> **当前：v0.3.1 B-002 修复已合并并上线；live PID `25184`（`0.3.1`），`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -10,9 +10,9 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `15684`（`0.3.0`，构建自合并源码），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `25184`（`0.3.1`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「四十六、v0.3.0 合并上线（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十七、v0.3.1 B-002 上线（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-29
 
@@ -1543,3 +1543,15 @@ target\release\smartvpn.exe repair
 - Mac 验收：`edb5365`，910 passed / 0 failed，release 成功，五项真机场景通过。
 - Windows：`cargo test --workspace -- --test-threads=1` 通过；并行仍有已知 smart prompt 测试隔离 flake。
 - 遗留事项见 `docs/BACKLOG.md`；v0.3.0 发布说明见 `docs/releases/v0.3.0.md`。
+
+
+## 四十七、v0.3.1 B-002 上线（2026-11-30）
+
+- 版本：`0.3.1`；live PID `25184`；SHA256 `58638674…`；`tun:true`、`ipv6:true`、`nodes:79`。
+- B-002：`ANY -> tunnel` 且无域名规则、无 smart 时，补读 SNI/Host 后发 `Target::Domain`；直连不补读。
+- Windows：860 passed / 0 failed（serial），release 通过。
+- macOS：`relay_mac::tests` 62 passed / 0 failed / 3 ignored；workspace 917 passed；release 通过。
+- Mac 真机：假 IP 的 Google/YouTube 均 200，节点日志 `as=<域名>`；直连无新增 60ms；退出清理干净。
+- 当前 live 冒烟：百度直连 200；Google 隧道 302；smart 6 行。
+- 重启前内存：Private 38.9 MB / WS 30.3 MB / Handles 345 / Threads 49；重启后约 22.9 / 39.8 / 348 / 56。
+- 已知 minor 见 `docs/BACKLOG.md`；无阻塞。
