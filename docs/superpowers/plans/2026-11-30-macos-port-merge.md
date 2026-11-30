@@ -111,7 +111,7 @@ No repository change in this task. The worktree and baseline are the deliverable
 Run:
 ```bash
 cd E:/tools/smartVPN-integrate
-git checkout origin/feat/macos-port -- \
+git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   Cargo.lock crates/sv-model/Cargo.toml crates/sv-model/src/lib.rs \
   crates/sv-model/src/paths.rs crates/sv-model/src/atomic_file.rs \
   crates/sv-model/src/file_lock.rs \
@@ -180,7 +180,7 @@ git commit -m "merge(mac): portable paths and policy foundations"
 Run:
 ```bash
 cd E:/tools/smartVPN-integrate
-git checkout origin/feat/macos-port -- \
+git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   crates/sv-net/src/lib.rs \
   crates/sv-net/src/decision.rs \
   crates/sv-net/src/flow_identity.rs \
@@ -244,7 +244,7 @@ git commit -m "merge(mac): one shared decision path"
 Run:
 ```bash
 cd E:/tools/smartVPN-integrate
-git checkout origin/feat/macos-port -- \
+git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   Cargo.toml Cargo.lock crates/sv-os-mac \
   crates/sv-net/Cargo.toml \
   crates/sv-net/src/tun.rs crates/sv-net/src/os.rs \
@@ -311,7 +311,7 @@ git commit -m "merge(mac): utun, route journal and DNS primitives"
 Run:
 ```bash
 cd E:/tools/smartVPN-integrate
-git checkout origin/feat/macos-port -- \
+git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   crates/sv-net/src/relay_mac.rs \
   crates/sv-net/src/lib.rs \
   crates/sv-net/Cargo.toml
@@ -370,7 +370,7 @@ git commit -m "merge(mac): macOS utun data path"
 Run:
 ```bash
 cd E:/tools/smartVPN-integrate
-git checkout origin/feat/macos-port -- \
+git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   crates/sv-cli/Cargo.toml crates/sv-cli/src/main.rs \
   crates/sv-cli/src/platform_mac.rs \
   crates/sv-cli/src/engine_lock.rs \
