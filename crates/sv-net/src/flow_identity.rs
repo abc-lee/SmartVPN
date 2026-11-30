@@ -3,6 +3,9 @@
 //! These are shared by the flow watchdog and the prober. On platforms without
 //! a flow registry they still describe rows and requests; only the
 //! registry-owned state (the id stamp, the latch) lives in the watchdog.
+//!
+//! Client-head hostname extraction and prefix replay also live here so every
+//! forwarding engine identifies and replays a flow's first bytes the same way.
 
 use std::net::SocketAddr;
 
@@ -203,6 +206,50 @@ impl ProbeIdentity {
     }
 }
 
+/// The flow identity of a node tunnel. It names the endpoint the flow actually
+/// dialled — the node's name, its config fingerprint and the peer address of the
+/// TCP leg — because that is the smallest thing a reset may disturb. `id` stays
+/// 0: `register_flow` assigns it.
+pub(crate) fn node_meta(
+    name: &str,
+    endpoint_fp: u64,
+    peer: SocketAddr,
+    target: SocketAddr,
+    row: Option<&sv_smart::Domain>,
+    group: Option<u32>,
+    profile: &str,
+) -> crate::watchdog::FlowMeta {
+    let identity = match row {
+        Some(row) => crate::watchdog::ProbeIdentity::for_row(
+            row,
+            profile,
+            Some(name.to_string()),
+            group,
+            endpoint_fp,
+        ),
+        None => crate::watchdog::ProbeIdentity::unmanaged(
+            profile,
+            target,
+            Some(name.to_string()),
+            endpoint_fp,
+        ),
+    };
+    crate::watchdog::FlowMeta {
+        id: 0,
+        key: target.to_string(),
+        domain: (!identity.domain.is_empty()).then(|| identity.domain.clone()),
+        state: row.map(|row| row.state),
+        profile: profile.to_string(),
+        route: identity.route,
+        node: Some(name.to_string()),
+        endpoint_fp,
+        peer: Some(peer),
+        target,
+        via: "node",
+        identity,
+    }
+}
+
 /// Why a verified commit retired the route a flow was dialling (§10.2, option B).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersedeReason {
@@ -221,4 +268,134 @@ impl SupersedeReason {
             SupersedeReason::Preference => "preference",
         }
     }
+}
+
+/// A stream with already-consumed client bytes in front of it. Reads drain the
+/// prefix exactly once before polling the inner stream; writes pass through.
+pub(crate) struct Prefixed<S> {
+    pre: Vec<u8>,
+    off: usize,
+    inner: S,
+}
+
+impl<S> Prefixed<S> {
+    pub(crate) fn new(pre: Vec<u8>, inner: S) -> Self {
+        Self { pre, off: 0, inner }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.off < self.pre.len() {
+            let left = self.pre.len() - self.off;
+            let n = left.min(buf.remaining());
+            let start = self.off;
+            buf.put_slice(&self.pre[start..start + n]);
+            self.off += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Host header of a plain-HTTP request, with an optional port removed.
+pub(crate) fn http_host_of(buf: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(&buf[..buf.len().min(2048)]).ok()?;
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?;
+    if ![
+        "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ",
+    ]
+    .iter()
+    .any(|method| first.starts_with(method))
+    {
+        return None;
+    }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("host") {
+                let host = value.trim();
+                let host = host.split(':').next().unwrap_or(host);
+                return Some(host.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the SNI host name from a TLS ClientHello. Only offsets are walked;
+/// the name is copied once.
+pub(crate) fn sni_of(buf: &[u8]) -> Option<String> {
+    if buf.len() < 5 + 4 + 2 + 32 || buf[0] != 0x16 || buf[1] != 0x03 {
+        return None;
+    }
+    let mut i = 5; // record header
+    if buf.get(i)? != &0x01 {
+        return None; // not a ClientHello
+    }
+    i += 4; // handshake header
+    i += 2 + 32; // version + random
+    let sid = *buf.get(i)? as usize;
+    i += 1 + sid;
+    let cs = u16::from_be_bytes([*buf.get(i)?, *buf.get(i + 1)?]) as usize;
+    i += 2 + cs;
+    let comp = *buf.get(i)? as usize;
+    i += 1 + comp;
+    let ext_len = u16::from_be_bytes([*buf.get(i)?, *buf.get(i + 1)?]) as usize;
+    i += 2;
+    let end = (i + ext_len).min(buf.len());
+    while i + 4 <= end {
+        let kind = u16::from_be_bytes([buf[i], buf[i + 1]]);
+        let len = u16::from_be_bytes([buf[i + 2], buf[i + 3]]) as usize;
+        let body = i + 4;
+        if body + len > buf.len() {
+            return None;
+        }
+        if kind == 0x0000 {
+            let mut j = body + 2; // list length
+            let name_type = *buf.get(j)?;
+            j += 1;
+            let name_len = u16::from_be_bytes([*buf.get(j)?, *buf.get(j + 1)?]) as usize;
+            j += 2;
+            if name_type == 0 && j + name_len <= buf.len() {
+                return std::str::from_utf8(&buf[j..j + name_len])
+                    .ok()
+                    .map(|name| name.to_string());
+            }
+            return None;
+        }
+        i = body + len;
+    }
+    None
 }

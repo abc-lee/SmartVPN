@@ -1710,7 +1710,7 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
     // leaves the set when it unregisters ([`leave_rounds`]) or when a failure
     // pass gives up on the round and re-arms it
     // ([`crate::watchdog::rearm_waiting_flows`] via [`leave_round`]).
-    if slot.join_set.len() < crate::relay::MAX_CONCURRENT_FLOWS {
+    if slot.join_set.len() < crate::decision::MAX_CONCURRENT_FLOWS {
         slot.join_set.insert(flow_id);
     }
     Some(slot.clone())
@@ -2707,7 +2707,7 @@ mod imp {
     /// The stage-three route this round would put the flow on, resolved from the
     /// pieces the caller supplies: the pipeline that decides, the node list the
     /// relay would dial from, and the group configs those nodes belong to. The
-    /// decision is the relay's own — [`crate::relay::resolve_action`] decides
+    /// decision is the relay's own — [`crate::decision::resolve_action`] decides
     /// whether a proxy is diallable at all (the group exists, and at least one of
     /// its nodes is unparked) — and the node is the head of the flow order that
     /// dial would walk. `None` therefore means there is no tunnel to measure: the
@@ -2734,7 +2734,7 @@ mod imp {
             // name the flow's own ClientHello carried.
             domain: Some(name.to_string()),
         });
-        let group = match crate::relay::resolve_action(&trace.decision, nodes, groups) {
+        let group = match crate::decision::resolve_action(&trace.decision, nodes, groups) {
             sv_rules::Action::Proxy(group) => group,
             _ => return None,
         };
@@ -8201,12 +8201,25 @@ mod tests {
 
         // A parked node is already out of the order, so a node this pass parked
         // earlier cannot come back as a candidate.
+        let _reset = HealthReset(&["np-blamed"]);
         crate::health::park("np-blamed");
         assert_eq!(
             super::imp::node_candidates_from(0, &nodes, "np-blamed"),
             ["np-second", "np-third"],
             "parking changes nothing about the cap or the order"
         );
+    }
+
+    /// A node's health is process-wide; a test that parks or credits one has to
+    /// put it back, or the next test in this binary inherits a parked node.
+    struct HealthReset(&'static [&'static str]);
+
+    impl Drop for HealthReset {
+        fn drop(&mut self) {
+            for name in self.0 {
+                crate::health::reset(name);
+            }
+        }
     }
 
     /// §17 (tests 51/52): the stale-order rule. After the park and the `note_ok`,
@@ -8232,6 +8245,7 @@ mod tests {
             "the blamed node is still at the head: the fix is not observable"
         );
 
+        let _reset = HealthReset(&["np-next", "np-head"]);
         crate::health::note_ok("np-next", crate::health::endpoint_fp(&nodes[1]), 60.0);
         crate::health::park("np-head");
         assert!(
@@ -8285,6 +8299,7 @@ mod tests {
                 n
             })
             .collect::<Vec<_>>();
+        let _reset = HealthReset(&["fg-next", "fg-head"]);
         crate::health::note_ok("fg-next", crate::health::endpoint_fp(&nodes[1]), 70.0);
         assert!(
             !super::imp::node_order_fixed_from(0, &nodes, "fg-next", "fg-head"),

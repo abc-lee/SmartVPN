@@ -983,7 +983,7 @@ pub fn pool_superseded(
     // and the registry is bounded by the flow gate, so `MAX_CONCURRENT_FLOWS` is
     // the pool's bound by construction. The bound is still checked on insert so
     // the refusal path is a code path and not an assumption.
-    pool_superseded_bounded(profile, domain, rev_new, published, reason, now, crate::relay::MAX_CONCURRENT_FLOWS)
+    pool_superseded_bounded(profile, domain, rev_new, published, reason, now, crate::decision::MAX_CONCURRENT_FLOWS)
 }
 
 fn pool_superseded_bounded(
@@ -4329,7 +4329,7 @@ mod tests {
         let _serial = pool_serial();
         drain_superseded_pool();
         let domain = "pool-cap512.example";
-        let cap = crate::relay::MAX_CONCURRENT_FLOWS;
+        let cap = crate::decision::MAX_CONCURRENT_FLOWS;
         let t0 = Instant::now();
         let mut guards = Vec::new();
         let mut flows = Vec::new();

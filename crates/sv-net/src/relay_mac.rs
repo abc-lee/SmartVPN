@@ -69,10 +69,6 @@ use crate::tun::TunDevice;
 /// backpressure costs packets instead of memory.
 const RX_QUEUE_CAPACITY: usize = 2048;
 
-/// Accepted flows that may hold a netstack socket pair at once. The same cap
-/// the Windows relay applies; on macOS the accept loop is the only admission
-/// gate, so this semaphore is it.
-const MAX_CONCURRENT_FLOWS: usize = 512;
 
 /// Forwarder progress, bumped whenever this engine starts a slow step or
 /// finishes a teardown one. The Windows relay owns the counter the CLI's
@@ -2796,6 +2792,7 @@ fn captured(capture: Capture, addr: IpAddr, exempt: &HashSet<IpAddr>) -> bool {
 pub fn run(args: MacRelayArgs) -> Result<MacRelayReport, String> {
     let _counters = crate::RelayCountersGuard::new();
     let capture = env_capture()?;
+    let captured_nodes: Arc<[sv_model::Node]> = Arc::from(crate::live_nodes());
     // The managed block was rebuilt before this call, and on this platform it is
     // the only source of names: teach the tables here too, so a flow carries a
     // name even in a run whose probe rounds never confirm an address.
@@ -2941,7 +2938,14 @@ pub fn run(args: MacRelayArgs) -> Result<MacRelayReport, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("runtime: {e}"))?;
-    let outcome = runtime.block_on(core(tun, capture, args.seconds, shared.clone(), &mut route));
+    let outcome = runtime.block_on(core(
+        tun,
+        capture,
+        args.seconds,
+        shared.clone(),
+        captured_nodes,
+        &mut route,
+    ));
 
     // `core` deletes the routes at the end of the data path, while the device is
     // still alive. A run that ended before reaching that point leaves the guard
@@ -2993,6 +2997,7 @@ async fn core(
     capture: Capture,
     seconds: u64,
     shared: Arc<Shared>,
+    captured_nodes: Arc<[sv_model::Node]>,
     route: &mut RouteGuard,
 ) -> Result<(), String> {
     let mtu = tun.mtu();
@@ -3121,7 +3126,9 @@ async fn core(
         .then(|| tokio::time::Instant::now() + Duration::from_secs(seconds));
     // Accepted flows own a netstack socket pair each, so an unbounded accept
     // loop is an unbounded allocation even with 64 KiB windows.
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FLOWS));
+    let slots = Arc::new(tokio::sync::Semaphore::new(
+        crate::decision::MAX_CONCURRENT_FLOWS,
+    ));
 
     while !crate::stop_requested() {
         if plane_failed.load(Ordering::Relaxed) {
@@ -3144,9 +3151,10 @@ async fn core(
                 };
                 shared.accepted.fetch_add(1, Ordering::Relaxed);
                 let shared = shared.clone();
+                let captured_nodes = captured_nodes.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    handle_flow(stream, capture, shared).await;
+                    handle_flow(stream, capture, shared, captured_nodes).await;
                 });
             }
             Ok(None) => break,
@@ -3219,6 +3227,7 @@ async fn handle_flow(
     mut stream: netstack_smoltcp::tcp::TcpStream,
     capture: Capture,
     shared: Arc<Shared>,
+    captured_nodes: Arc<[sv_model::Node]>,
 ) {
     // netstack exposes the stream from its own side: local is the captured
     // client socket (`client_src`), remote is the address the client dialled.
@@ -3290,7 +3299,7 @@ async fn handle_flow(
     // node list and the installed groups, and a tunnel they cannot serve becomes
     // a direct flow. This path has no rule of its own about nodes, groups or
     // degradation; only the transports below differ.
-    let nodes = crate::live_nodes();
+    let nodes = crate::decision::dial_nodes(&captured_nodes);
     let groups = crate::select::installed_groups();
     let mut trace = crate::decision::route_flow(
         smart_hit,
@@ -3325,7 +3334,7 @@ async fn handle_flow(
     // The domain peek consumed the start of the client stream. Every forwarding
     // arm reads through this prefix first, so those bytes are neither lost nor
     // sent twice.
-    let stream = Prefixed::new(early, stream);
+    let stream = crate::flow_identity::Prefixed::new(early, stream);
     let (piped_in, piped_out) = match action {
         sv_rules::Action::Reject => {
             shared.rejected.fetch_add(1, Ordering::Relaxed);
@@ -3466,83 +3475,7 @@ fn direct_meta(
     }
 }
 
-/// A node flow names the exact endpoint it dialled, so a confirmed reset cannot
-/// reach another node or another address of the same configured endpoint.
-fn node_meta(
-    node: &sv_model::Node,
-    peer: SocketAddr,
-    target: SocketAddr,
-    row: Option<&sv_smart::Domain>,
-    group: u16,
-    profile: &str,
-) -> crate::watchdog::FlowMeta {
-    let endpoint_fp = crate::health::endpoint_fp(node);
-    let identity = match row {
-        Some(row) => crate::watchdog::ProbeIdentity::for_row(
-            row,
-            profile,
-            Some(node.name.clone()),
-            Some(u32::from(group)),
-            endpoint_fp,
-        ),
-        None => crate::watchdog::ProbeIdentity::unmanaged(
-            profile,
-            target,
-            Some(node.name.clone()),
-            endpoint_fp,
-        ),
-    };
-    crate::watchdog::FlowMeta {
-        id: 0,
-        key: target.to_string(),
-        domain: (!identity.domain.is_empty()).then(|| identity.domain.clone()),
-        state: row.map(|row| row.state),
-        profile: profile.to_string(),
-        route: identity.route,
-        node: Some(node.name.clone()),
-        endpoint_fp,
-        peer: Some(peer),
-        target,
-        via: "node",
-        identity,
-    }
-}
 
-fn direct_threshold(domain: Option<&str>) -> u32 {
-    match domain {
-        Some(name) => crate::smart::slow_ms_for(name)
-            .max(u64::from(crate::watchdog::IP_ONLY_RTT_MS)) as u32,
-        None => crate::watchdog::IP_ONLY_RTT_MS,
-    }
-}
-
-/// One finalize rule for direct and node guarded copies: a watchdog stop is
-/// distinct from a transport EOF/error and carries the trigger that caused it.
-fn flow_verdict(
-    outcome: &crate::watchdog::CopyOutcome,
-    from_client: u64,
-    to_client: u64,
-) -> (&'static str, &'static str, Option<&'static str>) {
-    match outcome {
-        crate::watchdog::CopyOutcome::Stopped(trigger) => {
-            ("stopped", "stopped", Some(trigger.label()))
-        }
-        crate::watchdog::CopyOutcome::Done(copied) => {
-            let (state, outcome) = crate::decision::copy_verdict(copied, from_client, to_client);
-            (state, outcome, None)
-        }
-    }
-}
-
-fn node_blames_endpoint(
-    outcome: &crate::watchdog::CopyOutcome,
-    from_client: u64,
-    to_client: u64,
-) -> bool {
-    from_client == 0
-        && to_client == 0
-        && matches!(outcome, crate::watchdog::CopyOutcome::Done(Ok(_)))
-}
 /// Dials the client's destination and copies both ways until one side closes.
 ///
 /// The leg answers with the bytes it carried, so the caller books the flow's
@@ -3677,7 +3610,7 @@ where
     };
     let mut watchdog = crate::watchdog::Watchdog::new(
         mode,
-        direct_threshold(passive_domain),
+        crate::decision::direct_threshold(passive_domain),
         std::time::Instant::now(),
     );
     let intents = crate::watchdog::intents();
@@ -3697,7 +3630,8 @@ where
     // counters because a watchdog stop has no copy tuple of its own.
     let (from_client, to_client) = live.totals();
     let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-    let (state, outcome, reset_reason) = flow_verdict(&copy_outcome, from_client, to_client);
+    let (state, outcome, reset_reason) =
+        crate::decision::flow_verdict(&copy_outcome, from_client, to_client);
     match &copy_outcome {
         crate::watchdog::CopyOutcome::Done(Ok((a, b))) => tracing::debug!(
             "relay-mac: direct {target} done, in={a} out={b}"
@@ -4004,14 +3938,17 @@ where
         use std::os::fd::AsRawFd;
         let tcp = upstream.get_ref().0.as_raw_fd();
         let peer = upstream.get_ref().0.peer_addr().unwrap_or(target);
-        let (_flow_guard, control) = crate::watchdog::register_flow(node_meta(
-            node,
-            peer,
-            target,
-            smart_entry,
-            group,
-            profile,
-        ));
+        let (_flow_guard, control) = crate::watchdog::register_flow(
+            crate::flow_identity::node_meta(
+                &node.name,
+                crate::health::endpoint_fp(node),
+                peer,
+                target,
+                smart_entry,
+                Some(u32::from(group)),
+                profile,
+            ),
+        );
         let mut watchdog = crate::watchdog::Watchdog::new(
             crate::watchdog::Mode::Node,
             max_ms,
@@ -4031,7 +3968,8 @@ where
         .await;
         let (from_client, to_client) = live.totals();
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
-        let (state, outcome, reset_reason) = flow_verdict(&copy_outcome, from_client, to_client);
+        let (state, outcome, reset_reason) =
+            crate::decision::flow_verdict(&copy_outcome, from_client, to_client);
         // A copy error is recorded, not blamed: a browser closing the tab also
         // surfaces as a broken pipe. A watchdog stop is the coordinator's
         // evidence to confirm, never an endpoint verdict by itself.
@@ -4052,7 +3990,7 @@ where
                 node.name
             ),
         }
-        if node_blames_endpoint(&copy_outcome, from_client, to_client) {
+        if crate::decision::node_blames_endpoint(&copy_outcome, from_client, to_client) {
             crate::health::note_fail(&node.name, crate::health::endpoint_fp(node));
             crate::health::bump_trouble_for(&node.name);
         }
@@ -4127,8 +4065,9 @@ pub(crate) fn seed_pins() {
 }
 
 /// Maximum client bytes read to learn a TLS SNI or HTTP Host. One bounded read
-/// keeps server-first protocols from holding a flow indefinitely; [`Prefixed`]
-/// replays every consumed byte before the stream continues.
+/// keeps server-first protocols from holding a flow indefinitely;
+/// [`crate::flow_identity::Prefixed`] replays every consumed byte before the stream
+/// continues.
 const DOMAIN_PEEK_BYTES: usize = 4096;
 
 /// A name already learned for this destination, but only when the installed
@@ -4172,7 +4111,7 @@ where
         .and_then(|result| result.ok())
         .unwrap_or(0);
         head.truncate(n);
-        domain = sni_of(&head).or_else(|| http_host_of(&head));
+        domain = crate::flow_identity::sni_of(&head).or_else(|| crate::flow_identity::http_host_of(&head));
         early = head;
     }
     if let Some(name) = domain.as_deref() {
@@ -4186,135 +4125,6 @@ where
     (domain, early)
 }
 
-/// A stream with already-consumed client bytes in front of it. Reads drain the
-/// prefix exactly once before polling the inner stream; writes pass through.
-struct Prefixed<S> {
-    pre: Vec<u8>,
-    off: usize,
-    inner: S,
-}
-
-impl<S> Prefixed<S> {
-    fn new(pre: Vec<u8>, inner: S) -> Self {
-        Self { pre, off: 0, inner }
-    }
-}
-
-impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Prefixed<S> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        if self.off < self.pre.len() {
-            let left = self.pre.len() - self.off;
-            let n = left.min(buf.remaining());
-            let start = self.off;
-            buf.put_slice(&self.pre[start..start + n]);
-            self.off += n;
-            return std::task::Poll::Ready(Ok(()));
-        }
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Prefixed<S> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        data: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// Host header of a plain-HTTP request, with an optional port removed.
-fn http_host_of(buf: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(&buf[..buf.len().min(2048)]).ok()?;
-    let mut lines = text.split("\r\n");
-    let first = lines.next()?;
-    if ![
-        "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ",
-    ]
-    .iter()
-    .any(|method| first.starts_with(method))
-    {
-        return None;
-    }
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((key, value)) = line.split_once(':') {
-            if key.eq_ignore_ascii_case("host") {
-                let host = value.trim();
-                let host = host.split(':').next().unwrap_or(host);
-                return Some(host.to_ascii_lowercase());
-            }
-        }
-    }
-    None
-}
-
-/// Extracts the SNI host name from a TLS ClientHello. Only offsets are walked;
-/// the name is copied once.
-fn sni_of(buf: &[u8]) -> Option<String> {
-    if buf.len() < 5 + 4 + 2 + 32 || buf[0] != 0x16 || buf[1] != 0x03 {
-        return None;
-    }
-    let mut i = 5; // record header
-    if buf.get(i)? != &0x01 {
-        return None; // not a ClientHello
-    }
-    i += 4; // handshake header
-    i += 2 + 32; // version + random
-    let sid = *buf.get(i)? as usize;
-    i += 1 + sid;
-    let cs = u16::from_be_bytes([*buf.get(i)?, *buf.get(i + 1)?]) as usize;
-    i += 2 + cs;
-    let comp = *buf.get(i)? as usize;
-    i += 1 + comp;
-    let ext_len = u16::from_be_bytes([*buf.get(i)?, *buf.get(i + 1)?]) as usize;
-    i += 2;
-    let end = (i + ext_len).min(buf.len());
-    while i + 4 <= end {
-        let kind = u16::from_be_bytes([buf[i], buf[i + 1]]);
-        let len = u16::from_be_bytes([buf[i + 2], buf[i + 3]]) as usize;
-        let body = i + 4;
-        if body + len > buf.len() {
-            return None;
-        }
-        if kind == 0x0000 {
-            let mut j = body + 2; // list length
-            let name_type = *buf.get(j)?;
-            j += 1;
-            let name_len = u16::from_be_bytes([*buf.get(j)?, *buf.get(j + 1)?]) as usize;
-            j += 2;
-            if name_type == 0 && j + name_len <= buf.len() {
-                return std::str::from_utf8(&buf[j..j + name_len])
-                    .ok()
-                    .map(|name| name.to_string());
-            }
-            return None;
-        }
-        i = body + len;
-    }
-    None
-}
 
 /// The process that owns the captured source port, as the connection table sees
 /// it. The client's socket keeps its local port through the utun, so that port
@@ -4357,13 +4167,32 @@ mod tests {
     use std::time::Instant;
     use tokio::sync::mpsc;
 
-    /// The two hand-off bounds are the Windows engine's policy too. That module
-    /// is Windows-only and frozen for this port, so the values are pinned here
-    /// until they move into `lib.rs` and both engines read one constant.
+    /// The hand-off bounds are the Windows engine's policy too. The flow cap
+    /// has one definition in the shared decision module; the queue bound stays
+    /// with the transport that owns the queue.
     #[test]
     fn the_hand_off_bounds_match_the_windows_engine() {
         assert_eq!(RX_QUEUE_CAPACITY, 2048);
-        assert_eq!(MAX_CONCURRENT_FLOWS, 512);
+        assert_eq!(crate::decision::MAX_CONCURRENT_FLOWS, 512);
+    }
+
+    #[test]
+    fn the_shared_flow_cap_refuses_instead_of_queueing() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(
+            crate::decision::MAX_CONCURRENT_FLOWS,
+        ));
+        let permits: Vec<_> = (0..crate::decision::MAX_CONCURRENT_FLOWS)
+            .map(|_| slots.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert!(
+            slots.clone().try_acquire_owned().is_err(),
+            "a full admit gate refuses the new flow instead of queueing it"
+        );
+        drop(permits);
+        assert!(
+            slots.try_acquire_owned().is_ok(),
+            "ending a flow returns its admission slot"
+        );
     }
 
     /// A route destination or gateway, spelled the way the table holds them now:
@@ -5126,6 +4955,29 @@ default            192.168.3.1        UGScg                 en0       \n\
         assert_eq!(destination_address("default"), None);
         assert_eq!(destination_address("link#6"), None);
         assert_eq!(destination_address("1.2.3.4.5"), None);
+    }
+
+    /// Restores the process-wide routing pair however a test ends.
+    struct RoutingGuard {
+        before: Arc<crate::RoutingSnapshot>,
+    }
+
+    impl RoutingGuard {
+        fn new() -> Self {
+            Self {
+                before: crate::routing::routing_snapshot(),
+            }
+        }
+    }
+
+    impl Drop for RoutingGuard {
+        fn drop(&mut self) {
+            crate::install_routing(crate::RoutingUpdate::Activate {
+                profile: &self.before.profile,
+                smart: self.before.smart.clone(),
+                pipeline: self.before.pipeline.clone(),
+            });
+        }
     }
 
     /// Puts the selector's group configuration back however the test ends, and
@@ -7554,7 +7406,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         app.write_all(&request).await.unwrap(); drop(app); let (domain, early) = learn_domain(&mut stream, target, &pipeline, None).await;
         assert_eq!(domain.as_deref(), Some("docs.example.test")); assert!(!early.is_empty() && early.len() <= DOMAIN_PEEK_BYTES);
         let destination = tokio::spawn(async move { let mut got = Vec::new(); destination.read_to_end(&mut got).await.unwrap(); got });
-        let mut stream = Prefixed::new(early, stream); tokio::io::copy_bidirectional(&mut stream, &mut upstream).await.unwrap(); assert_eq!(destination.await.unwrap(), request);
+        let mut stream = crate::flow_identity::Prefixed::new(early, stream); tokio::io::copy_bidirectional(&mut stream, &mut upstream).await.unwrap(); assert_eq!(destination.await.unwrap(), request);
     }
     fn tcp_frame(src: SocketAddr, dst: SocketAddr, seq: u32, ack: Option<u32>, control: TcpControl, payload: &[u8]) -> AnyIpPktFrame {
         let IpAddr::V4(src_ip) = src.ip() else { unreachable!() }; let IpAddr::V4(dst_ip) = dst.ip() else { unreachable!() }; let mut bytes = vec![0; 40 + payload.len()]; let len = bytes.len();
@@ -7568,7 +7420,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         }
         bytes
     }
-    struct FlowNet { tx: mpsc::Sender<AnyIpPktFrame>, out: mpsc::Receiver<AnyIpPktFrame>, listener: TcpListener, seq: u32 }
+    struct FlowNet { tx: mpsc::Sender<AnyIpPktFrame>, out: mpsc::Receiver<AnyIpPktFrame>, listener: TcpListener, seq: u32, captured_nodes: Arc<[sv_model::Node]> }
     impl FlowNet {
         fn new() -> Self {
             let (stack, runner, _, listener) = StackBuilder::default().enable_tcp(true).tcp_buffer_size(64).tcp_recv_buffer_size(16_384).tcp_send_buffer_size(16_384).build().unwrap();
@@ -7579,7 +7431,7 @@ default            192.168.3.1        UGScg                 en0       \n\
                     frame = stream.next() => match frame { Some(Ok(frame)) => { if out_tx.send(frame.clone()).await.is_err() || sink.send(frame).await.is_err() { break; } }, _ => break }
                 } }
             });
-            Self { tx, out, listener: listener.unwrap(), seq: 1_000 }
+            Self { tx, out, listener: listener.unwrap(), seq: 1_000, captured_nodes: Arc::from(Vec::<sv_model::Node>::new()) }
         }
         async fn run(&mut self, target: SocketAddr, capture: Capture, shared: Arc<Shared>, _payload: &[u8]) -> crate::flows::FlowStat {
             let src = SocketAddr::from(([198, 18, 0, 2], 40_000 + (self.seq as u16 % 20_000))); let seq = self.seq; self.seq += 100;
@@ -7591,7 +7443,7 @@ default            192.168.3.1        UGScg                 en0       \n\
                 }
             }).await.unwrap();
             self.tx.send(tcp_frame(src, target, seq + 1, Some(server_seq), TcpControl::None, &[])).await.unwrap();
-            let handle = tokio::spawn(handle_flow(stream, capture, shared)); let row = row_for(&target.to_string()).await; handle.abort(); let _ = handle.await; row
+            let handle = tokio::spawn(handle_flow(stream, capture, shared, self.captured_nodes.clone())); let row = row_for(&target.to_string()).await; handle.abort(); let _ = handle.await; row
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7640,6 +7492,153 @@ default            192.168.3.1        UGScg                 en0       \n\
         drop(app); let (from_client, to_client) = leg.await.unwrap(); assert_eq!(from_client, 0); assert!(to_client > 0); assert_eq!(crate::live::totals(), base);
         let health_after = crate::health::snapshot(); let sample = health_after.get(&node.name).expect("dial health sample"); let before = health_before.get(&node.name);
         assert!(sample.oks > before.map_or(0, |s| s.oks)); assert_eq!(sample.fails, before.map_or(0, |s| s.fails));
+    }
+
+    async fn recorded_connect(recorded: &RecordedNode) -> RecordedConnect {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(seen) = recorded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    return seen;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the node must record the CONNECT header")
+    }
+
+    async fn assert_node_target(
+        policy: &str,
+        smart: sv_smart::Smart,
+        payload: &[u8],
+        target: SocketAddr,
+        expected: sv_out::Target,
+    ) {
+        let _state = state_lock();
+        let _prompt = crate::probe::PROMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _smart = crate::smart::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _routing = RoutingGuard::new();
+        let pipeline = Arc::new(sv_rules::pipeline::parse(policy).expect("test policy"));
+        let smart = Arc::new(smart);
+        crate::install_routing(crate::RoutingUpdate::Activate {
+            profile: "target-regression",
+            smart: smart.clone(),
+            pipeline: pipeline.clone(),
+        });
+        let (port, recorded) = spawn_recorded_node(true).expect("record the node target");
+        let node = fake_node(port);
+        let _groups = GroupsGuard::install(vec![crate::groups::Cfg {
+            id: "fake".into(),
+            members: vec![node.name.clone()],
+            ..Default::default()
+        }]);
+        let _nodes = NodesGuard::install(vec![node.clone()]);
+        let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
+        let wants_domains = pipeline.uses_domains() || smart.has_entries();
+        let domain = if wants_domains {
+            let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2);
+            app.write_all(payload).await.unwrap();
+            learn_domain(
+                &mut stream,
+                target,
+                &pipeline,
+                smart.has_entries().then_some(smart.as_ref()),
+            )
+            .await
+            .0
+        } else {
+            None
+        };
+        let flow = flow_with_domain(target, domain.as_deref());
+        let smart_hit = match (smart.has_entries(), domain.as_deref()) {
+            (true, Some(name)) => crate::smart::hit(&smart, name),
+            _ => None,
+        };
+        let trace = crate::decision::route_flow(
+            smart_hit,
+            || pipeline.eval(&flow),
+            || pipeline.eval_decide(&flow),
+        );
+        assert_eq!(
+            crate::decision::resolve_action(
+                &trace.decision,
+                &crate::live_nodes(),
+                &crate::select::installed_groups(),
+            ),
+            sv_rules::Action::Proxy(0),
+            "{trace:?}"
+        );
+        let shared = Arc::new(Shared::default());
+        let upstream = tunnel_attempt(
+            &node,
+            target,
+            capture,
+            0,
+            Instant::now(),
+            domain.as_deref(),
+            &shared,
+        )
+        .await
+        .expect("the fake node must accept the tunnel");
+        let seen = recorded_connect(&recorded).await;
+        drop(upstream);
+        assert!(seen.accepted, "{seen:?}");
+        assert_eq!(seen.target, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_domain_rule_sends_the_learned_name_to_the_node() {
+        let target = domain_target(91);
+        assert_node_target(
+            "[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nDOMAIN: docs.example.test -> tunnel 0\nANY: -> direct\n",
+            sv_smart::Smart::default(),
+            &client_hello("docs.example.test"),
+            target,
+            sv_out::Target::Domain("docs.example.test".into(), target.port()),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_any_only_policy_sends_the_ip_literal_to_the_node() {
+        let target = domain_target(92);
+        assert_node_target(
+            "[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nANY: -> tunnel 0\n",
+            sv_smart::Smart::default(),
+            &client_hello("unread.example.test"),
+            target,
+            sv_out::Target::Ip(target),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_smart_hit_sends_the_learned_name_to_the_node() {
+        let target = domain_target(93);
+        let mut smart = sv_smart::Smart::default();
+        let mut row = sv_smart::Domain::new("docs.example.test");
+        row.state = sv_smart::State::Tunnel;
+        row.exits = Some(sv_smart::Exits::new(
+            vec![sv_smart::Family::V4],
+            true,
+        ));
+        smart.domains.push(row);
+        assert_node_target(
+            "[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nANY: -> tunnel 0\n",
+            smart,
+            &client_hello("docs.example.test"),
+            target,
+            sv_out::Target::Domain("docs.example.test".into(), target.port()),
+        )
+        .await;
     }
 
 }

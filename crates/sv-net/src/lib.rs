@@ -829,11 +829,6 @@ pub mod relay;
 
 /// The Windows relay re-exports these helpers; the prober on macOS reaches the
 /// same definitions through the same name.
-#[cfg(not(windows))]
-pub(crate) mod relay {
-    pub(crate) use crate::decision::{resolve_action, MAX_CONCURRENT_FLOWS};
-}
-
 /// The macOS repair: the journal is the only record of the exemption `/32`s a
 /// dead run left on the physical NIC, so the sweep is the repair. Windows keeps
 /// its own adapter/route sweep in `relay`.

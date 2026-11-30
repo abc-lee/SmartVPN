@@ -276,7 +276,7 @@ pub(crate) fn record_flow(
 /// zero-byte end or a broken copy. The byte counts are the live counters, not
 /// the copy's tuple: a partial write can make the two disagree.
 ///
-/// The Windows relay reaches this through its `flow_verdict`, which adds the
+/// Every guarded data path reaches this through `flow_verdict`, which adds the
 /// watchdog's `stopped` verdict on top of it; a data path with no guarded copy
 /// calls this directly and so never reports a verdict nobody measured.
 pub(crate) fn copy_verdict(
@@ -287,6 +287,45 @@ pub(crate) fn copy_verdict(
     match copied {
         Ok(_) if from_client > 0 || to_client > 0 => ("closed", "ok"),
         _ => ("closed", "closed"),
+    }
+}
+
+/// The RTT budget the direct flow's watchdog judges against: the row's own
+/// latency line, floored at the absolute line an IP-only flow gets.
+pub(crate) fn direct_threshold(domain: Option<&str>) -> u32 {
+    match domain {
+        Some(name) => crate::smart::slow_ms_for(name)
+            .max(u64::from(crate::watchdog::IP_ONLY_RTT_MS)) as u32,
+        None => crate::watchdog::IP_ONLY_RTT_MS,
+    }
+}
+
+/// Whether a node flow's ending is evidence about the endpoint: only a clean
+/// copy that moved no bytes in either direction.
+pub(crate) fn node_blames_endpoint(
+    outcome: &crate::watchdog::CopyOutcome,
+    from_client: u64,
+    to_client: u64,
+) -> bool {
+    from_client == 0
+        && to_client == 0
+        && matches!(outcome, crate::watchdog::CopyOutcome::Done(Ok(_)))
+}
+
+/// The final state, outcome and reset reason of one guarded copy.
+pub(crate) fn flow_verdict(
+    outcome: &crate::watchdog::CopyOutcome,
+    from_client: u64,
+    to_client: u64,
+) -> (&'static str, &'static str, Option<&'static str>) {
+    match outcome {
+        crate::watchdog::CopyOutcome::Stopped(trigger) => {
+            ("stopped", "stopped", Some(trigger.label()))
+        }
+        crate::watchdog::CopyOutcome::Done(copied) => {
+            let (state, verdict) = copy_verdict(copied, from_client, to_client);
+            (state, verdict, None)
+        }
     }
 }
 
@@ -346,6 +385,51 @@ mod passive_tests {
         // broke still carried bytes.
         assert_eq!(super::copy_verdict(&broken, 120, 0), ("closed", "closed"));
         assert_eq!(super::copy_verdict(&empty, 120, 40), ("closed", "ok"));
+    }
+
+    #[test]
+    fn a_guarded_copy_keeps_the_stop_reason_and_uses_live_byte_counts() {
+        use crate::watchdog::{CopyOutcome, Trigger};
+        assert_eq!(
+            super::flow_verdict(
+                &CopyOutcome::Stopped(Trigger::InFlightStall),
+                0,
+                0
+            ),
+            ("stopped", "stopped", Some(Trigger::InFlightStall.label()))
+        );
+        assert_eq!(
+            super::flow_verdict(&CopyOutcome::Done(Ok((0, 0))), 0, 9),
+            ("closed", "ok", None)
+        );
+    }
+
+    #[test]
+    fn only_a_clean_zero_byte_copy_blames_the_node_endpoint() {
+        use crate::watchdog::{CopyOutcome, Trigger};
+        assert!(super::node_blames_endpoint(
+            &CopyOutcome::Done(Ok((0, 0))),
+            0,
+            0
+        ));
+        assert!(!super::node_blames_endpoint(
+            &CopyOutcome::Done(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "reset"
+            ))),
+            0,
+            0
+        ));
+        assert!(!super::node_blames_endpoint(
+            &CopyOutcome::Stopped(Trigger::InFlightStall),
+            0,
+            0
+        ));
+        assert!(!super::node_blames_endpoint(
+            &CopyOutcome::Done(Ok((0, 0))),
+            1,
+            0
+        ));
     }
 }
 
@@ -643,6 +727,7 @@ mod smart_flow_tests {
         let _selector = crate::select::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _snapshot = SelectorSnapshot::take();
         let nodes = vec![node("resolve-action-dialable")];
         let groups = vec![group_holding("resolve-action-dialable")];
         crate::select::install_groups(groups.clone());
@@ -665,6 +750,7 @@ mod smart_flow_tests {
         let _selector = crate::select::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _snapshot = SelectorSnapshot::take();
         let nodes = vec![node("resolve-action-present")];
         let groups = vec![group_holding("resolve-action-absent")];
         crate::select::install_groups(groups.clone());
@@ -687,6 +773,7 @@ mod smart_flow_tests {
         let _selector = crate::select::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _snapshot = SelectorSnapshot::take();
         let groups = vec![group_holding("resolve-action-refreshed")];
         crate::select::install_groups(groups.clone());
         crate::set_live_nodes(vec![node("resolve-action-refreshed")]);
@@ -710,6 +797,66 @@ mod smart_flow_tests {
             sv_rules::Action::Proxy(0),
             "the live list the dial path uses can"
         );
+    }
+
+    /// An empty live subscription falls back to the run's captured list. If
+    /// that list is empty too, the shared action guard degrades before any
+    /// tunnel dial or group lookup can produce an empty route.
+    #[test]
+    fn an_empty_subscription_is_guarded_before_the_tunnel_leg() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _selector = crate::select::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _snapshot = SelectorSnapshot::take();
+        crate::set_live_nodes(Vec::new());
+        let captured = vec![node("resolve-action-captured")];
+        let groups = vec![group_holding("resolve-action-captured")];
+        crate::select::install_groups(groups.clone());
+        let dialed = dial_nodes(&captured);
+        assert_eq!(dialed.as_ref(), captured.as_slice());
+        assert_eq!(
+            resolve_action(
+                &sv_rules::pipeline::Decision::Tunnel(0),
+                &dialed,
+                &groups
+            ),
+            sv_rules::Action::Proxy(0)
+        );
+        let empty = dial_nodes(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(
+            resolve_action(
+                &sv_rules::pipeline::Decision::Tunnel(0),
+                &empty,
+                &groups
+            ),
+            sv_rules::Action::Direct
+        );
+    }
+
+    /// Saves the process-wide selector state and puts it back when the test
+    /// ends, assertion failure included: `install_groups` and `set_live_nodes`
+    /// are shared by every test in this binary.
+    struct SelectorSnapshot {
+        groups: Vec<crate::groups::Cfg>,
+        nodes: Vec<sv_model::Node>,
+    }
+
+    impl SelectorSnapshot {
+        fn take() -> Self {
+            Self {
+                groups: crate::select::installed_groups(),
+                nodes: crate::live_nodes(),
+            }
+        }
+    }
+
+    impl Drop for SelectorSnapshot {
+        fn drop(&mut self) {
+            crate::select::install_groups(self.groups.clone());
+            crate::set_live_nodes(self.nodes.clone());
+        }
     }
 
     /// A group whose only member is `member`, so the index, the id and the
