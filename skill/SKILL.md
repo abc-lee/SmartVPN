@@ -1113,11 +1113,11 @@ file, smart profile or panel setting changes, every tick is gone when the engine
 stops, and the next start's hosts rebuild clears any pin a killed run left
 behind. Expiry is automatic — one 1 s loop per process drops dead ticks and
 rebuilds hosts when any expired; there is no cleanup call to remember
-(`crates/sv-net/src/tick.rs`, `crates/sv-control/src/lib.rs:2102-2260`).
+(`crates/sv-net/src/tick.rs`, `crates/sv-control/src/lib.rs:2091-2240`).
 
 - `POST /api/tick` body `{domain, mode, ip?, ttl_s?}` — the engine consults a
   live tick **before smart routing and before both gates**: a matching flow
-  never runs a smart pin or a gate (`crates/sv-net/src/decision.rs:84-113`).
+  never runs a smart pin or a gate (`crates/sv-net/src/decision.rs:84-120`).
   - `mode:"ip"` **requires** `ip` — one public unicast address (loopback,
     private, TEST-NET and other reserved ranges are refused). The engine
     pins that address for the domain in the **hosts file**, and the flow is
@@ -1153,11 +1153,12 @@ Two limits to state before relying on a tick:
 Examples (credentials from [Connect](#connect)):
 
 ```powershell
-# Windows: pin a domain to a real address for two minutes, then close it early.
+# Windows: pin a domain to a real address for two minutes. No cleanup call:
+# the TTL lapses on its own and the expiry loop pulls the hosts pin with it.
 Invoke-RestMethod -Method Post "http://127.0.0.1:$($e.port)/api/tick" -Headers $H `
   -ContentType "application/json" `
   -Body '{"domain":"example.com","mode":"ip","ip":"8.8.8.8","ttl_s":120}'
-Invoke-RestMethod -Method Delete "http://127.0.0.1:$($e.port)/api/tick?domain=example.com" -Headers $H
+Invoke-RestMethod "http://127.0.0.1:$($e.port)/api/tick" -Headers $H   # watch it lapse
 ```
 
 ```sh

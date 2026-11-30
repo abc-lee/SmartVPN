@@ -158,7 +158,7 @@ learn domain
 
 ## 8. 错误与并发
 
-- hosts 写入失败：`POST ip` 返回 500，Tick 不生效；Agent 可以重试。
+- hosts 写入失败：`POST ip` 返回 409，Tick 不生效；Agent 可以重试。
 - 清理时 hosts 重建失败：Tick 已从表删除，hosts 重试沿用现有机制；记录错误，不阻塞决策。
 - 两个 Agent 同时操作同一域名：后写覆盖先写；返回 `replaced:true`。
 - POST 与 DELETE 竞态：以 Tick 表的锁内最终状态为准。
