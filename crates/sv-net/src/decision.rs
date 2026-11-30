@@ -67,24 +67,26 @@ pub(crate) fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
     }
 }
 
-/// How the direct dial relates to the capture. The two platforms have different
-/// loop guards, so the destination rule needs to know which one is in force:
-/// Windows pins the dial to the physical interface, while the macOS scoped run
-/// dials unpinned and must refuse anything that would re-enter its prefix.
+/// How the direct dial relates to the capture. Both platforms pin the direct
+/// dial to the physical interface when an egress index is available and fall
+/// back to a plain connect when it is not; the scoped mode additionally refuses
+/// an in-prefix destination, which is the conservative protection for that
+/// unpinned fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirectDialMode {
-    /// Full takeover. The dial is pinned outside the capture, so it cannot loop
-    /// back; the only rewrite is the scoped test's TEST-NET-3 stand-in.
+    /// Full takeover. A normally pinned dial cannot loop back, and the fallback
+    /// is still safe because the whole capture is this process's own TUN. The
+    /// only rewrite is the scoped test's TEST-NET-3 stand-in.
     Takeover,
-    /// Scoped capture. The dial is unpinned, so an in-prefix destination would
-    /// re-enter the capture and start the same flow again.
+    /// Scoped capture. A pinned dial would be safe, but the unpinned fallback
+    /// would re-enter the prefix, so an in-prefix non-TEST-NET-3 destination is
+    /// refused instead.
     Scoped { inside_capture: bool },
 }
 
-/// The shared destination rule for a flow already decided `Direct`. The
-/// forwarding layer supplies only the transport fact that its unpinned dial
-/// would re-enter the capture; whether to substitute the scoped test's stand-in
-/// host or refuse the destination belongs here, not in either relay.
+/// The shared destination rule for a flow already decided `Direct`. Whether to
+/// substitute the scoped test's stand-in host or refuse the destination belongs
+/// here, not in either relay; the relays supply only the capture geometry.
 pub(crate) fn direct_dial_target(
     target: std::net::SocketAddr,
     mode: DirectDialMode,
@@ -105,7 +107,7 @@ pub(crate) fn direct_dial_target(
             inside_capture: true,
         } => stand_in.ok_or_else(|| {
             format!(
-                "direct dial {target} would loop back into the captured {capture}: the scoped dial is unpinned, so the destination must stay outside the capture"
+                "direct dial {target} would loop back into the captured {capture}: the scoped dial has an unpinned fallback, so the destination must stay outside the capture"
             )
         }),
     }
@@ -1233,7 +1235,10 @@ mod direct_dial_tests {
             "203.0.113.0/24",
         )
         .unwrap_err();
-        assert!(why.contains("loop back"), "{why}");
+        assert_eq!(
+            why,
+            "direct dial 198.51.100.9:443 would loop back into the captured 203.0.113.0/24: the scoped dial has an unpinned fallback, so the destination must stay outside the capture"
+        );
         assert_eq!(
             direct_dial_target(
                 addr("203.0.113.9:443"),

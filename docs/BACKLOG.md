@@ -67,7 +67,7 @@
 
 - 优先级：P3（共享路径完整性）
 - 状态：**完成**
-- 位置：`crates/sv-net/src/relay.rs:2799-2805`；共享实现在 `crates/sv-net/src/decision.rs:74-91`
+- 位置：`crates/sv-net/src/relay.rs:2803-2809`；共享实现在 `crates/sv-net/src/decision.rs:76-114`
 - 修复：共享函数改为 `direct_dial_target(target, DirectDialMode, capture)`：
   - `DirectDialMode::Takeover`：只替换 TEST-NET-3 为 `1.1.1.1:80`，其余目标原样通过
   - `DirectDialMode::Scoped { inside_capture }`：保留 macOS 语义；捕获内非 TEST-NET-3 拒绝
@@ -90,7 +90,7 @@
 - 优先级：P3（API 清晰度）
 - 状态：**完成**
 - 位置：`crates/sv-os-mac/src/tun.rs`
-- 处理：保留参数并在文档中说明——`prefix_len` 在这里校验，供调用方随后按同一宽度安装路由；utun 是 point-to-point，不带 netmask，`ifconfig` 不接收该参数
+- 处理：保留参数并在文档中说明——`prefix_len` 只在这里校验，路由宽度由调用方独立管理；生产以 `/32` 配置地址，scoped 路由按自己的长度单独安装；utun 是 point-to-point，不带 netmask，`ifconfig` 不接收该参数
 - 验证：`cargo test -p sv-os-mac --lib` 编译通过（Windows 上 0 tests）
 - 备注：纯文档修正，不改行为，不升版本
 

@@ -186,11 +186,13 @@ impl Utun {
 
     /// Arms the interface with IPv4 `addr`, `up`, and the MTU. Needs root.
     ///
-    /// `prefix_len` is validated here because the caller installs routes at that
-    /// width next; the utun is point-to-point and carries no netmask, so the
-    /// length is deliberately not passed to `ifconfig`. A `/32` leaves the
-    /// interface owning no subnet, so every prefix that has to reach it is
-    /// installed separately with [`crate::route::add_net`].
+    /// `prefix_len` is only validated here as a guard; it is deliberately not
+    /// passed to `ifconfig`. The utun is point-to-point and carries no netmask,
+    /// and the callers that install routes manage their own widths separately
+    /// (production arms the address with `/32` and adds the scoped route at its
+    /// own length). A `/32` leaves the interface owning no subnet, so every
+    /// prefix that has to reach it is installed separately with
+    /// [`crate::route::add_net`].
     ///
     /// `ifconfig` is the supported way to set the address; libc does not declare
     /// the `ifaliasreq`/`in_aliasreq` pair the equivalent ioctl needs.

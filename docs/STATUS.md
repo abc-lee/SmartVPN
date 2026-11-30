@@ -12,7 +12,7 @@
 >
 > **live：PID `9372`（`0.3.2`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「四十九、B-005/B-006 Mac 复核（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十九、B-005..B-009 收口（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-30
 
@@ -1568,17 +1568,21 @@ target\release\smartvpn.exe repair
 - 当前 live 冒烟：百度直连 200；Google 隧道 302。
 
 
-## 四十九、B-005/B-006 Mac 复核（2026-11-30）
+## 四十九、B-005..B-009 收口（2026-11-30）
 
-- `master` / `origin/master`：`6cff098`，已推送。
+- `master` / `origin/master`：`2a36e94`，已推送。
 - B-005：共享 `direct_dial_target` 增加 `DirectDialMode::Takeover` / `Scoped`；Windows 使用 `Takeover`，macOS 包装使用 `Scoped`。
 - B-006：`io_bytes` 文档移回 `io_bytes`；`snapshot()` 单独一行说明。
-- Windows 验证：`direct_dial_tests` 2/2；`sv-net --lib` 447 passed；workspace serial exit 0；`sv-netinfo --lib` 2/2。
+- B-007：`Utun::configure` 文档明确 `prefix_len` 只做校验，不传给 `ifconfig`；路由宽度由调用方独立管理。
+- B-008：`package-mac.sh` 的 engine helper 创建移到 icon 条件之外；脚本语法通过 CRLF 剥离后的 `bash -n`。
+- B-009：历史提交信息不改写，后续 caller 变更写入 commit body。
+- Windows 验证：`direct_dial_tests` 2/2；`sv-net --lib` 447 passed；workspace serial exit 0；`sv-netinfo --lib` 2/2；release 构建成功（独立 `target/release-check`，live 未覆盖）。
 - macOS 验证（临时 worktree，HEAD `6cff098`）：
   - `direct_dial_tests`：2 passed / 0 failed / 0 ignored
   - `sv-net --lib`：439 passed / 0 failed / 6 ignored
   - `relay_mac::tests`：64 passed / 0 failed / 3 ignored
   - workspace serial：921 passed / 0 failed / 10 ignored
   - `cargo build --release -p sv-cli`：成功，9,448,224 字节
+- `6cff098` 之后只改文档和 macOS 打包脚本；Mac 实机打包未运行。
 - B-003 最终 HEAD 未复跑的尾巴关闭；旧 `438/6` 实际是 `sv-net --lib` 整包计数。
 - live 未重新部署：Windows `0.3.2` PID `9372`；Mac 引擎 PID `56789` 未动，`example.com` 200。
