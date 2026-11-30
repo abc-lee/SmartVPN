@@ -75,11 +75,15 @@ pub fn validate_public_ip(ip: IpAddr) -> Result<(), String> {
                 && octets[1] == 0
                 && octets[2] == 0
                 && !matches!(octets[3], 9 | 10);
+            let test_net = (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113);
             octets[0] != 0
                 && octets[0] < 240
                 && !shared
                 && !benchmarking
                 && !protocol_assignment
+                && !test_net
                 && !ip.is_loopback()
                 && !ip.is_link_local()
                 && !ip.is_private()
@@ -278,10 +282,10 @@ mod tests {
     fn install_list_replace_and_remove_one_domain() {
         let _guard = TEST_LOCK.lock().unwrap();
         clear();
-        let a = install("Example.COM", Mode::Ip, Some("203.0.113.9".parse().unwrap()), 60).unwrap();
+        let a = install("Example.COM", Mode::Ip, Some("8.8.8.8".parse().unwrap()), 60).unwrap();
         assert_eq!(a.domain, "example.com");
         assert!(!a.replaced);
-        assert_eq!(lookup("example.com").unwrap().ip, Some("203.0.113.9".parse().unwrap()));
+        assert_eq!(lookup("example.com").unwrap().ip, Some("8.8.8.8".parse().unwrap()));
         let b = install("example.com", Mode::Tunnel, None, 30).unwrap();
         assert!(b.replaced);
         assert_eq!(list().len(), 1);
@@ -309,7 +313,7 @@ mod tests {
         for domain in ["", " .example", ".example", "example.", "example.com/path", "example.com:443"] {
             assert!(install(domain, Mode::Tunnel, None, 60).is_err(), "accepted {domain:?}");
         }
-        assert!(install("tunnel.example", Mode::Tunnel, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))), 60).is_err());
+        assert!(install("tunnel.example", Mode::Tunnel, Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), 60).is_err());
         assert!(install("private.example", Mode::Ip, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))), 60).is_err());
         assert_eq!(list().len(), 0);
     }
@@ -317,7 +321,6 @@ mod tests {
     #[test]
     fn public_ip_validator_accepts_global_unicast_and_rejects_non_public_ranges() {
         for ip in [
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
             IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
             IpAddr::V4(Ipv4Addr::new(192, 0, 0, 9)),
             IpAddr::V4(Ipv4Addr::new(192, 0, 0, 10)),
@@ -332,6 +335,9 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
             IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1)),
@@ -357,7 +363,7 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         clear();
         let now = Instant::now();
-        let live_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let live_ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
         install_at("expired.example", Mode::Ip, Some(live_ip), now - Duration::from_secs(2), 1).unwrap();
         install_at("live.example", Mode::Ip, Some(live_ip), now, 60).unwrap();
         install_at("tunnel.example", Mode::Tunnel, None, now, 60).unwrap();
