@@ -17,6 +17,7 @@ Agent 在任务期间临时改变某个域名的出口，任务完成后由 TTL 
 
 - 不做用户界面。
 - 不做持久化。
+- 不做新的信任边界：现有 bearer token 已等同本机管理员能力；Tick 只降低操作摩擦，不声称能防住同用户本地进程。`ip` 模式跳过 block 是明确的产品语义，不是安全隔离。
 - 不改变 policy、smart 配置或 nodegroups 文件。
 - 不支持通配符、别名自动扩展、应用维度。
 
@@ -91,7 +92,8 @@ Tick {
 校验：
 
 - `domain` 必须是合法裸主机名，不接受 URL、端口、通配符。
-- `ip` 模式必须提供单个合法单播 IPv4/IPv6；拒绝 unspecified/multicast。
+- `ip` 模式必须提供单个公网单播 IPv4/IPv6；拒绝 loopback、link-local、RFC1918/ULA、unspecified、multicast、broadcast、IPv4-mapped IPv6，以及带端口/协议/多地址的输入。
+- 校验放在 Tick 安装入口和 hosts 写入计划两侧；不能只校验 API，避免后续调用绕过。
 - `tunnel` 模式不接受 `ip`，或忽略并报告错误。
 - `ttl_s` 必须为 1–180 的整数，缺省 60。
 - `ip` 模式必须在 hosts 写入成功后才返回成功；写入失败返回 500，且不注册 Tick。
@@ -192,6 +194,7 @@ learn domain
 - 域名学习依赖 SNI/Host；纯 IP 流不覆盖。
 - `tunnel` 模式的最终结果由阶段三决定，可能是 direct 或 block。
 - 第一版不做用户界面、不做跨重启恢复、不做按 IP 反查。
+- 现有控制 token 已是管理员等价能力；Tick 不引入独立 Agent 凭据。若需要防同用户本地进程，必须另做 ACL/peer credential，不在本版本范围。
 
 ## 12. 验收标准
 

@@ -218,10 +218,14 @@ async fn tick_post_get_delete_round_trip() {
 }
 
 #[tokio::test]
-async fn tick_post_rejects_bad_ttl_and_missing_ip() {
+async fn tick_post_rejects_bad_ttl_missing_ip_and_special_use_ip() {
     let (base, _) = test_server().await;
     assert_eq!(post_json(&base, "/api/tick", r#"{"domain":"a.example","mode":"tunnel","ttl_s":181}"#).await.status(), 400);
     assert_eq!(post_json(&base, "/api/tick", r#"{"domain":"a.example","mode":"ip","ttl_s":60}"#).await.status(), 400);
+    for ip in ["127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "fe80::1", "::ffff:127.0.0.1"] {
+        let body = format!(r#"{{"domain":"a.example","mode":"ip","ip":"{ip}","ttl_s":60}}"#);
+        assert_eq!(post_json(&base, "/api/tick", &body).await.status(), 400, "{ip}");
+    }
 }
 ```
 
@@ -238,7 +242,7 @@ struct TickPost { domain: String, mode: String, ip: Option<std::net::IpAddr>, tt
 ```
 
 - Parse mode; reject unknown.
-- Validate IP is unicast (reject unspecified/multicast); reject `ip` for tunnel.
+- Validate IP is **public unicast**: reject loopback, link-local, RFC1918/ULA, unspecified, multicast, broadcast, IPv4-mapped IPv6, zone IDs, ports, schemes, and multiple addresses. Apply the same validator in `tick::install` and in the hosts plan so API validation cannot be bypassed. Reject `ip` for tunnel.
 - `install`; for `ip`, call `hosts_sync::sync_now()`; if the domain is not in `written_pins`, remove and return 500 with the hosts error.
 - For `tunnel`, no hosts call.
 - GET returns `{"ticks":[...]}`; DELETE removes and, for a removed IP Tick, calls `sync_now()`.
