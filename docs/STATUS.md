@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：V9 选择/换路重构已上线；源码 `master`（已推送，HEAD 见 `git log`），live PID `21892`（`0.2.7`，构建自 `0677087`），`tun:true`；未发布 Release。**
+> **当前：v0.3.0 macOS 端口已合并并上线；源码 `master` @ `ac001d9`（已推送），live PID `15684`（`0.3.0`，构建自该合并源码），`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -10,9 +10,9 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `21892`（`0.2.7`，构建自 `0677087`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `15684`（`0.3.0`，构建自合并源码），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「四十四、压缩前状态（2026-11-29）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十六、v0.3.0 合并上线（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-29
 
@@ -1532,3 +1532,14 @@ target\release\smartvpn.exe repair
 **合并注意：** `relay.rs` 的三个纯函数（`resolve_action`、`degrade_to_direct`、`MAX_FLOW_NODE_ATTEMPTS`）
 已搬到共享 `decision.rs`，Windows 侧只改成 `use`，行为不变；合并时由主仓确认这一处。
 
+
+
+## 四十六、v0.3.0 合并上线（2026-11-30）
+
+- `master` / `origin/master`：`ac001d9`（macOS 移植、两处验收修补、版本号 0.3.0）。
+- live：PID `15684`，版本 `0.3.0`，二进制 SHA256 `e2328b07…`，`tun:true`、`ipv6:true`、`nodes:79`。
+- 实测：百度直连 200；Google 隧道 302；面板 smart 6 行。
+- 重启前内存：Private 26.7 MB / WS 40.6 MB / Handles 336 / Threads 49；重启后约 26.1 / 43.2 / 352 / 56。
+- Mac 验收：`edb5365`，910 passed / 0 failed，release 成功，五项真机场景通过。
+- Windows：`cargo test --workspace -- --test-threads=1` 通过；并行仍有已知 smart prompt 测试隔离 flake。
+- 遗留事项见 `docs/BACKLOG.md`；v0.3.0 发布说明见 `docs/releases/v0.3.0.md`。
