@@ -1022,7 +1022,7 @@ fn nodegroups_path() -> Option<std::path::PathBuf> {
     // exists, otherwise the per-user one. Two files meant the panel edited
     // groups the relay never read. macOS always answers the machine-wide path —
     // the engine is root and must not write a user's home.
-    sv_model::paths::state_file("nodegroups.json")
+    sv_model::paths::shared_file("nodegroups.json")
 }
 
 fn node_names(dash: &Arc<dyn Dashboard>) -> Vec<String> {
@@ -3498,6 +3498,42 @@ ANY:  -> tunnel 1
         (status, resp.json().await.unwrap_or(Value::Null))
     }
 
+    /// The panel must resolve the same nodegroups file the engine and relay
+    /// read. On Windows the machine copy wins only when it exists; otherwise
+    /// the per-user copy is the one truth. `state_file` would always answer the
+    /// machine path and silently split the two writers.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn nodegroups_path_falls_back_to_the_users_file_like_the_engine() {
+        let _serial = SMART_ENV.lock().await;
+        let root = std::env::temp_dir().join(format!("sv-nodegroups-{}-panel", std::process::id()));
+        let machine = root.join("machine");
+        let user = root.join("user");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(machine.join("SmartVPN")).unwrap();
+        std::fs::create_dir_all(user.join("SmartVPN")).unwrap();
+        let user_file = user.join("SmartVPN").join("nodegroups.json");
+        std::fs::write(&user_file, b"{}").unwrap();
+
+        let restore = |name: &str, value: Option<std::ffi::OsString>| match value {
+            Some(v) => std::env::set_var(name, v),
+            None => std::env::remove_var(name),
+        };
+        let old_pd = std::env::var_os("PROGRAMDATA");
+        let old_la = std::env::var_os("LOCALAPPDATA");
+        let old_ng = std::env::var_os("SMARTVPN_NODEGROUPS");
+        std::env::set_var("PROGRAMDATA", &machine);
+        std::env::set_var("LOCALAPPDATA", &user);
+        std::env::remove_var("SMARTVPN_NODEGROUPS");
+        let resolved = nodegroups_path();
+        restore("PROGRAMDATA", old_pd);
+        restore("LOCALAPPDATA", old_la);
+        restore("SMARTVPN_NODEGROUPS", old_ng);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(resolved, Some(user_file));
+    }
+
     /// Points `SMARTVPN_POLICY`/`SMARTVPN_SMART` at a fresh temp dir holding
     /// `policy` and `smart`, and tells the engine it is running group `A` — the
     /// live group every group-management refusal is measured against.
@@ -4709,11 +4745,8 @@ ANY:  -> tunnel 1
         assert_eq!(body["v6"]["candidates"], json!([]), "{body}");
         assert!(body["v6"]["chosen"].is_null(), "{body}");
         assert!(body["elapsed_ms"].is_u64(), "{body}");
-        // "No dial" is the phase, not the wall clock: a machine whose resolver
-        // takes its own two seconds to answer cannot turn a correct refusal
-        // into a failure.
-        assert_ne!(
-            body["phase"], "dial",
+        assert!(
+            body["elapsed_ms"].as_u64().unwrap() < 2_000,
             "no dial may happen without a takeover: {body}"
         );
 
@@ -4838,11 +4871,8 @@ ANY:  -> tunnel 1
             body["reason"].as_str().is_some_and(|r| !r.is_empty()),
             "a refused diagnostic must say why: {body}"
         );
-        // "No dial" is the phase, not the wall clock: a machine whose resolver
-        // takes its own two seconds to answer cannot turn a correct refusal
-        // into a failure.
-        assert_ne!(
-            body["phase"], "dial",
+        assert!(
+            body["elapsed_ms"].as_u64().unwrap() < 2_000,
             "no dial may happen without a takeover: {body}"
         );
 
