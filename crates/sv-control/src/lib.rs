@@ -206,6 +206,10 @@ impl ControlHost {
                             "/api/subscription/refresh",
                             axum::routing::post(subscription_refresh),
                         )
+                        .route(
+                            "/api/tick",
+                            get(tick_list).post(tick_post).delete(tick_delete),
+                        )
                         .route("/api/runtime", get(runtime))
                         .route("/api/smart", get(smart).put(smart_put))
                         .route("/api/smart/test", axum::routing::post(smart_test))
@@ -2082,6 +2086,153 @@ async fn run_ws(mut socket: WebSocket, ctx: Arc<Ctx>) {
             }
         }
     }
+}
+
+fn tick_refusal(status: StatusCode, problem: String) -> Response {
+    (status, Json(serde_json::json!({ "ok": false, "error": problem }))).into_response()
+}
+
+fn tick_mode_name(mode: sv_net::tick::Mode) -> &'static str {
+    match mode {
+        sv_net::tick::Mode::Ip => "ip",
+        sv_net::tick::Mode::Tunnel => "tunnel",
+    }
+}
+
+/// `POST /api/tick {domain,mode,ip?,ttl_s?}`: a memory-only, time-boxed route.
+///
+/// An `ip` tick is only committed when this hosts write actually publishes its
+/// pin — the receipt is scanned rather than trusting `applied`, because a write
+/// can land while the resolver-cache flush still reports an error. A missing
+/// pin rolls the registry back so no flow can use an address the resolver does
+/// not have. `tunnel` touches no file at all.
+async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(e) => return tick_refusal(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")),
+    };
+    let Some(domain) = body.get("domain").and_then(Value::as_str) else {
+        return tick_refusal(StatusCode::BAD_REQUEST, "domain is required".into());
+    };
+    // The hosts writer's name rules are the authority for what a tick domain
+    // may be: a wildcard or a name it cannot publish must not be accepted even
+    // in tunnel mode, where this POST does not reach the writer.
+    let domain = domain.trim().to_ascii_lowercase();
+    if let Err(problem) = sv_smart::validate_names(&[domain.clone()]) {
+        return tick_refusal(StatusCode::BAD_REQUEST, problem);
+    }
+    let mode = match body.get("mode").and_then(Value::as_str) {
+        Some("ip") => sv_net::tick::Mode::Ip,
+        Some("tunnel") => sv_net::tick::Mode::Tunnel,
+        _ => return tick_refusal(StatusCode::BAD_REQUEST, "mode must be ip or tunnel".into()),
+    };
+    let ip = match body.get("ip") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => match text.parse::<std::net::IpAddr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                return tick_refusal(
+                    StatusCode::BAD_REQUEST,
+                    "ip must be one public unicast address".into(),
+                )
+            }
+        },
+        Some(_) => {
+            return tick_refusal(
+                StatusCode::BAD_REQUEST,
+                "ip must be one public unicast address".into(),
+            )
+        }
+    };
+    let ttl_s = match body.get("ttl_s") {
+        None | Some(Value::Null) => 60,
+        Some(value) => match value.as_u64() {
+            Some(ttl) => ttl,
+            None => {
+                return tick_refusal(
+                    StatusCode::BAD_REQUEST,
+                    "ttl_s must be an integer between 1 and 180".into(),
+                )
+            }
+        },
+    };
+    if mode == sv_net::tick::Mode::Ip && ip.is_none() {
+        return tick_refusal(StatusCode::BAD_REQUEST, "ip mode requires an IP address".into());
+    }
+    if mode == sv_net::tick::Mode::Tunnel && ip.is_some() {
+        return tick_refusal(StatusCode::BAD_REQUEST, "tunnel mode requires no IP address".into());
+    }
+
+    let issued_ms = sv_net::probe::now_ms();
+    let outcome = match sv_net::tick::install(&domain, mode, ip, ttl_s) {
+        Ok(outcome) => outcome,
+        Err(problem) => return tick_refusal(StatusCode::BAD_REQUEST, problem),
+    };
+    if mode == sv_net::tick::Mode::Ip {
+        let receipt = sv_net::hosts_sync::sync_now();
+        if !receipt.written_pins.iter().any(|pin| pin.domain.eq(&outcome.domain)) {
+            sv_net::tick::remove(&outcome.domain);
+            let why = receipt.error.unwrap_or_else(|| {
+                format!("hosts pin for {} was not written", outcome.domain)
+            });
+            return tick_refusal(StatusCode::CONFLICT, why);
+        }
+    }
+
+    let status = if outcome.replaced { StatusCode::OK } else { StatusCode::CREATED };
+    (
+        status,
+        Json(serde_json::json!({
+            "domain": outcome.domain,
+            "mode": tick_mode_name(outcome.mode),
+            "ip": outcome.ip.map(|ip| ip.to_string()),
+            "ttl_s": ttl_s,
+            "expires_at_ms": issued_ms.saturating_add(ttl_s.saturating_mul(1000)),
+            "replaced": outcome.replaced,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /api/tick`: the live registry, newest remaining time first is not a
+/// thing here — the registry's deterministic domain order is kept so agents
+/// can diff two reads without noise.
+async fn tick_list() -> Json<Value> {
+    let now_ms = sv_net::probe::now_ms();
+    let ticks: Vec<Value> = sv_net::tick::list()
+        .into_iter()
+        .map(|view| {
+            serde_json::json!({
+                "domain": view.domain,
+                "mode": tick_mode_name(view.mode),
+                "ip": view.ip.map(|ip| ip.to_string()),
+                "expires_in_s": view.expires_in_s,
+                "expires_at_ms": now_ms.saturating_add(view.expires_in_s.saturating_mul(1000)),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "ticks": ticks }))
+}
+
+/// `DELETE /api/tick?domain=X`: removing an IP tick also rebuilds hosts right
+/// away, so its pin cannot outlive the route it was installed for.
+async fn tick_delete(
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(domain) = query.get("domain").map(String::as_str).filter(|d| !d.trim().is_empty())
+    else {
+        return tick_refusal(StatusCode::BAD_REQUEST, "domain is required".into());
+    };
+    let was_ip = sv_net::tick::lookup(domain).is_some_and(|t| t.mode == sv_net::tick::Mode::Ip);
+    if !sv_net::tick::remove(domain) {
+        return tick_refusal(StatusCode::NOT_FOUND, format!("no tick for {domain}"));
+    }
+    if was_ip {
+        // The writer logs its own failures and retries them; the domain is
+        // already gone from the registry and the answer must stay a plain 200.
+        let _ = sv_net::hosts_sync::sync_now();
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "domain": domain }))).into_response()
 }
 
 #[cfg(test)]
@@ -4946,6 +5097,255 @@ ANY:  -> tunnel 1
 
         h.shutdown();
         install(Arc::new(sv_smart::Smart::default()), "A");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // The registry and the hosts path are process-wide; these tests must not
+    // interleave with each other or with the other suites' env changes.
+    static TICK_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn restore_env(name: &str, old: Option<std::ffi::OsString>) {
+        match old {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+
+    async fn post_tick(c: &reqwest::Client, base: &str, body: &Value) -> (StatusCode, Value) {
+        let resp = c
+            .post(format!("{base}/api/tick"))
+            .bearer_auth("t0k")
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn get_ticks(c: &reqwest::Client, base: &str) -> Value {
+        c.get(format!("{base}/api/tick"))
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn delete_tick(c: &reqwest::Client, base: &str, domain: &str) -> StatusCode {
+        c.delete(format!("{base}/api/tick?domain={domain}"))
+            .bearer_auth("t0k")
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn tick_post_get_delete_round_trip() {
+        let _serial = TICK_ENV.lock().await;
+        let _env = SMART_ENV.lock().await;
+        let dir = smart_temp_dir("tick-round-trip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        let initial = "127.0.0.1 localhost\n";
+        std::fs::write(&hosts, initial).unwrap();
+        let old_hosts = std::env::var_os("SMARTVPN_HOSTS");
+        std::env::set_var("SMARTVPN_HOSTS", &hosts);
+        sv_net::tick::clear();
+
+        let h = start(Duration::from_secs(30));
+        let base = format!("http://{}", h.addr);
+        let c = reqwest::Client::new();
+
+        let (status, out) = post_tick(
+            &c,
+            &base,
+            &json!({"domain": "Example.COM", "mode": "tunnel", "ttl_s": 60}),
+        )
+        .await;
+        assert_eq!(status, 201, "{out}");
+        assert_eq!(out["domain"], "example.com", "{out}");
+        assert_eq!(out["mode"], "tunnel", "{out}");
+        assert_eq!(out["ip"], Value::Null, "{out}");
+        assert_eq!(out["ttl_s"], 60, "{out}");
+        assert_eq!(out["replaced"], false, "{out}");
+        assert!(out["expires_at_ms"].as_u64().unwrap() > sv_net::probe::now_ms());
+
+        let (status, out) = post_tick(
+            &c,
+            &base,
+            &json!({"domain": "example.com", "mode": "tunnel", "ttl_s": 30}),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(out["replaced"], true, "{out}");
+
+        let list = get_ticks(&c, &base).await;
+        let ticks = list["ticks"].as_array().unwrap();
+        assert_eq!(ticks.len(), 1, "{list}");
+        assert_eq!(ticks[0]["domain"], "example.com", "{list}");
+        assert_eq!(ticks[0]["mode"], "tunnel", "{list}");
+        assert_eq!(ticks[0]["ip"], Value::Null, "{list}");
+        assert!(ticks[0]["expires_in_s"].as_u64().unwrap() <= 30, "{list}");
+        assert!(ticks[0]["expires_at_ms"].as_u64().unwrap() > sv_net::probe::now_ms());
+
+        // A tunnel tick is memory-only: neither POST nor DELETE touches hosts.
+        assert_eq!(std::fs::read_to_string(&hosts).unwrap(), initial);
+
+        assert_eq!(c.get(format!("{base}/api/tick")).send().await.unwrap().status(), 401);
+        assert_eq!(
+            c.post(format!("{base}/api/tick"))
+                .json(&json!({"domain": "a.example", "mode": "tunnel"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            c.delete(format!("{base}/api/tick?domain=example.com"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        assert_eq!(delete_tick(&c, &base, "example.com").await, 200);
+        assert_eq!(get_ticks(&c, &base).await["ticks"].as_array().unwrap().len(), 0);
+        assert_eq!(delete_tick(&c, &base, "example.com").await, 404);
+        assert_eq!(std::fs::read_to_string(&hosts).unwrap(), initial);
+
+        h.shutdown();
+        sv_net::tick::clear();
+        restore_env("SMARTVPN_HOSTS", old_hosts);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn tick_post_rejects_bad_ttl_missing_ip_and_special_use_ip() {
+        let _serial = TICK_ENV.lock().await;
+        sv_net::tick::clear();
+        let h = start(Duration::from_secs(30));
+        let base = format!("http://{}", h.addr);
+        let c = reqwest::Client::new();
+
+        for body in [
+            json!({"domain": "a.example", "mode": "tunnel", "ttl_s": 181}),
+            json!({"domain": "a.example", "mode": "tunnel", "ttl_s": 0}),
+            json!({"domain": "a.example", "mode": "tunnel", "ttl_s": -1}),
+            json!({"domain": "a.example", "mode": "tunnel", "ttl_s": 1.5}),
+            json!({"domain": "a.example", "mode": "tunnel", "ttl_s": "60"}),
+            json!({"domain": "a.example", "mode": "ip"}),
+            json!({"domain": "a.example", "mode": "bogus", "ttl_s": 60}),
+            json!({"domain": "https://a.example", "mode": "tunnel", "ttl_s": 60}),
+            json!({"domain": "a.example:443", "mode": "tunnel", "ttl_s": 60}),
+            json!({"domain": "*.example", "mode": "tunnel", "ttl_s": 60}),
+            json!({"domain": "a.example", "mode": "tunnel", "ip": "8.8.8.8", "ttl_s": 60}),
+            json!({"domain": "a.example", "mode": "ip", "ip": "8.8.8.8:443", "ttl_s": 60}),
+            json!({"domain": "a.example", "mode": "ip", "ip": "https://8.8.8.8/", "ttl_s": 60}),
+            json!({"domain": "a.example", "mode": "ip", "ip": ["8.8.8.8"], "ttl_s": 60}),
+        ] {
+            assert_eq!(post_tick(&c, &base, &body).await.0, 400, "{body}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "192.0.2.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "224.0.0.1",
+            "0.0.0.0",
+        ] {
+            let body = json!({"domain": "a.example", "mode": "ip", "ip": ip, "ttl_s": 60});
+            assert_eq!(post_tick(&c, &base, &body).await.0, 400, "{ip}");
+        }
+        assert!(get_ticks(&c, &base).await["ticks"].as_array().unwrap().is_empty());
+
+        // No ttl_s means the documented 60-second default.
+        let (status, out) = post_tick(&c, &base, &json!({"domain": "a.example", "mode": "tunnel"})).await;
+        assert_eq!(status, 201, "{out}");
+        assert_eq!(out["ttl_s"], 60, "{out}");
+
+        h.shutdown();
+        sv_net::tick::clear();
+    }
+
+    #[tokio::test]
+    async fn tick_ip_persists_the_hosts_pin_and_rolls_back_a_missing_pin() {
+        let _serial = TICK_ENV.lock().await;
+        let _env = SMART_ENV.lock().await;
+        let dir = smart_temp_dir("tick-ip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+        let old_hosts = std::env::var_os("SMARTVPN_HOSTS");
+        std::env::set_var("SMARTVPN_HOSTS", &hosts);
+        sv_net::tick::clear();
+
+        let h = start(Duration::from_secs(30));
+        let base = format!("http://{}", h.addr);
+        let c = reqwest::Client::new();
+
+        let (status, out) = post_tick(
+            &c,
+            &base,
+            &json!({"domain": "IP.Example", "mode": "ip", "ip": "8.8.8.8", "ttl_s": 90}),
+        )
+        .await;
+        assert_eq!(status, 201, "{out}");
+        assert_eq!(out["domain"], "ip.example", "{out}");
+        assert_eq!(out["mode"], "ip", "{out}");
+        assert_eq!(out["ip"], "8.8.8.8", "{out}");
+        assert_eq!(out["ttl_s"], 90, "{out}");
+        let text = std::fs::read_to_string(&hosts).unwrap();
+        assert!(text.contains("ip.example"), "{text}");
+        assert!(text.contains("8.8.8.8"), "{text}");
+
+        let (status, out) = post_tick(
+            &c,
+            &base,
+            &json!({"domain": "ip.example", "mode": "ip", "ip": "1.1.1.1", "ttl_s": 30}),
+        )
+        .await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(out["replaced"], true, "{out}");
+        let text = std::fs::read_to_string(&hosts).unwrap();
+        assert!(text.contains("1.1.1.1"), "{text}");
+        assert!(!text.contains("8.8.8.8"), "{text}");
+
+        assert_eq!(delete_tick(&c, &base, "ip.example").await, 200);
+        let text = std::fs::read_to_string(&hosts).unwrap();
+        assert!(!text.contains("ip.example"), "{text}");
+        assert!(!text.contains("1.1.1.1"), "{text}");
+
+        // A user-owned record for the same name makes the writer skip the pin.
+        // The receipt has no written pin for the domain, so the tick must not
+        // stay registered.
+        std::fs::write(&hosts, "9.9.9.9 conflict.example\n").unwrap();
+        let (status, out) = post_tick(
+            &c,
+            &base,
+            &json!({"domain": "Conflict.Example", "mode": "ip", "ip": "8.8.8.8", "ttl_s": 60}),
+        )
+        .await;
+        assert_eq!(status, 409, "{out}");
+        let list = get_ticks(&c, &base).await;
+        assert!(
+            list["ticks"].as_array().unwrap().iter().all(|t| t["domain"] != "conflict.example"),
+            "{list}"
+        );
+
+        h.shutdown();
+        sv_net::tick::clear();
+        restore_env("SMARTVPN_HOSTS", old_hosts);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
