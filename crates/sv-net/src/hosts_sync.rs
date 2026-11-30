@@ -168,12 +168,13 @@ where
                 IpAddr::V4(_) => sv_smart::Family::V4,
                 IpAddr::V6(_) => sv_smart::Family::V6,
             });
+            // A single selected family is what decides this, not whether the
+            // row may also tunnel: a v4-only row that allows the tunnel still
+            // hands its v6 clients to a family gate that refuses them. Only an
+            // empty family set (tunnel-only) and a committed tunnel state leave
+            // no address to publish in the first place.
             let single = families.len() == 1;
-            if single
-                && !exits.tunnel
-                && domain.state != State::Tunnel
-                && pin_family == Some(families[0])
-            {
+            if single && domain.state != State::Tunnel && pin_family == Some(families[0]) {
                 let hole = match families[0] {
                     sv_smart::Family::V4 => "::",
                     sv_smart::Family::V6 => "0.0.0.0",
@@ -763,6 +764,23 @@ mod tests {
             .flat_map(|request| request.ips.iter().map(String::as_str))
             .collect();
         assert_eq!(ips, ["203.0.113.9", "::"], "the pin, then the blackhole");
+    }
+
+    /// The shape of a v4-only row that also allows the tunnel: one selected
+    /// family, a v4 pin, and this round forcing v4. The blackhole is still
+    /// needed - otherwise the row's v6 clients are refused by the family gate.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_v4_only_row_that_allows_the_tunnel_still_publishes_a_blackhole() {
+        let mut entry = domain(State::ForceV4, false, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        let plan = plan(Some(&snapshot(vec![entry])), |_| None);
+        let ips: Vec<&str> = plan
+            .requests
+            .iter()
+            .flat_map(|request| request.ips.iter().map(String::as_str))
+            .collect();
+        assert_eq!(ips, ["203.0.113.9", "::"]);
     }
 
     #[cfg(target_os = "macos")]
