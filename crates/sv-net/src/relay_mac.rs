@@ -3545,6 +3545,25 @@ fn note_direct_dial_failure(
     );
 }
 
+/// Runs the two setup steps that turn the dial's blocking socket into a tokio
+/// stream: `set_nonblocking` first (`from_std` refuses a blocking socket), then
+/// the registration itself. The answer names the step that refused the socket,
+/// so the leg's failure record says which setup broke, and the pair of steps is
+/// testable as a unit — a test can refuse either one without kernel pressure.
+fn prepare_direct_stream<F, G>(
+    upstream: std::net::TcpStream,
+    mut set_nonblocking: F,
+    mut register: G,
+) -> Result<tokio::net::TcpStream, String>
+where
+    F: FnMut(&std::net::TcpStream) -> std::io::Result<()>,
+    G: FnOnce(std::net::TcpStream) -> std::io::Result<tokio::net::TcpStream>,
+{
+    set_nonblocking(&upstream)
+        .map_err(|e| format!("set_nonblocking: {e}"))?;
+    register(upstream).map_err(|e| format!("from_std: {e}"))
+}
+
 /// Dials the client's destination and copies both ways until one side closes.
 ///
 /// The leg answers with the bytes it carried, so the caller books the flow's
@@ -3593,24 +3612,15 @@ where
             return (0, 0);
         }
     };
-    // `from_std` refuses a blocking socket; the dial leaves it blocking. A
-    // socket the runtime will not take is still a direct flow that failed,
+    // A socket the runtime will not take is still a direct flow that failed,
     // and the record says which setup step refused it.
-    if let Err(e) = upstream.set_nonblocking(true) {
-        note_direct_dial_failure(
-            target,
-            passive_domain,
-            trace,
-            &shared,
-            t_flow,
-            t_dial,
-            format!("direct dial {dial}: set_nonblocking: {e}"),
-        );
-        return (0, 0);
-    }
-    let mut upstream = match tokio::net::TcpStream::from_std(upstream) {
+    let mut upstream = match prepare_direct_stream(
+        upstream,
+        |stream| stream.set_nonblocking(true),
+        tokio::net::TcpStream::from_std,
+    ) {
         Ok(stream) => stream,
-        Err(e) => {
+        Err(step) => {
             note_direct_dial_failure(
                 target,
                 passive_domain,
@@ -3618,7 +3628,7 @@ where
                 &shared,
                 t_flow,
                 t_dial,
-                format!("direct dial {dial}: from_std: {e}"),
+                format!("direct dial {dial}: {step}"),
             );
             return (0, 0);
         }
@@ -7870,12 +7880,14 @@ default            192.168.3.1        UGScg                 en0       \n\
 
     /// B-003: a direct dial that completed but cannot be handed to the runtime
     /// (`set_nonblocking` or `from_std` refuses it) must not end as a silent
-    /// `(0, 0)`. The leg's failure helper books the same three records for a
-    /// broken setup as for a dial that never completed: an error line naming
-    /// the step, a `dial_failed` row in the flow table, and — for a smart
-    /// domain — a failed passive observation.
+    /// `(0, 0)`. The setup seam names the step that refused the socket, and
+    /// the leg's failure helper books the same three records as for a dial
+    /// that never completed: an error line naming the step, a `dial_failed`
+    /// row in the flow table, and — for a smart domain — one failed passive
+    /// observation.
     #[test]
     fn a_direct_dial_that_cannot_be_registered_still_books_its_failure() {
+        let _state = state_lock();
         let _prompt = crate::probe::PROMPT_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -7891,6 +7903,13 @@ default            192.168.3.1        UGScg                 en0       \n\
             smart: Arc::new(model),
         });
 
+        // A real socket to hand the seam: the closures refuse it whatever it
+        // is, and the address is only the name the record carries.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local listener");
+        let dial: SocketAddr = listener.local_addr().expect("the listener's address");
+        let socket = std::net::TcpStream::connect(dial).expect("a socket for the seam");
+        let _accepted = listener.accept().expect("the test's own connection");
+
         let shared = Arc::new(Shared::default());
         let mut trace = sv_rules::pipeline::Trace {
             steps: vec![],
@@ -7900,27 +7919,43 @@ default            192.168.3.1        UGScg                 en0       \n\
         };
         let t_flow = Instant::now();
         let t_dial = Instant::now();
-        let dial: SocketAddr = "127.0.0.1:1".parse().expect("a dial address");
 
-        // Both setup steps go through the helper, each with a reason naming
-        // the step that failed. Only the first flow is smart-managed, so the
+        // Both setup branches run through the seam, each closure refusing the
+        // step it stands for. Only the first flow is smart-managed, so the
         // streak must count exactly the one managed failure.
-        let cases = [
+        let refusals = [
             (
                 "203.0.113.91:443",
                 "set_nonblocking",
                 Some(domain),
-                format!("direct dial {dial}: set_nonblocking: test seam"),
+                prepare_direct_stream(
+                    socket.try_clone().expect("a second handle on the socket"),
+                    |_| Err(std::io::Error::other("test seam")),
+                    tokio::net::TcpStream::from_std,
+                ),
             ),
             (
                 "203.0.113.92:443",
                 "from_std",
                 None,
-                format!("direct dial {dial}: from_std: test seam"),
+                prepare_direct_stream(
+                    socket,
+                    |stream| stream.set_nonblocking(true),
+                    |_| Err(std::io::Error::other("test seam")),
+                ),
             ),
         ];
-        for (key, step, managed, why) in cases {
+        for (key, step, managed, setup) in refusals {
+            let why = match setup {
+                Err(why) => why,
+                Ok(_) => panic!("the {step} closure must refuse the socket"),
+            };
+            assert!(
+                why.contains(step),
+                "the seam names the failing setup step: {why}"
+            );
             let target: SocketAddr = key.parse().expect("a flow target");
+            // The same composition `direct_leg` books around a refused setup.
             note_direct_dial_failure(
                 target,
                 managed,
@@ -7928,7 +7963,7 @@ default            192.168.3.1        UGScg                 en0       \n\
                 &shared,
                 t_flow,
                 t_dial,
-                why,
+                format!("direct dial {dial}: {why}"),
             );
             let row = crate::flows::get(key).expect("a failed dial leaves its row");
             assert_eq!(
@@ -7945,7 +7980,11 @@ default            192.168.3.1        UGScg                 en0       \n\
                 "the trace names the failing setup step"
             );
             assert!(
-                shared.report().errors.iter().any(|seen| seen.contains(step)),
+                shared
+                    .report()
+                    .errors
+                    .iter()
+                    .any(|seen| seen.contains(step)),
                 "the error list names the failing setup step"
             );
         }
