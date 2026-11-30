@@ -3495,6 +3495,56 @@ fn direct_meta(
 }
 
 
+/// Books the records a direct flow leaves when its way out broke before any
+/// byte could move: the dial itself failed, or a setup step (`set_nonblocking`,
+/// `from_std`) refused the socket the dial had just won. The error line, the
+/// trace, the flow's own row and the smart row's window all have to see it —
+/// a leg that returns `(0, 0)` in silence hides a broken direct path from the
+/// panel and from the passive counters. `why` names the step that failed; the
+/// `dial_ms` comes from `t_dial` and the passive observation is a rejection,
+/// exactly as the Windows direct arm reports a failed dial.
+fn note_direct_dial_failure(
+    target: SocketAddr,
+    passive_domain: Option<&str>,
+    trace: &mut sv_rules::pipeline::Trace,
+    shared: &Shared,
+    t_flow: std::time::Instant,
+    t_dial: std::time::Instant,
+    why: String,
+) {
+    shared.note_error(why.clone());
+    trace.steps.push(why);
+    let dial_ms = crate::decision::elapsed_ms(t_dial);
+    let at = std::time::Instant::now();
+    crate::flows::note(
+        target.to_string(),
+        crate::flows::FlowStat {
+            dial_ms: Some(dial_ms),
+            via: "direct",
+            ttfb_ms: None,
+            outcome: "dial_failed",
+            at,
+            // The leg carried nothing and no socket stays open: there is no
+            // live link for the watchdog to describe.
+            rtt_ms: None,
+            retrans: None,
+            in_flight: None,
+            last_activity: at,
+            state: "closed",
+            reset_reason: None,
+        },
+    );
+    crate::decision::note_passive(
+        passive_domain,
+        crate::probe::now_ms(),
+        dial_ms,
+        crate::decision::elapsed_ms(t_flow),
+        0,
+        0,
+        true,
+    );
+}
+
 /// Dials the client's destination and copies both ways until one side closes.
 ///
 /// The leg answers with the bytes it carried, so the caller books the flow's
@@ -3539,49 +3589,37 @@ where
             // The policy said direct and the dial did not complete: the flow's own
             // record and the smart row's window both have to see it, exactly as the
             // Windows direct arm reports it.
-            shared.note_error(why.clone());
-            trace.steps.push(why);
-            let dial_ms = crate::decision::elapsed_ms(t_dial);
-            let at = std::time::Instant::now();
-            crate::flows::note(
-                target.to_string(),
-                crate::flows::FlowStat {
-                    dial_ms: Some(dial_ms),
-                    via: "direct",
-                    ttfb_ms: None,
-                    outcome: "dial_failed",
-                    at,
-                    // The dial never completed, so there is no connection to
-                    // describe.
-                    rtt_ms: None,
-                    retrans: None,
-                    in_flight: None,
-                    last_activity: at,
-                    state: "closed",
-                    reset_reason: None,
-                },
-            );
-            crate::decision::note_passive(
-                passive_domain,
-                crate::probe::now_ms(),
-                dial_ms,
-                crate::decision::elapsed_ms(t_flow),
-                0,
-                0,
-                true,
-            );
+            note_direct_dial_failure(target, passive_domain, trace, &shared, t_flow, t_dial, why);
             return (0, 0);
         }
     };
-    // `from_std` refuses a blocking socket; the dial leaves it blocking.
+    // `from_std` refuses a blocking socket; the dial leaves it blocking. A
+    // socket the runtime will not take is still a direct flow that failed,
+    // and the record says which setup step refused it.
     if let Err(e) = upstream.set_nonblocking(true) {
-        shared.note_error(format!("direct dial {dial}: set_nonblocking: {e}"));
+        note_direct_dial_failure(
+            target,
+            passive_domain,
+            trace,
+            &shared,
+            t_flow,
+            t_dial,
+            format!("direct dial {dial}: set_nonblocking: {e}"),
+        );
         return (0, 0);
     }
     let mut upstream = match tokio::net::TcpStream::from_std(upstream) {
         Ok(stream) => stream,
         Err(e) => {
-            shared.note_error(format!("direct dial {dial}: register: {e}"));
+            note_direct_dial_failure(
+                target,
+                passive_domain,
+                trace,
+                &shared,
+                t_flow,
+                t_dial,
+                format!("direct dial {dial}: from_std: {e}"),
+            );
             return (0, 0);
         }
     };
@@ -7828,6 +7866,95 @@ default            192.168.3.1        UGScg                 en0       \n\
             sv_out::Target::Domain("peeked.example.test".into(), target.port()),
         )
         .await;
+    }
+
+    /// B-003: a direct dial that completed but cannot be handed to the runtime
+    /// (`set_nonblocking` or `from_std` refuses it) must not end as a silent
+    /// `(0, 0)`. The leg's failure helper books the same three records for a
+    /// broken setup as for a dial that never completed: an error line naming
+    /// the step, a `dial_failed` row in the flow table, and — for a smart
+    /// domain — a failed passive observation.
+    #[test]
+    fn a_direct_dial_that_cannot_be_registered_still_books_its_failure() {
+        let _prompt = crate::probe::PROMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _smart = crate::smart::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _routing = RoutingGuard::new();
+        let domain = "b003-direct-failure.example";
+        let mut model = sv_smart::Smart::default();
+        model.domains.push(sv_smart::Domain::new(domain));
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile: "b003",
+            smart: Arc::new(model),
+        });
+
+        let shared = Arc::new(Shared::default());
+        let mut trace = sv_rules::pipeline::Trace {
+            steps: vec![],
+            decision: sv_rules::pipeline::Decision::Direct,
+            visited: vec![],
+            smart: None,
+        };
+        let t_flow = Instant::now();
+        let t_dial = Instant::now();
+        let dial: SocketAddr = "127.0.0.1:1".parse().expect("a dial address");
+
+        // Both setup steps go through the helper, each with a reason naming
+        // the step that failed. Only the first flow is smart-managed, so the
+        // streak must count exactly the one managed failure.
+        let cases = [
+            (
+                "203.0.113.91:443",
+                "set_nonblocking",
+                Some(domain),
+                format!("direct dial {dial}: set_nonblocking: test seam"),
+            ),
+            (
+                "203.0.113.92:443",
+                "from_std",
+                None,
+                format!("direct dial {dial}: from_std: test seam"),
+            ),
+        ];
+        for (key, step, managed, why) in cases {
+            let target: SocketAddr = key.parse().expect("a flow target");
+            note_direct_dial_failure(
+                target,
+                managed,
+                &mut trace,
+                &shared,
+                t_flow,
+                t_dial,
+                why,
+            );
+            let row = crate::flows::get(key).expect("a failed dial leaves its row");
+            assert_eq!(
+                (row.via, row.outcome, row.state),
+                ("direct", "dial_failed", "closed"),
+                "the {step} failure books a direct dial_failed row"
+            );
+            assert!(
+                row.dial_ms.is_some(),
+                "the {step} failure carries the dial cost"
+            );
+            assert!(
+                trace.steps.iter().any(|seen| seen.contains(step)),
+                "the trace names the failing setup step"
+            );
+            assert!(
+                shared.report().errors.iter().any(|seen| seen.contains(step)),
+                "the error list names the failing setup step"
+            );
+        }
+
+        let streak = crate::smart::fail_streak(domain).expect("the smart row saw the failure");
+        assert_eq!(
+            streak.fails, 1,
+            "only the smart-managed flow is a passive observation"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
