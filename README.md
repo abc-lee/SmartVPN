@@ -13,6 +13,8 @@
 >
 > TUN 接管整机路由，按应用、域名、目的地址和端口决定直连、走节点或拒绝。没有 SOCKS/HTTP 入站，应用不需要任何代理配置。当前转发 TCP，UDP 不转发。支持 Clash/Mihomo 订阅。
 
+![SmartVPN 面板](docs/assets/panel.png)
+
 ## 它解决什么问题
 
 大多数 VPN/代理只在“连上”时做一次选择：握手成功就默认健康，之后连接假死、重传堆积、应用已经没有新数据，它也发现不了；规则通常也只是静态的域名/端口分流。
@@ -99,6 +101,8 @@ sudo chown "$(whoami):admin" "/Applications/SmartVPN.app/Contents/Helpers/smartv
 ```
 
 ## 智能路由
+
+![智能路由](docs/assets/smart-routing.png)
 
 ### VPN 还是智能路由
 
