@@ -289,17 +289,20 @@ pub fn clear() {
     lock_ticks().clear();
 }
 
+/// The registry is process-wide, so every test that touches it — here or in
+/// `hosts_sync`'s expiry test — holds this one lock: a default-thread run can
+/// never interleave one module's `clear()` with another's installs.
+#[cfg(test)]
+pub(crate) static TICK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn install_list_replace_and_remove_one_domain() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TICK_TEST_LOCK.lock().unwrap();
         clear();
         let a = install("Example.COM", Mode::Ip, Some("8.8.8.8".parse().unwrap()), 60).unwrap();
         assert_eq!(a.domain, "example.com");
@@ -315,7 +318,7 @@ mod tests {
 
     #[test]
     fn ttl_is_bounded_and_expiry_is_lazy() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TICK_TEST_LOCK.lock().unwrap();
         clear();
         assert!(install("a.example", Mode::Tunnel, None, 0).is_err());
         assert!(install("a.example", Mode::Tunnel, None, 181).is_err());
@@ -327,7 +330,7 @@ mod tests {
 
     #[test]
     fn install_rejects_malformed_domains_and_invalid_mode_data() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TICK_TEST_LOCK.lock().unwrap();
         clear();
         for domain in ["", " .example", ".example", "example.", "example.com/path", "example.com:443"] {
             assert!(install(domain, Mode::Tunnel, None, 60).is_err(), "accepted {domain:?}");
@@ -379,7 +382,7 @@ mod tests {
 
     #[test]
     fn views_and_pins_exclude_expired_entries_until_swept() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TICK_TEST_LOCK.lock().unwrap();
         clear();
         let now = Instant::now();
         let live_ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
@@ -398,7 +401,7 @@ mod tests {
 
     #[test]
     fn a_rollback_removes_only_the_tick_it_installed() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TICK_TEST_LOCK.lock().unwrap();
         clear();
         let old = install("race.example", Mode::Ip, Some("8.8.8.8".parse().unwrap()), 60).unwrap();
         // A second request replaces the domain while the first is still

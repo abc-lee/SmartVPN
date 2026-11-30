@@ -1115,17 +1115,21 @@ behind. Expiry is automatic — one 1 s loop per process drops dead ticks and
 rebuilds hosts when any expired; there is no cleanup call to remember
 (`crates/sv-net/src/tick.rs`, `crates/sv-control/src/lib.rs:2102-2260`).
 
-- `POST /api/tick` body `{domain, mode, ip?, ttl_s?}`:
+- `POST /api/tick` body `{domain, mode, ip?, ttl_s?}` — the engine consults a
+  live tick **before smart routing and before both gates**: a matching flow
+  never runs a smart pin or a gate (`crates/sv-net/src/decision.rs:84-113`).
   - `mode:"ip"` **requires** `ip` — one public unicast address (loopback,
-    private and other reserved ranges are refused). The engine pins that
-    address for the domain in the **hosts file**, and a matching flow goes
-    direct to it **without running stage 3**. The POST only commits when the
-    hosts write actually published the pin; a 409 means the registry entry was
-    rolled back.
-  - `mode:"tunnel"` **forbids** `ip` and changes **stage 3 only**: a flow that
-    reaches stage 3 for that name takes the tunnel its group dials. The gates
-    and any smart hit still decide first, and if stage 3 cannot tunnel (no
-    dialable group) the flow still leaves direct. No hosts write.
+    private, TEST-NET and other reserved ranges are refused). The engine
+    pins that address for the domain in the **hosts file**, and the flow is
+    forced **Direct to that address** — stage 3 does not run. The POST only
+    commits when the hosts write actually published the pin; a 409 means
+    the registry entry was rolled back.
+  - `mode:"tunnel"` **forbids** `ip`: it forces **stage 3 only** — the
+    flow's route is whatever stage 3's rules decide for that name (direct,
+    a node group, or block), gates and smart routing having been skipped on
+    the way in. If the group stage 3 picks has no dialable node, the flow
+    degrades to direct and the runtime feed reports the tick as direct. No
+    hosts write.
   - `ttl_s` is **1–180 seconds, default 60**. Reply:
     `{domain,mode,ip,ttl_s,expires_at_ms,replaced}` — first install 201
     (`replaced:false`), re-POST of the same domain replaces it with 200.
@@ -1152,7 +1156,7 @@ Examples (credentials from [Connect](#connect)):
 # Windows: pin a domain to a real address for two minutes, then close it early.
 Invoke-RestMethod -Method Post "http://127.0.0.1:$($e.port)/api/tick" -Headers $H `
   -ContentType "application/json" `
-  -Body '{"domain":"example.com","mode":"ip","ip":"203.0.113.9","ttl_s":120}'
+  -Body '{"domain":"example.com","mode":"ip","ip":"8.8.8.8","ttl_s":120}'
 Invoke-RestMethod -Method Delete "http://127.0.0.1:$($e.port)/api/tick?domain=example.com" -Headers $H
 ```
 

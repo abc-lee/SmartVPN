@@ -1511,12 +1511,18 @@ mod tests {
     /// What the one expiry loop relies on, measured against the real registry:
     /// a one-second Tick is present in the first plan and gone from the next
     /// one after `expire_due` has run — expiry is a plan change, and the only
-    /// action is a rebuild. The registry is process-wide, so this test takes
-    /// `TEST_LOCK` like every serialized test below; the wait (1100 ms against
-    /// a 1 s TTL) keeps the expiry real rather than racing it.
+    /// action is a rebuild. The registry is process-wide and shared with
+    /// `tick.rs`'s tests, so this test holds both `TEST_LOCK` (the serialized
+    /// sync tests below read the registry through `sync_now`) and
+    /// `tick::TICK_TEST_LOCK`; hosts_sync's lock is always taken first, and no
+    /// test takes the pair in the other order. The wait (1100 ms against a
+    /// 1 s TTL) keeps the expiry real rather than racing it.
     #[test]
     fn an_expired_ip_tick_disappears_from_the_next_hosts_plan() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ticks = crate::tick::TICK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::tick::clear();
         crate::tick::install(
             "example.com",
@@ -1579,9 +1585,12 @@ mod tests {
     }
 
     /// Serializes global state and restores it (including the env var) even
-    /// when the test panics.
+    /// when the test panics. `sync_now` reads the Agent Tick registry, so a
+    /// serialized test holds `tick::TICK_TEST_LOCK` too — always acquired
+    /// after `TEST_LOCK`, never in the opposite order elsewhere.
     struct Serial {
         _guard: MutexGuard<'static, ()>,
+        _ticks: MutexGuard<'static, ()>,
         hosts: PathBuf,
         old_env: Option<OsString>,
     }
@@ -1589,12 +1598,16 @@ mod tests {
     impl Serial {
         fn new(tag: &str, seed: &str) -> Self {
             let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let ticks = crate::tick::TICK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             reset_globals();
             let hosts = temp_hosts(tag, seed);
             let old_env = std::env::var_os("SMARTVPN_HOSTS");
             std::env::set_var("SMARTVPN_HOSTS", &hosts);
             Self {
                 _guard: guard,
+                _ticks: ticks,
                 hosts,
                 old_env,
             }
