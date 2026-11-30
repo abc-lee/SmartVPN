@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes, or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.22"
+  version: "0.6.23"
   draft: true
 ---
 
@@ -342,18 +342,32 @@ Facts that explain most user questions:
 
 ## Connect
 
+The engine publishes its endpoint and its credential; only their location differs
+per platform.
+
 ```powershell
+# Windows: engine.json carries the token.
 $e = Get-Content "$env:ProgramData\SmartVPN\engine.json" | ConvertFrom-Json
 $H = @{ Authorization = "Bearer $($e.token)" }
 Invoke-RestMethod "http://127.0.0.1:$($e.port)/api/state" -Headers $H
 ```
 
-Scripts do not need `Origin`; the `Host` header must be `127.0.0.1:<port>`.
-401 → re-read `engine.json` (restart rotates nothing now, but a stale file is
-common). 403 → wrong `Host`/`Origin`.
+```sh
+# macOS: engine.json is world-readable and carries no token; the credential is
+# the 0600 file beside it, owned by the console user.
+STATE="/Library/Application Support/SmartVPN"
+TOKEN=$(cat "$STATE/token")
+PORT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["port"])' "$STATE/engine.json")
+curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/state"
+```
 
-`GET /api/state.version` is the running build. `GET /api/state.resident_sockets`
-is the live netstack TCP socket count, including half-open and draining sockets;
+Scripts do not need `Origin`; the `Host` header must be `127.0.0.1:<port>`.
+401 → re-read the credential (`engine.json` on Windows, the `token` file on
+macOS); a stale file is common. 403 → wrong `Host`/`Origin`.
+
+`GET /api/state` carries the running build in its `version` field, and the live
+netstack TCP socket count in `resident_sockets`, including half-open and draining
+sockets;
 it is not the accepted-flow count. The fork caps it at 1024 and reaps
 `LISTEN`/`SYN-RECEIVED` at 120 s. A count climbing toward that cap means repeated
 or half-open connection load, not that a restart is the first answer. Auto-update is staged only: the
@@ -546,8 +560,8 @@ themselves.
 | "Old connections still on the retired address" | `/api/smart` root `diagnostics` | `superseded_pool.entries` / `oldest_silence_ms` plus `reaper.closed` / `deferred_by_cap`: a superseded direct flow carrying data is never closed, one silent for ≥ 20 s is closed by the next 1 s scan |
 | "Quota/expiry" | `/api/state` + `/api/subscription` | `rx_dropped` (frames the capture path dropped), then `traffic.left/total/reset_day/expires_in_days` |
 | "New connections hang, existing ones work" | `/api/state` | `syn_dropped` (new-flow SYNs refused at the 512-flow gate **before** netstack, one log line/second); `rx_dropped` non-zero instead means the stack could not keep up; `resident_sockets` near 1024 means the netstack socket cap, not the 512 flow gate |
-| "Memory keeps growing" | `/api/state` | `resident_sockets` first; it includes half-open/draining sockets and is capped at 1024. The API does not expose private bytes; enable `%ProgramData%\SmartVPN\log.cfg` = `info` only for a bounded diagnostic run |
-| "Network died after the app was closed" | `Get-NetRoute` + `smartvpn repair` | half-default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) still on a SmartVPN adapter; `repair` works with no engine running and creates no TUN |
+| "Memory keeps growing" | `/api/state` | `resident_sockets` first; it includes half-open/draining sockets and is capped at 1024. The API does not expose private bytes; enable `log.cfg` = `info` (`%ProgramData%\SmartVPN` on Windows, `/Library/Application Support/SmartVPN` on macOS) only for a bounded diagnostic run |
+| "Network died after the app was closed" | `Get-NetRoute` (Windows) / `netstat -rn -f inet` (macOS) + `smartvpn repair` | half-default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) still on a SmartVPN adapter (Windows) or a `utun` default route (macOS); `repair` works with no engine running and creates no TUN, and on macOS a start also sweeps what its route journal still names |
 
 Reading `/api/connections`: `process` may be `null` for short-lived or kernel
 rows; that is not evidence of a bug. `io` is a per-process counter, not per flow.
