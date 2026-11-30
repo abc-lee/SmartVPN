@@ -2787,6 +2787,24 @@ fn publish_path() -> Option<std::path::PathBuf> {
     sv_model::paths::state_file("engine.json")
 }
 
+/// The token from the previous endpoint document. macOS stores it in the 0600
+/// token file beside `engine.json`; Windows stores it in `engine.json` itself.
+fn previous_token(endpoint: Option<&std::path::Path>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let text = std::fs::read_to_string(token_file(endpoint?)?).ok()?;
+        let token = text.trim();
+        return (token.len() >= 16).then(|| token.to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let text = std::fs::read_to_string(endpoint?).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let token = value.get("token")?.as_str()?.trim();
+        (token.len() >= 16).then(|| token.to_string())
+    }
+}
+
 /// The control token's own file, beside the endpoint file: `0600`, owned by the
 /// console user.
 ///
@@ -5565,17 +5583,11 @@ async fn serve(
     // page cannot show, so the list freezes and its filters stop answering. The
     // file is 0600 and belongs to the console user, so carrying it across a
     // restart adds no capability.
-    // The token is not in the endpoint document - that file is world-readable and
-    // must never carry a credential - so the previous one is read from the 0600
-    // token file beside it. Reusing it keeps an open panel working across a
-    // restart; its polls would otherwise all become 401s the page cannot show.
-    let token = publish
-        .as_ref()
-        .and_then(|path| token_file(path))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| text.trim().to_string())
-        .filter(|t| t.len() >= 16)
-        .unwrap_or_else(new_token);
+    // The token location differs by platform: macOS keeps it in the 0600 file
+    // beside the endpoint document, while Windows keeps it inside that one
+    // document. Reusing it keeps an open panel working across a restart; its
+    // polls would otherwise all become 401s the page cannot show.
+    let token = previous_token(publish.as_deref()).unwrap_or_else(new_token);
     let config = |port: u16| ControlConfig {
         token: token.clone(),
         port,
