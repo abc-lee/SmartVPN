@@ -408,9 +408,12 @@ mod tests {
         assert!(!remove_if_matching(&old.domain, old.mode, old.ip));
         assert_eq!(lookup("race.example").unwrap().mode, Mode::Tunnel);
 
-        // A different IP under the same mode is not the caller's tick either.
-        assert!(!remove_if_matching("race.example", Mode::Ip, Some("1.1.1.1".parse().unwrap())));
-        assert_eq!(lookup("race.example").unwrap().mode, Mode::Tunnel);
+        // A different IP under the same mode is not the caller's tick either:
+        // here the mode matches, so the IP comparison is the deciding guard.
+        let newer_ip = install("race.example", Mode::Ip, Some("1.1.1.1".parse().unwrap()), 60).unwrap();
+        assert!(newer_ip.replaced);
+        assert!(!remove_if_matching(&old.domain, old.mode, old.ip));
+        assert_eq!(lookup("race.example").unwrap().ip, Some("1.1.1.1".parse().unwrap()));
 
         // The owner's own rollback still works.
         let own = install("solo.example", Mode::Ip, Some("8.8.8.8".parse().unwrap()), 60).unwrap();
