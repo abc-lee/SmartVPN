@@ -965,7 +965,7 @@ p=$(jq -r .port /c/ProgramData/SmartVPN/engine.json)
 t=$(jq -r .token /c/ProgramData/SmartVPN/engine.json)
 curl -s -m 5 -X POST "http://127.0.0.1:$p/api/quit" -H "Origin: http://127.0.0.1:$p" -H "Authorization: Bearer $t"
 # wait until Get-Process smartvpn returns nothing, then:
-powershell -NoProfile -Command "Start-Process -FilePath 'C:\path\to\smartVPN\target\release\smartvpn.exe'"
+powershell -NoProfile -Command "Start-Process -FilePath '.\target\release\smartvpn.exe'"
 ```
 
 Expected: new pid; `/api/state` has `tun=true` within 60 s.

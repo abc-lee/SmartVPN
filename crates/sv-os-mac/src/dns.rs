@@ -60,7 +60,7 @@ pub fn parse_scutil(text: &str) -> Vec<IpAddr> {
     out
 }
 
-/// `nameserver[0]`, and nothing else: `if_index : 6 (en0)` and a bare
+/// `nameserver[0]`, and nothing else: `if_index : 42 (en0)` and a bare
 /// `nameserver` are not addresses.
 fn is_nameserver_key(key: &str) -> bool {
     let Some(rest) = key.strip_prefix("nameserver[") else {
@@ -108,14 +108,14 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    /// Verbatim `/usr/sbin/scutil --dns` on the development Mac (macOS 15.6,
-    /// `192.168.3.1` on `en0`). The scoped section repeats the global one.
+    /// A sanitized `/usr/sbin/scutil --dns` fixture using documentation-only
+    /// addresses. The scoped section repeats the global one.
     const SCUTIL_DNS: &str = r#"DNS configuration
 
 resolver #1
-  nameserver[0] : fe80::8a81:b9ff:fead:26f3%en0
-  nameserver[1] : 192.168.3.1
-  if_index : 6 (en0)
+  nameserver[0] : fe80::1234%en0
+  nameserver[1] : 192.0.2.1
+  if_index : 42 (en0)
   flags    : Request A records, Request AAAA records
   reach    : 0x00020002 (Reachable,Directly Reachable Address)
 
@@ -170,20 +170,20 @@ resolver #7
 DNS configuration (for scoped queries)
 
 resolver #1
-  nameserver[0] : fe80::8a81:b9ff:fead:26f3%en0
-  nameserver[1] : 192.168.3.1
-  if_index : 6 (en0)
+  nameserver[0] : fe80::1234%en0
+  nameserver[1] : 192.0.2.1
+  if_index : 42 (en0)
   flags    : Scoped, Request A records, Request AAAA records
   reach    : 0x00020002 (Reachable,Directly Reachable Address)
 "#;
 
     #[test]
-    fn parses_the_real_dump_in_order_without_repeats() {
+    fn parses_the_sanitized_dump_in_order_without_repeats() {
         assert_eq!(
             parse_scutil(SCUTIL_DNS),
             vec![
-                IpAddr::V6("fe80::8a81:b9ff:fead:26f3".parse::<Ipv6Addr>().unwrap()),
-                IpAddr::V4(Ipv4Addr::new(192, 168, 3, 1)),
+                IpAddr::V6("fe80::1234".parse::<Ipv6Addr>().unwrap()),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             ]
         );
     }
@@ -195,22 +195,22 @@ DNS configuration\n\
 \n\
 resolver #1\n\
   domain   : local\n\
-  if_index : 6 (en0)\n\
+  if_index : 42 (en0)\n\
   flags    : Request A records\n\
   reach    : 0x00000000 (Not Reachable)\n\
   order    : 300000\n\
   nameserver : not indexed\n\
-  nameserver[0] : 192.168.3.1\n\
+  nameserver[0] : 192.0.2.1\n\
   nameserver[1] : not-an-address\n\
-  nameserver[2] : 192.168.3.1\n\
-  nameserver[3] : 2001:4860:4860::8888   \n\
+  nameserver[2] : 192.0.2.1\n\
+  nameserver[3] : 2001:db8::8888   \n\
   nameserver[4]\n\
 ";
         assert_eq!(
             parse_scutil(text),
             vec![
-                IpAddr::V4(Ipv4Addr::new(192, 168, 3, 1)),
-                IpAddr::V6("2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap()),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                IpAddr::V6("2001:db8::8888".parse::<Ipv6Addr>().unwrap()),
             ]
         );
     }

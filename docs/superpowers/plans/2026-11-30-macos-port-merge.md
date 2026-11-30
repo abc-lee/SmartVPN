@@ -26,7 +26,7 @@
 
 | Area | Files | Responsibility |
 |---|---|---|
-| Integration branch | new worktree `E:/tools/smartVPN-integrate` | Isolated landing area; `master` and live stay untouched |
+| Integration branch | new worktree `<integration-worktree>` | Isolated landing area; `master` and live stay untouched |
 | Portable foundations | `crates/sv-model/src/{paths,atomic_file,file_lock}.rs`, `crates/sv-rules/src/{policy,cn,lib,pipeline}.rs`, `crates/sv-sub/src/cache.rs`, `crates/sv-probe/src/lib.rs`, `crates/sv-out/src/lib.rs`, `crates/sv-update/src/tests/staging.rs` | Shared paths, policy, probe and tunnel client; no Mac shell |
 | Shared decision | `crates/sv-net/src/{decision,flow_identity}.rs`, `relay.rs`, `probe.rs`, `watchdog.rs`, `lib.rs` | One decision path for Windows and Mac; remove the non-Windows `relay` shim |
 | Mac platform primitives | `crates/sv-os-mac/**`, `crates/sv-net/src/{tun,os,route_journal}.rs`, `crates/sv-netinfo/src/lib.rs`, `crates/sv-net/src/{hosts_file,hosts_sync,resolve,tcpinfo}.rs` | utun, PF_ROUTE, DNS, process attribution, hosts, TCP info |
@@ -40,7 +40,7 @@
 ### Task 1: Establish the integration worktree and baseline
 
 **Files:**
-- Create: `E:/tools/smartVPN-integrate` (worktree only; no repo files)
+- Create: `<integration-worktree>` (worktree only; no repo files)
 - Read: `docs/STATUS.md` §45, `AGENTS.md`, `.agent-local/AGENTS.md`
 
 **Interfaces:**
@@ -51,7 +51,7 @@
 
 Run:
 ```bash
-cd E:/tools/smartVPN
+cd <main-worktree>
 git fetch origin feat/macos-port
 test "$(git rev-parse origin/feat/macos-port)" = "c615135929b193ecd59c2c9efcd6cf25cda453f3"
 ```
@@ -61,8 +61,8 @@ Expected: exit 0. If the SHA differs, stop and ask the Mac owner; do not continu
 
 Run:
 ```bash
-git worktree add -b integrate/mac-port-c615135 E:/tools/smartVPN-integrate 2023559
-cd E:/tools/smartVPN-integrate
+git worktree add -b integrate/mac-port-c615135 <integration-worktree> 2023559
+cd <integration-worktree>
 ```
 Expected: new branch and directory; `git worktree list` shows the live checkout plus this one.
 
@@ -110,7 +110,7 @@ No repository change in this task. The worktree and baseline are the deliverable
 
 Run:
 ```bash
-cd E:/tools/smartVPN-integrate
+cd <integration-worktree>
 git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   Cargo.lock crates/sv-model/Cargo.toml crates/sv-model/src/lib.rs \
   crates/sv-model/src/paths.rs crates/sv-model/src/atomic_file.rs \
@@ -179,7 +179,7 @@ git commit -m "merge(mac): portable paths and policy foundations"
 
 Run:
 ```bash
-cd E:/tools/smartVPN-integrate
+cd <integration-worktree>
 git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   crates/sv-net/src/lib.rs \
   crates/sv-net/src/decision.rs \
@@ -243,7 +243,7 @@ git commit -m "merge(mac): one shared decision path"
 
 Run:
 ```bash
-cd E:/tools/smartVPN-integrate
+cd <integration-worktree>
 git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   Cargo.toml Cargo.lock crates/sv-os-mac \
   crates/sv-net/Cargo.toml \
@@ -310,7 +310,7 @@ git commit -m "merge(mac): utun, route journal and DNS primitives"
 
 Run:
 ```bash
-cd E:/tools/smartVPN-integrate
+cd <integration-worktree>
 git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   crates/sv-net/src/relay_mac.rs \
   crates/sv-net/src/lib.rs \
@@ -370,7 +370,7 @@ git commit -m "merge(mac): macOS utun data path"
 
 Run:
 ```bash
-cd E:/tools/smartVPN-integrate
+cd <integration-worktree>
 git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   crates/sv-cli/Cargo.toml \
   crates/sv-cli/src/platform_mac.rs \
@@ -433,7 +433,7 @@ git commit -m "merge(mac): app shell, helper launch and packaging"
 
 Run:
 ```bash
-cd E:/tools/smartVPN-integrate
+cd <integration-worktree>
 cargo test --workspace
 cargo build --release -p sv-cli
 ```

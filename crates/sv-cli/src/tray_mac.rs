@@ -24,7 +24,7 @@ use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker};
+use objc2::{class, define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
     NSImage, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength,
@@ -117,7 +117,7 @@ define_class!(
             };
             let shown = url.split('#').next().unwrap_or(url);
             eprintln!("tray: 打开设置 -> {shown}");
-            crate::open_url(url);
+            open_in_browser(url);
         }
 
         /// `重试启动`: the user's own next attempt. The controller raises at
@@ -239,6 +239,42 @@ impl TrayActions {
         {
             app.postEvent_atStart(&event, true);
         }
+    }
+}
+
+/// Hand the panel's URL to the session's default browser.
+///
+/// The URL carries the control token in its fragment, and the token is the whole
+/// capability over this machine's engine, so it must never travel in an argument
+/// vector: `/usr/bin/open <url>` is readable by every local user in `ps` for as
+/// long as the child runs, and the panel needs the fragment — the page reads it
+/// from the address and there is no other way in. `NSWorkspace` takes the URL
+/// inside this process, which is the only shape that opens the browser and keeps
+/// the token off every other process's command line.
+fn open_in_browser(url: &str) {
+    let text = NSString::from_str(url);
+    // SAFETY: `URLWithString:` is a Foundation class method that answers an
+    // autoreleased `NSURL` or nil. The pointer is dereferenced only inside this
+    // function, where the surrounding autorelease pool still holds the object.
+    let nsurl: *mut AnyObject = unsafe { msg_send![class!(NSURL), URLWithString: &*text] };
+    if nsurl.is_null() {
+        eprintln!("tray: 打开设置: the panel address is not a location");
+        return;
+    }
+    // SAFETY: `+sharedWorkspace` answers the process's own NSWorkspace singleton.
+    let workspace: *mut AnyObject = unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
+    if workspace.is_null() {
+        eprintln!("tray: 打开设置: this session has no workspace to hand the panel to");
+        return;
+    }
+    // SAFETY: `openURL:` takes one `NSURL` and answers `YES`/`NO`; both pointers
+    // were checked non-null above, and the message is sent on the main thread,
+    // which is where a menu action arrives (see `TrayIvars::mtm`).
+    let opened: bool = unsafe { msg_send![&*workspace, openURL: &*nsurl] };
+    if !opened {
+        // Said, not retried through `argv`: the fallback would be the leak this
+        // function exists to avoid.
+        eprintln!("tray: 打开设置: the default browser refused the panel address");
     }
 }
 

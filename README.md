@@ -11,9 +11,7 @@
 
 > **SmartVPN：智能 VPN。不是“连上就算成功”，而是逐条 TCP 流看传输状态：卡住、重传、假死就换路；能直连就不烧 VPN 流量，必须走隧道才用节点，节点按价格和延迟自动选。**
 >
-> TUN 接管整机路由，按应用、域名、目的地址和端口决定直连、走节点或拒绝。没有 SOCKS/HTTP 入站，应用不需要任何代理配置。当前转发 TCP，UDP 不转发。支持 Clash/Mihomo 订阅（例如快柠檬）。
-
-![SmartVPN 面板](docs/assets/panel.png)
+> TUN 接管整机路由，按应用、域名、目的地址和端口决定直连、走节点或拒绝。没有 SOCKS/HTTP 入站，应用不需要任何代理配置。当前转发 TCP，UDP 不转发。支持 Clash/Mihomo 订阅。
 
 ## 它解决什么问题
 
@@ -101,8 +99,6 @@ sudo chown "$(whoami):admin" "/Applications/SmartVPN.app/Contents/Helpers/smartv
 ```
 
 ## 智能路由
-
-![智能路由](docs/assets/smart-routing.png)
 
 ### VPN 还是智能路由
 

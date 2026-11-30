@@ -574,8 +574,8 @@ fn probe_failure_moves_selection_immediately() {
 ```powershell
 # 先把 $env:SMARTVPN_BASE 设成托盘里的完整 URL（含 t=token）
 $base = $env:SMARTVPN_BASE
-New-Item -ItemType Directory -Force C:\Temp | Out-Null
-Remove-Item C:\Temp\sel.jsonl -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $env:TEMP | Out-Null
+Remove-Item "$env:TEMP\sel.jsonl" -ErrorAction SilentlyContinue
 1..150 | ForEach-Object {
   $s = curl.exe -s "$base/api/selection" | ConvertFrom-Json
   $g = $s.groups | Where-Object { $_.id -eq "C" }
@@ -586,7 +586,7 @@ Remove-Item C:\Temp\sel.jsonl -ErrorAction SilentlyContinue
     sel  = $g.selected
     first= $g.rows[0].name
     india_state = ($g.rows | Where-Object { $_.name -like "*印度*" }).state
-  } | ConvertTo-Json -Compress | Add-Content C:\Temp\sel.jsonl
+  } | ConvertTo-Json -Compress | Add-Content "$env:TEMP\sel.jsonl"
   Start-Sleep -Milliseconds 200
 }
 ```

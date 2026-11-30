@@ -1594,10 +1594,10 @@ Expected: 打印 3 个节点、`2x/3x/0x` 倍率、`账号: user@example.com`、
 
 - [ ] **Step 6: 手动验收（联网，可选）**
 
-把真实订阅另存到仓库外（例如 `C:\Users\<你>\AppData\Local\Temp\sub.yaml`），运行：
+把真实订阅另存到仓库外（例如 `$env:TEMP\sub.yaml`），运行：
 
 ```bash
-cargo run -p sv-cli -- probe --sub "C:/Users/<你>/AppData/Local/Temp/sub.yaml" --live
+cargo run -p sv-cli -- probe --sub "$env:TEMP/sub.yaml" --live
 ```
 
 Expected: 每个节点输出 200–900ms 的 `Healthy`；出现 `(认证可疑→应刷新订阅)` 说明该节点凭据已失效。**该文件不得提交。**

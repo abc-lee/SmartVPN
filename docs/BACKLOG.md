@@ -34,7 +34,7 @@
 - 修复：决策为 `Action::Proxy` 且没有域名时，在节点拨号前补一次 SNI/Host peek；直连不 peek；Windows/macOS 共用 `decision::needs_tunnel_domain` / `tunnel_target`。
 - Windows（2026-11-30）：`cargo test --workspace -- --test-threads=1` 860 passed；release 构建通过。
 - macOS（2026-11-30，HEAD `0a17422`）：`relay_mac::tests` 62 passed；workspace 917 passed；release 构建通过。
-- Mac 真机：仅 `ANY -> tunnel 0`、无域名规则、无 smart，`www.google.com`/`www.youtube.com` 均为假 IP，但节点日志 `as=www.google.com` / `as=www.youtube.com`，curl 200；直连 baidu 无新增 60ms；退出后进程/utun 路由/hosts 全清。
+- Mac 真机：仅 `ANY -> tunnel 0`、无域名规则、无 smart，`service.example.test`/`video.example.test` 均为假 IP，但节点日志 `as=service.example.test` / `as=video.example.test`，curl 200；直连 alternate.example.test 无新增 60ms；退出后进程/utun 路由/hosts 全清。
 - 已知 minor（不阻塞）：生产调用点未被测试直接钉住；Windows 可能两次 60ms peek；补读 trace 仅 flow end 可见；helper 参数命名。
 
 ### B-003 macOS 直接连接建立失败时遥测不完整

@@ -355,25 +355,17 @@ fn open_panel(url: &str) {
 
 /// A build with neither Win32 nor AppKit has no handler to hand the URL to, so
 /// the address is printed and the engine keeps the panel. macOS is not here on
-/// purpose: its panel is opened only by the menu-bar item's `打开设置`.
+/// purpose: its panel is opened only by the menu-bar item's `打开设置`, which
+/// hands the tokened address to `NSWorkspace` in-process (`tray_mac`).
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn open_panel(url: &str) {
-    println!("panel: {url}");
-}
-
-/// Hands a URL to the session's default handler. The child is reaped on its own
-/// thread: `/usr/bin/open` exits as soon as the browser has the URL, and a
-/// process that lives for days must not keep a zombie per click.
-#[cfg(target_os = "macos")]
-fn open_url(url: &str) {
-    match std::process::Command::new("/usr/bin/open").arg(url).spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => eprintln!("open {url}: {e}"),
-    }
+    // The fragment is the control token. It belongs in SmartVPN's private
+    // `panel.url`, not on a line that reaches a readable log when there is no
+    // terminal to print to.
+    println!(
+        "panel: {} (the full address is in SmartVPN's panel.url)",
+        panel_address(url)
+    );
 }
 
 /// The macOS double-click, end to end: no daemon, no install step, no login
@@ -478,32 +470,46 @@ fn spawn_parent_watch(parent: u32) {
 /// The environment a setuid caller controls. Every `SMARTVPN_*` is one: they
 /// pick the hosts file, the policy, the node groups, the capture scope and the
 /// log destination, which is exactly the set of decisions a local user must not
-/// be able to make for a process that runs as root.
+/// be able to make for a process that runs as root. The account variables are
+/// the same kind of decision one level up: they name whose files a root process
+/// reads and writes.
 #[cfg(target_os = "macos")]
 fn caller_controlled_var(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     // `SMARTVPN_*` picks the hosts file, policy, node groups and log; `SV_*`
     // picks the subscription cache directory. Both are path decisions a local
     // user must not make for a process that runs as root, and `TMPDIR` reaches
-    // the engine lock's fallback location for the same reason.
-    name.starts_with("SMARTVPN_") || name.starts_with("SV_") || name == "TMPDIR"
+    // the engine lock's fallback location for the same reason. `HOME` and
+    // `USERPROFILE` name an account's home directory: `HOME` is answered from
+    // the password entry after the scrub, and no macOS code has any business
+    // reading `USERPROFILE` at all — the Skill sync's home lookup used to, and
+    // that is how a setuid run came to write into a caller-chosen directory.
+    name.starts_with("SMARTVPN_")
+        || name.starts_with("SV_")
+        || matches!(&*name, "TMPDIR" | "HOME" | "USERPROFILE")
+}
+
+#[cfg(target_os = "macos")]
+fn caller_controlled_names(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    names.filter(|name| caller_controlled_var(name)).collect()
 }
 
 #[cfg(target_os = "macos")]
 fn scrub_caller_env() {
-    let names: Vec<std::ffi::OsString> = std::env::vars_os()
-        .map(|(name, _)| name)
-        .filter(|name| caller_controlled_var(name))
-        .collect();
+    let names = caller_controlled_names(std::env::vars_os().map(|(name, _)| name));
     for name in names {
         std::env::remove_var(name);
     }
 }
 
 /// What a setuid launch must settle before anything reads a path: drop the
-/// caller's `SMARTVPN_*` overrides, and point `HOME` at the invoking user's
-/// real account instead of whatever the caller exported. Root already resolves
-/// the machine-wide state, policy and log paths, so nothing else needs forcing.
+/// caller's `SMARTVPN_*`, `SV_*`, `TMPDIR`, `HOME` and `USERPROFILE` overrides,
+/// and point `HOME` at the invoking user's real account — from the password
+/// entry, never from the environment. Nothing on this platform resolves a home
+/// through `USERPROFILE` any more, so leaving the caller's there would only be
+/// a pointer a caller chose for a root process to write through. Root already
+/// resolves the machine-wide state, policy and log paths, so nothing else needs
+/// forcing.
 ///
 /// Everything this reads happens before the first environment or path lookup in
 /// `main`; a guard that ran later would be decoration.
@@ -518,7 +524,7 @@ fn guard_setuid_launch() -> platform_mac::Privilege {
             Some(home) => std::env::set_var("HOME", home),
             None => std::env::remove_var("HOME"),
         }
-        eprintln!("setuid: caller's SMARTVPN_* environment cleared; machine-scoped paths only");
+        eprintln!("setuid: caller's path-selecting environment cleared; machine-scoped paths only");
     }
     // A privileged engine logs at info by default: its log is the support
     // artefact for a machine that loses its network, and the caller cannot be
@@ -4724,6 +4730,49 @@ fn spawn_memory_log() {
     });
 }
 
+/// The printable half of a panel URL: the address, never the fragment.
+///
+/// The fragment is the control token — the whole capability over this machine's
+/// engine — and a print here is not private: with logging on, the stdout and
+/// stderr of a run that has no terminal go to `run.log`, which on Windows sits
+/// in `%PROGRAMDATA%` where every local account can read it. The full address,
+/// token and all, is in SmartVPN's private `panel.url` file; a log line only has
+/// to say where to look. macOS is not here because its panel is opened by the
+/// menu-bar item, and its own prints already name the port only.
+#[cfg(not(target_os = "macos"))]
+fn panel_address(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+/// The banner that says the panel is up: the port, the idle setting, and the
+/// private file that carries the real page address. It takes no token, so it
+/// has no way to print one.
+#[cfg(not(target_os = "macos"))]
+fn control_banner(port: u16, idle: u64, panel_file: Option<&std::path::Path>) -> String {
+    match panel_file {
+        Some(path) => format!(
+            "control: http://127.0.0.1:{port}/ (idle {idle}s; the panel's full address is in {})",
+            path.display()
+        ),
+        None => format!("control: http://127.0.0.1:{port}/ (idle {idle}s)"),
+    }
+}
+
+/// The tray's start line: the panel's address, not the credential the tray was
+/// handed to drive the page with — stderr here is `run.log` when the run has no
+/// console of its own.
+#[cfg(windows)]
+fn tray_start_line(panel_url: &str) -> String {
+    format!("tray: starting with {}", panel_address(panel_url))
+}
+
+/// A failed `panel.url` write, as a log line that names the operation and the
+/// OS error but not the target: the target embeds the account name, and a print
+/// here can land in a `run.log` every local account can read.
+fn panel_write_failure(scope: &str, error: &std::io::Error) -> String {
+    format!("{scope} panel.url write: {error}")
+}
+
 /// The engine process: the control panel, the policy/hosts pipeline and the
 /// watchdog, plus the forwarding data path. `--tun` asks for the takeover, which
 /// on macOS is [`run_scoped_relay`] running `sv_net::relay_mac`: the utun, its
@@ -5549,6 +5598,14 @@ async fn serve(
     // looks exactly like "the data is wrong". Publish the live URL in a fixed
     // place so the user never has to guess which port is current.
     let panel_url = format!("http://127.0.0.1:{}/#t={}", addr.port(), token);
+    // Which private `panel.url` actually persisted. A failed write is never
+    // advertised, and a failed per-user write never replaces an earlier
+    // successful cache write: a banner that names a file with no new URL in it
+    // would send the operator to a stale token.
+    #[cfg(not(target_os = "macos"))]
+    let mut panel_file: Option<std::path::PathBuf> = None;
+    #[cfg(not(target_os = "macos"))]
+    let mut panel_write_errors: Vec<String> = Vec::new();
     {
         // Where the cache is: the per-user folder for a hand run, the
         // machine-wide one when `serve` pointed `SV_CACHE_DIR` at it above.
@@ -5567,7 +5624,21 @@ async fn serve(
             #[cfg(not(target_os = "macos"))]
             let here = panel_url.clone();
             let _ = sv_model::paths::ensure_private_dir(&dir);
-            let _ = std::fs::write(dir.join("panel.url"), &here);
+            let written = dir.join("panel.url");
+            match std::fs::write(&written, &here) {
+                Ok(()) => {
+                    #[cfg(not(target_os = "macos"))]
+                    if panel_file.is_none() {
+                        panel_file = Some(written);
+                    }
+                }
+                Err(e) => {
+                    let failure = panel_write_failure("cache", &e);
+                    eprintln!("panel: {failure}");
+                    #[cfg(not(target_os = "macos"))]
+                    panel_write_errors.push(failure);
+                }
+            }
         }
         // The copy a non-elevated reader opens. Windows keeps its `%LOCALAPPDATA%`
         // write; macOS answers the user's own Library for a user run and no
@@ -5575,7 +5646,23 @@ async fn serve(
         // home it does not own.
         if let Some(user_dir) = sv_model::paths::user_dir() {
             let _ = sv_model::paths::ensure_private_dir(&user_dir);
-            let _ = std::fs::write(user_dir.join("panel.url"), &panel_url);
+            let written = user_dir.join("panel.url");
+            match std::fs::write(&written, &panel_url) {
+                Ok(()) => {
+                    // The per-user copy is the one that opens in the user's own
+                    // session, so it wins over the cache copy when it persisted.
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        panel_file = Some(written);
+                    }
+                }
+                Err(e) => {
+                    let failure = panel_write_failure("per-user", &e);
+                    eprintln!("panel: {failure}");
+                    #[cfg(not(target_os = "macos"))]
+                    panel_write_errors.push(failure);
+                }
+            }
         }
     }
     if let Some(path) = &publish {
@@ -5632,8 +5719,9 @@ async fn serve(
             }
         });
     }
-    // The token lives in a file only on macOS: elsewhere the console print
-    // is the only place the operator reads the panel URL off.
+    // macOS hands the token in its own `0600` file; elsewhere the private
+    // `panel.url` holds the full address. Neither belongs in a print that can
+    // land in `run.log` for a run without a terminal.
     #[cfg(target_os = "macos")]
     println!(
         "control: http://127.0.0.1:{}/ (token in the token file; idle {}s)",
@@ -5641,12 +5729,23 @@ async fn serve(
         idle
     );
     #[cfg(not(target_os = "macos"))]
-    println!(
-        "control: http://127.0.0.1:{}/#t={} (idle {}s)",
-        addr.port(),
-        token,
-        idle
-    );
+    match panel_file.as_deref() {
+        Some(path) => println!("{}", control_banner(addr.port(), idle, Some(path))),
+        None => {
+            let why = if panel_write_errors.is_empty() {
+                "no private profile directory was available".to_string()
+            } else {
+                panel_write_errors.join("; ")
+            };
+            // Name no file here: an old `panel.url` may still be sitting there
+            // with the previous engine's token, and pointing at it is worse
+            // than saying plainly that nothing persisted.
+            eprintln!(
+                "control: no panel.url could be written ({why}); the tokened page address was not saved by this start"
+            );
+            println!("{}", control_banner(addr.port(), idle, None));
+        }
+    }
 
     // Whoever owns the lifetime — the tray loop or the panel — the engine
     // leaves only through one path: a stop request, a relay that is really
@@ -5655,7 +5754,7 @@ async fn serve(
         #[cfg(windows)]
         {
         let url = format!("http://127.0.0.1:{}/#t={}", addr.port(), token);
-        eprintln!("tray: starting with {url}");
+        eprintln!("{}", tray_start_line(&url));
         // A quit request (CLI or panel) arrives over HTTP; the tray's own menu
         // closes this window. Both end the same loop.
         tokio::spawn(async move {
@@ -8260,10 +8359,13 @@ mod tests {
         })));
     }
 
-    /// The environment a setuid caller controls is the `SMARTVPN_*` family: it
-    /// names the hosts file, the policy, the node groups, the capture scope and
-    /// the log. `HOME` is answered from the password entry instead, and `PATH`
-    /// is left alone because nothing here resolves a program by name.
+    /// The environment a setuid caller controls is the `SMARTVPN_*` and `SV_*`
+    /// families (hosts file, policy, node groups, capture scope, log, cache
+    /// directory), `TMPDIR` (the engine lock's fallback) and the two account
+    /// variables that name a home directory: `HOME`, which is answered from the
+    /// password entry instead, and `USERPROFILE`, which no macOS code reads at
+    /// all. `PATH` is left alone because nothing here resolves a program by
+    /// name.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_setuid_launch_scrubs_the_callers_environment() {
@@ -8277,11 +8379,88 @@ mod tests {
             "SMARTVPN_SMART",
             "SMARTVPN_CN_TABLE",
             "SMARTVPN_UPDATE",
+            "SV_CACHE_DIR",
+            "SV_LOCK_CHAIN",
+            "TMPDIR",
+            "HOME",
+            "USERPROFILE",
         ] {
             assert!(caller_controlled_var(std::ffi::OsStr::new(name)), "{name}");
         }
-        for name in ["HOME", "PATH", "USER", "SMARTVPN", "smartvpn_hosts"] {
+        for name in ["PATH", "USER", "SMARTVPN", "smartvpn_hosts", "TMP", "HOMES"] {
             assert!(!caller_controlled_var(std::ffi::OsStr::new(name)), "{name}");
+        }
+    }
+
+    /// The scrub itself, over a known environment rather than the test
+    /// process's own: exactly the caller-controlled names go, and everything
+    /// else — including the bare `SMARTVPN` name that only looks like the family
+    /// — stays where it was.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_scrub_removes_exactly_the_caller_controlled_names() {
+        let env = [
+            "SMARTVPN_HOSTS",
+            "SV_CACHE_DIR",
+            "TMPDIR",
+            "HOME",
+            "USERPROFILE",
+            "PATH",
+            "SMARTVPN",
+        ];
+        let mut removed: Vec<String> = caller_controlled_names(
+            env.into_iter().map(std::ffi::OsString::from),
+        )
+        .iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+        removed.sort();
+        assert_eq!(
+            removed,
+            ["HOME", "SMARTVPN_HOSTS", "SV_CACHE_DIR", "TMPDIR", "USERPROFILE"]
+        );
+    }
+
+    /// The line that reaches stdout/stderr — and, for a run with no terminal,
+    /// `run.log`, which other local accounts can read — names the address and
+    /// the private file holding it, never the fragment that *is* the token.
+    /// None of these formatters is even handed a token, so they cannot print
+    /// one on a later change by accident.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_printed_panel_lines_never_carry_the_token() {
+        let tokened = "http://127.0.0.1:4321/#t=0123456789abcdef";
+        assert_eq!(panel_address(tokened), "http://127.0.0.1:4321/");
+        assert_eq!(
+            panel_address("http://127.0.0.1:4321/"),
+            "http://127.0.0.1:4321/"
+        );
+        let banner = control_banner(
+            4321,
+            300,
+            Some(std::path::Path::new("C:/Users/me/AppData/Local/SmartVPN/panel.url")),
+        );
+        assert!(banner.contains("http://127.0.0.1:4321/"), "{banner}");
+        assert!(banner.contains("panel.url"), "{banner}");
+        assert!(!banner.contains("#t="), "{banner}");
+        assert!(!banner.contains("0123456789abcdef"), "{banner}");
+        let bare = control_banner(4321, 0, None);
+        assert!(!bare.contains("#t="), "{bare}");
+        assert!(!bare.contains("panel.url"), "{bare}");
+        // A failed write names the operation and the OS error, never its target:
+        // the target embeds the account name and can reach a shared run.log.
+        let failure = panel_write_failure(
+            "per-user",
+            &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        assert_eq!(failure, "per-user panel.url write: denied");
+        assert!(!failure.contains('/') && !failure.contains('\\'), "{failure}");
+        #[cfg(windows)]
+        {
+            let tray = tray_start_line(tokened);
+            assert!(tray.contains("127.0.0.1:4321"), "{tray}");
+            assert!(!tray.contains("#t="), "{tray}");
+            assert!(!tray.contains("0123456789abcdef"), "{tray}");
         }
     }
 

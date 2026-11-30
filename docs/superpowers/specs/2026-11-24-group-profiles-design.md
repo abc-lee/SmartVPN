@@ -51,7 +51,7 @@ Subscription and node groups stay global.
     {
       "group": "默认",
       "group_id": "A",
-      "resolvers": ["114.114.114.114"],
+      "resolvers": ["192.0.2.53"],
       "domains": []
     }
   ]

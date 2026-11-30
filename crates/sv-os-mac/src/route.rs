@@ -1013,8 +1013,8 @@ fn sockaddr_dl(index: u16, name: &[u8]) -> Vec<u8> {
 //
 // * `sin6_scope_id` on a *gateway* is the only way to name the link a link-local
 //   router lives on, and the IPv6 default route's gateway is `fe80::…`, which is
-//   not unique without it. Measured on macOS 15: `route -n add -inet6 -host
-//   2400:3200::1 fe80::8a81:…%en0` installs (`2400:3200::1 fe80::…%en0 UGHS en0`)
+//   not unique without it. Shown with synthetic addresses: `route -n add -inet6 -host
+//   2001:db8::1 fe80::1234%en0` installs (`2001:db8::1 fe80::…%en0 UGHS en0`)
 //   and the unpinned dial to that host then leaves physically; the same message
 //   with a zero scope cannot name the router at all.
 // * the width travels as a 128-bit *netmask address*, not a length: XNU derives
@@ -1431,7 +1431,7 @@ pub fn default_v6_route(dev: &str) -> io::Result<Option<DefaultV6Route>> {
     else {
         return Ok(None);
     };
-    // The gateway may be printed scoped (`fe80::1%en0`); the scope is the
+    // The gateway may be printed scoped (`fe80::1234%en0`); the scope is the
     // interface this row already names, so the address alone is what remains.
     let gateway = gateway.split('%').next().unwrap_or(gateway);
     let Ok(gateway) = gateway.parse::<Ipv6Addr>() else {
@@ -1553,8 +1553,8 @@ mod tests {
         assert_eq!(
             host_args6(
                 "add",
-                "2400:3200::1".parse().unwrap(),
-                "fe80::8a81:b9ff:fead:26f3".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+                "fe80::1234".parse().unwrap(),
                 "en0"
             ),
             vec![
@@ -1562,8 +1562,8 @@ mod tests {
                 "add".to_string(),
                 "-inet6".to_string(),
                 "-host".to_string(),
-                "2400:3200::1".to_string(),
-                "fe80::8a81:b9ff:fead:26f3%en0".to_string(),
+                "2001:db8::1".to_string(),
+                "fe80::1234%en0".to_string(),
             ]
         );
     }
@@ -1607,7 +1607,7 @@ mod tests {
             ("100::".parse::<Ipv6Addr>().unwrap(), 8),
             ("8000::".parse::<Ipv6Addr>().unwrap(), 1),
             ("ff00::".parse::<Ipv6Addr>().unwrap(), 8),
-            ("2400:3200::1".parse::<Ipv6Addr>().unwrap(), 128),
+            ("2001:db8::1".parse::<Ipv6Addr>().unwrap(), 128),
         ] {
             let (present, path) = present_via6_socket(prefix, len, "lo0")
                 .unwrap_or_else(|e| panic!("{prefix}/{len}: {e}"));
@@ -1675,12 +1675,12 @@ mod tests {
         }
         // A full-width address — a v6 node's exemption — and a key followed by the
         // router's slot, where the destination slot is the one that matters.
-        let node = "2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap();
+        let node = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
         assert_eq!(
             reply_destination6(&reply(&[(RTA_DST, node.octets(), 16)])),
             Some(node)
         );
-        let router = "fe80::8a81:b9ff:fead:26f3".parse::<Ipv6Addr>().unwrap();
+        let router = "fe80::1234".parse::<Ipv6Addr>().unwrap();
         assert_eq!(
             reply_destination6(&reply(&[
                 (RTA_DST, node.octets(), 16),
@@ -1733,9 +1733,9 @@ mod tests {
 
         let via = encode_host_via6(
             RTM_ADD,
-            "2400:3200::1".parse().unwrap(),
-            "fe80::8a81:b9ff:fead:26f3".parse().unwrap(),
-            6,
+            "2001:db8::1".parse().unwrap(),
+            "fe80::1234".parse().unwrap(),
+            42,
             1,
         );
         assert_eq!(get_i32(&via, OFF_ADDRS), RTA_DST | RTA_GATEWAY);
@@ -1746,14 +1746,14 @@ mod tests {
         let gateway_at = RT_MSGHDR_LEN + SA_IN6_LEN;
         assert_eq!(
             &via[gateway_at + SA_IN6_ADDR..gateway_at + SA_IN6_ADDR + 16],
-            "fe80::8a81:b9ff:fead:26f3"
+            "fe80::1234"
                 .parse::<Ipv6Addr>()
                 .unwrap()
                 .octets()
         );
         assert_eq!(
             get_i32(&via, gateway_at + SA_IN6_SCOPE),
-            6,
+            42,
             "a link-local router is only one router once its link is named"
         );
         assert_eq!(via.len(), RT_MSGHDR_LEN + 2 * SA_IN6_LEN);
@@ -1767,7 +1767,7 @@ mod tests {
 Destination                       Gateway                       Flags      Netif Expire\n\
 ::1                               link#1                        UHL         lo0\n\
 default                           fe80::1%utun0                 UGcIg     utun0\n\
-default                           fe80::8a81:b9ff:fead:26f3%en0 UGcg        en0\n\
+default                           fe80::1234%en0                UGcg        en0\n\
 fe80::%utun0/64                   fe80::1%utun0                 UcI       utun0\n";
         let rows: Vec<(&str, &str)> = table.lines().filter_map(default_row).collect();
         assert_eq!(
@@ -1780,7 +1780,7 @@ fe80::%utun0/64                   fe80::1%utun0                 UcI       utun0\
             .find(|(_, found)| *found == "en0")
             .copied()
             .expect("the physical default row");
-        assert_eq!(gateway, "fe80::8a81:b9ff:fead:26f3%en0");
+        assert_eq!(gateway, "fe80::1234%en0");
         assert_eq!(dev, "en0");
         assert_eq!(
             gateway
@@ -1789,7 +1789,7 @@ fe80::%utun0/64                   fe80::1%utun0                 UcI       utun0\
                 .unwrap()
                 .parse::<Ipv6Addr>()
                 .ok(),
-            Some("fe80::8a81:b9ff:fead:26f3".parse().unwrap())
+            Some("fe80::1234".parse().unwrap())
         );
     }
 
@@ -1840,7 +1840,7 @@ fe80::%utun0/64                   fe80::1%utun0                 UcI       utun0\
         assert!(!line_matches(row, "203.0.113", "en0"));
         assert!(!line_matches(row, "203.0.114", "utun7"));
         assert!(!line_matches(
-            "default            192.168.3.1        UGScg                 en0",
+            "default            192.0.2.1        UGScg                 en0",
             "203.0.113",
             "utun7"
         ));
@@ -1852,14 +1852,14 @@ fe80::%utun0/64                   fe80::1%utun0                 UcI       utun0\
 \n\
 Internet:\n\
 Destination        Gateway            Flags               Netif Expire\n\
-default            192.168.3.1        UGScg                 en0       \n\
+default            192.0.2.1        UGScg                 en0       \n\
 127                127.0.0.1          UCS                   lo0       \n\
 203.0.113          link#21            UCS                   utun7     \n";
         // The header is not a route, `127` is not the default, and the capture
         // route must never be mistaken for the machine's egress.
         assert_eq!(
             table.lines().find_map(default_row),
-            Some(("192.168.3.1", "en0"))
+            Some(("192.0.2.1", "en0"))
         );
         assert_eq!(default_row("Destination Gateway Flags Netif Expire"), None);
         assert_eq!(default_row("203.0.113 link#21 UCS utun7"), None);
@@ -1957,9 +1957,9 @@ default            192.168.3.1        UGScg                 en0       \n\
     #[test]
     fn a_slash_32_is_one_maskless_shape_for_add_and_delete() {
         let host = Ipv4Addr::new(198, 51, 100, 9);
-        let link = sockaddr_dl(6, b"en0");
+        let link = sockaddr_dl(42, b"en0");
 
-        let add = encode(RTM_ADD, host, 32, "en0", 6, 9);
+        let add = encode(RTM_ADD, host, 32, "en0", 42, 9);
         // 92 + dst + gateway (the link sockaddr) + ifp. No netmask slot.
         let body = RT_MSGHDR_LEN + 16 + link.len() * 2;
         assert_eq!(add.len(), body);
@@ -1978,7 +1978,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         );
         assert_eq!(&add[108 + link.len()..], &link[..], "RTA_IFP repeats it");
 
-        let del = encode(RTM_DELETE, host, 32, "en0", 6, 9);
+        let del = encode(RTM_DELETE, host, 32, "en0", 42, 9);
         assert_eq!(del[OFF_TYPE], RTM_DELETE as u8);
         assert_eq!(get_i32(&del, OFF_ADDRS), HOST_ADDRS);
         assert_eq!(
@@ -1988,7 +1988,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         );
 
         // The postcondition asks about that same key: the address, no mask.
-        let get = encode_lookup(host, 32, "en0", 6, 9);
+        let get = encode_lookup(host, 32, "en0", 42, 9);
         assert_eq!(get_i32(&get, OFF_ADDRS) & RTA_NETMASK, 0);
         assert_eq!(&get[92..108][4..8], &host.octets()[..]);
         assert_eq!(&get[108..], &link[..]);
@@ -1998,11 +1998,11 @@ default            192.168.3.1        UGScg                 en0       \n\
             (RTM_ADD, NET_ADD_ADDRS),
             (RTM_DELETE, NET_DELETE_ADDRS),
         ] {
-            let msg = encode(rtm_type, Ipv4Addr::new(203, 0, 113, 0), 24, "en0", 6, 9);
+            let msg = encode(rtm_type, Ipv4Addr::new(203, 0, 113, 0), 24, "en0", 42, 9);
             assert_eq!(get_i32(&msg, OFF_ADDRS), addrs, "{rtm_type}");
             assert_ne!(addrs & RTA_NETMASK, 0);
         }
-        let lookup = encode_lookup(Ipv4Addr::new(203, 0, 113, 0), 24, "en0", 6, 9);
+        let lookup = encode_lookup(Ipv4Addr::new(203, 0, 113, 0), 24, "en0", 42, 9);
         assert_eq!(
             get_i32(&lookup, OFF_ADDRS),
             RTA_DST | RTA_NETMASK | RTA_IFP
@@ -2110,7 +2110,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// that verifies it keys on the address alone.
     #[test]
     fn the_gateway_encoder_names_the_router_and_no_mask() {
-        let add = encode_host_via(RTM_ADD, Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(192, 168, 3, 1), 7);
+        let add = encode_host_via(RTM_ADD, Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(192, 0, 2, 1), 7);
         assert_eq!(add.len(), 92 + 16 + 16);
         assert_eq!(get_u16(&add, OFF_MSGLEN), 124);
         assert_eq!(add[OFF_TYPE], RTM_ADD as u8);
@@ -2122,11 +2122,11 @@ default            192.168.3.1        UGScg                 en0       \n\
         );
         assert_eq!(get_i32(&add, OFF_ADDRS), RTA_DST | RTA_GATEWAY);
         let dst = [16u8, 2, 0, 0, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0];
-        let gw = [16u8, 2, 0, 0, 192, 168, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let gw = [16u8, 2, 0, 0, 192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(&add[92..108], &dst);
         assert_eq!(&add[108..124], &gw, "RTA_GATEWAY is the router");
         // A delete mirrors the add, so the kernel matches the same node.
-        let del = encode_host_via(RTM_DELETE, Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(192, 168, 3, 1), 7);
+        let del = encode_host_via(RTM_DELETE, Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(192, 0, 2, 1), 7);
         assert_eq!(del[OFF_TYPE], RTM_DELETE as u8);
         assert_eq!(&del[92..], &add[92..]);
     }
@@ -2145,22 +2145,22 @@ default            192.168.3.1        UGScg                 en0       \n\
         let link = sockaddr_dl(7, b"utun7");
         assert_eq!(&net[124..], &link[..]);
 
-        let host = encode_lookup(Ipv4Addr::new(8, 8, 8, 8), 32, "en0", 6, 11);
+        let host = encode_lookup(Ipv4Addr::new(8, 8, 8, 8), 32, "en0", 42, 11);
         assert_eq!(get_i32(&host, OFF_ADDRS), RTA_DST | RTA_IFP);
         assert_eq!(&host[92..108][4..8], &[8, 8, 8, 8]);
-        assert_eq!(&host[108..], &sockaddr_dl(6, b"en0")[..]);
+        assert_eq!(&host[108..], &sockaddr_dl(42, b"en0")[..]);
     }
 
     #[test]
     fn host_route_arguments_name_the_router_and_no_interface() {
         assert_eq!(
-            host_args("add", Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(192, 168, 3, 1)),
+            host_args("add", Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(192, 0, 2, 1)),
             vec![
                 "-n".to_string(),
                 "add".to_string(),
                 "-host".to_string(),
                 "8.8.8.8".to_string(),
-                "192.168.3.1".to_string(),
+                "192.0.2.1".to_string(),
             ]
         );
     }
@@ -2200,10 +2200,10 @@ default            192.168.3.1        UGScg                 en0       \n\
                 RTA_DST | RTA_GATEWAY,
                 &[
                     sockaddr_in([203, 0, 113, 9]).to_vec(),
-                    sockaddr_in([192, 168, 3, 1]).to_vec(),
+                    sockaddr_in([192, 0, 2, 1]).to_vec(),
                 ]
             )),
-            Some(Ipv4Addr::new(192, 168, 3, 1)),
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
             "a gateway route names its router"
         );
         let link = slot(

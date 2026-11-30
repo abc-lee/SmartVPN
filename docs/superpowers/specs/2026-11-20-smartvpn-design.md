@@ -6,7 +6,7 @@
 
 ## 1. 目标
 
-1. 以快柠檬订阅（原生 Clash/Mihomo YAML，节点均为 `trojan` over TLS）作为出口池。
+1. 以 Clash/Mihomo 订阅（原生 YAML，节点均为 `trojan` over TLS）作为出口池。
 2. 内核级透明接管本机全部流量：TUN（WinTun）收包，用户态终结 TCP/UDP，按规则决定 `DIRECT` / `走某线路组` / `REJECT`。**不提供 SOCKS/HTTP 入站**。
 3. 规则为有序 first-match 列表，条件 AND 组合：应用名/路径、源 IP/端口、目的 IP/CIDR、域名、目的端口、协议、GeoIP。
 4. 主动探测节点可用性与延时，按"软/硬"两级语义自动切换。

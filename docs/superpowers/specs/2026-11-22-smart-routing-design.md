@@ -43,7 +43,7 @@
 {
   "version": 1,
   "group_id": "A",
-  "resolvers": ["223.5.5.5", "1.1.1.1", "2400:3200::1"],
+  "resolvers": ["223.5.5.5", "1.1.1.1", "2001:db8::1"],
   "domains": [
     {
       "domain": "api.app.example.com",

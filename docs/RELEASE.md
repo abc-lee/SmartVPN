@@ -41,9 +41,12 @@ latest.json.sig
 ```
 
 `latest.json` is the update manifest: version, tag, commit, asset URL, SHA256 and
-size. The URL assumes the GitHub release `v<version>` in `-Repo` (default
-`abc-lee/SmartVPN`). `latest.json.sig` is the Ed25519 signature over the exact
-manifest bytes; the public key is compiled into `crates/sv-update/pubkey.b64`.
+size. The URL assumes the GitHub release `v<version>` in `-Repo` (placeholder
+`<release-owner>/SmartVPN`). The real default is defined in
+`scripts/package-release.ps1`; publishing to a different repository requires
+passing `-Repo` there and matching `--repo` for `gh release create`.
+`latest.json.sig` is the Ed25519 signature over the exact manifest bytes; the
+public key is compiled into `crates/sv-update/pubkey.b64`.
 
 The signing key defaults to `%USERPROFILE%\.smartvpn-release\ed25519.secret`,
 outside the repository. Generate it once with:
@@ -63,10 +66,12 @@ gh release create v<version> `
   dist/SmartVPN-v<version>-win-x64.zip.sha256 `
   dist/latest.json `
   dist/latest.json.sig `
-  --repo abc-lee/SmartVPN --title "SmartVPN v<version>" --notes-file docs/releases/v<version>.md
+  --repo <release-owner>/SmartVPN --title "SmartVPN v<version>" --notes-file docs/releases/v<version>.md
 ```
 
 ## Auto-update contract
+
+The updater's `DEFAULT_FEED` must point at the same repository used for the release.
 
 The updater will:
 

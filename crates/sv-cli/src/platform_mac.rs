@@ -230,6 +230,32 @@ mod tests {
         assert_eq!(classify(501, 501), Privilege::Unprivileged);
         assert_eq!(classify(501, 0), Privilege::Unprivileged);
     }
+
+    /// The helper may skip the authorization only when root is the only account
+    /// that can change it. Owner-root with the bit set is necessary but not
+    /// enough: a group-writable helper, or one whose group is an ordinary
+    /// account, is a file that account can swap, and the skipped dialog would
+    /// run the swap as root.
+    #[test]
+    fn only_a_helper_that_only_root_can_change_skips_authorization() {
+        // The shape the packaging script installs.
+        assert!(helper_is_secure(0, 0, 0o4755, true));
+        assert!(helper_is_secure(0, 0, 0o4750, true));
+        // Group- or world-writable.
+        assert!(!helper_is_secure(0, 0, 0o4775, true));
+        assert!(!helper_is_secure(0, 0, 0o4757, true));
+        // Root-owned but somebody else's group.
+        assert!(!helper_is_secure(0, 80, 0o4755, true));
+        // Not root-owned, or not a regular file (a symlink, a device).
+        assert!(!helper_is_secure(501, 0, 0o4755, true));
+        assert!(!helper_is_secure(0, 0, 0o4755, false));
+        // No bit: an ordinary helper, so the launch asks.
+        assert!(!helper_is_secure(0, 0, 0o0755, true));
+        // A setgid bit beside the setuid one hands a foreign group over too.
+        assert!(!helper_is_secure(0, 0, 0o6755, true));
+        // The bit without an execute bit is not an executable.
+        assert!(!helper_is_secure(0, 0, 0o4644, true));
+    }
 }
 
 /// The engine helper shipped beside the app: the same binary, but the one file
@@ -244,13 +270,42 @@ pub fn engine_helper() -> Option<std::path::PathBuf> {
     helper.is_file().then_some(helper)
 }
 
-/// Whether that helper is owned by root with the setuid bit: the one condition
-/// under which a launch needs no authorization dialog.
+/// The permission shape that makes a setuid helper safe to start without
+/// asking: root owns the file, root's own group is the group on it, the setuid
+/// bit is what grants the privilege, and nobody outside the owner may write it.
+///
+/// "Root-owned with the bit set" on its own is not that shape. A group-writable
+/// helper, or one whose group belongs to some other account, is a file that
+/// account can replace - and the authorization skipped here would then run
+/// whoever's code it became, as root, with no dialog in the way.
+fn helper_is_secure(uid: u32, gid: u32, mode: u32, is_file: bool) -> bool {
+    is_file
+        && uid == 0
+        && gid == 0
+        // The setuid bit carries the privilege; no setgid bit sits beside it.
+        && mode & 0o4000 != 0
+        && mode & 0o2000 == 0
+        // No group or other write bit. The owner is root, so root's own write
+        // bit is expected and harmless.
+        && mode & 0o022 == 0
+        // And it really is an executable, not some file that picked up a bit.
+        && mode & 0o100 != 0
+}
+
+/// Whether that helper is a root-owned setuid executable only root can change:
+/// the one condition under which a launch needs no authorization dialog.
 pub fn helper_is_privileged() -> bool {
     use std::os::unix::fs::MetadataExt;
     let Some(path) = engine_helper() else { return false; };
-    match std::fs::metadata(&path) {
-        Ok(meta) => meta.uid() == 0 && meta.mode() & 0o4000 != 0,
+    // `symlink_metadata`, not `metadata`: a helper that is a link to a file
+    // someone else can edit is not the helper this bundle shipped.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => helper_is_secure(
+            meta.uid(),
+            meta.gid(),
+            meta.mode(),
+            meta.file_type().is_file(),
+        ),
         Err(_) => false,
     }
 }

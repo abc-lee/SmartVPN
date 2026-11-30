@@ -1002,7 +1002,7 @@ fn is_capture_destination(dst: &str) -> bool {
 }
 
 /// The address a `netstat` destination token names, with the shorthand column
-/// expanded: macOS prints `198.18` for `198.18.0.0/15` and `192.168.3` for a
+/// expanded: macOS prints `198.18` for `198.18.0.0/15` and `192.0.2` for a
 /// `/24`, so a token may name fewer than four octets.
 fn destination_address(dst: &str) -> Option<Ipv4Addr> {
     let addr = dst.split('/').next()?;
@@ -2099,8 +2099,8 @@ fn sample_machine(applied: &NetSnapshot, shared: &Shared) -> NetSnapshot {
 ///
 /// ```text
 /// SMARTVPN_NET_FORCE=offline
-/// SMARTVPN_NET_FORCE=gateway=192.168.3.1,ifindex=6,subnet=192.168.3.0/24,resolvers=192.168.3.1
-/// SMARTVPN_NET_FORCE=gateway=192.168.3.1,ifindex=6,v6_gateway=fe80::1
+/// SMARTVPN_NET_FORCE=gateway=192.0.2.1,ifindex=42,subnet=192.0.2.0/24,resolvers=192.0.2.1
+/// SMARTVPN_NET_FORCE=gateway=192.0.2.1,ifindex=42,v6_gateway=fe80::1234
 /// ```
 ///
 /// Several resolvers are separated with `+` or `;`, because `,` separates the
@@ -4321,7 +4321,7 @@ mod tests {
         let cases = [
             ("203.0.113.0/24", Some(([203, 0, 113, 0], 24))),
             ("10.0.0.0/24", Some(([10, 0, 0, 0], 24))),
-            ("192.168.1.0/24", Some(([192, 168, 1, 0], 24))),
+            ("192.0.2.0/24", Some(([192, 0, 2, 0], 24))),
             // The shapes that would otherwise slip through as a prefix nobody
             // installed.
             ("203.0.113.0/16", None),
@@ -4463,7 +4463,7 @@ mod tests {
         let capture = Capture::Prefix(scoped_prefix("10.9.0.0/24").unwrap());
         let v4 = SocketAddr::from(([1, 1, 1, 1], 443));
         assert_eq!(direct_dial_target(capture, v4).unwrap(), v4);
-        let v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
         assert_eq!(direct_dial_target(capture, v6).unwrap(), v6);
     }
 
@@ -4855,7 +4855,7 @@ mod tests {
         let exempt = HashSet::new();
         let inside: SocketAddr = "203.0.113.9:443".parse().unwrap();
         let outside: SocketAddr = "1.1.1.1:443".parse().unwrap();
-        let v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
 
         let why =
             node_dial_addr(capture, "node-1", &[inside], &exempt).expect_err("inside the capture");
@@ -4911,9 +4911,9 @@ mod tests {
     #[test]
     fn a_refreshed_node_is_exempt_before_the_next_flow_can_dial_it() {
         let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: Some((Ipv4Addr::new(192, 168, 3, 0), 24)),
+            gateway: Ipv4Addr::new(192, 0, 2, 1),
+            ifindex: 42,
+            subnet: Some((Ipv4Addr::new(192, 0, 2, 0), 24)),
 
         v6_gateway: None,
         };
@@ -4927,7 +4927,7 @@ mod tests {
             ip("169.254.7.7"),
             // Inside the egress interface's own subnet: the link route carries
             // it, and a host route here would be a route the LAN already has.
-            ip("192.168.3.40"),
+            ip("192.0.2.40"),
         ];
         let mut installed = Vec::new();
         let (added, notes) = refresh_with(target, &mut exempt, &addresses, &mut |route| {
@@ -4940,8 +4940,8 @@ mod tests {
             vec![Installed {
                 dst: ip("203.0.113.9"),
                 len: 32,
-                ifindex: 6,
-                gateway: Some(ip("192.168.3.1")),
+                ifindex: 42,
+                gateway: Some(ip("192.0.2.1")),
             }],
             "exactly one address needs a route, and it goes through the router"
         );
@@ -4967,13 +4967,13 @@ mod tests {
     #[test]
     fn the_flow_path_reads_the_live_exemption_set() {
         let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
+            gateway: Ipv4Addr::new(192, 0, 2, 1),
+            ifindex: 42,
             subnet: None,
 
         v6_gateway: None,
         };
-        let installed = HashSet::from([ip("192.168.3.1"), ip("203.0.113.9")]);
+        let installed = HashSet::from([ip("192.0.2.1"), ip("203.0.113.9")]);
         publish_exempts(&installed, target);
         assert_eq!(exempt_snapshot(), installed);
         // What `tunnel_dial_within` asks before it dials.
@@ -4996,8 +4996,8 @@ mod tests {
     #[test]
     fn an_exemption_that_could_not_be_installed_stays_refused() {
         let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
+            gateway: Ipv4Addr::new(192, 0, 2, 1),
+            ifindex: 42,
             subnet: None,
 
         v6_gateway: None,
@@ -5023,7 +5023,7 @@ mod tests {
     fn a_foreign_tun_capture_is_named_by_its_own_route() {
         let clash = "Routing tables\n\nInternet:\n\
 Destination        Gateway            Flags               Netif Expire\n\
-default            192.168.3.1        UGScg                 en0       \n\
+default            192.0.2.1        UGScg                 en0       \n\
 127                127.0.0.1          UCS                   lo0       \n\
 198.18             198.18.0.1         UGSc                  utun4     \n\
 198.18.0.1         198.18.0.1         UH                    utun4     \n";
@@ -5040,7 +5040,7 @@ default            192.168.3.1        UGScg                 en0       \n\
                 "128.0.0.0/1",
             ),
         ] {
-            let table = format!("Internet:\ndefault 192.168.3.1 UGScg en0\n{row}\n");
+            let table = format!("Internet:\ndefault 192.0.2.1 UGScg en0\n{row}\n");
             let why = foreign_capture(&table).expect("a half-default on a utun is a capture");
             assert!(why.contains("utun9"), "{why}");
             assert!(why.ends_with(&format!("via {dst})")), "{why}");
@@ -5048,9 +5048,9 @@ default            192.168.3.1        UGScg                 en0       \n\
 
         // The same prefixes on the physical interface are not a capture, and a
         // table with no utun route refuses nothing.
-        let ours = "Internet:\ndefault 192.168.3.1 UGScg en0\n0/1 192.168.3.1 UGSc en0\n198.18 192.168.3.1 UGSc en0\n198.18.0.1 192.168.3.1 UGHS en0\n";
+        let ours = "Internet:\ndefault 192.0.2.1 UGScg en0\n0/1 192.0.2.1 UGSc en0\n198.18 192.0.2.1 UGSc en0\n198.18.0.1 192.0.2.1 UGHS en0\n";
         assert_eq!(foreign_capture(ours), None);
-        assert_eq!(foreign_capture("Internet:\ndefault 192.168.3.1 UGScg en0\n"), None);
+        assert_eq!(foreign_capture("Internet:\ndefault 192.0.2.1 UGScg en0\n"), None);
         // A route for another space on a utun is not a capture either: only the
         // half-defaults and the foreign TUN's own space are.
         assert_eq!(
@@ -5060,7 +5060,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     }
 
     /// The shorthand column macOS prints is expanded before the address test:
-    /// `198.18` is `198.18.0.0/15`'s destination, `192.168.3` is a `/24`.
+    /// `198.18` is `198.18.0.0/15`'s destination, `192.0.2` is a `/24`.
     #[test]
     fn a_netstat_destination_token_expands_to_its_address() {
         assert_eq!(destination_address("198.18"), Some(Ipv4Addr::new(198, 18, 0, 0)));
@@ -5691,7 +5691,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// Rebind: an identical shape, and the same resolvers in another order.
     #[test]
     fn the_plan_table_covers_every_way_the_machine_can_move() {
-        let home = shape("192.168.3.1", 6, "192.168.3.0/24", &["192.168.3.1"]);
+        let home = shape("192.0.2.1", 42, "192.0.2.0/24", &["192.0.2.1"]);
         let unplugged = NetSnapshot::offline();
 
         // Nothing moved — and the same servers listed in another resolver order
@@ -5700,23 +5700,23 @@ default            192.168.3.1        UGScg                 en0       \n\
         // reordered its sections.
         assert_eq!(plan(&home, &home.clone()), Plan::NoChange);
         let reordered = shape(
-            "192.168.3.1",
-            6,
-            "192.168.3.0/24",
-            &["192.168.3.1", "2001:db8::1"],
+            "192.0.2.1",
+            42,
+            "192.0.2.0/24",
+            &["192.0.2.1", "2001:db8::1"],
         );
         let same_other_way = shape(
-            "192.168.3.1",
-            6,
-            "192.168.3.0/24",
-            &["2001:db8::1", "192.168.3.1"],
+            "192.0.2.1",
+            42,
+            "192.0.2.0/24",
+            &["2001:db8::1", "192.0.2.1"],
         );
         assert_eq!(plan(&reordered, &same_other_way), Plan::NoChange);
 
         // The router's address is the same text, but it answered on another
         // interface: the laptop is on the dock now. Every pinned dial and every
         // exemption has to follow the index.
-        let docked = shape("192.168.3.1", 8, "192.168.3.0/24", &["192.168.3.1"]);
+        let docked = shape("192.0.2.1", 8, "192.0.2.0/24", &["192.0.2.1"]);
         assert_eq!(
             plan(&home, &docked),
             Plan::Rebind {
@@ -5728,7 +5728,7 @@ default            192.168.3.1        UGScg                 en0       \n\
 
         // Only the resolvers moved: same link, same router, new DNS. The
         // exemption that keeps DNS out of the capture has to move with them.
-        let new_dns = shape("192.168.3.1", 6, "192.168.3.0/24", &["198.51.100.53"]);
+        let new_dns = shape("192.0.2.1", 42, "192.0.2.0/24", &["198.51.100.53"]);
         assert_eq!(
             plan(&home, &new_dns),
             Plan::Rebind {
@@ -5765,12 +5765,12 @@ default            192.168.3.1        UGScg                 en0       \n\
     #[test]
     fn a_forced_snapshot_reads_the_fields_it_names() {
         let forced = parse_force(
-            "gateway=192.168.99.1,ifindex=7,subnet=192.168.99.0/24,resolvers=192.168.99.1",
+            "gateway=192.0.2.99,ifindex=7,subnet=192.0.2.0/24,resolvers=192.0.2.99",
         )
         .expect("a well-formed forced snapshot");
         assert_eq!(
             forced,
-            shape("192.168.99.1", 7, "192.168.99.0/24", &["192.168.99.1"])
+            shape("192.0.2.99", 7, "192.0.2.0/24", &["192.0.2.99"])
         );
         assert_eq!(parse_force("OFFLINE").expect("offline"), NetSnapshot::offline());
 
@@ -5790,13 +5790,13 @@ default            192.168.3.1        UGScg                 en0       \n\
         // no interface, and a takeover that cannot leave is refused instead.
         for bad in [
             "",
-            "gateway=192.168.99.1",
+            "gateway=192.0.2.99",
             "ifindex=7",
-            "ifindex=0,gateway=192.168.99.1",
+            "ifindex=0,gateway=192.0.2.99",
             "gateway=not-a-router,ifindex=7",
-            "gateway=192.168.99.1,ifindex=seven",
-            "gateway=192.168.99.1,ifindex=7,subnet=192.168.99.0",
-            "gateway=192.168.99.1,ifindex=7,resolvers=nonsense",
+            "gateway=192.0.2.99,ifindex=seven",
+            "gateway=192.0.2.99,ifindex=7,subnet=192.0.2.0",
+            "gateway=192.0.2.99,ifindex=7,resolvers=nonsense",
             "route=10.0.0.0/8",
             "nonsense",
         ] {
@@ -6051,14 +6051,14 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// the table before the capture that would otherwise swallow them.
     #[test]
     fn a_network_with_ipv6_needs_its_link_local_and_multicast_prefixes_first() {
-        let router: Ipv6Addr = "fe80::8a81:b9ff:fead:26f3".parse().expect("a v6 router");
+        let router: Ipv6Addr = "fe80::1234".parse().expect("a v6 router");
         let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: Some((Ipv4Addr::new(192, 168, 3, 0), 24)),
+            gateway: Ipv4Addr::new(192, 0, 2, 1),
+            ifindex: 42,
+            subnet: Some((Ipv4Addr::new(192, 0, 2, 0), 24)),
             v6_gateway: Some(router),
         };
-        let node: Ipv6Addr = "2400:3200::1".parse().expect("a v6 node");
+        let node: Ipv6Addr = "2001:db8::1".parse().expect("a v6 node");
         let needs = needed_routes(&target, &[IpAddr::V6(node)]);
         for (prefix, len) in [(LINK_LOCAL6, LINK_LOCAL6_LEN), (MULTICAST6, MULTICAST6_LEN)] {
             assert!(
@@ -6066,7 +6066,7 @@ default            192.168.3.1        UGScg                 en0       \n\
                     route: Installed {
                         dst: IpAddr::V6(prefix),
                         len,
-                        ifindex: 6,
+                        ifindex: 42,
                         gateway: None,
                     },
                     required: true,
@@ -6118,12 +6118,12 @@ default            192.168.3.1        UGScg                 en0       \n\
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _turn = v6_turn();
         let _v6 = V6CaptureGuard::install(false);
-        let node: Ipv6Addr = "2400:3200::1".parse().expect("a v6 node");
-        let router: Ipv6Addr = "fe80::8a81:b9ff:fead:26f3".parse().expect("a v6 router");
+        let node: Ipv6Addr = "2001:db8::1".parse().expect("a v6 node");
+        let router: Ipv6Addr = "fe80::1234".parse().expect("a v6 router");
         let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: Some((Ipv4Addr::new(192, 168, 3, 0), 24)),
+            gateway: Ipv4Addr::new(192, 0, 2, 1),
+            ifindex: 42,
+            subnet: Some((Ipv4Addr::new(192, 0, 2, 0), 24)),
             v6_gateway: Some(router),
         };
         assert_eq!(
@@ -6132,7 +6132,7 @@ default            192.168.3.1        UGScg                 en0       \n\
                 route: Installed {
                     dst: IpAddr::V6(node),
                     len: 128,
-                    ifindex: 6,
+                    ifindex: 42,
                     gateway: Some(IpAddr::V6(router)),
                 },
                 required: false,
@@ -6172,11 +6172,11 @@ default            192.168.3.1        UGScg                 en0       \n\
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _turn = v6_turn();
         let _v6 = V6CaptureGuard::install(true);
-        let node: Ipv6Addr = "2400:3200::1".parse().expect("a v6 node");
+        let node: Ipv6Addr = "2001:db8::1".parse().expect("a v6 node");
         let target = ExemptTarget {
-            gateway: Ipv4Addr::new(192, 168, 3, 1),
-            ifindex: 6,
-            subnet: Some((Ipv4Addr::new(192, 168, 3, 0), 24)),
+            gateway: Ipv4Addr::new(192, 0, 2, 1),
+            ifindex: 42,
+            subnet: Some((Ipv4Addr::new(192, 0, 2, 0), 24)),
             v6_gateway: None,
         };
         let needs = host_needs(&target, &[IpAddr::V6(node)]);
@@ -6203,9 +6203,9 @@ default            192.168.3.1        UGScg                 en0       \n\
         let stale = Installed {
             dst: IpAddr::V6(node),
             len: 128,
-            ifindex: 6,
+            ifindex: 42,
             gateway: Some(
-                "fe80::8a81:b9ff:fead:26f3"
+                "fe80::1234"
                     .parse()
                     .expect("the retired v6 router"),
             ),
@@ -6264,9 +6264,9 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// or loses IPv6.
     #[test]
     fn a_forced_snapshot_can_gain_and_lose_its_ipv6_router() {
-        let router = "fe80::8a81:b9ff:fead:26f3";
+        let router = "fe80::1234";
         let gained = parse_force(&format!(
-            "gateway=192.168.3.1,ifindex=6,subnet=192.168.3.0/24,v6_gateway={router}"
+            "gateway=192.0.2.1,ifindex=42,subnet=192.0.2.0/24,v6_gateway={router}"
         ))
         .expect("a snapshot with IPv6");
         assert_eq!(
@@ -6274,15 +6274,15 @@ default            192.168.3.1        UGScg                 en0       \n\
             Some(router.parse().expect("a v6 router")),
             "the field reads back as an IPv6 address"
         );
-        let lost = parse_force("gateway=192.168.3.1,ifindex=6,v6_gateway=NONE")
+        let lost = parse_force("gateway=192.0.2.1,ifindex=42,v6_gateway=NONE")
             .expect("a snapshot without IPv6");
         assert_eq!(lost.v6_gateway, None, "`none` is how the field goes away");
         // A typo is refused, not read as "no IPv6": guessing here is how a
         // snapshot ends up claiming a v6 network that the machine does not have.
         for bad in [
-            "gateway=192.168.3.1,ifindex=6,v6_gateway=nonsense",
-            "gateway=192.168.3.1,ifindex=6,v6_gateway=",
-            "gateway=192.168.3.1,ifindex=6,v6_gateway=192.168.3.1",
+            "gateway=192.0.2.1,ifindex=42,v6_gateway=nonsense",
+            "gateway=192.0.2.1,ifindex=42,v6_gateway=",
+            "gateway=192.0.2.1,ifindex=42,v6_gateway=192.0.2.1",
         ] {
             assert!(parse_force(bad).is_err(), "{bad} must not be accepted");
         }
@@ -6293,10 +6293,10 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// so both halves of the move are a rebind.
     #[test]
     fn a_network_that_only_gains_or_loses_ipv6_has_still_moved() {
-        let home = shape("192.168.3.1", 6, "192.168.3.0/24", &["192.168.3.1"]);
+        let home = shape("192.0.2.1", 42, "192.0.2.0/24", &["192.0.2.1"]);
         let gained = NetSnapshot {
             v6_gateway: Some(
-                "fe80::8a81:b9ff:fead:26f3"
+                "fe80::1234"
                     .parse()
                     .expect("a v6 router"),
             ),
@@ -6404,15 +6404,15 @@ default            192.168.3.1        UGScg                 en0       \n\
         let refresh_route = Installed {
             dst: node,
             len: 32,
-            ifindex: 6,
-            gateway: Some("192.168.3.1".parse().expect("a router")),
+            ifindex: 42,
+            gateway: Some("192.0.2.1".parse().expect("a router")),
         };
         // The same interface, a different router: the only difference between the two
         // routes is the gateway, which is exactly what a destination check cannot see.
         let target = ExemptTarget {
-            gateway: "192.168.3.99".parse().expect("a router"),
-            ifindex: 6,
-            subnet: Some(("192.168.3.0".parse().expect("a network"), 24)),
+            gateway: "192.0.2.99".parse().expect("a router"),
+            ifindex: 42,
+            subnet: Some(("192.0.2.0".parse().expect("a network"), 24)),
 
         v6_gateway: None,
         };
@@ -6423,8 +6423,8 @@ default            192.168.3.1        UGScg                 en0       \n\
                 route: Installed {
                     dst: node,
                     len: 32,
-                    ifindex: 6,
-                    gateway: Some("192.168.3.99".parse().expect("a router")),
+                    ifindex: 42,
+                    gateway: Some("192.0.2.99".parse().expect("a router")),
                 },
                 required: false,
             }]
@@ -6454,8 +6454,8 @@ default            192.168.3.1        UGScg                 en0       \n\
         let stale = Installed {
             dst: "10.12.0.53".parse().expect("an address"),
             len: 32,
-            ifindex: 6,
-            gateway: Some("192.168.3.1".parse().expect("a router")),
+            ifindex: 42,
+            gateway: Some("192.0.2.1".parse().expect("a router")),
         };
         let target = ExemptTarget {
             gateway: "10.12.0.1".parse().expect("a router"),
@@ -6480,46 +6480,46 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// otherwise move the pin off the real router and delete the real exemptions.
     #[test]
     fn a_forced_snapshot_must_be_on_the_link_the_machine_is_using() {
-        let home = shape("192.168.3.1", 6, "192.168.3.0/24", &["192.168.3.1"]);
+        let home = shape("192.0.2.1", 42, "192.0.2.0/24", &["192.0.2.1"]);
         // Another router address on the same link: legal, and what the acceptance uses.
-        let synthetic = shape("192.168.3.99", 6, "192.168.3.0/24", &["192.168.3.99"]);
+        let synthetic = shape("192.0.2.99", 42, "192.0.2.0/24", &["192.0.2.99"]);
         assert_eq!(force_rejected(&synthetic, &home, true), None);
 
         // A router from a network this machine is not on: refused, naming both the
         // router and the link it is not on.
-        let elsewhere = parse_force("gateway=10.12.0.1,ifindex=6,subnet=10.12.0.0/24")
+        let elsewhere = parse_force("gateway=10.12.0.1,ifindex=42,subnet=10.12.0.0/24")
             .expect("well-formed, just elsewhere");
         let why = force_rejected(&elsewhere, &home, true)
             .expect("another network's router is not a way out");
         assert!(
-            why.contains("10.12.0.1") && why.contains("192.168.3.0/24"),
+            why.contains("10.12.0.1") && why.contains("192.0.2.0/24"),
             "{why}"
         );
 
         // An interface the kernel does not know is refused rather than guessed at.
-        let other_interface = shape("192.168.3.99", 99, "192.168.3.0/24", &[]);
+        let other_interface = shape("192.0.2.99", 99, "192.0.2.0/24", &[]);
         let why = force_rejected(&other_interface, &home, false).expect("no such interface");
         assert!(why.contains("99"), "{why}");
 
         // A subnet wider than the link, or one that does not contain the router it
         // names, would let the swap claim `Covered` for addresses the link does not
         // carry: refused like any other off-link value.
-        let supernet = parse_force("gateway=192.168.3.99,ifindex=6,subnet=192.168.0.0/16")
+        let supernet = parse_force("gateway=192.0.2.99,ifindex=42,subnet=192.0.0.0/16")
             .expect("well-formed, just wider");
         let why = force_rejected(&supernet, &home, true).expect("a wider subnet is not the link");
-        assert!(why.contains("192.168.0.0/16"), "{why}");
-        let astray = parse_force("gateway=192.168.3.99,ifindex=6,subnet=192.168.3.128/25")
+        assert!(why.contains("192.0.0.0/16"), "{why}");
+        let astray = parse_force("gateway=192.0.2.99,ifindex=42,subnet=192.0.2.128/25")
             .expect("well-formed, just elsewhere in the link");
         let why = force_rejected(&astray, &home, true).expect("the router is outside that subnet");
-        assert!(why.contains("192.168.3.99"), "{why}");
+        assert!(why.contains("192.0.2.99"), "{why}");
         // The same link, a subnet of it, router inside: allowed, and the narrower
         // subnet only makes the `Covered` claims smaller.
-        let carved = parse_force("gateway=192.168.3.99,ifindex=6,subnet=192.168.3.64/26")
+        let carved = parse_force("gateway=192.0.2.99,ifindex=42,subnet=192.0.2.64/26")
             .expect("well-formed");
         assert_eq!(force_rejected(&carved, &home, true), None);
         // A snapshot with no subnet at all: the message names the missing field rather
         // than printing an empty one.
-        let bare = parse_force("gateway=192.168.3.99,ifindex=6").expect("well-formed, just bare");
+        let bare = parse_force("gateway=192.0.2.99,ifindex=42").expect("well-formed, just bare");
         let why = force_rejected(&bare, &home, true).expect("nothing to check it against");
         assert!(why.contains("needs subnet"), "{why}");
         assert!(!why.contains("-/0"), "{why}");
@@ -6549,13 +6549,13 @@ default            192.168.3.1        UGScg                 en0       \n\
         let node = Installed {
             dst: "203.0.113.9".parse().expect("an address"),
             len: 32,
-            ifindex: 6,
-            gateway: Some("192.168.3.1".parse().expect("a router")),
+            ifindex: 42,
+            gateway: Some("192.0.2.1".parse().expect("a router")),
         };
         let router = Installed {
-            dst: "192.168.3.99".parse().expect("a router"),
+            dst: "192.0.2.99".parse().expect("a router"),
             len: 32,
-            ifindex: 6,
+            ifindex: 42,
             gateway: None,
         };
         let owned = [node, router];
@@ -6581,11 +6581,11 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// ground out from under every exempt address, so those routes have to be adopted.
     #[test]
     fn a_route_the_table_already_had_is_adopted_rather_than_deleted() {
-        let network: Ipv4Addr = "192.168.3.0".parse().expect("a network");
-        let router: Ipv4Addr = "192.168.3.1".parse().expect("a router");
+        let network: Ipv4Addr = "192.0.2.0".parse().expect("a network");
+        let router: Ipv4Addr = "192.0.2.1".parse().expect("a router");
         let target = ExemptTarget {
             gateway: router,
-            ifindex: 6,
+            ifindex: 42,
             subnet: Some((network, 24)),
 
         v6_gateway: None,
@@ -6628,7 +6628,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         let stale = Installed {
             dst: "203.0.113.7".parse().expect("an address"),
             len: 32,
-            ifindex: 6,
+            ifindex: 42,
             gateway: Some(IpAddr::V4(router)),
         };
         let with_stale: Vec<Installed> = old_path.iter().chain([stale].iter()).copied().collect();
@@ -6648,7 +6648,7 @@ default            192.168.3.1        UGScg                 en0       \n\
     /// `NoChange` — the one plan that would otherwise never ask again.
     #[test]
     fn a_swap_that_ran_out_of_lookup_budget_owes_the_quiet_tick_a_second_ask() {
-        let here = shape("192.168.3.1", 6, "192.168.3.0/24", &["192.168.3.1"]);
+        let here = shape("192.0.2.1", 42, "192.0.2.0/24", &["192.0.2.1"]);
         assert!(
             matches!(plan(&here, &here), Plan::NoChange),
             "the tick that owes the ask is the one that sees no move"
@@ -6686,17 +6686,17 @@ default            192.168.3.1        UGScg                 en0       \n\
         let on_link = Installed {
             dst: "203.0.113.10".parse().expect("an address"),
             len: 32,
-            ifindex: 6,
-            gateway: Some("192.168.3.99".parse().expect("a router")),
+            ifindex: 42,
+            gateway: Some("192.0.2.99".parse().expect("a router")),
         };
         let retired = Installed {
-            gateway: Some("192.168.3.1".parse().expect("a router")),
+            gateway: Some("192.0.2.1".parse().expect("a router")),
             ..on_link
         };
         let target = ExemptTarget {
-            gateway: "192.168.3.99".parse().expect("a router"),
-            ifindex: 6,
-            subnet: Some(("192.168.3.0".parse().expect("a network"), 24)),
+            gateway: "192.0.2.99".parse().expect("a router"),
+            ifindex: 42,
+            subnet: Some(("192.0.2.0".parse().expect("a network"), 24)),
 
         v6_gateway: None,
         };

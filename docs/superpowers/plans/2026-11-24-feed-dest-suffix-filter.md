@@ -149,7 +149,7 @@ function syncFeedFilters(){
 | B | 选中 apex | 匹配 `app.example.com` 与 `api.app.example.com`；**不**匹配 `evilapp.example.com` |
 | C | 只观察到 `api.app.example.com`（无更深主机） | 无「（含子域）」标记；选中后不匹配 `x.api.app.example.com` |
 | C2 | 再观察到 `x.api.app.example.com` | `api.app.example.com` 变「（含子域）」，选中后匹配 `x.api.app.example.com` |
-| D | 观察到 IP `104.16.219.232` | 无标记；选中后只匹配该 IP |
+| D | 观察到 IP `192.0.2.10` | 无标记；选中后只匹配该 IP |
 | E | 先选中 apex，之后子域才出现 | 同一次渲染即匹配到子域，无需重选 |
 | F | apex 行 35 秒被淘汰、子域行仍在 | 下拉里 apex 选项仍在且仍选中（带「（含子域）」），列表仍显示子域行 |
 | G | 叠加应用过滤 | 应用 AND 目的，互不干扰 |

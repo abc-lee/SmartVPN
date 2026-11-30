@@ -464,7 +464,7 @@ mod tests {
     fn an_ipv6_entry_survives_the_round_trip() {
         let journal = TempJournal::new("ipv6");
         let entries = [
-            v6_host("2400:3200::1", "fe80::8a81:b9ff:fead:26f3"),
+            v6_host("2001:db8::1", "fe80::1234"),
             Entry {
                 dst: "8000::".parse::<IpAddr>().expect("v6 dst"),
                 len: 1,
@@ -493,7 +493,7 @@ mod tests {
             dst: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
             len: 32,
             dev: "en0".to_string(),
-            gateway: Some(IpAddr::V6("fe80::8a81:b9ff:fead:26f3".parse().expect("a v6 router"))),
+            gateway: Some(IpAddr::V6("fe80::1234".parse().expect("a v6 router"))),
         };
         let err = delete_route(&mixed).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -509,19 +509,19 @@ mod tests {
         std::fs::create_dir_all(journal.0.parent().expect("parent")).expect("dir");
         std::fs::write(
             &journal.0,
-            br#"[{"dst":"203.0.113.9","len":32,"dev":"en0","gateway":"192.168.3.1"}]"#,
+            br#"[{"dst":"203.0.113.9","len":32,"dev":"en0","gateway":"192.0.2.1"}]"#,
         )
         .expect("write");
         assert_eq!(
             read_at(&journal.0).expect("read"),
-            vec![host([203, 0, 113, 9], [192, 168, 3, 1])]
+            vec![host([203, 0, 113, 9], [192, 0, 2, 1])]
         );
     }
 
     #[test]
     fn a_recorded_route_is_the_one_the_next_start_deletes() {
         let journal = TempJournal::new("round-trip");
-        let recorded = host([203, 0, 113, 9], [192, 168, 3, 1]);
+        let recorded = host([203, 0, 113, 9], [192, 0, 2, 1]);
         let capture = Entry {
             dst: IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)),
             len: 1,
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn a_route_whose_delete_fails_stays_recorded() {
         let journal = TempJournal::new("failure");
-        let stubborn = host([203, 0, 113, 9], [192, 168, 3, 1]);
+        let stubborn = host([203, 0, 113, 9], [192, 0, 2, 1]);
         write_at(&journal.0, std::slice::from_ref(&stubborn)).expect("write");
         let notes = sweep_at(&journal.0, None, &mut |_| {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "not ours"))
@@ -565,8 +565,8 @@ mod tests {
     #[test]
     fn the_deadline_leaves_the_rest_recorded() {
         let journal = TempJournal::new("deadline");
-        let first = host([203, 0, 113, 9], [192, 168, 3, 1]);
-        let second = host([203, 0, 113, 10], [192, 168, 3, 1]);
+        let first = host([203, 0, 113, 9], [192, 0, 2, 1]);
+        let second = host([203, 0, 113, 10], [192, 0, 2, 1]);
         write_at(&journal.0, &[first.clone(), second.clone()]).expect("write");
         // Already past: no delete is attempted, so nothing is lost.
         let deadline = Instant::now();
@@ -583,8 +583,8 @@ mod tests {
     #[test]
     fn forgetting_one_route_leaves_the_others() {
         let journal = TempJournal::new("forget");
-        let kept = host([203, 0, 113, 9], [192, 168, 3, 1]);
-        let deleted = host([203, 0, 113, 10], [192, 168, 3, 1]);
+        let kept = host([203, 0, 113, 9], [192, 0, 2, 1]);
+        let deleted = host([203, 0, 113, 10], [192, 0, 2, 1]);
         write_at(&journal.0, &[kept.clone(), deleted.clone()]).expect("write");
         // The relay's own clean teardown path, without the machine directory.
         let mut entries = read_at(&journal.0).expect("read");

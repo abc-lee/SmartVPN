@@ -1,5 +1,7 @@
 # SmartVPN 开发历史与验收记录
 
+> **隐私说明：** 本文历史真机记录中的真实主机名、IP、服务商名与配额已归一化为文档/合成值；保留行为、时序和判定语义，不是原始抓包。
+
 > **当前：v0.3.2 B-003 遥测修复已合并并上线；live PID `9372`（`0.3.2`），`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
@@ -20,7 +22,7 @@
 
 | 能力 | 状态 | 证据 |
 |---|---|---|
-| 解析快柠檬订阅（trojan 节点、组、规则、账号元数据） | ✅ | 全部真节点解析成功，伪节点→元数据 |
+| 解析 Clash/Mihomo 订阅（trojan 节点、组、规则、账号元数据） | ✅ | 全部真节点解析成功，伪节点→元数据 |
 | 抓取/刷新调度（5min、120s 地板、退避、last-known-good） | ✅ | 12 个单测 |
 | trojan 客户端（SHA224 + TLS + CONNECT） | ✅ | 真节点 350ms 取 204 |
 | 本机连接表（进程名、5 元组、状态，含 IPv4+IPv6 TCP/UDP） | ✅ | 真机 165 条连接；IPv6 表已接入 |
@@ -243,23 +245,23 @@ curl -X POST "http://127.0.0.1:<端口>/api/reload" \
 ```
 ok=true proxied_ok=16 direct_ok=16285 rejected=0 cleanup_ok=true
 captured 48542 / accepted 16303
-分流: 命中 GEOIP: CN -> direct（百度 101.73.110.175:443）
+分流: 命中 GEOIP: CN -> direct（示例站点 198.51.100.10:443）
 清理: adapters=0 routes=0
 ```
 
 - **`cn-cidr.txt` 现在随二进制内嵌**（`include_bytes!`），首次启动写入 `%LOCALAPPDATA%\SmartVPN\cn-cidr.txt`；
   文件存在时仍然以磁盘为准，可随时替换。没有这张表时 `GEOIP: CN -> direct` 永远不命中，国内流量会被静默塞进隧道。
-- **IPv6 按原路直出，不接管**（2026-11-22 决定）：接管期间 `curl -6 https://www.baidu.com` 两次都是 200，
+- **IPv6 按原路直出，不接管**（2026-11-22 决定）：接管期间 `curl -6 https://alternate.example.test` 两次都是 200，
   而 v4 只有刚装好路由那一瞬间会失败（旧 socket 保留原下一跳），随后正常。WFP 过滤层是 `ALE_AUTH_CONNECT_V4`，
   路由也只加 IPv4 半默认，所以 v6 既不进隧道也不被拦。界面徽章在接管时显示「引擎运行中 · IPv6 直通」。
-  （注意 `ipv6.google.com` 在无接管时也返回 000，不能用来判断接管行为，要用百度这类可达站点。）
+  （注意 `ipv6.example.test` 在无接管时也返回 000，不能用来判断接管行为，要用示例站点这类可达站点。）
 - 直连测法有讲究：接管生效前发起的 curl 不会被抓到（旧 socket 保留原下一跳），
   要在接管装上之后再发请求。
 
 - IPv4 数据面走通：28 条流判定 `Tunnel(0)`，假节点回复正常。
 - 清理干净：`cleanup_ok=true`，事后 0 路由 / 0 网卡。
 - **`direct_ok=0` 的原因是 IPv6**：接管只装了 IPv4 半默认路由（`0.0.0.0/1`、`128.0.0.0/1`），
-  而 baidu 走 ``[2408:...]:80/443``，根本不经隧道。要真正做到"全量"，需要同时接管 IPv6
+  而 alternate.example.test 走 ``[2001:db8:...]:80/443``，根本不经隧道。要真正做到"全量"，需要同时接管 IPv6
   （`::/1`、`8000::/1` 并把 `::1` 钉在回环），或者明确声明只接管 IPv4。
 - `routes` 删除现在按接口索引（`route delete … if <idx>`），并只清 `SmartVPN*` 适配器上的路由，
   不会误删 Clash/mihomo 的同类前缀。
@@ -277,7 +279,7 @@ captured 48542 / accepted 16303
 
 实测（提权 `serve --tun --fake-node`）：`/api/connections` 出现
 `203.0.113.30:443 → api.example.com`、`203.0.113.31:80 → cdn.example.com`。
-反向 DNS 不可用（`221.204.73.160 → ...adsl-pool.sx.cn`，且每次 4 秒），没有采用。
+反向 DNS 不可用（`192.0.2.53 → ...adsl-pool.example.invalid`，且每次 4 秒），没有采用。
 
 ### 为什么其他 VPN 不用管理员（2026-11-22）
 
@@ -362,7 +364,7 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
   「保存地址」+「重新获取订阅」。`GET /api/subscription` **只回掩码**（`https://host/…`），
   完整地址不落日志、不回显；`PUT` 校验 http(s) 并重置 10 分钟节流（换供应商不该被旧节奏挡住）；
   `POST /api/subscription/refresh` 只置标志，由持有节流器的循环真去取，取完自动再跑一轮全量探测。
-- 探测失败先重试一次（换 `www.gstatic.com` 目标），仍失败才算不通——避免一次抖动就把节点停用。
+- 探测失败先重试一次（换 `static.example.test` 目标），仍失败才算不通——避免一次抖动就把节点停用。
 - 面板不再把展开后的 58 个名字写回文件：`GET /api/nodegroups` 带 `all` 标记，页面 PUT 时对
   “全部节点”的组发送 `members: []`，所以改排序/阈值不会把订阅钉死在当时那批节点上。
 - 探测**不是定时轮询**：只在启动一次、刷新订阅一次、真实流失败后（≥15 秒限流）各一轮；空闲时
@@ -451,7 +453,7 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
   线程要等满预算（一小时），`join` 卡住、路由留在机器上——这正是“退出后 IPv4 仍被劫持”。
 - 收尾有界：relay 10 秒不退出就强制 `repair()`；最后 `std::process::exit(0)`，避免 Runtime drop 等
   不可取消的 `spawn_blocking`（托盘消息循环）而永不退出。
-- 实测：托盘引擎与无托盘引擎都在 `/api/quit` 后 1 秒内进程消失、两条 `/1` 路由归零，`bing` 302。
+- 实测：托盘引擎与无托盘引擎都在 `/api/quit` 后 1 秒内进程消失、两条 `/1` 路由归零，`alternate.example.test` 302。
 
 ### IPv6 接管（2026-11-22 实测）
 
@@ -459,7 +461,7 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
 - MTU 1280：smoltcp 在 `Medium::Ip` 下会丢弃超过接口 MTU 的 v6 出站包，而 TUN 侧收不到 ICMPv6，PMTUD 无从工作。
 - v6 canary 拨号到自家 `/64` 内的 `fd00:53::2:80`：只有真的进了 TUN 才能完成握手；失败只回滚 v6，不影响 v4。`SMARTVPN_V6_CANARY=off|<addr:port>` 可关或改用真实目标。
 - 直连 v6 的出口也 pin（`IPV6_UNICAST_IF`，索引用主机字节序），否则直连会绕回自己的 netstack。
-- 实测：v6 请求 `[2606:4700:3031::6815:2d3a]:443` 出现在轨迹里并走节点（`tw-example-2`），TLS 0.97s、首字节 1.6s；`/api/quit` 后进程、v4/v6 路由、v6 地址、适配器全部归零；`taskkill /F` 后同样为 0，`repair` 报 `Z left = 0`。
+- 实测：v6 请求 `[2001:db8::10]:443` 出现在轨迹里并走节点（`tw-example-2`），TLS 0.97s、首字节 1.6s；`/api/quit` 后进程、v4/v6 路由、v6 地址、适配器全部归零；`taskkill /F` 后同样为 0，`repair` 报 `Z left = 0`。
 - 规则：`IP-CIDR` 支持 v6 且不跨族匹配，非法前缀在解析期报错；`GEOIP: CN` 对 v6 明确为假（表只有 v4）。
 
 ### IPv6 直连：能通，但出境丢包极高（2026-11-22 更正）
@@ -491,15 +493,15 @@ GUI 自己不提权，只是这个服务的客户端。系统代理型 VPN 更�
 | `25c4b8e` | 轨迹与统计：`Trace.smart = {entry, decision}`；`Runtime` 单独计 `smart_hits`，不进 `unmatched`/`stage:entry`；轨迹行带 `smart` |
 | `05abaa2` | 页面只读「智能路由」卡（lane 第一个子元素）：域名、状态、方法、间隔、命中数；空态提示 |
 | `389e153` | `/api/runtime` 返回完整 200 条轨迹环（原来只切 40 条） |
-| `0686fd9` | `sv-net/src/resolve.rs`：A/AAAA 查询（多解析来源、CNAME 一跳、v4 pin）、候选并行测速、缓存 60s 下限/300s 上限；仅在 `force_v4`/`force_v6` + 有域名时替换直连目标。真机已验证：baidu→v4 `110.242.70.57`（4 候选/15ms）、v6 `2408:…:7ebc`（2 候选/17ms） |
+| `0686fd9` | `sv-net/src/resolve.rs`：A/AAAA 查询（多解析来源、CNAME 一跳、v4 pin）、候选并行测速、缓存 60s 下限/300s 上限；仅在 `force_v4`/`force_v6` + 有域名时替换直连目标。真机已验证：alternate.example.test→v4 `198.51.100.20`（4 候选/15ms）、v6 `2001:db8::20`（2 候选/17ms） |
 | `90d28b4` | `PUT /api/smart`：`sv-smart::prepare_for_write` 纯校验（版本/组/64 上限/去重/裸主机名/间隔下限/强制族必须手动/字面 IP 解析器/HTTP 模板），原子写；GET 增加无损 `smart` 基座与 `smart_problem` |
 | `03a5df3` | `sv_smart::Window`：5 分钟被动窗口（边界含 300s、64 条上限、中位拨号、失败/截断占比）；`summary` 必须带阈值，和 `verdict` 同一口径 |
 | `1739c8b` | 主动探测调度：每域名按 `interval_s`±10% 抖动、≥60s、并发 4；tcp/tls/http；失败=慢、无地址=缺席、不可 pin/接管未就绪=inconclusive 不投票；**只在 `apply()` 提交迁移时**合并写盘（否则 2s 热加载会把 pending/streak 冲掉） |
-| `e4658dc` | 页面配置弹窗：节点组、解析来源、域名行（方法/间隔/状态/手动/删除）、行内 400 错误、保存后刷新卡片；真机走通「添加 baidu force_v4 → 2s 热加载生效 → 删除 → 空态」 |
+| `e4658dc` | 页面配置弹窗：节点组、解析来源、域名行（方法/间隔/状态/手动/删除）、行内 400 错误、保存后刷新卡片；真机走通「添加 alternate.example.test force_v4 → 2s 热加载生效 → 删除 → 空态」 |
 
 ### 做完验证（§13）
 
-- 自动迁移实测：`www.google.com` 两族直连都不通 → 两轮后 `free → tunnel`，`generation=1` 落盘，用户字段不变，卡片无「手动」徽章。
+- 自动迁移实测：`service.example.test` 两族直连都不通 → 两轮后 `free → tunnel`，`generation=1` 落盘，用户字段不变，卡片无「手动」徽章。
 - `pin` 不再恒为 null：探测把实际拨通地址/来源/耗时写进去；`tunnel` 清空，`free` 取更快族。
 - 卡片每行显示最近一次两族结论（快/慢/无地址/不可信）与当前出口。
 - 被动闭环实测：3 次被墙流量 → `samples 6 / triggers 1` → 探测执行 → `free→tunnel`。
@@ -540,18 +542,18 @@ CNAME 只跟一跳；有物理 pin 时跳过 v6 解析器；系统解析器路�
 ### 当前运行时事实
 
 - 引擎运行的是**当前代码**（主动探测 + 被动窗口 + 触发 + 测试按钮 + 模式下拉）。
-- `smart.json` **有用户自己加的 `github.com` 条目**（`state: free`、`manual: false`）——不要再用"还原为空"覆盖它。
+- `smart.json` **有用户自己加的 `service.example.test` 条目**（`state: free`、`manual: false`）——不要再用"还原为空"覆盖它。
 - 面板地址每次重启都变，以 `%LOCALAPPDATA%\SmartVPN\panel.url` 为准；根路径现在直接服务控制台。
 - 卡片上的 `命中 / 直连 / 隧道 / 无域名` 都是**进程内累计**，重启归零；`无域名` 只在至少有一个配置条目时增长（UDP 不经过中继，只算 TCP 流）。
 - hosts 里的手工行 `203.0.113.9 api.app.example.com` **已删除**（备份 `hosts.smartvpn-<timestamp>.bak`）。
-- `smart.json` 目前只有 `github.com`（`free`）。`app.example.com` / `api.app.example.com` **不再由智能路由管理**；两者实测仍可直连（`/v1/models` 401、apex 200，apex 偶尔 10s）。因为条目现在**只接受确切主机名**，若要接管子域必须逐个添加（例如 `api.app.example.com`）。
+- `smart.json` 目前只有 `service.example.test`（`free`）。`app.example.com` / `api.app.example.com` **不再由智能路由管理**；两者实测仍可直连（`/v1/models` 401、apex 200，apex 偶尔 10s）。因为条目现在**只接受确切主机名**，若要接管子域必须逐个添加（例如 `api.app.example.com`）。
 - 手动语义：手动 `force_v4/v6` 只探该族、不投票，但仍会被"变慢"提前触发；**手动隧道不探测**（自动推导的隧道继续探测以便恢复）。
 - 匹配：`NAME_IPS`（IP→域名，30 分钟 TTL）仍可能把同一 CDN IP 的其他站点归到已学名字上，命中只决定走向，不改变实际连接目标。
 ## 十六、订阅自动拉取与流量读数（2026-11-23 晚）
 
 - **自动拉取恢复为产品默认**：`subscription.url` 由面板维护；`seed_from_cache` 按缓存年龄决定 `next_at`（间隔 1 小时）。启动时缓存 >1 小时立即拉取，运行中满 1 小时再拉；失败路径仍是 600s 短重试。`SMARTVPN_FETCH=0` 可关闭自动拉取（测试/离线）。
 - **真机**：缓存 2.5 小时 → 启动即拉取（`sub-cache.yaml` mtime 22:28:12，节点 75→74，无错误），`/api/state.next_refresh_s=3574`（约 1 小时后）。
-- **流量读数**：`/api/subscription.traffic` 暴露 `left/total/expires_in_days/reset_day`；面板第一行「应用」按钮前显示 `流量 120.0G / 200.0G · 123 天到期`（剩余 <15% 变红）。数据来自订阅里的「流量重置」说明行，不额外请求。
+- **流量读数**：`/api/subscription.traffic` 暴露 `left/total/expires_in_days/reset_day`；面板第一行「应用」按钮前显示 `流量 <已用流量>/<总流量> · <剩余天数> 天到期`（剩余 <15% 变红）。数据来自订阅里的「流量重置」说明行，不额外请求。
 
 ## 十五、节点排序与当前节点判定重写（2026-11-24）
 
@@ -577,7 +579,7 @@ CNAME 只跟一跳；有物理 pin 时跳过 v6 解析器；系统解析器路�
 - DNS 缓存键加入解析器指纹（改解析器立即生效，不再等 60–300s TTL），并清理过期项。
 - 测试隔离：发布全局快照的测试统一先拿提示通道锁，修复偶发红与自锁死锁。
 
-真机证据：`http://example.com/` → port 80、tls=false、fast；`https://example.com:80/` → 建连后失败；`https://www.baidu.com:8443/` → 报告 8443 且无法建连；`https://www.baidu.com/s?wd=1` → 443/TLS/fast；host 不符与 `ftp://` → 400；`tcp`+URL → 归一化为空、443/TLS；`HTTPS://` → 接受并 443/TLS。解析器列表切换后测试来源立即随之变化。
+真机证据：`http://example.com/` → port 80、tls=false、fast；`https://example.com:80/` → 建连后失败；`https://alternate.example.test:8443/` → 报告 8443 且无法建连；`https://alternate.example.test/s?wd=1` → 443/TLS/fast；host 不符与 `ftp://` → 400；`tcp`+URL → 归一化为空、443/TLS；`HTTPS://` → 接受并 443/TLS。解析器列表切换后测试来源立即随之变化。
 
 ## 十三、压缩前快照（2026-11-23 晚）
 
@@ -594,9 +596,10 @@ CNAME 只跟一跳；有物理 pin 时跳过 v6 解析器；系统解析器路�
 
 ### 当前运行时
 
+- 以下真机证据中的主机名、IP 与 CDN 名称已归一化为文档/合成值；保留测量语义，不是原始抓包。
 - 引擎重启后复用 `engine.json` 的 `port`/`token`（`cf4c80a`）：`pid` 会变，`port`/`token`/`panel.url` 不变，已开标签页 2 秒内自行恢复；显式 `--port` 仍优先，端口绑不上才退回随机。
-- `smart.json`：仅 `github.com`（`free`，auto），pin `20.247.166.64`；
-- hosts 托管段：`20.247.166.64	github.com` 一条；
+- `smart.json`：仅 `service.example.test`（`free`，auto），pin `192.0.2.10`；
+- hosts 托管段：`192.0.2.10	service.example.test` 一条；
 - 桌面残留一个模态错误框 pid 26080（`错误: …smartvpn.exe`，来自重建期间重复启动），杀不掉，需手动 Esc/确定。
 
 ### 未闭环（下一会话从这些开始）
@@ -615,16 +618,16 @@ CNAME 只跟一跳；有物理 pin 时跳过 v6 解析器；系统解析器路�
 基线（无托管段）sha：`3e9feafa1eecb71c5f7412c42d180d4f17b5a97d9f7bf4521733afde77c5ee78`
 
 - **启动即刻重建（排除首轮探测的干扰）**：把 `next_check_ms` 推到 10 分钟后重启；托管段在 **7.26 秒**出现，且同一时刻 `/api/smart.probe == null`（首轮探测根本没跑），`hosts.written=1`——证明写入来自启动重建，而不是探测。
-- **free 写最优地址**：`github.com` → `57.155.223.240`；`GetHostAddresses('github.com')` 只返回该条；HTTPS 200（证书对 github.com 有效，属 Fastly 承载，不是污染答案）。
-- **强制族**：临时加 `www.baidu.com` 强制 v4 → 5 秒内写入 `110.242.70.57`；删除条目后托管段只剩 `github.com`，baidu 解析恢复正常多地址。
+- **free 写最优地址**：`service.example.test` → `198.51.100.10`；`GetHostAddresses('service.example.test')` 只返回该条；HTTPS 200（证书对 service.example.test 有效，属示例 CDN 承载，不是污染答案）。
+- **强制族**：临时加 `alternate.example.test` 强制 v4 → 5 秒内写入 `198.51.100.20`；删除条目后托管段只剩 `service.example.test`，alternate 解析恢复正常多地址。
 - **退出清理**：`POST /api/quit` → 进程 0、托管段消失、sha 回到基线。
 - **单下拉**：真实页面每行 `select.sm-choice` 恰好 1 个、无 `sm-state/sm-mode/sm-manual`、选项序列 `auto,v4,v6,tunnel`；卡片显示 `hosts 钉住 <ip>`（无“出口”误导）。
 - **实时字节**：下载期间 `/api/runtime.live` 与 totals 同步增长（采样 91KB→1.6MB/10s）。
-- **族互换**：`www.baidu.com` 强制 v6 → 5 秒写入 `2408:871a:…:3fbc`，`GetHostAddresses` 只返回该 AAAA；切强制 v4 → 45 秒后托管段变为 `110.242.69.21`，解析只返回该 A。
-- **手动隧道停探**：`www.baidu.com` 设为手动隧道后等待 130 秒，`probe.at_ms` 完全不变（自动隧道仍会探测，由单测覆盖）。
-- **当前线上**：`github.com` 为自动 `free`，pin `20.247.166.64`（探测 135ms），托管段只有这一条。
+- **族互换**：`alternate.example.test` 强制 v6 → 5 秒写入 `2001:db8::20`，`GetHostAddresses` 只返回该 AAAA；切强制 v4 → 45 秒后托管段变为 `198.51.100.21`，解析只返回该 A。
+- **手动隧道停探**：`alternate.example.test` 设为手动隧道后等待 130 秒，`probe.at_ms` 完全不变（自动隧道仍会探测，由单测覆盖）。
+- **当前线上**：`service.example.test` 为自动 `free`，pin `192.0.2.10`（探测 135ms），托管段只有这一条。
 
-已知限制：解析来源为空时使用系统解析器（本机解析可被污染）。当前 `github.com` 实测为真实地址（证书有效），但"把单一系统解析结果直接写 hosts"仍是风险面；后续可选：要求至少两个来源一致，或对 443 做证书校验后再钉。
+已知限制：解析来源为空时使用系统解析器（本机解析可被污染）。当前 `service.example.test` 的归一化实测记录为可验证地址（证书有效），但"把单一系统解析结果直接写 hosts"仍是风险面；后续可选：要求至少两个来源一致，或对 443 做证书校验后再钉。
 
 ### 关键命令
 
@@ -652,7 +655,7 @@ target\release\smartvpn.exe repair
 
 ### 环境事实（别再猜）
 
-- 本机 DNS 被污染：`nslookup www.google.com 114.114.114.114` → `104.244.42.197`（Twitter 段）/`2001::1`。
+- 本机 DNS 被污染：`nslookup service.example.test 192.0.2.53` → `198.51.100.53`（Twitter 段）/`2001:db8::53`。
   所以“google 打不开”多半是 DNS，不是规则；隧道按域名 CONNECT 可绕开。
 - 代理/系统代理已移除（用户明确：我们做路由/转发，不做代理），`ProxyEnable=0`。
 - 订阅：`%PROGRAMDATA%\SmartVPN\sub-cache.yaml`（58 节点，真实）。不要自动拉订阅。
@@ -731,7 +734,7 @@ target\release\smartvpn.exe repair
 
 - 引擎 pid 15616，端口 56269；`tun=true`、`syn_dropped=0`、`rx_dropped=0`。
 - `/api/selection`：`phase=ready`，三组 `selected=hk-example-1`（证据来自探测轮，canary 也会写 note_ok）。
-- 配置：smart.json 三个域名（`github.com` free、`app.example.com`/`api.app.example.com` force_v4），hosts 托管段按探测重建。
+- 配置：smart.json 三个域名（`service.example.test` free、`app.example.com`/`api.app.example.com` force_v4），hosts 托管段按探测重建。
 
 ### 本轮真机证据
 
@@ -775,8 +778,8 @@ target\release\smartvpn.exe repair
 
 - `master` 工作区干净；无 remote、无 tag。
 - 最近提交：质量审计修复 `b73e843`、`51c69d8`；安全清洗 `1063bcb`；恢复公开服务商名 `0a93b63`；策略组场景说明 `7015c66`；压缩前快照 `658c63d`。
-- 私有仓库已推送：**https://github.com/abc-lee/SmartVPN**（PRIVATE，默认分支 `master`）。
-- 推送内容为清洗后的 `E:/tools/smartVPN-public`（单提交，99 个文件，作者 `abc-lee <abclilei@gmail.com>`，无旧历史/tag/运行配置），不是原仓库。
+- 私有仓库已推送：**https://github.com/example/SmartVPN**（PRIVATE，默认分支 `master`）。
+- 推送内容为清洗后的分发树本地副本（单提交，99 个文件，作者 `example-user <example-user@example.com>`，无旧历史/tag/运行配置），不是原仓库。
 - 决策：原仓库历史仍含旧订阅 token、节点密码和旧作者身份，因此**不推原仓库**；Mac 适配从私有仓库 clone 后开 `macos` 分支。两边稳定后直接把该私有仓库转为 public。
 
 ### 本轮完成
@@ -785,7 +788,7 @@ target\release\smartvpn.exe repair
 - 首次启动：ProgramData 确定性种子（CN 直连 / ANY tunnel / default tunnel）；旧 LOCALAPPDATA 不再抢首次启动；旧 policy.txt 先迁移。
 - 桌面体验：智能路由窗口可拖动/缩放、域名列表独立滚动；探测间隔按分钟（默认 10）。
 - 质量审计：watcher 串组、GET policy 覆盖、tun-relay 默认组、reload/PUT 改组、CN 空表、配置锁、订阅 URL 校验、失败退出码等全部修复。
-- 安全审计：当前树已去除真实订阅/节点凭据、邮箱、IP、节点名、配额、内部域名、本机路径；`快柠檬`作为公开服务商名保留。
+- 安全审计：当前树已去除真实订阅/节点凭据、邮箱、IP、节点名、配额、内部域名、本机路径；订阅服务商名已泛化。
 - 引擎运行：pid 25604，`tun=true`；`cargo test --workspace` 26 个目标全绿；公开仓库同样全绿。
 
 ### 压缩后的工作（按顺序）
@@ -805,7 +808,7 @@ target\release\smartvpn.exe repair
 
 ### 已交付
 
-- Git 私有仓库 `abc-lee/SmartVPN`；远端 master 通过 GitHub API 持续更新（README 主页、许可证、截图、图标与本次代码）。
+- Git 私有仓库 `example/SmartVPN`；远端 master 通过 GitHub API 持续更新（README 主页、许可证、截图、图标与本次代码）。
 - `v0.2.0` Release：tag `751872c`，资产 zip、sha256、`latest.json`、`latest.json.sig`；远端重新下载验签通过。
 - `v0.2.1` Release：tag 指向远端源码 `4739867`，资产 zip、sha256、`latest.json`、`latest.json.sig`；远端重新下载验签通过，运行版本 0.2.1。
 - 自动更新：24h 检查签名 manifest、验签、SHA256、白名单解包、`pending.json`；下次启动自改名 `smartvpn_old.exe`，替换 exe/dll，健康门要求 `pid + version + tun:true`，失败回滚；三次失败清 pending。
@@ -837,7 +840,7 @@ target\release\smartvpn.exe repair
 - 图标资源 `assets/icons/` 已生成；托盘已按 DPI 加载内置 `smartvpn-tray.ico`（有单测）；exe 文件图标尚未接入（本机无 rc.exe/Windows SDK）。
 - 基线只从真实直连流量学习；`probe.ms` 是 TLS/HTTP 往返时间，不喂基线；HTTP 5xx 视为探测失败。
 - 候选全部并发跑 TLS/HTTP，不设 4/16 上限；判定用同一次探测的 `tcp_ms` 对比直连基线 `max(150ms, 基线×1.5)`，`method_ms` 只判服务成功/4 秒超时。第一个方法成功即判定并取消其余。
-- 真机：`opencode.ai` 的 `tcp_ms=213`、`method_ms=612`、`accepted=true`；GitHub 该轮三候选全部方法超时，正确判失败。报告输出 `tcp_ms/method_ms/method_ok/ok/attempts`，手动测试只读。
+- 真机：`opencode.example.test` 的 `tcp_ms=213`、`method_ms=612`、`accepted=true`；GitHub 该轮三候选全部方法超时，正确判失败。报告输出 `tcp_ms/method_ms/method_ok/ok/attempts`，手动测试只读。
 - 保存竞态：live profile 的 PUT 写完后立即用文件状态重装并 bump epoch，在飞探测的结果会被丢弃。
 - 当前源码已含：DNS 候选全部并发跑 TLS/HTTP、用 TCP `tcp_ms` 对比直连基线、`method_ms` 只判服务成功/4 秒超时、失败候选明确标注。
 - v0.2.2 已从远端 `56ff405` 重打包并发布：zip、sha256、`latest.json`、`latest.json.sig` 均远程验签通过。
@@ -846,8 +849,8 @@ target\release\smartvpn.exe repair
 
 ### 代码 / 仓库
 
-- 开发树 `E:\tools\smartVPN`：快照基线 `5f76a66`，随后只有 STATUS/AGENTS 文档提交；工作区干净；无 remote；历史仍含旧敏感数据，**永不上传**。
-- 分发树 `E:\tools\smartVPN-public`：本地仍停 `92641df`；快照写入时远端为 `55119f5`。本次快照文档提交后远端还会再前进一格，但只改文档。GitHub fetch 被 TLS 重置，恢复后先 `git fetch origin && git reset --hard origin/master`。
+- 开发树（本仓库）：快照基线 `5f76a66`，随后只有 STATUS/AGENTS 文档提交；工作区干净；无 remote；历史仍含旧敏感数据，**永不上传**。
+- 分发树（本地副本）：本地仍停 `92641df`；快照写入时远端为 `55119f5`。本次快照文档提交后远端还会再前进一格，但只改文档。GitHub fetch 被 TLS 重置，恢复后先 `git fetch origin && git reset --hard origin/master`。
 - `v0.2.2` 资产来自 `56ff405`；tag 之后只有文档提交，不重打资产。
 - `AGENTS.md` 已改为平台中立（sh、TUN 的 Wintun/utun、通用发布工具）；Windows 专属内容在本机 `.agent-local/AGENTS.md`，该目录已 gitignore，不上传。Mac 分支自建同名目录。
 - 远端 master 的提交多为 GitHub API 提交（git push 被网络阻断时），本地分发树只需对齐远端，不要 force 覆盖。
@@ -867,7 +870,7 @@ target\release\smartvpn.exe repair
 - 选路只看 `tcp_ms`：`accept_ms = max(150ms, 直连基线×1.5)`；第一个**方法成功**用其 `tcp_ms` 判定，通过就选中并取消其余，超过就失败并取消其余。（**2026-11-28 作废**：自适应基线与 TCP 接受门已删除，选路改看完整请求时间 `method_ms`，`tcp_ms` 只做并列时的次级判据，见文末「四十二」。）
 - `method_ms` 只作服务响应参考；4 秒方法超时视为不可用（防火墙内容过滤排队）。（**2026-11-28 作废**：`method_ms` 已是选路的排序键，不再是参考值；4 秒是连接 + 完整方法的唯一预算，预算内没跑完就是 `Failed`，见文末「四十二」。）
 - 取消的候选 `tested=false`；超时的候选 `tested=true, reason="方法超时"`；面板显示 `TCP xms / 方法 yms`。
-- 真机：GitHub `tcp_ms=89`、`method_ms=357`、`accepted=true`；opencode.ai `tcp_ms=209`、`method_ms=655`、`accepted=true`；失败/取消候选明确列出。
+- 真机：GitHub `tcp_ms=89`、`method_ms=357`、`accepted=true`；opencode.example.test `tcp_ms=209`、`method_ms=655`、`accepted=true`；失败/取消候选明确列出。
 - 自动挡一次探测失败→tunnel，成功→free/强制族；自动 tunnel 60 秒重探；manual 锁死；Inconclusive 不投票。
 - 基线只来自真实直连流量，探测不回喂。（**2026-11-28 已作废**：自适应基线整体删除，没有回喂对象；被动侧只剩连续失败计数，见文末「四十二」。）
 
@@ -928,7 +931,7 @@ target\release\smartvpn.exe repair
 - `DOMAIN` 和 `DOMAIN-SUFFIX` 的值含 `*` 或 `?` 时改为 glob；普通 `DOMAIN` 精确、普通 suffix 仍匹配 apex + 子域。
 - 两道 gate 与 decide 共用 `merge_conditions`，所以三处行为一致。
 - 托盘无参数启动时，`GetConsoleProcessList` 为 1（控制台由本进程独占）才隐藏窗口；从已有终端启动不动父终端。
-- 测试：两道 gate、普通/通配 suffix、精确域名、`*.openai.com` 反例，共 6 个；全 workspace 全绿。
+- 测试：两道 gate、普通/通配 suffix、精确域名、`*.openai.example.test` 反例，共 6 个；全 workspace 全绿。
 - 发布：tag `c4954d7`；zip SHA256 `ee207619…`；引擎 `0.2.5`、`tun:true`，托盘 Session 1。
 - 单工作区已对齐 `origin/master`，标签 `v0.2.1`–`v0.2.5` 已拉回本地。
 
@@ -1005,7 +1008,7 @@ target\release\smartvpn.exe repair
 - 当前分支 `feat/single-exe`，HEAD `a5bf89e`，工作区干净；**该分支没有任何远端跟踪分支**。
 - `feat/flow-watchdog` 同样只存在本地，没有远端分支。
 - 本地 `master` 仍为 `e0db675`（`origin/master` 跟踪 `98db902`，但远端 API master 是 `4cae892`）；三套 HEAD 不一致，**不要据此判断发布源**。
-- 远端 `abc-lee/SmartVPN` 的 Release 列表为空；tag `v0.1.0`–`v0.2.6` 保留。自动更新 feed 当前不存在，私有内测阶段可接受。
+- 远端 `example/SmartVPN` 的 Release 列表为空；tag `v0.1.0`–`v0.2.6` 保留。自动更新 feed 当前不存在，私有内测阶段可接受。
 - 公开后的第一个正式 Release 建议直接用单 EXE 架构，例如 `v0.3.0`；不要再补发 0.1/0.2 历史包。
 
 ### 已实现并本机验证
@@ -1082,7 +1085,7 @@ target\release\smartvpn.exe repair
 - 工作区干净；`origin/master` 与本地一致。
 - 远端 Release 为空；tag `v0.1.0`–`v0.2.6` 保留，无 `v0.2.7` tag/Release。
 - `feat/single-exe` 已快进合入 `master`；`feat/flow-watchdog` 仍只存在本地。
-- 旧备份：`E:\tools\smartVPN-backup-20261125-210711`；旧历史只在备份，绝不能再加 remote/推送。
+- 旧备份目录（本机，已 gitignore）；旧历史只在备份，绝不能再加 remote/推送。
 
 ### 已实现
 
@@ -1146,17 +1149,17 @@ target\release\smartvpn.exe repair
 - 现行后端：`DOMAIN` 只做精确匹配；`DOMAIN-SUFFIX` 只做点边界后缀匹配，
   自动覆盖根域和所有子域。规则不再解析 glob；原始文件里写 `*`/`?` 会在解析期
   返回带行号的错误，不再静默变成永不匹配的字面量。
-- 现行面板：`destOk()` 恢复为普通主机名正则，手动输入 `*.google.com` 会被标红；
+- 现行面板：`destOk()` 恢复为普通主机名正则，手动输入 `*.service.example.test` 会被标红；
   `ui/public/policy.html` 与生成的 `crates/sv-control/ui-dist/policy.html` 一致。
-- 当前 policy：`DOMAIN-SUFFIX: *.google.com` 已通过 API 改为
-  `DOMAIN-SUFFIX: google.com`；备份在
-  `C:\ProgramData\SmartVPN\policy.cfg.bak-20261127-092601`。
-- 测试：完整流水线覆盖 `google.com`/`translate.google.com`、精确 `DOMAIN`、
+- 当前 policy：`DOMAIN-SUFFIX: *.service.example.test` 已通过 API 改为
+  `DOMAIN-SUFFIX: service.example.test`；备份在
+  `<program-data>/policy.cfg.bak-<timestamp>`。
+- 测试：完整流水线覆盖 `service.example.test`/`translated.example.test`、精确 `DOMAIN`、
   非 CN → `ANY -> tunnel`、CN → `GEOIP -> direct`，以及面板手动输入星号被拒绝；
   `cargo test --workspace` 全绿。
 - live：PID `20060`，`0.2.7`，`tun:true`；二进制 SHA256
   `9eee23fa6132143ebeb0bde40319444adc337fae8d7c62174e89b9801d78c632`。
-  `https://google.com/` 返回 301，`https://translate.google.com/` 返回 200。
+  `https://service.example.test/` 返回 301，`https://translated.example.test/` 返回 200。
 - Skill 升到 `0.6.8`，已同步到用户安装目录；README、发布说明已去掉通配符用法。
 
 
@@ -1516,9 +1519,9 @@ target\release\smartvpn.exe repair
 **真机验收（本机 macOS 15.8，Intel）：**
 
 - 免密启动 → 接管 9 条 IPv4/IPv6 路由 → `tun:true`、`nodes:78`；
-- `命中 DOMAIN-SUFFIX: google.com → 走节点`、`智能路由: 命中 github.com → 直连 v4`，
+- `命中 DOMAIN-SUFFIX: service.example.test → 走节点`、`智能路由: 命中 service.example.test → 直连 v4`，
   `tunnel_ok node=🇭🇰 香港 I0A`；
-- baidu / example / api.github.com / cloudflare 均 200；
+- alternate.example.test / example / api.service.example.test / cdn.example.test 均 200；
 - 逐流遥测：`TCP_CONNECTION_INFO` 采样，`/api/connections` 实测 `rtt_ms` 199/39/66、
   `retrans`/`in_flight`/`flow_state`；`/api/runtime` 的 `live.bytesIn/bytesOut` 与真实下载一致
   （8 MB 下载 → `bytesOut 8,036,124`）；
@@ -1538,7 +1541,7 @@ target\release\smartvpn.exe repair
 
 - `master` / `origin/master`：`ac001d9`（macOS 移植、两处验收修补、版本号 0.3.0）。
 - live：PID `15684`，版本 `0.3.0`，二进制 SHA256 `e2328b07…`，`tun:true`、`ipv6:true`、`nodes:79`。
-- 实测：百度直连 200；Google 隧道 302；面板 smart 6 行。
+- 实测：示例站点直连 200；Google 隧道 302；面板 smart 6 行。
 - 重启前内存：Private 26.7 MB / WS 40.6 MB / Handles 336 / Threads 49；重启后约 26.1 / 43.2 / 352 / 56。
 - Mac 验收：`edb5365`，910 passed / 0 failed，release 成功，五项真机场景通过。
 - Windows：`cargo test --workspace -- --test-threads=1` 通过；并行仍有已知 smart prompt 测试隔离 flake。
@@ -1552,7 +1555,7 @@ target\release\smartvpn.exe repair
 - Windows：860 passed / 0 failed（serial），release 通过。
 - macOS：`relay_mac::tests` 62 passed / 0 failed / 3 ignored；workspace 917 passed；release 通过。
 - Mac 真机：假 IP 的 Google/YouTube 均 200，节点日志 `as=<域名>`；直连无新增 60ms；退出清理干净。
-- 当前 live 冒烟：百度直连 200；Google 隧道 302；smart 6 行。
+- 当前 live 冒烟：示例站点直连 200；Google 隧道 302；smart 6 行。
 - 重启前内存：Private 38.9 MB / WS 30.3 MB / Handles 345 / Threads 49；重启后约 22.9 / 39.8 / 348 / 56。
 - 已知 minor 见 `docs/BACKLOG.md`；无阻塞。
 
@@ -1565,7 +1568,7 @@ target\release\smartvpn.exe repair
 - macOS：整包测试通过（`52b9cc7`）；release 构建通过；变异删除 booking 后 wiring 测试红。
 - 更正：旧记录的 `438 passed / 6 ignored` 是 `sv-net --lib` 整包计数，不是 `relay_mac::tests` 过滤计数。
 - 重启前内存：Private 42.3 MB / WS 34.7 MB / Handles 541 / Threads 50；重启后约 22.3 / 39.2 / 350 / 57。
-- 当前 live 冒烟：百度直连 200；Google 隧道 302。
+- 当前 live 冒烟：示例站点直连 200；Google 隧道 302。
 
 
 ## 四十九、B-005..B-009 收口（2026-11-30）

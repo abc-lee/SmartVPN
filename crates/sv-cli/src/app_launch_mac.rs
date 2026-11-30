@@ -18,12 +18,95 @@ const START_POLL: Duration = Duration::from_millis(300);
 const STATUS_POLL: Duration = Duration::from_secs(1);
 /// Called by the pure launch adapter before the first AppKit call. The same
 /// setuid executable is executed again as the engine, so that child is root.
+///
+/// The drop is permanent, and it happens before any AppKit call. `seteuid` alone
+/// only moves the *effective* id: the saved set-user-ID stays 0, so the process
+/// that has just drawn a menu and read the caller's environment is one
+/// `seteuid(0)` away from root again. `setgid`, `setgroups` and `setuid` run
+/// while this process is still root, and `setuid(getuid())` clears the saved ids
+/// on the way. A step that fails ends the launch instead of continuing: a
+/// process that is still privileged must never reach the UI.
 pub fn prepare_setuid() {
     // No log preopen: the engine log belongs to root, and the helper - which is
     // root by its setuid bit - opens it itself. A user process only reads it.
-    // SAFETY: both calls take no arguments and touch no memory we own.
-    if unsafe { libc::seteuid(libc::getuid()) } != 0 { eprintln!("setuid: drop to caller failed: {}", std::io::Error::last_os_error()); }
+    if let Err(why) = drop_to_caller() {
+        eprintln!("setuid: {why}; refusing to start an app that is still privileged");
+        std::process::exit(1);
+    }
     DETACHED.store(true, Ordering::Release);
+}
+
+/// The three answers the id pair gives, as data so the cases a launch can
+/// arrive in are pinned rather than assumed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DropPlan {
+    /// Nothing was handed over by a bit: this is the caller's own privilege.
+    Nothing,
+    /// Root by the setuid bit, caller by real id: give the root up for good.
+    Permanent,
+    /// Neither of the above. Not a launch this code understands.
+    Refuse,
+}
+
+fn drop_plan(euid: u32, uid: u32) -> DropPlan {
+    match (euid, uid) {
+        // The caller's own privileges: the usual app launch, or the one where
+        // the bundled helper carries the bit and this process never had it.
+        (euid, uid) if euid == uid && uid != 0 => DropPlan::Nothing,
+        // Root by login (`sudo`), not by a bit. `app_state::decide` sends that
+        // launch to `InProcess`, so it should not come here at all; there is
+        // nothing to give up either way.
+        (0, 0) => DropPlan::Nothing,
+        // The setuid hand-off.
+        (0, uid) if uid != 0 => DropPlan::Permanent,
+        // An effective id that is neither root nor the caller's: say so.
+        _ => DropPlan::Refuse,
+    }
+}
+
+/// The drop itself, and the proof that it took.
+fn drop_to_caller() -> Result<(), String> {
+    // SAFETY: getuid/geteuid/getgid take no arguments and touch no memory we own.
+    let (uid, euid, gid) = unsafe { (libc::getuid(), libc::geteuid(), libc::getgid()) };
+    let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    match drop_plan(euid, uid) {
+        DropPlan::Nothing => return Ok(()),
+        DropPlan::Refuse => {
+            return Err(format!("effective uid {euid} is neither root nor the caller's uid {uid}"))
+        }
+        DropPlan::Permanent => {}
+    }
+    // Real group first, then the supplementary groups the caller inherited from
+    // root's, then the uid - which is the step that clears the saved ids. The
+    // null list for `setgroups` is the empty set: no supplementary groups at all.
+    // SAFETY: each call takes only ids this process already holds or the empty
+    // group list, and none of them touch memory we own.
+    if unsafe { libc::setgid(gid) } != 0 {
+        return Err(failed("setgid"));
+    }
+    if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
+        return Err(failed("setgroups"));
+    }
+    if unsafe { libc::setuid(uid) } != 0 {
+        return Err(failed("setuid"));
+    }
+    // The ids as they must now stand...
+    // SAFETY: the three getters above again, after the syscalls.
+    let (now_uid, now_euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if now_euid != uid {
+        return Err(format!("geteuid is {now_euid}, not the caller's uid {uid}"));
+    }
+    if now_uid == 0 {
+        return Err("getuid is still 0 after setuid".to_string());
+    }
+    // ...and the capability that must be gone: a saved uid of 0 would answer to
+    // `seteuid(0)`, which is the whole reason this is not just `seteuid`.
+    // SAFETY: `seteuid(0)` takes one constant; EPERM is the expected answer, and
+    // a success means this process can still become root, so the caller exits.
+    if unsafe { libc::seteuid(0) } == 0 {
+        return Err("seteuid(0) still succeeds: root is reachable after the drop".to_string());
+    }
+    Ok(())
 }
 fn app_endpoint() -> Option<PathBuf> { sv_model::paths::machine_file("engine.json") }
 fn engine_endpoints() -> Vec<PathBuf> {
@@ -210,6 +293,23 @@ mod tests {
     use super::*;
     use crate::{Cli, Cmd};
     use clap::Parser as _;
+
+    /// Which id pairs mean "give the root up", which mean "nothing was handed
+    /// over", and which mean "this is not a launch I understand". The middle row
+    /// is the one that must not abort: a plain app launch whose *helper* carries
+    /// the bit is unprivileged here, and dropping is a no-op for it.
+    #[test]
+    fn the_drop_is_planned_from_both_ids() {
+        // The setuid hand-off: root by bit, caller by real id.
+        assert_eq!(drop_plan(0, 501), DropPlan::Permanent);
+        // The caller's own run, with or without a privileged helper beside it.
+        assert_eq!(drop_plan(501, 501), DropPlan::Nothing);
+        // Login root: no bit involved, and `decide` runs that launch in-process.
+        assert_eq!(drop_plan(0, 0), DropPlan::Nothing);
+        // Anything else is a state this code will not guess its way through.
+        assert_eq!(drop_plan(501, 0), DropPlan::Refuse);
+        assert_eq!(drop_plan(502, 501), DropPlan::Refuse);
+    }
 
     /// The one authorization runs the engine, not an installer, and hands it
     /// this process's pid to watch. The token set is the CLI's own: the same
