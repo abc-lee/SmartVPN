@@ -3215,55 +3215,14 @@ async fn write_frame(device: &Mutex<Utun>, frame: &[u8]) -> io::Result<()> {
     }
 }
 
-/// The relay's tick-vs-smart fork. A tick is looked up from the flow's name
-/// before smart routing is consulted, and it owns the flow outright: neither
-/// gate may run for an IP tick, and a tunnel tick reaches stage 3 alone. With no
-/// tick the old smart/pipeline path is used byte for byte, so a flow that has no
-/// tick keeps every existing verdict and attribution. Same fork the Windows
-/// relay applies.
-fn tick_or_smart_trace(
-    tick: Option<crate::tick::ActiveTick>,
-    smart_hit: Option<crate::smart::Hit>,
-    pipeline: &sv_rules::pipeline::Pipeline,
-    flow: &sv_rules::FlowCtx,
-) -> sv_rules::pipeline::Trace {
-    match tick {
-        Some(tick) => crate::decision::tick_trace(&tick, pipeline, flow),
-        None => crate::decision::route_flow(
-            smart_hit,
-            || pipeline.eval(flow),
-            || pipeline.eval_decide(flow),
-        ),
-    }
-}
-
-/// Whether smart routing is consulted for this flow. A tick claims the name
-/// first, and the hit is what the rest of the flow keys the smart bookkeeping
-/// off — the family gate, the watchdog route identity, the passive failure
-/// window — so dropping it here is what keeps a tick's flow inside the tick and
-/// out of a smart row's accounting. Without a tick the hit is the one the old
-/// path computed, byte for byte.
-fn smart_hit_for_flow(
-    tick: Option<crate::tick::ActiveTick>,
-    smart: Option<&sv_smart::Smart>,
-    domain: Option<&str>,
-) -> Option<crate::smart::Hit> {
-    match (tick, smart, domain) {
-        (None, Some(model), Some(name)) => crate::smart::hit(model, name),
-        _ => None,
-    }
-}
-
-/// Where a `Direct` flow connects when an IP tick is installed. The tick
-/// replaces only the address: the client's port is kept, so the pinned dial
-/// still answers the stream the client opened. Without a tick the destination
-/// is untouched.
-fn direct_target_with_tick(target: SocketAddr, tick_ip: Option<IpAddr>) -> SocketAddr {
-    match tick_ip {
-        Some(ip) => SocketAddr::new(ip, target.port()),
-        None => target,
-    }
-}
+/// The tick fork and the name-reading seams live in [`crate::decision`] —
+/// byte-identical to what the Windows relay calls. This path reaches those
+/// same definitions through these names, so one machine's tick cannot be
+/// judged differently from the other's.
+use crate::decision::{
+    direct_target_with_tick, flow_wants_domain_names, learned_flow_name, smart_hit_for_flow,
+    tick_action, tick_or_smart_trace,
+};
 
 /// One accepted stream: build the flow context the Windows relay builds, run the
 /// same three-stage pipeline, and act on its answer.
@@ -3298,7 +3257,7 @@ async fn handle_flow(
     // installed pipeline can use it — or smart routing has any entry, or an
     // Agent Tick is installed: a tick is keyed by name, so without the peek it
     // could never match a flow. The same gate the Windows relay applies.
-    let wants_domains = routing.pipeline.uses_domains() || smart.is_some() || crate::tick::active();
+    let wants_domains = flow_wants_domain_names(&routing.pipeline, smart.as_deref());
     let mut early = Vec::new();
     let mut domain = if wants_domains {
         let (domain, head) = learn_domain(
@@ -3362,11 +3321,7 @@ async fn handle_flow(
     // An IP tick is answered outright: it never looks for a group, so nothing
     // downstream can turn it into a tunnel. A tunnel tick inherits stage 3
     // here, including the case where the selected group has no dialable node.
-    let mut action = if tick.is_some_and(|t| t.mode == crate::tick::Mode::Ip) {
-        sv_rules::Action::Direct
-    } else {
-        crate::decision::resolve_action(&trace.decision, &nodes, &groups)
-    };
+    let mut action = tick_action(tick, &trace.decision, &nodes, &groups);
     if action == sv_rules::Action::Direct
         && matches!(trace.decision, sv_rules::pipeline::Decision::Tunnel(_))
     {
@@ -4217,26 +4172,10 @@ pub(crate) fn seed_pins() {
 /// continues.
 const DOMAIN_PEEK_BYTES: usize = 4096;
 
-/// A name already learned for this destination, but only when the installed
-/// policy, the smart model or an Agent Tick can act on it. An unrelated cached
-/// name must not hide the name in this flow's ClientHello or Host header.
-fn domain_for(
-    target: SocketAddr,
-    pipeline: &sv_rules::pipeline::Pipeline,
-    smart: Option<&sv_smart::Smart>,
-) -> Option<String> {
-    crate::names_for_ip(&target.ip().to_string())
-        .into_iter()
-        .find(|name| {
-            pipeline.domain_rule_matches(name)
-                || smart.is_some_and(|model| model.matches(name).is_some())
-                || crate::tick::lookup(name).is_some()
-        })
-}
-
-/// Learns the flow name exactly where Windows does: a filtered table hit first,
-/// otherwise one bounded peek at the client's first bytes. The returned prefix
-/// belongs in front of the stream for every forwarding arm.
+/// Learns the flow name exactly where Windows does: a filtered table hit first
+/// (the shared `learned_flow_name` read), otherwise one bounded peek at the
+/// client's first bytes. The returned prefix belongs in front of the stream
+/// for every forwarding arm.
 async fn learn_domain<S>(
     stream: &mut S,
     target: SocketAddr,
@@ -4246,7 +4185,7 @@ async fn learn_domain<S>(
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut domain = domain_for(target, pipeline, smart);
+    let mut domain = learned_flow_name(target, pipeline, smart);
     let mut early = Vec::new();
     if domain.is_none() {
         let mut head = vec![0u8; DOMAIN_PEEK_BYTES];
@@ -5692,7 +5631,7 @@ default            192.0.2.1        UGScg                 en0       \n\
         }]);
         let target: SocketAddr = "192.0.2.77:443".parse().unwrap();
         let exact = pipeline_with("DOMAIN: pinned8b.example.com");
-        let name = domain_for(target, &exact, None).expect("a pinned destination has a name");
+        let name = learned_flow_name(target, &exact, None).expect("a pinned destination has a name");
         assert_eq!(name, "pinned8b.example.com");
         assert_eq!(
             crate::learned_name("192.0.2.77").as_deref(),
@@ -5715,10 +5654,10 @@ default            192.0.2.1        UGScg                 en0       \n\
             ip: "192.0.2.88".to_string(),
         }]);
         let moved: SocketAddr = "192.0.2.88:443".parse().unwrap();
-        assert_eq!(domain_for(target, &exact, None), None, "the old address is forgotten");
+        assert_eq!(learned_flow_name(target, &exact, None), None, "the old address is forgotten");
         assert_eq!(crate::learned_name("192.0.2.77"), None);
         assert_eq!(
-            domain_for(moved, &exact, None).as_deref(),
+            learned_flow_name(moved, &exact, None).as_deref(),
             Some("pinned8b.example.com"),
             "the new one carries it"
         );
@@ -5726,7 +5665,7 @@ default            192.0.2.1        UGScg                 en0       \n\
         // A pin the block dropped stops matching on the next flow — it is not a
         // 30-minute-old observation any more.
         note_pins(&[]);
-        assert_eq!(domain_for(moved, &exact, None), None, "the cleared pin is gone");
+        assert_eq!(learned_flow_name(moved, &exact, None), None, "the cleared pin is gone");
         assert_eq!(crate::learned_name("192.0.2.88"), None);
     }
 
@@ -5736,7 +5675,7 @@ default            192.0.2.1        UGScg                 en0       \n\
     fn an_unknown_destination_has_no_name() {
         let target: SocketAddr = "192.0.2.250:443".parse().unwrap();
         let pipeline = pipeline_with("DOMAIN: unknown.example.test");
-        assert_eq!(domain_for(target, &pipeline, None), None);
+        assert_eq!(learned_flow_name(target, &pipeline, None), None);
     }
 
     /// A snapshot built from text, so the plan table reads like the network it

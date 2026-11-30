@@ -51,66 +51,12 @@ pub const RX_QUEUE_CAPACITY: usize = 2048;
 static RX_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) use crate::decision::{
-    copy_verdict, degrade_to_direct, dial_nodes, direct_threshold, elapsed_ms, flow_verdict,
-    note_passive, node_blames_endpoint, record_flow, refuse_unselected_family, resolve_action,
+    degrade_to_direct, direct_target_with_tick, dial_nodes, direct_threshold, elapsed_ms,
+    flow_verdict, flow_wants_domain_names, learned_flow_name, note_passive, node_blames_endpoint,
+    record_flow, refuse_unselected_family, smart_hit_for_flow, tick_action, tick_or_smart_trace,
     MAX_CONCURRENT_FLOWS, MAX_FLOW_NODE_ATTEMPTS,
 };
 use crate::flow_identity::{http_host_of, node_meta, sni_of, Prefixed};
-
-/// The relay's tick-vs-smart fork. A tick is looked up from the flow's name
-/// before smart routing is consulted, and it owns the flow outright: neither
-/// gate may run for an IP tick, and a tunnel tick reaches stage 3 alone. With no
-/// tick the old smart/pipeline path is used byte for byte, so a flow that has no
-/// tick keeps every existing verdict and attribution.
-#[cfg(any(windows, test))]
-fn tick_or_smart_trace(
-    tick: Option<crate::tick::ActiveTick>,
-    smart_hit: Option<crate::smart::Hit>,
-    pipeline: &sv_rules::pipeline::Pipeline,
-    flow: &sv_rules::FlowCtx,
-) -> sv_rules::pipeline::Trace {
-    match tick {
-        Some(tick) => crate::decision::tick_trace(&tick, pipeline, flow),
-        None => crate::decision::route_flow(
-            smart_hit,
-            || pipeline.eval(flow),
-            || pipeline.eval_decide(flow),
-        ),
-    }
-}
-
-/// Whether smart routing is consulted for this flow. A tick claims the name
-/// first, and the hit is what the rest of the flow keys the smart bookkeeping
-/// off — the family gate, the watchdog route identity, the passive failure
-/// window — so dropping it here is what keeps a tick's flow inside the tick and
-/// out of a smart row's accounting. Without a tick the hit is the one the old
-/// path computed, byte for byte.
-#[cfg(any(windows, test))]
-fn smart_hit_for_flow(
-    tick: Option<crate::tick::ActiveTick>,
-    smart: Option<&sv_smart::Smart>,
-    domain: Option<&str>,
-) -> Option<crate::smart::Hit> {
-    match (tick, smart, domain) {
-        (None, Some(model), Some(name)) => crate::smart::hit(model, name),
-        _ => None,
-    }
-}
-
-/// Where a `Direct` flow connects when an IP tick is installed. The tick
-/// replaces only the address: the client's port is kept, so the pinned dial
-/// still answers the stream the client opened. Without a tick the destination
-/// is untouched.
-#[cfg(any(windows, test))]
-fn direct_target_with_tick(
-    target: std::net::SocketAddr,
-    tick_ip: Option<std::net::IpAddr>,
-) -> std::net::SocketAddr {
-    match tick_ip {
-        Some(ip) => std::net::SocketAddr::new(ip, target.port()),
-        None => target,
-    }
-}
 
 /// What the panel reads through `/api/state`: how many captured frames never
 /// reached netstack.
@@ -2368,18 +2314,16 @@ mod imp {
                         .smart
                         .has_entries()
                         .then(|| Arc::clone(&routing.smart));
-                    let (wants_domains, wants_apps) = (
-                        routing.pipeline.uses_domains()
-                            || smart.is_some()
-                            || crate::tick::active(),
-                        routing.pipeline.uses_processes(),
-                    );
                     // A domain rule needs the name *before* the decision, which
                     // means reading the first client bytes (the ClientHello).
                     // Only paid for when the policy actually keys on a domain —
                     // or when smart routing has any entry, learned or not — or
                     // when an Agent Tick is installed: a tick is keyed by name,
                     // so without the peek it could never match a flow.
+                    let (wants_domains, wants_apps) = (
+                        super::flow_wants_domain_names(&routing.pipeline, smart.as_deref()),
+                        routing.pipeline.uses_processes(),
+                    );
                     let mut early: Vec<u8> = Vec::new();
                     let mut domain: Option<String> = None;
                     let mut from_table = false;
@@ -2388,13 +2332,7 @@ mod imp {
                         // policy, the smart list or an Agent Tick cares about.
                         // Skip the ClientHello wait, which matters when a page
                         // opens dozens of connections.
-                        domain = crate::names_for_ip(&target.ip().to_string())
-                            .into_iter()
-                            .find(|n| {
-                                routing.pipeline.domain_rule_matches(n)
-                                    || smart.as_deref().is_some_and(|s| s.matches(n).is_some())
-                                    || crate::tick::lookup(n).is_some()
-                            });
+                        domain = super::learned_flow_name(target, &routing.pipeline, smart.as_deref());
                         from_table = domain.is_some();
                         if domain.is_none() {
                             early = super::peek_head(&mut stream, target).await;
@@ -2503,11 +2441,7 @@ mod imp {
                     // group, so nothing downstream can turn it into a tunnel. A
                     // tunnel tick inherits stage 3 here, including the case
                     // where the selected group has no dialable node.
-                    let mut action = if tick.is_some_and(|t| t.mode == crate::tick::Mode::Ip) {
-                        sv_rules::Action::Direct
-                    } else {
-                        super::resolve_action(&trace.decision, &nodes, &groups)
-                    };
+                    let mut action = super::tick_action(tick, &trace.decision, &nodes, &groups);
                     if action == sv_rules::Action::Direct
                         && matches!(trace.decision, sv_rules::pipeline::Decision::Tunnel(_))
                     {
@@ -5079,7 +5013,8 @@ mod canary_tests {
 
 #[cfg(test)]
 mod no_sub_tests {
-    use super::{no_subscription, resolve_action, takeover_may_start, DIRECT_ONLY_SUB};
+    use super::{no_subscription, takeover_may_start, DIRECT_ONLY_SUB};
+    use crate::decision::resolve_action;
     use crate::groups::Cfg;
 
     fn node(name: &str) -> sv_model::Node {
