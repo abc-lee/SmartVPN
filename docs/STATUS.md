@@ -2,7 +2,7 @@
 
 > **隐私说明：** 本文历史真机记录中的真实主机名、IP、服务商名与配额已归一化为文档/合成值；保留行为、时序和判定语义，不是原始抓包。
 
-> **当前：v0.3.2 B-003 遥测修复已合并并上线；live PID `9372`（`0.3.2`），`tun:true`；未打 tag、未发布 Release。**
+> **当前：v0.3.3 安全/隐私加固已上线；live PID `31848`（`0.3.3`），`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -12,9 +12,9 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `9372`（`0.3.2`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `31848`（`0.3.3`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「四十九、B-005..B-009 收口（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「五十、v0.3.3 安全/隐私加固上线（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-30
 
@@ -1589,3 +1589,15 @@ target\release\smartvpn.exe repair
 - `6cff098` 之后只改文档和 macOS 打包脚本；Mac 实机打包未运行。
 - B-003 最终 HEAD 未复跑的尾巴关闭；旧 `438/6` 实际是 `sv-net --lib` 整包计数。
 - live 未重新部署：Windows `0.3.2` PID `9372`；Mac 引擎 PID `56789` 未动，`example.com` 200。
+
+
+## 五十、v0.3.3 安全/隐私加固上线（2026-11-30）
+
+- 版本：`0.3.3`；live PID `31848`；SHA256 `f990a6a8b3da823725f18bac2acf55f644c70a50293e565fcc8417a7dfac3a38`。
+- 启动时间：2026-11-30 20:17:52；`/api/state`：`version:0.3.3`、`tun:true`、`ipv6:true`、79 nodes、`resident_sockets:4`。
+- 备份：`target/release/smartvpn.exe.pre-0.3.3`（旧 0.3.2，SHA256 `5d482c7d…`）。
+- 构建：`cargo build --release -p sv-cli --target-dir target/release-deploy`，12,389,888 字节；安装后 SHA256 与构建产物一致。
+- 测试：`cargo test -p sv-cli` 101 passed；`cargo test -p sv-net --lib` 447 passed；`sv-os-mac` Apple target check 通过。
+- 安全改动：setuid 永久降权、路径变量清理、token 日志/argv 清理、helper 权限收紧、keychain 密码随机化。
+- Mac 实机仍需复核 setuid、NSWorkspace 打开面板与 `package-mac.sh`。
+- 未打 tag、未发布 Release；72h soak 未完成。
