@@ -12,9 +12,9 @@
 >
 > **live：PID `9372`（`0.3.2`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「四十八、v0.3.2 B-003 上线（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十九、B-005/B-006 Mac 复核（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
-最后更新：2026-11-29
+最后更新：2026-11-30
 
 ## 一、现在能做什么（已实测）
 
@@ -1562,7 +1562,23 @@ target\release\smartvpn.exe repair
 - 版本：`0.3.2`；live PID `9372`；SHA256 `5d482c7d…`；`tun:true`、`ipv6:true`、`nodes:79`。
 - B-003：macOS `direct_leg` 的 `set_nonblocking` / `from_std` 失败现在写 `dial_failed` flow + `note_passive` + trace/error；`DirectSetup` 可注入，direct_leg 级 wiring 测试通过。
 - Windows：`sv-net --lib` 445 passed；workspace serial 全绿；release 构建通过。
-- macOS：`relay_mac::tests` 438 passed / 0 failed / 6 ignored（`52b9cc7`）；release 构建通过；变异删除 booking 后 wiring 测试红。
-- 最终 `3a33354` 只删除重复 `#[test]`，预期 Mac 计数 437；尚未在该 HEAD 上复跑。
+- macOS：整包测试通过（`52b9cc7`）；release 构建通过；变异删除 booking 后 wiring 测试红。
+- 更正：旧记录的 `438 passed / 6 ignored` 是 `sv-net --lib` 整包计数，不是 `relay_mac::tests` 过滤计数。
 - 重启前内存：Private 42.3 MB / WS 34.7 MB / Handles 541 / Threads 50；重启后约 22.3 / 39.2 / 350 / 57。
 - 当前 live 冒烟：百度直连 200；Google 隧道 302。
+
+
+## 四十九、B-005/B-006 Mac 复核（2026-11-30）
+
+- `master` / `origin/master`：`6cff098`，已推送。
+- B-005：共享 `direct_dial_target` 增加 `DirectDialMode::Takeover` / `Scoped`；Windows 使用 `Takeover`，macOS 包装使用 `Scoped`。
+- B-006：`io_bytes` 文档移回 `io_bytes`；`snapshot()` 单独一行说明。
+- Windows 验证：`direct_dial_tests` 2/2；`sv-net --lib` 447 passed；workspace serial exit 0；`sv-netinfo --lib` 2/2。
+- macOS 验证（临时 worktree，HEAD `6cff098`）：
+  - `direct_dial_tests`：2 passed / 0 failed / 0 ignored
+  - `sv-net --lib`：439 passed / 0 failed / 6 ignored
+  - `relay_mac::tests`：64 passed / 0 failed / 3 ignored
+  - workspace serial：921 passed / 0 failed / 10 ignored
+  - `cargo build --release -p sv-cli`：成功，9,448,224 字节
+- B-003 最终 HEAD 未复跑的尾巴关闭；旧 `438/6` 实际是 `sv-net --lib` 整包计数。
+- live 未重新部署：Windows `0.3.2` PID `9372`；Mac 引擎 PID `56789` 未动，`example.com` 200。

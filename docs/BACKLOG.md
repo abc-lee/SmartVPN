@@ -40,12 +40,13 @@
 ### B-003 macOS 直接连接建立失败时遥测不完整
 
 - 优先级：P3
-- 状态：**完成（生产代码）；最终 HEAD `3a33354` 的 Mac 测试未复跑**
+- 状态：**完成（生产代码 + Mac 复跑）**
 - 位置：`crates/sv-net/src/relay_mac.rs` `direct_leg`
 - 修复：`note_direct_dial_failure` 统一记录 `dial_failed` flow + `note_passive`；`prepare_direct_stream` 覆盖 `set_nonblocking` / `from_std`；`DirectSetup` 允许测试注入。
 - 验证（Windows）：`sv-net --lib` 445 passed；workspace serial 全绿；release 构建通过。
-- 验证（macOS，`52b9cc7`）：`relay_mac::tests` 438 passed / 0 failed / 6 ignored；release 构建通过；变异删除 `direct_leg` booking 后 wiring 测试红、恢复后全绿。
-- 最终清理：重复 `#[test]` 已删除（`3a33354`）；该提交只删一个属性，预期 Mac 计数 437，但**尚未在 3a33354 上复跑**。
+- 验证（macOS，`52b9cc7`）：整包测试通过；release 构建通过；变异删除 `direct_leg` booking 后 wiring 测试红、恢复后全绿。
+- 更正：旧记录里的 `438 passed / 6 ignored` 是 `sv-net --lib` 整包计数，不是 `relay_mac::tests` 过滤计数。
+- 最终复核（macOS，`6cff098`）：`sv-net --lib` 439 passed / 0 failed / 6 ignored；`relay_mac::tests` 64 passed / 0 failed / 3 ignored；workspace 921 passed / 0 failed / 10 ignored；release 构建成功。
 
 ---
 
@@ -71,7 +72,8 @@
   - `DirectDialMode::Takeover`：只替换 TEST-NET-3 为 `1.1.1.1:80`，其余目标原样通过
   - `DirectDialMode::Scoped { inside_capture }`：保留 macOS 语义；捕获内非 TEST-NET-3 拒绝
   - Windows full takeover 调用 `Takeover`；macOS 包装调用 `Scoped`
-- 验证：`decision::direct_dial_tests` 2/2；`sv-net --lib` 447 passed；workspace serial exit 0
+- 验证（Windows）：`decision::direct_dial_tests` 2/2；`sv-net --lib` 447 passed；workspace serial exit 0
+- 验证（macOS，`6cff098`）：`direct_dial_tests` 2/2；`sv-net --lib` 439 passed / 0 failed / 6 ignored；`relay_mac::tests` 64 passed / 0 failed / 3 ignored；workspace 921 passed / 0 failed / 10 ignored；release 构建成功
 - 备注：TEST-NET-3 是测试替身路径，不改变生产目标；不升版本、不重启 live
 
 ### B-006 `sv-netinfo` 文档注释挂错函数
