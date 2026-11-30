@@ -46,12 +46,7 @@ impl TcpState {
     }
 }
 
-/// Bytes this process has moved so far (read + write). Windows keeps the
-/// counters per process, which is the only traffic signal available without a
-/// driver; the delta between two samples orders the live list by activity.
-/// macOS has no per-process network byte counter in libproc (the rusage
-/// diskio counters measure disk, not traffic), so that arm answers `None`.
-
+/// One snapshot of every socket the platform can attribute to a process.
 #[cfg(any(windows, target_os = "macos"))]
 pub fn snapshot() -> Vec<Conn> {
     imp::snapshot()
@@ -552,6 +547,11 @@ mod mac_tests {
         assert!(conns.iter().any(|c| c.pid != std::process::id()));
     }
 }
+/// Bytes this process has moved so far (read + write). Windows keeps the
+/// counters per process, which is the only traffic signal available without a
+/// driver; the delta between two samples orders the live list by activity.
+/// macOS has no per-process network byte counter in libproc (the rusage
+/// diskio counters measure disk, not traffic), so that arm answers `None`.
 #[cfg(windows)]
 pub fn io_bytes(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::CloseHandle;

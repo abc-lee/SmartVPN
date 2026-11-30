@@ -77,9 +77,11 @@
 ### B-006 `sv-netinfo` 文档注释挂错函数
 
 - 优先级：P3（文档）
-- 位置：`crates/sv-netinfo/src/lib.rs:51-54`
-- 现象：`io_bytes` 的说明挂在 `snapshot()` 上
-- 验收：把说明恢复到 `io_bytes`，`snapshot()` 单独一行
+- 状态：**完成**
+- 位置：`crates/sv-netinfo/src/lib.rs`
+- 修复：`io_bytes` 的说明移回 `io_bytes`；`snapshot()` 使用独立一行说明
+- 验证：`cargo test -p sv-netinfo --lib` 2/2
+- 备注：纯文档修正，不升版本
 
 ### B-007 `Utun::configure` 的 `prefix_len` 未使用
 
