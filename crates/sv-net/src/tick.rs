@@ -51,11 +51,19 @@ fn lock_ticks() -> MutexGuard<'static, HashMap<String, Entry>> {
     ticks().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The one key rule every tick caller shares: the registry, the flow lookup
+/// and the hosts overlay all key a hostname through this form — trimmed,
+/// case-folded, and without a root dot. A smart row may hold `example.com.`
+/// while the registry stores `example.com`; they are the same name here, and
+/// nowhere else may the two spellings be treated as two domains.
+pub fn canonical_key(domain: &str) -> String {
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 fn normalize(domain: &str) -> Result<String, String> {
-    let domain = domain.trim().to_ascii_lowercase();
+    let domain = canonical_key(domain);
     if domain.is_empty()
         || domain.starts_with('.')
-        || domain.ends_with('.')
         || domain.contains('/')
         || domain.contains(':')
     {
@@ -96,9 +104,11 @@ pub fn validate_public_ip(ip: IpAddr) -> Result<(), String> {
                 false
             } else {
                 let first_segment = ip.segments()[0];
+                let documentation = first_segment == 0x2001 && ip.segments()[1] == 0x0db8;
                 !ip.is_loopback()
                     && !ip.is_unspecified()
                     && !ip.is_multicast()
+                    && !documentation
                     && (first_segment & 0xffc0) != 0xfe80
                     && (first_segment & 0xfe00) != 0xfc00
             }
@@ -137,6 +147,12 @@ fn install_at_instant(
     ttl_s: u64,
 ) -> Result<InstallOutcome, String> {
     let domain = normalize(domain)?;
+    // The hosts writer's name rules are an install precondition too: a name it
+    // cannot publish — a single-label "myrouter", an underscore-free-by-policy
+    // label, a wildcard — must not reach the registry, or flows get pinned to
+    // an address the resolver will never carry and only `POST /api/tick`
+    // would have caught.
+    sv_smart::validate_names(&[domain.clone()])?;
     validate_ttl(ttl_s)?;
     validate_mode(mode, ip)?;
     let expires_at = now
@@ -181,13 +197,15 @@ pub fn install(
 
 fn lookup_at_instant(domain: &str, now: Instant) -> Option<ActiveTick> {
     let domain = normalize(domain).ok()?;
-    let mut registry = lock_ticks();
-    let expires_at = registry.get(&domain)?.expires_at;
-    if expires_at <= now {
-        registry.remove(&domain);
+    let registry = lock_ticks();
+    let entry = registry.get(&domain)?;
+    if entry.expires_at <= now {
+        // Expired answers "absent" but stays in the map: the expiry sweep is
+        // the only reader that deletes, because it is the reader that also
+        // rebuilds hosts. A flow lookup that deleted the entry first would
+        // leave the sweep with nothing to report and the hosts pin standing.
         return None;
     }
-    let entry = registry.get(&domain)?;
     Some(ActiveTick {
         mode: entry.mode,
         ip: entry.ip,
@@ -195,7 +213,9 @@ fn lookup_at_instant(domain: &str, now: Instant) -> Option<ActiveTick> {
     })
 }
 
-/// Looks up a tick, lazily removing it if its TTL has elapsed.
+/// Looks up a tick: an expired entry answers absent without being deleted, so
+/// the 1 s expiry sweep still sees it and rebuilds hosts. Only [`expire_due`]
+/// and the removing calls delete.
 pub fn lookup(domain: &str) -> Option<ActiveTick> {
     lookup_at_instant(domain, Instant::now())
 }
@@ -218,12 +238,21 @@ pub fn list() -> Vec<TickView> {
     views
 }
 
-/// Removes a tick by normalized domain.
-pub fn remove(domain: &str) -> bool {
+/// Removes a tick by canonical domain and returns what was actually removed.
+/// The mode/IP in the answer — not a lookup raced ahead of the removal — is
+/// what tells a caller (the `DELETE /api/tick` handler) whether the hosts
+/// block has to be rebuilt.
+pub fn remove(domain: &str) -> Option<ActiveTick> {
     let Ok(domain) = normalize(domain) else {
-        return false;
+        return None;
     };
-    lock_ticks().remove(&domain).is_some()
+    lock_ticks()
+        .remove(&domain)
+        .map(|entry| ActiveTick {
+            mode: entry.mode,
+            ip: entry.ip,
+            expires_at: entry.expires_at,
+        })
 }
 
 /// Removes a domain only while its live entry is still the one the caller
@@ -311,9 +340,9 @@ mod tests {
         let b = install("example.com", Mode::Tunnel, None, 30).unwrap();
         assert!(b.replaced);
         assert_eq!(list().len(), 1);
-        assert!(remove("example.com"));
+        assert!(remove("example.com").is_some());
         assert!(lookup("example.com").is_none());
-        assert!(!remove("example.com"));
+        assert!(remove("example.com").is_none());
     }
 
     #[test]
@@ -332,7 +361,7 @@ mod tests {
     fn install_rejects_malformed_domains_and_invalid_mode_data() {
         let _guard = TICK_TEST_LOCK.lock().unwrap();
         clear();
-        for domain in ["", " .example", ".example", "example.", "example.com/path", "example.com:443"] {
+        for domain in ["", " .example", ".example", "example.com/path", "example.com:443", "myrouter", "a_b"] {
             assert!(install(domain, Mode::Tunnel, None, 60).is_err(), "accepted {domain:?}");
         }
         assert!(install("tunnel.example", Mode::Tunnel, Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), 60).is_err());
@@ -374,6 +403,8 @@ mod tests {
             IpAddr::V6("fc00::1".parse().unwrap()),
             IpAddr::V6("fd00::1".parse().unwrap()),
             IpAddr::V6("ff02::1".parse().unwrap()),
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V6("2001:db8:ffff::1".parse().unwrap()),
             IpAddr::V6("::ffff:203.0.113.9".parse().unwrap()),
         ] {
             assert!(validate_public_ip(ip).is_err(), "accepted {ip}");
@@ -424,7 +455,63 @@ mod tests {
         assert!(lookup("solo.example").is_none());
     }
 
-    #[cfg(test)]
+    /// What the one expiry loop depends on: a flow lookup of an expired tick
+    /// answers absent but must not delete the entry, or the sweep sees nothing,
+    /// rebuilds nothing, and the hosts pin/blackhole of a dead tick survives.
+    #[test]
+    fn a_lookup_of_an_expired_tick_leaves_it_for_the_sweep() {
+        let _guard = TICK_TEST_LOCK.lock().unwrap();
+        clear();
+        let at = Instant::now();
+        install_at(
+            "sweep.example",
+            Mode::Ip,
+            Some("8.8.8.8".parse().unwrap()),
+            at - Duration::from_secs(2),
+            1,
+        )
+        .unwrap();
+        assert!(lookup_at("sweep.example", at).is_none(), "expired answers absent");
+        assert!(
+            lookup_at("sweep.example", at).is_none(),
+            "and stays absent"
+        );
+        assert_eq!(
+            expire_due(),
+            vec!["sweep.example"],
+            "the sweep still finds what the lookup refused to steal"
+        );
+    }
+
+    /// `DELETE /api/tick` decides whether to rebuild hosts from what the
+    /// removal actually took out — a lookup first is a second lock the POST
+    /// can slip between. So the removal itself has to report the mode.
+    #[test]
+    fn a_removal_reports_the_tick_it_removed() {
+        let _guard = TICK_TEST_LOCK.lock().unwrap();
+        clear();
+        install("del.example", Mode::Ip, Some("8.8.8.8".parse().unwrap()), 60).unwrap();
+        let removed = remove("del.example").expect("the entry is there");
+        assert_eq!(removed.mode, Mode::Ip);
+        assert_eq!(removed.ip, Some("8.8.8.8".parse().unwrap()));
+        assert!(remove("del.example").is_none(), "gone is gone");
+    }
+
+    /// The registry and the hosts overlay key a hostname the same way: a root
+    /// dot is the same domain, on the way in and on the way out.
+    #[test]
+    fn a_root_dot_key_is_the_same_domain_everywhere() {
+        let _guard = TICK_TEST_LOCK.lock().unwrap();
+        clear();
+        let installed = install("Example.COM.", Mode::Tunnel, None, 60).unwrap();
+        assert_eq!(installed.domain, "example.com");
+        assert!(lookup("example.com.").is_some(), "lookup tolerates the root dot");
+        assert!(lookup("EXAMPLE.com").is_some());
+        assert_eq!(canonical_key(" Example.COM. "), "example.com");
+        assert!(install(".", Mode::Tunnel, None, 60).is_err());
+        assert!(lookup(".").is_none());
+    }
+
     fn install_at(
         domain: &str,
         mode: Mode,
@@ -435,7 +522,6 @@ mod tests {
         install_at_instant(domain, mode, ip, now, ttl_s)
     }
 
-    #[cfg(test)]
     fn lookup_at(domain: &str, now: Instant) -> Option<ActiveTick> {
         lookup_at_instant(domain, now)
     }

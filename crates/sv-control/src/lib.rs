@@ -2225,13 +2225,15 @@ async fn tick_delete(
     else {
         return tick_refusal(StatusCode::BAD_REQUEST, "domain is required".into());
     };
-    let was_ip = sv_net::tick::lookup(domain).is_some_and(|t| t.mode == sv_net::tick::Mode::Ip);
-    if !sv_net::tick::remove(domain) {
+    let Some(removed) = sv_net::tick::remove(domain) else {
         return tick_refusal(StatusCode::NOT_FOUND, format!("no tick for {domain}"));
-    }
-    if was_ip {
-        // The writer logs its own failures and retries them; the domain is
-        // already gone from the registry and the answer must stay a plain 200.
+    };
+    if removed.mode == sv_net::tick::Mode::Ip {
+        // The removal itself reported the mode, so a concurrent POST that
+        // swapped the domain between an earlier lookup and this removal cannot
+        // make the rebuild decision read the wrong entry. The writer logs its
+        // own failures and retries them; the domain is already gone from the
+        // registry and the answer must stay a plain 200.
         let _ = sv_net::hosts_sync::sync_now();
     }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true, "domain": domain }))).into_response()
@@ -5263,6 +5265,7 @@ ANY:  -> tunnel 1
             "192.0.2.1",
             "198.51.100.7",
             "203.0.113.9",
+            "2001:db8::1",
             "224.0.0.1",
             "0.0.0.0",
         ] {

@@ -39,13 +39,6 @@ const DIAL_FAILED: &str = "本轮无法建连，保留上次地址";
 /// is dropped.
 const TICKED_NAME: &str = "该名的地址已由 Agent Tick 指定，本轮跳过这个别名";
 
-/// How an Agent Tick keys a hostname: the registry stores a trimmed, case-folded
-/// bare hostname, while a smart row may hold the same name with another case or
-/// a root dot.
-fn tick_key(name: &str) -> String {
-    name.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
 fn skip(plan: &mut Plan, domain: &str, reason: &str) {
     plan.skipped.push(SkippedPin {
         domain: domain.to_string(),
@@ -115,7 +108,7 @@ where
     let rows = smart.map(|smart| &smart.domains).unwrap_or(&no_rows);
     let ticked: std::collections::HashMap<String, IpAddr> = tick_pins
         .iter()
-        .map(|(name, ip)| (tick_key(name), *ip))
+        .map(|(name, ip)| (crate::tick::canonical_key(name), *ip))
         .collect();
     let mut published: std::collections::HashSet<String> = std::collections::HashSet::new();
     for domain in rows {
@@ -129,7 +122,7 @@ where
         // for one hostname and says nothing about the row's other names. Nothing
         // is recorded as skipped: the name keeps a record, the tick's, appended
         // after this loop.
-        if ticked.contains_key(&tick_key(&domain.domain)) {
+        if ticked.contains_key(&crate::tick::canonical_key(&domain.domain)) {
             continue;
         }
         // A round is only evidence about the name it actually measured. The
@@ -165,7 +158,7 @@ where
         // An alias a tick claims is not this row's to publish: the tick's own
         // record for that name is appended after this loop.
         let before_ticked = names.len();
-        names.retain(|name| !ticked.contains_key(&tick_key(name)));
+        names.retain(|name| !ticked.contains_key(&crate::tick::canonical_key(name)));
         if names.len() != before_ticked {
             plan.warnings.push(crate::hosts_file::PinWarning {
                 domain: domain.domain.clone(),
