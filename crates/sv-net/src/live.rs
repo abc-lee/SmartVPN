@@ -116,7 +116,7 @@ enum Kind {
 ///
 /// The tunnel carries the payload from its first byte: the proxy handshake is
 /// consumed before the tunnel opens, and the bytes the SNI peek took are put
-/// back by [`crate::relay::Prefixed`]. So a TLS flow shows up here as TLS
+/// back by [`crate::flow_identity::Prefixed`]. So a TLS flow shows up here as TLS
 /// records — five header bytes (content type, version, length) followed by the
 /// body — and only a body with content type 23 (`application_data`) is payload.
 /// 20 (change cipher spec), 21 (alert) and 22 (TLS 1.2 handshake) are protocol

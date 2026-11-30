@@ -430,6 +430,11 @@ mod passive_tests {
             1,
             0
         ));
+        assert!(!super::node_blames_endpoint(
+            &CopyOutcome::Done(Ok((0, 0))),
+            0,
+            9
+        ));
     }
 }
 
