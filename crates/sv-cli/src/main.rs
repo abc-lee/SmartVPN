@@ -6248,6 +6248,21 @@ fn render_table(sub: &Subscription) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn previous_token_reuses_only_a_long_token_from_engine_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("engine.json");
+        let good = "a".repeat(32);
+        std::fs::write(&path, format!(r#"{{"port":5000,"token":"{good}"}}"#)).unwrap();
+        assert_eq!(previous_token(Some(&path)), Some(good));
+        std::fs::write(&path, r#"{"port":5000,"token":"short"}"#).unwrap();
+        assert_eq!(previous_token(Some(&path)), None);
+        std::fs::write(&path, "{not json").unwrap();
+        assert_eq!(previous_token(Some(&path)), None);
+        assert_eq!(previous_token(None), None);
+    }
+
     #[test]
     fn logging_is_off_by_default_and_explicitly_enableable() {
         assert_eq!(log_filter(None), "off");
