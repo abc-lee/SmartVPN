@@ -67,26 +67,48 @@ pub(crate) fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
     }
 }
 
+/// How the direct dial relates to the capture. The two platforms have different
+/// loop guards, so the destination rule needs to know which one is in force:
+/// Windows pins the dial to the physical interface, while the macOS scoped run
+/// dials unpinned and must refuse anything that would re-enter its prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectDialMode {
+    /// Full takeover. The dial is pinned outside the capture, so it cannot loop
+    /// back; the only rewrite is the scoped test's TEST-NET-3 stand-in.
+    Takeover,
+    /// Scoped capture. The dial is unpinned, so an in-prefix destination would
+    /// re-enter the capture and start the same flow again.
+    Scoped { inside_capture: bool },
+}
+
 /// The shared destination rule for a flow already decided `Direct`. The
 /// forwarding layer supplies only the transport fact that its unpinned dial
 /// would re-enter the capture; whether to substitute the scoped test's stand-in
 /// host or refuse the destination belongs here, not in either relay.
 pub(crate) fn direct_dial_target(
     target: std::net::SocketAddr,
-    inside_capture: bool,
+    mode: DirectDialMode,
     capture: impl std::fmt::Display,
 ) -> Result<std::net::SocketAddr, String> {
-    if !inside_capture {
-        return Ok(target);
-    }
-    if let std::net::IpAddr::V4(dst) = target.ip() {
-        if dst.octets()[..3] == [203, 0, 113] {
-            return Ok(std::net::SocketAddr::from(([1, 1, 1, 1], 80)));
+    let stand_in = match target.ip() {
+        std::net::IpAddr::V4(dst) if dst.octets()[..3] == [203, 0, 113] => {
+            Some(std::net::SocketAddr::from(([1, 1, 1, 1], 80)))
         }
+        _ => None,
+    };
+    match mode {
+        DirectDialMode::Takeover => Ok(stand_in.unwrap_or(target)),
+        DirectDialMode::Scoped {
+            inside_capture: false,
+        } => Ok(target),
+        DirectDialMode::Scoped {
+            inside_capture: true,
+        } => stand_in.ok_or_else(|| {
+            format!(
+                "direct dial {target} would loop back into the captured {capture}: the scoped dial is unpinned, so the destination must stay outside the capture"
+            )
+        }),
     }
-    Err(format!(
-        "direct dial {target} would loop back into the captured {capture}: the scoped dial is unpinned, so the destination must stay outside the capture"
-    ))
 }
 
 /// A smart hit is authoritative: the two gates never run, so no gate stage is
@@ -1146,6 +1168,83 @@ mod tunnel_target_tests {
             tunnel_target(Some(""), target),
             sv_out::Target::Ip(target),
             "an empty name is not a tunnel target"
+        );
+    }
+}
+
+#[cfg(test)]
+mod direct_dial_tests {
+    use super::{direct_dial_target, DirectDialMode};
+    use std::net::SocketAddr;
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn takeover_substitutes_test_net_3_and_passes_everything_else() {
+        assert_eq!(
+            direct_dial_target(
+                addr("203.0.113.9:443"),
+                DirectDialMode::Takeover,
+                "full takeover"
+            )
+            .unwrap(),
+            addr("1.1.1.1:80")
+        );
+        assert_eq!(
+            direct_dial_target(
+                addr("198.51.100.9:443"),
+                DirectDialMode::Takeover,
+                "full takeover"
+            )
+            .unwrap(),
+            addr("198.51.100.9:443")
+        );
+        assert_eq!(
+            direct_dial_target(
+                addr("[2001:db8::9]:443"),
+                DirectDialMode::Takeover,
+                "full takeover"
+            )
+            .unwrap(),
+            addr("[2001:db8::9]:443")
+        );
+    }
+
+    #[test]
+    fn scoped_refuses_only_in_prefix_non_test_net_3() {
+        assert_eq!(
+            direct_dial_target(
+                addr("203.0.113.9:443"),
+                DirectDialMode::Scoped {
+                    inside_capture: true
+                },
+                "203.0.113.0/24"
+            )
+            .unwrap(),
+            addr("1.1.1.1:80")
+        );
+        let why = direct_dial_target(
+            addr("198.51.100.9:443"),
+            DirectDialMode::Scoped {
+                inside_capture: true
+            },
+            "203.0.113.0/24",
+        )
+        .unwrap_err();
+        assert!(why.contains("loop back"), "{why}");
+        assert_eq!(
+            direct_dial_target(
+                addr("203.0.113.9:443"),
+                DirectDialMode::Scoped {
+                    inside_capture: false
+                },
+                "203.0.113.0/24"
+            )
+            .unwrap(),
+            addr("203.0.113.9:443"),
+            "outside the capture the destination is unchanged"
         );
     }
 }

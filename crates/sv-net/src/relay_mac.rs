@@ -3459,7 +3459,11 @@ fn direct_dial_target(capture: Capture, target: SocketAddr) -> Result<SocketAddr
         }
         Capture::All => false,
     };
-    crate::decision::direct_dial_target(target, inside_capture, capture)
+    crate::decision::direct_dial_target(
+        target,
+        crate::decision::DirectDialMode::Scoped { inside_capture },
+        capture,
+    )
 }
 
 fn in_prefix(scope: ScopedPrefix, addr: Ipv4Addr) -> bool {

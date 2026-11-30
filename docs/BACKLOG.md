@@ -65,15 +65,14 @@
 ### B-005 Windows 仍保留一份 direct-dial 目标规则
 
 - 优先级：P3（共享路径完整性）
-- 位置：`crates/sv-net/src/relay.rs:2787-2790`
-- 现状：Windows 内联 TEST-NET-3 → `1.1.1.1:80` 替换；共享实现在 `decision.rs:74`，Mac 使用
-- 影响：当前行为一致，未来修改共享函数不会影响 Windows
-- 位置细节：Windows 内联在 `crates/sv-net/src/relay.rs:2799-2805`；共享实现在 `crates/sv-net/src/decision.rs:74-91`。
-- 设计警告：不能直接把 Windows 内联替换改成 `direct_dial_target(target, inside_capture, capture)`。
-  - `inside_capture=false` 时共享函数原样返回 target，不会把 TEST-NET-3 换成 `1.1.1.1:80`
-  - `inside_capture=true` 时共享函数会拒绝所有非 TEST-NET-3 目标
-  - Windows 需要“只替换 TEST-NET-3，其余原样通过”的模式；应先给共享 helper 增加显式模式，或保留 Windows 本地替换
-- 验收：新增模式后 Windows/Mac 行为一致，且 scoped test 与 full-takeover 都不回归
+- 状态：**完成**
+- 位置：`crates/sv-net/src/relay.rs:2799-2805`；共享实现在 `crates/sv-net/src/decision.rs:74-91`
+- 修复：共享函数改为 `direct_dial_target(target, DirectDialMode, capture)`：
+  - `DirectDialMode::Takeover`：只替换 TEST-NET-3 为 `1.1.1.1:80`，其余目标原样通过
+  - `DirectDialMode::Scoped { inside_capture }`：保留 macOS 语义；捕获内非 TEST-NET-3 拒绝
+  - Windows full takeover 调用 `Takeover`；macOS 包装调用 `Scoped`
+- 验证：`decision::direct_dial_tests` 2/2；`sv-net --lib` 447 passed；workspace serial exit 0
+- 备注：TEST-NET-3 是测试替身路径，不改变生产目标；不升版本、不重启 live
 
 ### B-006 `sv-netinfo` 文档注释挂错函数
 

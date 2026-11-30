@@ -2798,13 +2798,14 @@ mod imp {
                         sv_rules::Action::Direct => {
                             // Real direct: dial the destination the client asked
                             // for. TEST-NET-3 has no listener by design, so the
-                            // scoped test dials a known-good host instead.
-                            let test_target = matches!(target.ip(), std::net::IpAddr::V4(v4) if v4.octets()[..3] == [203, 0, 113]);
-                            let dial_addr = if test_target {
-                                std::net::SocketAddr::from(([1, 1, 1, 1], 80))
-                            } else {
-                                target
-                            };
+                            // scoped test dials a known-good host instead. Full
+                            // takeover pins the dial, so nothing else is refused.
+                            let dial_addr = crate::decision::direct_dial_target(
+                                target,
+                                crate::decision::DirectDialMode::Takeover,
+                                "the full takeover",
+                            )
+                            .expect("full takeover never refuses a direct target");
                             // The pin must never silently fall back to a plain
                             // connect: that path loops straight back into our
                             // own TUN, and for v6 it would land in our own
