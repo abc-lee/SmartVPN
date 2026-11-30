@@ -76,15 +76,24 @@ Tick {
 {"domain":"example.com","mode":"ip","ip":"203.0.113.9","ttl_s":60}
 ```
 
-返回：
+状态码：
+
+- `201 Created`：新 Tick
+- `200 OK`：覆盖已有 Tick（`replaced:true`）
+- `400 Bad Request`：域名、mode、IP、TTL 校验失败；`ip` 模式缺 IP 或给了 `ip` 给 tunnel
+- `401 Unauthorized`：缺少/错误 bearer token
+- `409 Conflict`：`ip` 模式的 hosts 写入失败；Tick 不注册
+- `500 Internal Server Error`：其他内部错误
+
+响应：
 
 ```json
 {
-  "ok": true,
   "domain": "example.com",
   "mode": "ip",
   "ip": "203.0.113.9",
-  "expires_in_s": 60,
+  "ttl_s": 60,
+  "expires_at_ms": 1796041234567,
   "replaced": false
 }
 ```
@@ -96,20 +105,20 @@ Tick {
 - 校验放在 Tick 安装入口和 hosts 写入计划两侧；不能只校验 API，避免后续调用绕过。
 - `tunnel` 模式不接受 `ip`，或忽略并报告错误。
 - `ttl_s` 必须为 1–180 的整数，缺省 60。
-- `ip` 模式必须在 hosts 写入成功后才返回成功；写入失败返回 500，且不注册 Tick。
+- `ip` 模式必须在 hosts 写入成功后才返回成功；写入失败返回 `409 Conflict`，且不注册 Tick。
 - `tunnel` 模式只注册内存 Tick，不写 hosts。
 
 ### GET `/api/tick`
 
-返回当前 Tick 列表：
+返回 `200 OK` 和当前 Tick 列表：
 
 ```json
-{"ticks":[{"domain":"github.com","mode":"tunnel","expires_in_s":83}]}
+{"ticks":[{"domain":"github.com","mode":"tunnel","ip":null,"expires_in_s":83,"expires_at_ms":1796041234567}]}
 ```
 
 ### DELETE `/api/tick?domain=github.com`
 
-立即删除并触发 hosts 重建。返回删除是否发生；未知域名返回 404。
+`200 OK` 删除并触发 hosts 重建；`404 Not Found` 未知域名；`401 Unauthorized`。
 
 可选：`DELETE /api/tick` 清空全部。首版可以不做，避免误清其他 Agent 的 Tick。
 

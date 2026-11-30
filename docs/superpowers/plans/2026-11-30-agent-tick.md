@@ -209,7 +209,10 @@ git commit -m "feat(net): overlay Agent Tick pins in the hosts writer"
 async fn tick_post_get_delete_round_trip() {
     let (base, _) = test_server().await;
     let post = post_json(&base, "/api/tick", r#"{"domain":"Example.COM","mode":"tunnel","ttl_s":60}"#).await;
-    assert_eq!(post.status(), 200);
+    assert_eq!(post.status(), 201);
+    let again = post_json(&base, "/api/tick", r#"{"domain":"example.com","mode":"tunnel","ttl_s":30}"#).await;
+    assert_eq!(again.status(), 200);
+    assert_eq!(again.json::<serde_json::Value>().await.unwrap()["replaced"], true);
     let list = get_json(&base, "/api/tick").await;
     assert!(list["ticks"].as_array().unwrap().iter().any(|t| t["domain"] == "example.com"));
     let del = delete(&base, "/api/tick?domain=example.com").await;
@@ -245,7 +248,7 @@ struct TickPost { domain: String, mode: String, ip: Option<std::net::IpAddr>, tt
 - Validate IP is **public unicast**: reject loopback, link-local, RFC1918/ULA, unspecified, multicast, broadcast, IPv4-mapped IPv6, zone IDs, ports, schemes, and multiple addresses. Apply the same validator in `tick::install` and in the hosts plan so API validation cannot be bypassed. Reject `ip` for tunnel.
 - `install`; for `ip`, call `hosts_sync::sync_now()`; if the domain is not in `written_pins`, remove and return 500 with the hosts error.
 - For `tunnel`, no hosts call.
-- GET returns `{"ticks":[...]}`; DELETE removes and, for a removed IP Tick, calls `sync_now()`.
+- GET returns 200 `{"ticks":[...]}`; DELETE returns 200/404 and, for a removed IP Tick, calls `sync_now()`.
 - Add routes in the existing router and reuse auth middleware.
 
 - [ ] **Step 4: Run tests**
@@ -439,7 +442,7 @@ let mut trace = if let Some(t) = tick {
     tick_ip = t.ip;
     trace
 } else {
-    // existing smart/route_flow branch unchanged
+    super::route_flow(smart_hit, || routing.pipeline.eval(&flow), || routing.pipeline.eval_decide(&flow))
 };
 ```
 - Tick paths skip `route_flow` and smart; use `trace.decision` for action.
@@ -514,8 +517,9 @@ git commit -m "feat(net): apply Agent Tick in the macOS data path"
 
 **Files:**
 - Modify: `crates/sv-cli/src/main.rs`
+- Modify: `crates/sv-net/src/hosts_sync.rs` (expiry test only)
 - Modify: `skill/SKILL.md`
-- Test: control/hosts integration test
+- Test: hosts_sync test module
 
 **Interfaces:**
 - Expiry loop calls `tick::expire_due()` then `hosts_sync::sync_now()` when non-empty.
@@ -524,16 +528,26 @@ git commit -m "feat(net): apply Agent Tick in the macOS data path"
 - [ ] **Step 1: Write failing test**
 
 ```rust
-#[tokio::test]
-async fn an_expired_ip_tick_rebuilds_hosts_without_the_pin() {
-    // install an ip tick with a 1 s TTL, run the expiry step, assert
-    // hosts_sync::last_outcome() no longer contains the domain.
+// In `crates/sv-net/src/hosts_sync.rs` tests:
+#[test]
+fn an_expired_ip_tick_disappears_from_the_next_hosts_plan() {
+    crate::tick::clear();
+    let at = std::time::Instant::now();
+    crate::tick::install_at("example.com", crate::tick::Mode::Ip,
+        Some("203.0.113.9".parse().unwrap()), at, 1).unwrap();
+    let first = plan(None, |_| None, &crate::tick::ip_pins());
+    assert!(first.requests.iter().any(|r| r.ips == ["203.0.113.9"]));
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(crate::tick::expire_due(), vec!["example.com".to_string()]);
+    let second = plan(None, |_| None, &crate::tick::ip_pins());
+    assert!(second.requests.iter().all(|r| r.ips != ["203.0.113.9"]));
 }
 ```
 
 - [ ] **Step 2: Run test and verify failure**
 
-Run: `cargo test -p sv-control --lib expired_ip_tick -v`
+Run: `cargo test -p sv-net --lib hosts_sync::tests::an_expired_ip_tick -v`
 Expected: failure.
 
 - [ ] **Step 3: Implement expiry and Skill**
@@ -560,7 +574,6 @@ tokio::spawn(async move {
 
 - [ ] **Step 4: Run tests**
 
-Run: `cargo test -p sv-control --lib tick -v`
 Run: `cargo test -p sv-net --lib hosts_sync::tests -v`
 Run: `cargo test --workspace -- --test-threads=1`
 Expected: all pass.
