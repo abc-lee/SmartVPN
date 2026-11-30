@@ -55,6 +55,10 @@
 Add a new `#[cfg(test)] mod tunnel_target_tests` at the end of `decision.rs`:
 
 ```rust
+#[cfg(test)]
+mod tunnel_target_tests {
+    use super::*;
+
 #[test]
 fn a_proxy_without_a_name_needs_a_domain_peek() {
     assert!(needs_tunnel_domain(&sv_rules::Action::Proxy(0), None, false));
@@ -85,6 +89,7 @@ fn a_tunnel_target_prefers_the_domain_and_falls_back_to_the_captured_ip() {
         sv_out::Target::Ip(target),
         "an empty name is not a tunnel target"
     );
+}
 }
 ```
 
@@ -165,6 +170,10 @@ git commit -m "feat(net): define when a tunnel needs a domain peek"
 Add a new `#[cfg(test)] mod tunnel_target_tests` near the other relay test modules:
 
 ```rust
+#[cfg(test)]
+mod tunnel_target_tests {
+    use super::*;
+
 #[test]
 fn a_proxy_without_a_learned_name_uses_the_shared_tunnel_target() {
     let target: std::net::SocketAddr = "203.0.113.9:443".parse().unwrap();
@@ -177,9 +186,10 @@ fn a_proxy_without_a_learned_name_uses_the_shared_tunnel_target() {
         sv_out::Target::Ip(target)
     );
 }
+}
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [ ] **Step 2: Run the test to verify it compiles and passes**
 
 Run:
 
