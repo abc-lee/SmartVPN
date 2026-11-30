@@ -35,8 +35,8 @@ Tick 表是决策层之前的临时覆盖层，优先级高于 smart、两个 ga
 
 - 域名在 ingest 时 `trim` 并转小写；Tick 表、决策匹配和 hosts 记录统一使用这个规范形式，避免同一域名出现两种拼写。
 - Tick 按精确域名匹配；不做子域、通配符或 aliases 扩展。
-- 域名来自决策前已学习的 TLS SNI 或 HTTP Host。
-- 没有 SNI/Host 的纯 IP/原始 TCP 流无法命中 Tick，仍由 smart/gates/阶段三决定。
+- 域名来自决策前的 TLS SNI/HTTP Host，或 relays 已学习到的 IP→域名映射；两者都算“已知域名”。
+- 没有任何已知域名的纯 IP/原始 TCP 流无法命中 Tick，仍由 smart/gates/阶段三决定。
 - 不做按目标 IP 反查 Tick 的 fallback：同一 IP 可能承载多个域名，反查会误伤。
 - `ip` 模式的 hosts 记录仍然会让应用解析到 Tick IP，但不能保证无域名流的引擎路由也被覆盖。
 
@@ -55,6 +55,7 @@ Tick {
 - 按 domain 唯一；同一域名再次 POST 覆盖旧 Tick。
 - TTL：`1..=180` 秒，缺省 `60` 秒。超过 180 返回 400。
 - 纯内存；不写磁盘。引擎重启后清空。
+- 崩溃后 IP Tick 的 hosts pin 可能保留到下一次引擎启动；启动时 hosts 由单写者重建，旧 Tick 记录被移除。这是“纯内存”的已知边界，不承诺崩溃后的 TTL 清理。
 - 后台清理任务每秒检查一次；决策时也做懒检查，避免清理任务延迟。
 - 到期或 DELETE 必须立即触发一次 `hosts_sync` 重建，不能等下一次探测或周期同步；否则已过期的 Tick pin/黑洞可能继续留在 hosts。
 - 到期或 DELETE 后只影响新连接；已经建立的连接保持原路径。
@@ -127,7 +128,9 @@ learn domain
 - `ip` 模式必须绕过 `resolve_action` 的 smart/gate 逻辑，直接生成 Direct；不能只写 hosts 后继续走原决策。
 - `tunnel` 模式必须复用阶段三求值，不重跑 gate 1/2，也不走 smart hit。
 - 两条平台路径共用 tick 查询与模式到 Action 的映射，避免 Windows/macOS 语义漂移。
+- 两条 relay 的 `wants_domains` 必须把 `tick::active()` 算进去；已有 learned-name 快路径接受 Tick 域名。
 - 命中 Tick 的 trace 增加一行 `Agent Tick: <domain> -> direct <ip>` 或 `Agent Tick: <domain> -> 阶段三`，便于 Agent 自查。
+- `Trace` 增加独立的 `tick: Option<TickRoute>`；`Runtime::record` 必须据此跳过 gate/decide 计数，不把 Tick 计入 `unmatched`，也不伪造成 smart hit。
 
 ## 7. hosts 单写者
 
@@ -135,8 +138,8 @@ learn domain
 
 规则：
 
-- IPv4 Tick：写 A pin，同时写 `:: <domain>` AAAA 黑洞。
-- IPv6 Tick：写 AAAA pin，同时写 `0.0.0.0 <domain>` A 黑洞。
+- macOS：IPv4 Tick 写 A pin + `:: <domain>` AAAA 黑洞；IPv6 Tick 写 AAAA pin + `0.0.0.0 <domain>` A 黑洞。
+- Windows：沿用现有整名 hosts 覆盖，只写实际 pin，不新增对端黑洞记录；不能把 macOS 的黑洞行为强加到 Windows。
 - Tick 生效期间，该域名的 smart pin 不写入；smart 探测可以继续，但结果不能覆盖 Tick。
 - Tick 到期/删除时立即触发 hosts 重建，恢复该域名最新的 smart pin；没有 smart pin 则移除。不能等下一轮探测。
 - 用户自定义 hosts 行不碰；继续使用现有原子写入、冲突检测和失败重试。
@@ -161,6 +164,7 @@ learn domain
 - 域名大小写归一化；精确匹配；无 SNI/Host 的流不命中。
 - IPv4 Tick 写 A + `::`；IPv6 Tick 写 AAAA + `0.0.0.0`。
 - Tick 到期/删除后立即重建 hosts 并恢复 smart pin；smart 写入不能覆盖 Tick。
+- Tick 流量有独立 runtime 计数，不进入 `unmatched`/stage 计数，也不增加 smart hit 计数。
 - 同域名覆盖、`replaced` 标记。
 - hosts 写入失败时 POST 失败且 Tick 不注册。
 - 引擎重启后 Tick 清空、托管段重建。
