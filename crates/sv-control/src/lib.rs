@@ -4871,10 +4871,7 @@ ANY:  -> tunnel 1
             body["reason"].as_str().is_some_and(|r| !r.is_empty()),
             "a refused diagnostic must say why: {body}"
         );
-        assert!(
-            body["elapsed_ms"].as_u64().unwrap() < 2_000,
-            "no dial may happen without a takeover: {body}"
-        );
+        assert_ne!(body["phase"], "dial", "no dial may happen without a takeover: {body}");
 
         // Read-only: the file bytes, the published snapshot and LAST_PROBES
         // all survive a diagnostic call.
