@@ -73,7 +73,7 @@ Tick {
 ```
 
 ```json
-{"domain":"example.com","mode":"ip","ip":"203.0.113.9","ttl_s":60}
+{"domain":"example.com","mode":"ip","ip":"8.8.8.8","ttl_s":60}
 ```
 
 状态码：
@@ -91,7 +91,7 @@ Tick {
 {
   "domain": "example.com",
   "mode": "ip",
-  "ip": "203.0.113.9",
+  "ip": "8.8.8.8",
   "ttl_s": 60,
   "expires_at_ms": 1796041234567,
   "replaced": false

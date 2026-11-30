@@ -68,10 +68,10 @@ pub fn clear();
 #[test]
 fn install_list_replace_and_remove_one_domain() {
     clear();
-    let a = install("Example.COM", Mode::Ip, Some("203.0.113.9".parse().unwrap()), 60).unwrap();
+    let a = install("Example.COM", Mode::Ip, Some("8.8.8.8".parse().unwrap()), 60).unwrap();
     assert_eq!(a.domain, "example.com");
     assert!(!a.replaced);
-    assert_eq!(lookup("example.com").unwrap().ip, Some("203.0.113.9".parse().unwrap()));
+    assert_eq!(lookup("example.com").unwrap().ip, Some("8.8.8.8".parse().unwrap()));
     let b = install("example.com", Mode::Tunnel, None, 30).unwrap();
     assert!(b.replaced);
     assert_eq!(list().len(), 1);
@@ -346,7 +346,7 @@ pub(crate) fn tick_trace(
 ```rust
 #[test]
 fn an_ip_tick_is_direct_without_running_stage3() {
-    let tick = ActiveTick { mode: Mode::Ip, ip: Some("203.0.113.9".parse().unwrap()),
+    let tick = ActiveTick { mode: Mode::Ip, ip: Some("8.8.8.8".parse().unwrap()),
         expires_at: Instant::now() + Duration::from_secs(60) };
     let trace = tick_trace(&tick, &pipeline_that_blocks_everything(), &ctx());
     assert_eq!(trace.decision, Decision::Direct);
@@ -534,14 +534,14 @@ fn an_expired_ip_tick_disappears_from_the_next_hosts_plan() {
     crate::tick::clear();
     let at = std::time::Instant::now();
     crate::tick::install_at("example.com", crate::tick::Mode::Ip,
-        Some("203.0.113.9".parse().unwrap()), at, 1).unwrap();
+        Some("8.8.8.8".parse().unwrap()), at, 1).unwrap();
     let first = plan(None, |_| None, &crate::tick::ip_pins());
-    assert!(first.requests.iter().any(|r| r.ips == ["203.0.113.9"]));
+    assert!(first.requests.iter().any(|r| r.ips == ["8.8.8.8"]));
 
     std::thread::sleep(std::time::Duration::from_millis(1100));
     assert_eq!(crate::tick::expire_due(), vec!["example.com".to_string()]);
     let second = plan(None, |_| None, &crate::tick::ip_pins());
-    assert!(second.requests.iter().all(|r| r.ips != ["203.0.113.9"]));
+    assert!(second.requests.iter().all(|r| r.ips != ["8.8.8.8"]));
 }
 ```
 
