@@ -865,14 +865,11 @@ async fn main() -> Result<()> {
                 if published_engine().is_none() {
                     let _ = wait_for_published_engine(Duration::from_secs(20));
                 }
-                // A panel is only worth opening where there is a token to open
-                // it with; a tokenless engine still sends a root start to
-                // `boot`, which is refused by the engine lock rather than
-                // double-hosted.
-                return match decide_no_arg_start(
-                    published_engine().and_then(|e| e.panel_url()),
-                    admin,
-                ) {
+                // A live endpoint is an engine, token in its fragment or not:
+                // its page opens. Sending a tokenless endpoint to Boot/Elevate
+                // instead would leave a second engine fighting the lock behind
+                // a panel that already answers.
+                return match decide_no_arg_start(published_engine().map(|e| e.url()), admin) {
                     // The engine owns the tray, the routes and the panel
                     // already: show its page and get out of the way.
                     StartAction::OpenPanel(url) => {
@@ -3067,6 +3064,9 @@ impl PublishedEngine {
 
     /// The URL worth pointing a browser at — only where there is a token to
     /// authorize with. A page opened without one renders, then fails every call.
+    /// Non-macOS decision tables take [`Self::url`] instead: there a live
+    /// endpoint opens its panel tokenless rather than booting a second engine.
+    #[cfg(target_os = "macos")]
     fn panel_url(&self) -> Option<String> {
         self.token.is_some().then(|| self.url())
     }
@@ -5632,9 +5632,19 @@ async fn serve(
             }
         });
     }
+    // The token lives in a file only on macOS: elsewhere the console print
+    // is the only place the operator reads the panel URL off.
+    #[cfg(target_os = "macos")]
     println!(
         "control: http://127.0.0.1:{}/ (token in the token file; idle {}s)",
         addr.port(),
+        idle
+    );
+    #[cfg(not(target_os = "macos"))]
+    println!(
+        "control: http://127.0.0.1:{}/#t={} (idle {}s)",
+        addr.port(),
+        token,
         idle
     );
 
@@ -8273,6 +8283,28 @@ mod tests {
         for name in ["HOME", "PATH", "USER", "SMARTVPN", "smartvpn_hosts"] {
             assert!(!caller_controlled_var(std::ffi::OsStr::new(name)), "{name}");
         }
+    }
+
+    /// The no-argument launch (Windows, and any non-macOS build that keeps
+    /// the tray decision table): a live endpoint opens its panel whether its
+    /// url carries a token or not — the engine is already running either way,
+    /// and a second one behind the lock is the worse answer. With nothing
+    /// live, an admin launch boots and a plain one asks for exactly one boot.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_double_click_reuses_the_running_engine_or_asks_for_one_boot() {
+        let url = "http://127.0.0.1:17890/#t=t";
+        assert!(
+            matches!(decide_no_arg_start(Some(url.into()), false), StartAction::OpenPanel(u) if u == url),
+            "the panel is opened, not re-hosted, and the engine stays up"
+        );
+        let bare = "http://127.0.0.1:17890/";
+        assert!(
+            matches!(decide_no_arg_start(Some(bare.into()), false), StartAction::OpenPanel(u) if u == bare),
+            "a tokenless endpoint is still the running engine: open its panel"
+        );
+        assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
+        assert!(matches!(decide_no_arg_start(None, false), StartAction::Elevate));
     }
 
     /// `redirect_stderr_to_log` swaps the process's own std handles: a
