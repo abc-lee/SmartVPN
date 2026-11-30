@@ -54,15 +54,13 @@
 ### B-004 Windows 并行测试 flake
 
 - 优先级：P2（测试稳定性）
+- 状态：**完成**
 - 测试：`crates/sv-net/src/smart.rs:1077`
   `smart::tests::an_exit_change_lands_on_the_prompt_channel`
-- 现象：
-  - 全量并行偶发 `1 failed`
-  - 单跑/定向重跑通过
-  - `cargo test --workspace -- --test-threads=1` 全绿
-- 原因：测试共享全局 routing/prompt 状态，部分测试没有完全串行化
-- 验收：全量并行连续跑多次稳定全绿，或明确改为串行测试组
-- 备注：不是生产代码失败
+- 根因：该测试首次 `install` 时，若其他测试留下非空 profile-A smart 快照，`carry_hysteresis` 会把新域名当新条目先排一次 prompt；首断言偶发为 1。
+- 修复：测试在首装前先 `install(Smart::default(), "A")` 清空 profile 基线，再 clear prompt/pending，再装被测模型。
+- 验证：修复前 `cargo test -p sv-net --lib` 10 次中失败 2 次；修复后 20 次 0 失败。
+- 备注：纯测试修复，不改生产代码、不升版本、不重启 live。
 
 ### B-005 Windows 仍保留一份 direct-dial 目标规则
 
