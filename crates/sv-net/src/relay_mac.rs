@@ -3215,6 +3215,56 @@ async fn write_frame(device: &Mutex<Utun>, frame: &[u8]) -> io::Result<()> {
     }
 }
 
+/// The relay's tick-vs-smart fork. A tick is looked up from the flow's name
+/// before smart routing is consulted, and it owns the flow outright: neither
+/// gate may run for an IP tick, and a tunnel tick reaches stage 3 alone. With no
+/// tick the old smart/pipeline path is used byte for byte, so a flow that has no
+/// tick keeps every existing verdict and attribution. Same fork the Windows
+/// relay applies.
+fn tick_or_smart_trace(
+    tick: Option<crate::tick::ActiveTick>,
+    smart_hit: Option<crate::smart::Hit>,
+    pipeline: &sv_rules::pipeline::Pipeline,
+    flow: &sv_rules::FlowCtx,
+) -> sv_rules::pipeline::Trace {
+    match tick {
+        Some(tick) => crate::decision::tick_trace(&tick, pipeline, flow),
+        None => crate::decision::route_flow(
+            smart_hit,
+            || pipeline.eval(flow),
+            || pipeline.eval_decide(flow),
+        ),
+    }
+}
+
+/// Whether smart routing is consulted for this flow. A tick claims the name
+/// first, and the hit is what the rest of the flow keys the smart bookkeeping
+/// off — the family gate, the watchdog route identity, the passive failure
+/// window — so dropping it here is what keeps a tick's flow inside the tick and
+/// out of a smart row's accounting. Without a tick the hit is the one the old
+/// path computed, byte for byte.
+fn smart_hit_for_flow(
+    tick: Option<crate::tick::ActiveTick>,
+    smart: Option<&sv_smart::Smart>,
+    domain: Option<&str>,
+) -> Option<crate::smart::Hit> {
+    match (tick, smart, domain) {
+        (None, Some(model), Some(name)) => crate::smart::hit(model, name),
+        _ => None,
+    }
+}
+
+/// Where a `Direct` flow connects when an IP tick is installed. The tick
+/// replaces only the address: the client's port is kept, so the pinned dial
+/// still answers the stream the client opened. Without a tick the destination
+/// is untouched.
+fn direct_target_with_tick(target: SocketAddr, tick_ip: Option<IpAddr>) -> SocketAddr {
+    match tick_ip {
+        Some(ip) => SocketAddr::new(ip, target.port()),
+        None => target,
+    }
+}
+
 /// One accepted stream: build the flow context the Windows relay builds, run the
 /// same three-stage pipeline, and act on its answer.
 ///
@@ -3245,9 +3295,10 @@ async fn handle_flow(
         .then(|| Arc::clone(&routing.smart));
     // A domain rule needs a name before the decision, and a process rule needs
     // the owner of the captured source port. Neither is paid for unless the
-    // installed pipeline can use it — or smart routing has any entry, which is
-    // the same gate the Windows relay applies.
-    let wants_domains = routing.pipeline.uses_domains() || smart.is_some();
+    // installed pipeline can use it — or smart routing has any entry, or an
+    // Agent Tick is installed: a tick is keyed by name, so without the peek it
+    // could never match a flow. The same gate the Windows relay applies.
+    let wants_domains = routing.pipeline.uses_domains() || smart.is_some() || crate::tick::active();
     let mut early = Vec::new();
     let mut domain = if wants_domains {
         let (domain, head) = learn_domain(
@@ -3282,13 +3333,16 @@ async fn handle_flow(
         // condition matches nothing here rather than matching the wrong file.
         app_path: None,
     };
+    // An Agent Tick is looked up first: it owns the flow before smart routing
+    // is consulted, so a tick and a smart row can never both claim it.
+    let tick = domain.as_deref().and_then(crate::tick::lookup);
+    let tick_ip = tick.and_then(|t| t.ip);
     // A smart hit owns the flow and is judged before the gates run, so the
     // pipeline never sees it; the configured entry name is what the passive
-    // sample has to key, not the name this path learned for the address.
-    let smart_hit = match (smart.as_deref(), domain.as_deref()) {
-        (Some(model), Some(name)) => crate::smart::hit(model, name),
-        _ => None,
-    };
+    // sample has to key, not the name this path learned for the address. A
+    // name an Agent Tick claims never reaches this question, so no smart row
+    // is attributed to a tick flow and no smart gate can overrule the tick.
+    let smart_hit = smart_hit_for_flow(tick, smart.as_deref(), domain.as_deref());
     let smart_entry = match (smart_hit.as_ref(), smart.as_deref()) {
         (Some(hit), Some(model)) => model.domains.get(hit.entry),
         _ => None,
@@ -3301,12 +3355,18 @@ async fn handle_flow(
     // degradation; only the transports below differ.
     let nodes = crate::decision::dial_nodes(&captured_nodes);
     let groups = crate::select::installed_groups();
-    let mut trace = crate::decision::route_flow(
-        smart_hit,
-        || routing.pipeline.eval(&flow),
-        || routing.pipeline.eval_decide(&flow),
-    );
-    let mut action = crate::decision::resolve_action(&trace.decision, &nodes, &groups);
+    // A tick bypasses `route_flow` entirely: no smart entry is set and no gate
+    // stage is visited. The trace keeps `trace.tick` so accounting can put the
+    // flow in its own bucket; without a tick this is the old path unchanged.
+    let mut trace = tick_or_smart_trace(tick, smart_hit, &routing.pipeline, &flow);
+    // An IP tick is answered outright: it never looks for a group, so nothing
+    // downstream can turn it into a tunnel. A tunnel tick inherits stage 3
+    // here, including the case where the selected group has no dialable node.
+    let mut action = if tick.is_some_and(|t| t.mode == crate::tick::Mode::Ip) {
+        sv_rules::Action::Direct
+    } else {
+        crate::decision::resolve_action(&trace.decision, &nodes, &groups)
+    };
     if action == sv_rules::Action::Direct
         && matches!(trace.decision, sv_rules::pipeline::Decision::Tunnel(_))
     {
@@ -3380,7 +3440,14 @@ async fn handle_flow(
             shared,
         )
         .await,
-        sv_rules::Action::Direct => match direct_dial_target(capture, target) {
+        // Real direct: dial the destination the client asked for, except that
+        // an IP tick supplies its own address (keeping the client's port). The
+        // loop guard reads the same substituted address the dial uses: a
+        // validated public tick IP can never sit inside a scoped prefix.
+        sv_rules::Action::Direct => match direct_dial_target(
+            capture,
+            direct_target_with_tick(target, tick_ip),
+        ) {
             Ok(dial) => direct_leg(
                 stream,
                 target,
@@ -4151,8 +4218,8 @@ pub(crate) fn seed_pins() {
 const DOMAIN_PEEK_BYTES: usize = 4096;
 
 /// A name already learned for this destination, but only when the installed
-/// policy or smart model can act on it. An unrelated cached name must not hide
-/// the name in this flow's ClientHello or Host header.
+/// policy, the smart model or an Agent Tick can act on it. An unrelated cached
+/// name must not hide the name in this flow's ClientHello or Host header.
 fn domain_for(
     target: SocketAddr,
     pipeline: &sv_rules::pipeline::Pipeline,
@@ -4163,6 +4230,7 @@ fn domain_for(
         .find(|name| {
             pipeline.domain_rule_matches(name)
                 || smart.is_some_and(|model| model.matches(name).is_some())
+                || crate::tick::lookup(name).is_some()
         })
 }
 
@@ -8102,6 +8170,190 @@ default            192.0.2.1        UGScg                 en0       \n\
             sv_out::Target::Domain("docs.example.test".into(), target.port()),
         )
         .await;
+    }
+
+    // ── The Agent Tick fork: the same proofs the Windows relay keeps for its
+    // data path, over the same shared helpers. The pure decisions are testable
+    // here without a utun device; the legs below them are transport-only.
+
+    fn active_tick(mode: crate::tick::Mode, ip: Option<IpAddr>) -> crate::tick::ActiveTick {
+        crate::tick::ActiveTick {
+            mode,
+            ip,
+            expires_at: Instant::now() + Duration::from_secs(60),
+        }
+    }
+
+    fn tick_flow() -> sv_rules::FlowCtx {
+        sv_rules::FlowCtx {
+            domain: Some("tick.example.com".into()),
+            ..Default::default()
+        }
+    }
+
+    /// Both gates block and stage 3 tunnels: a tick can only reach
+    /// `Tunnel(0)` if the gates never ran. The assertion on `eval` makes a
+    /// wrong implementation fail instead of passing by accident.
+    fn blocking_gate_tunnel_decide() -> sv_rules::pipeline::Pipeline {
+        sv_rules::pipeline::Pipeline {
+            first: sv_rules::pipeline::Gate {
+                name: "gate-1".into(),
+                mode: sv_rules::pipeline::Mode::Blacklist,
+                entries: vec![(sv_rules::Conditions::default(), "all".into())],
+            },
+            second: sv_rules::pipeline::Gate {
+                name: "gate-2".into(),
+                mode: sv_rules::pipeline::Mode::Blacklist,
+                entries: vec![(sv_rules::Conditions::default(), "all".into())],
+            },
+            decide: sv_rules::pipeline::Decide {
+                name: "decide".into(),
+                entries: vec![(
+                    sv_rules::Conditions::default(),
+                    sv_rules::pipeline::Decision::Tunnel(0),
+                    "ANY".into(),
+                )],
+                default: sv_rules::pipeline::Decision::Block,
+            },
+            miss: sv_rules::pipeline::Decision::Block,
+        }
+    }
+
+    /// The gates are off and stage 3 tunnels everything: the policy an IP
+    /// tick has to outrank instead of inherit.
+    fn tunnel_everything() -> sv_rules::pipeline::Pipeline {
+        sv_rules::pipeline::Pipeline {
+            first: sv_rules::pipeline::Gate {
+                name: "gate-1".into(),
+                mode: sv_rules::pipeline::Mode::Blacklist,
+                entries: vec![],
+            },
+            second: sv_rules::pipeline::Gate {
+                name: "gate-2".into(),
+                mode: sv_rules::pipeline::Mode::Blacklist,
+                entries: vec![],
+            },
+            decide: sv_rules::pipeline::Decide {
+                name: "decide".into(),
+                entries: vec![],
+                default: sv_rules::pipeline::Decision::Tunnel(0),
+            },
+            miss: sv_rules::pipeline::Decision::Direct,
+        }
+    }
+
+    /// The brief's case: an IP pin answers `Direct` even when the whole
+    /// pipeline would tunnel, and the trace says `ip`.
+    #[test]
+    fn a_tick_ip_is_direct_even_when_the_pipeline_tunnels() {
+        let trace = tick_or_smart_trace(
+            Some(active_tick(crate::tick::Mode::Ip, Some(ip("8.8.8.8")))),
+            None,
+            &tunnel_everything(),
+            &tick_flow(),
+        );
+        assert_eq!(trace.decision, sv_rules::pipeline::Decision::Direct);
+        assert_eq!(trace.tick.unwrap().mode, "ip");
+    }
+
+    #[test]
+    fn a_tunnel_tick_skips_a_blocking_gate() {
+        let pipeline = blocking_gate_tunnel_decide();
+        assert_eq!(
+            pipeline.eval(&tick_flow()).decision,
+            sv_rules::pipeline::Decision::Block
+        );
+
+        let trace = tick_or_smart_trace(
+            Some(active_tick(crate::tick::Mode::Tunnel, None)),
+            None,
+            &pipeline,
+            &tick_flow(),
+        );
+        assert_eq!(
+            trace.decision,
+            sv_rules::pipeline::Decision::Tunnel(0),
+            "{trace:?}"
+        );
+        assert!(trace.visited.is_empty());
+        assert!(trace.smart.is_none());
+        assert_eq!(
+            trace.tick,
+            Some(sv_rules::pipeline::TickRoute {
+                mode: "tunnel".into(),
+                decision: sv_rules::pipeline::Decision::Tunnel(0),
+            })
+        );
+    }
+
+    #[test]
+    fn a_tick_wins_over_a_smart_hit() {
+        let pipeline = blocking_gate_tunnel_decide();
+        let smart_hit = Some(crate::smart::Hit {
+            entry: 0,
+            target: crate::smart::Target::Stage3,
+            step: "smart-hit".into(),
+        });
+
+        let trace = tick_or_smart_trace(
+            Some(active_tick(crate::tick::Mode::Ip, Some(ip("8.8.8.8")))),
+            smart_hit,
+            &pipeline,
+            &tick_flow(),
+        );
+        assert_eq!(trace.decision, sv_rules::pipeline::Decision::Direct);
+        assert!(trace.smart.is_none(), "a tick is never a smart row");
+        assert!(trace.steps.iter().all(|s| !s.contains("smart-hit")));
+        assert_eq!(trace.tick.as_ref().unwrap().mode, "ip");
+    }
+
+    #[test]
+    fn a_flow_without_a_tick_keeps_the_smart_hit() {
+        let pipeline = blocking_gate_tunnel_decide();
+        let smart_hit = Some(crate::smart::Hit {
+            entry: 0,
+            target: crate::smart::Target::Stage3,
+            step: "smart-hit".into(),
+        });
+
+        let trace = tick_or_smart_trace(None, smart_hit, &pipeline, &tick_flow());
+        assert_eq!(trace.decision, sv_rules::pipeline::Decision::Tunnel(0));
+        assert!(trace.smart.is_some());
+        assert!(trace.tick.is_none());
+    }
+
+    #[test]
+    fn an_ip_tick_dials_the_tick_address() {
+        let target: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        assert_eq!(
+            direct_target_with_tick(target, Some(ip("8.8.8.8"))),
+            "8.8.8.8:443".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(direct_target_with_tick(target, None), target);
+    }
+
+    /// The hit is what the rest of the flow keys the smart bookkeeping off —
+    /// the exit-family gate, the watchdog route identity, the passive failure
+    /// window — so a name a tick claims must not produce one. Without a tick
+    /// the row is matched exactly as the old path matched it.
+    #[test]
+    fn a_tick_leaves_the_smart_row_out() {
+        let mut model = sv_smart::Smart::default();
+        let row = sv_smart::Domain::new("tick.example.com");
+        model.domains.push(row);
+
+        let without = smart_hit_for_flow(None, Some(&model), Some("tick.example.com"));
+        assert_eq!(
+            without.expect("no tick: the smart row is consulted").entry,
+            0
+        );
+
+        let with_tick = smart_hit_for_flow(
+            Some(active_tick(crate::tick::Mode::Ip, Some(ip("8.8.8.8")))),
+            Some(&model),
+            Some("tick.example.com"),
+        );
+        assert!(with_tick.is_none(), "a tick flow is not a smart row");
     }
 
 }
