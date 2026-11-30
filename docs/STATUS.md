@@ -1562,7 +1562,7 @@ target\release\smartvpn.exe repair
 - 版本：`0.3.2`；live PID `9372`；SHA256 `5d482c7d…`；`tun:true`、`ipv6:true`、`nodes:79`。
 - B-003：macOS `direct_leg` 的 `set_nonblocking` / `from_std` 失败现在写 `dial_failed` flow + `note_passive` + trace/error；`DirectSetup` 可注入，direct_leg 级 wiring 测试通过。
 - Windows：`sv-net --lib` 445 passed；workspace serial 全绿；release 构建通过。
-- macOS：`relay_mac::tests` 438 passed / 0 failed / 6 ignored；release 构建通过；变异删除 booking 后 wiring 测试红。
-- 最终清理重复 `#[test]`（`3a33354`）。
+- macOS：`relay_mac::tests` 438 passed / 0 failed / 6 ignored（`52b9cc7`）；release 构建通过；变异删除 booking 后 wiring 测试红。
+- 最终 `3a33354` 只删除重复 `#[test]`，预期 Mac 计数 437；尚未在该 HEAD 上复跑。
 - 重启前内存：Private 42.3 MB / WS 34.7 MB / Handles 541 / Threads 50；重启后约 22.3 / 39.2 / 350 / 57。
 - 当前 live 冒烟：百度直连 200；Google 隧道 302。

@@ -40,12 +40,12 @@
 ### B-003 macOS 直接连接建立失败时遥测不完整
 
 - 优先级：P3
-- 状态：**完成**
+- 状态：**完成（生产代码）；最终 HEAD `3a33354` 的 Mac 测试未复跑**
 - 位置：`crates/sv-net/src/relay_mac.rs` `direct_leg`
 - 修复：`note_direct_dial_failure` 统一记录 `dial_failed` flow + `note_passive`；`prepare_direct_stream` 覆盖 `set_nonblocking` / `from_std`；`DirectSetup` 允许测试注入。
 - 验证（Windows）：`sv-net --lib` 445 passed；workspace serial 全绿；release 构建通过。
-- 验证（macOS）：`relay_mac::tests` 438 passed / 0 failed / 6 ignored；release 构建通过；变异删除 `direct_leg` booking 后 wiring 测试红、恢复后全绿。
-- 最终清理：重复 `#[test]` 已删除（`3a33354`），wiring 测试只注册一次。
+- 验证（macOS，`52b9cc7`）：`relay_mac::tests` 438 passed / 0 failed / 6 ignored；release 构建通过；变异删除 `direct_leg` booking 后 wiring 测试红、恢复后全绿。
+- 最终清理：重复 `#[test]` 已删除（`3a33354`）；该提交只删一个属性，预期 Mac 计数 437，但**尚未在 3a33354 上复跑**。
 
 ---
 
