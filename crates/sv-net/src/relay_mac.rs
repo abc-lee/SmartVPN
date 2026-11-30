@@ -2367,10 +2367,14 @@ fn rebind(
     // every v6 destination have to be out *before* they are — otherwise the new link's
     // neighbour discovery, MLD and router advertisements fall into the utun and the
     // machine can never re-acquire IPv6, while the panel still says it is carried.
-    failures.extend(move_v6_capture(new, tun));
+    let v6_failures = move_v6_capture(new, tun);
+    let v6_ok = v6_failures.is_empty();
+    failures.extend(v6_failures);
     let remaining = left_to_delete(&old_path, &replacing, &adopted);
     let removed = replacing.len() + remaining.len();
-    failures.extend(delete_routes(remaining));
+    let delete_failures = delete_routes(remaining);
+    let removed_clean = removed.saturating_sub(delete_failures.len());
+    failures.extend(delete_failures);
     failures.extend(repoint_failures);
     // The resolvers moved with the network. This engine asks no resolver of its
     // own: a flow's destination arrives as an address and the node dial is an
@@ -2380,14 +2384,18 @@ fn rebind(
 
     eprintln!("relay-mac: network changed: {old} -> {new}");
     eprintln!(
-        "relay-mac: network changed: {installed} exempt route(s) installed, {} removed, {} failure(s)",
-        removed - failures.len(),
+        "relay-mac: network changed: {installed} exempt route(s) installed, {removed_clean} removed, {} failure(s)",
         failures.len()
     );
     for failure in failures {
         // The journal still carries the route, so the start after this one sweeps
         // it; the takeover itself stays up.
         shared.note_error(failure);
+    }
+    // IPv6 is all-or-nothing: a half-moved capture is a generation this engine
+    // must not adopt, or the next tick sees equal snapshots and stops asking.
+    if !v6_ok {
+        return Err("the IPv6 capture did not follow the network".to_string());
     }
     Ok(())
 }
@@ -2692,17 +2700,33 @@ fn node_addresses_all() -> (Vec<IpAddr>, Vec<String>) {
 /// A lookup that outlives its budget leaves the nodes unexempted — refused, which
 /// is the safe direction — and the next tick's rebind tries again.
 fn node_addresses_bounded(budget: Duration) -> (Vec<IpAddr>, Vec<String>, bool) {
+    // A black-holed resolver cannot be cancelled: the worker keeps running after
+    // the budget expires. One lookup at a time, or a machine whose DNS is down
+    // collects a thread every retry tick and never gets them back.
+    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return (
+            Vec::new(),
+            vec!["node address lookup already running".to_string()],
+            true,
+        );
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     match std::thread::Builder::new()
         .name("relay-mac-rebind-resolve".to_string())
         .spawn(move || {
-            let _ = tx.send(node_addresses_all());
+            let (addresses, notes) = node_addresses_all();
+            IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            let _ = tx.send((addresses, notes));
         }) {
-        Err(e) => (
-            Vec::new(),
-            vec![format!("node address lookup did not start: {e}")],
-            true,
-        ),
+        Err(e) => {
+            IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            (
+                Vec::new(),
+                vec![format!("node address lookup did not start: {e}")],
+                true,
+            )
+        }
         Ok(handle) => match rx.recv_timeout(budget) {
             Ok((addresses, notes)) => (addresses, notes, false),
             Err(_) => {
