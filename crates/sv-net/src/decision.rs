@@ -1016,3 +1016,67 @@ mod record_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod direct_threshold_tests {
+    use std::sync::Arc;
+    use sv_smart::{Domain, Smart, Thresholds};
+
+    /// The watchdog's line and the probe's `Slow` line are one configured number:
+    /// the row's `slow_ms`, floored at the absolute line an IP-only flow gets.
+    /// A row that allows 900 ms must not have its direct flows declared suspect at
+    /// 300 ms, and a row with a tiny line still gets the floor. Nothing is learned.
+    #[test]
+    fn a_smart_row_sets_the_budget_and_the_floor_holds() {
+        // The routing snapshot is process-wide and the probe's prompt set is
+        // consulted through it: serialize with both families, `PROMPT_TEST_LOCK`
+        // first, the same order `policy_watch_tests` takes them in.
+        let _probe = crate::probe::PROMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::smart::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let install = |name: &str, slow_ms: u32| {
+            let mut model = Smart::default();
+            let mut entry = Domain::new(name);
+            entry.thresholds = Thresholds { slow_ms };
+            model.domains.push(entry);
+            crate::install_routing(crate::RoutingUpdate::Smart {
+                profile: "A",
+                smart: Arc::new(model),
+            });
+        };
+
+        assert_eq!(
+            super::direct_threshold(None),
+            300,
+            "an IP-only flow gets the flat line"
+        );
+
+        install("wide.example.com", 900);
+        assert_eq!(
+            super::direct_threshold(Some("wide.example.com")),
+            900,
+            "the row's own line is the budget"
+        );
+
+        install("tight.example.com", 100);
+        assert_eq!(
+            super::direct_threshold(Some("tight.example.com")),
+            300,
+            "a line below the IP-only floor still gets the floor"
+        );
+
+        assert_eq!(
+            super::direct_threshold(Some("absent.example.com")),
+            Thresholds::default().slow_ms as u32,
+            "a name the snapshot does not list falls back to the model default"
+        );
+
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::new(Smart::default()),
+        });
+    }
+}

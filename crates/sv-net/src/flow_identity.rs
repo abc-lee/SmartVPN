@@ -399,3 +399,151 @@ pub(crate) fn sni_of(buf: &[u8]) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod sni_tests {
+    use super::sni_of;
+
+    fn hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        // server_name_list: type(1) + len(2) + name, preceded by list length(2)
+        let mut list = Vec::new();
+        list.push(0x00);
+        list.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        list.extend_from_slice(name);
+        let mut ext_body = Vec::new();
+        ext_body.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        ext_body.extend_from_slice(&list);
+
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&[0x00, 0x00]); // server_name
+        ext.extend_from_slice(&(ext_body.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&ext_body);
+
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0); // session id
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // one cipher suite
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hs = vec![0x01, 0, 0, 0];
+        let l = body.len();
+        hs[1] = (l >> 16) as u8;
+        hs[2] = (l >> 8) as u8;
+        hs[3] = l as u8;
+        hs.extend_from_slice(&body);
+
+        let mut rec = vec![0x16, 0x03, 0x01, 0, 0];
+        let rl = hs.len();
+        rec[3] = (rl >> 8) as u8;
+        rec[4] = rl as u8;
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    #[test]
+    fn reads_the_host_name() {
+        assert_eq!(sni_of(&hello("www.qq.com")).as_deref(), Some("www.qq.com"));
+    }
+
+    #[test]
+    fn ignores_plain_http() {
+        assert_eq!(sni_of(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), None);
+        assert_eq!(sni_of(&[0x16, 0x03, 0x01]), None);
+    }
+}
+
+#[cfg(test)]
+mod node_meta_tests {
+    /// A node flow is keyed by the endpoint it actually dialled, never by the
+    /// group it was routed through: a reset scope that names the group would
+    /// disturb every node in it, and the panel would show a name nobody dialed.
+    #[test]
+    fn a_node_flow_records_the_actual_endpoint_not_the_group() {
+        let mut row = sv_smart::Domain::new("example.com");
+        row.state = sv_smart::State::Tunnel;
+        row.selection_rev = 5;
+        let route = crate::smart::route_id_for(&row);
+        let meta = super::node_meta(
+            "hk-1",
+            42,
+            "2.2.2.2:443".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+            Some(&row),
+            Some(7),
+            "A",
+        );
+        assert_eq!(meta.node.as_deref(), Some("hk-1"));
+        assert_eq!(meta.endpoint_fp, 42);
+        assert_eq!(meta.peer, Some("2.2.2.2:443".parse().unwrap()));
+        assert_eq!(meta.profile, "A");
+        assert_eq!(meta.route, Some(route), "the route the flow was dialling");
+        // The rest of the identity the reset scope matches on: the flow's own
+        // target (not the node), the name it was routed by, the smart state it
+        // sat in, and the `node` route it took.
+        assert_eq!(meta.target, "1.1.1.1:443".parse().unwrap());
+        assert_eq!(meta.domain.as_deref(), Some("example.com"));
+        assert_eq!(meta.state, Some(sv_smart::State::Tunnel));
+        assert_eq!(meta.via, "node");
+        assert_eq!(meta.key, "1.1.1.1:443");
+        // `register_flow` owns the id; a caller must never invent one.
+        assert_eq!(meta.id, 0);
+        // §13: the same snapshot also stamps the identity every intent carries.
+        // The five user-owned fields come from the row, the three dial fields from
+        // this decision, and the scope fields above are derived from the identity,
+        // so the two halves cannot describe different requests.
+        let identity = &meta.identity;
+        assert_eq!(identity.profile, "A");
+        assert_eq!(identity.domain, "example.com");
+        assert_eq!(identity.selection_rev, 5, "the rev this flow was dialled under");
+        assert_eq!(identity.node.as_deref(), Some("hk-1"));
+        assert_eq!(identity.group, Some(7), "the group this decision routed through");
+        assert_eq!(identity.endpoint_fp, 42);
+        assert_eq!(identity.route, Some(route));
+        assert_eq!(
+            identity.target, "example.com",
+            "the name the row's probe resolves and sends SNI for, not the dial target"
+        );
+    }
+
+    /// The no-row branch: a flow dialled through a node the snapshot has no
+    /// smart row for still records the dial facts — the node name and the
+    /// endpoint fingerprint — but carries no domain, no route and no state for
+    /// a reset scope to match against.
+    #[test]
+    fn a_flow_with_no_row_records_the_dial_facts_and_no_scope() {
+        let meta = super::node_meta(
+            "hk-1",
+            42,
+            "2.2.2.2:443".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+            None,
+            Some(7),
+            "A",
+        );
+        assert_eq!(meta.node.as_deref(), Some("hk-1"));
+        assert_eq!(meta.endpoint_fp, 42);
+        assert_eq!(meta.peer, Some("2.2.2.2:443".parse().unwrap()));
+        assert_eq!(meta.domain, None, "no row means no domain scope");
+        assert_eq!(meta.route, None, "no row means no route scope");
+        assert_eq!(meta.state, None, "no row means no smart state");
+        // The unmanaged identity: profile and dial facts only — no request name,
+        // no rev, and `unmanaged` itself drops the group.
+        let identity = &meta.identity;
+        assert_eq!(identity.profile, "A");
+        assert_eq!(identity.domain, "", "an unmanaged identity carries no request name");
+        assert_eq!(identity.node.as_deref(), Some("hk-1"));
+        assert_eq!(identity.route, None);
+        assert_eq!(identity.group, None);
+        assert_eq!(identity.endpoint_fp, 42);
+        assert_eq!(identity.selection_rev, 0);
+        assert_eq!(
+            identity.target, "1.1.1.1",
+            "with no row the identity carries the client's own target"
+        );
+        assert_eq!(identity.port, 443);
+    }
+}
