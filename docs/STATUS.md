@@ -1,6 +1,6 @@
 # SmartVPN 开发历史与验收记录
 
-> **当前：v0.3.1 B-002 修复已合并并上线；live PID `25184`（`0.3.1`），`tun:true`；未打 tag、未发布 Release。**
+> **当前：v0.3.2 B-003 遥测修复已合并并上线；live PID `9372`（`0.3.2`），`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -10,9 +10,9 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `25184`（`0.3.1`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `9372`（`0.3.2`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「四十七、v0.3.1 B-002 上线（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「四十八、v0.3.2 B-003 上线（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-29
 
@@ -1555,3 +1555,14 @@ target\release\smartvpn.exe repair
 - 当前 live 冒烟：百度直连 200；Google 隧道 302；smart 6 行。
 - 重启前内存：Private 38.9 MB / WS 30.3 MB / Handles 345 / Threads 49；重启后约 22.9 / 39.8 / 348 / 56。
 - 已知 minor 见 `docs/BACKLOG.md`；无阻塞。
+
+
+## 四十八、v0.3.2 B-003 上线（2026-11-30）
+
+- 版本：`0.3.2`；live PID `9372`；SHA256 `5d482c7d…`；`tun:true`、`ipv6:true`、`nodes:79`。
+- B-003：macOS `direct_leg` 的 `set_nonblocking` / `from_std` 失败现在写 `dial_failed` flow + `note_passive` + trace/error；`DirectSetup` 可注入，direct_leg 级 wiring 测试通过。
+- Windows：`sv-net --lib` 445 passed；workspace serial 全绿；release 构建通过。
+- macOS：`relay_mac::tests` 438 passed / 0 failed / 6 ignored；release 构建通过；变异删除 booking 后 wiring 测试红。
+- 最终清理重复 `#[test]`（`3a33354`）。
+- 重启前内存：Private 42.3 MB / WS 34.7 MB / Handles 541 / Threads 50；重启后约 22.3 / 39.2 / 350 / 57。
+- 当前 live 冒烟：百度直连 200；Google 隧道 302。
