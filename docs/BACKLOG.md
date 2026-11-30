@@ -40,10 +40,12 @@
 ### B-003 macOS 直接连接建立失败时遥测不完整
 
 - 优先级：P3
-- 位置：`crates/sv-net/src/relay_mac.rs:3560-3571`
-- 现象：连接成功后 `set_nonblocking` / `from_std` 失败直接返回 `(0,0)`，没有 `dial_failed` 或 smart observation
-- 影响：极少数 direct flow 没有记录
-- 验收：失败路径写一条 flow 记录，和 Windows direct arm 对齐
+- 状态：**完成**
+- 位置：`crates/sv-net/src/relay_mac.rs` `direct_leg`
+- 修复：`note_direct_dial_failure` 统一记录 `dial_failed` flow + `note_passive`；`prepare_direct_stream` 覆盖 `set_nonblocking` / `from_std`；`DirectSetup` 允许测试注入。
+- 验证（Windows）：`sv-net --lib` 445 passed；workspace serial 全绿；release 构建通过。
+- 验证（macOS）：`relay_mac::tests` 438 passed / 0 failed / 6 ignored；release 构建通过；变异删除 `direct_leg` booking 后 wiring 测试红、恢复后全绿。
+- 最终清理：重复 `#[test]` 已删除（`3a33354`），wiring 测试只注册一次。
 
 ---
 
