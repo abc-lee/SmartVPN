@@ -11,13 +11,19 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// `%LOCALAPPDATA%\SmartVPN` by default; `SV_CACHE_DIR` overrides it for tests.
-pub fn dir() -> PathBuf {
+/// The cache directory: `SV_CACHE_DIR` when set, otherwise the platform's
+/// per-user base — `%LOCALAPPDATA%\SmartVPN` on Windows (with the shipped `.`
+/// fallback) and `$HOME/Library/Application Support/SmartVPN` on macOS.
+///
+/// `None` means there is no per-user base — macOS without `HOME`, or a root run
+/// (machine-scoped; `sudo` keeps the caller's `HOME`). A caller in that state
+/// must say so and skip the cache, never write `SmartVPN/` under its working
+/// directory.
+pub fn dir() -> Option<PathBuf> {
     if let Ok(d) = std::env::var("SV_CACHE_DIR") {
-        return PathBuf::from(d);
+        return Some(PathBuf::from(d));
     }
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("SmartVPN")
+    sv_model::paths::user_or_cwd_dir()
 }
 
 pub fn text_path(dir: &Path) -> PathBuf {
@@ -37,7 +43,7 @@ pub fn load_from(dir: &Path) -> Option<(String, Duration)> {
 }
 
 pub fn store_in(dir: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    sv_model::paths::ensure_private_dir(dir)?;
     sv_model::atomic_file::write(&text_path(dir), text.as_bytes())
 }
 
@@ -45,7 +51,7 @@ pub fn store_in(dir: &Path, text: &str) -> std::io::Result<()> {
 /// failed attempt (throttled reply) would leave no trace and the next
 /// invocation would hit the provider again.
 pub fn mark_attempt(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    sv_model::paths::ensure_private_dir(dir)?;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()

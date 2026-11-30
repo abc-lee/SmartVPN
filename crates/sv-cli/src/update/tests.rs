@@ -363,25 +363,36 @@ fn the_state_document_is_read_whether_the_body_is_chunked_or_not() {
     let plain = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 30\r\n\r\n{\"version\":\"0.2.0\",\"tun\":true}";
     assert_eq!(
         parse_report(plain),
-        Some(Report { version: "0.2.0".into(), tun: true })
+        Some(Report { version: "0.2.0".into(), tun: true, note: String::new() })
     );
     // `1e` hex is the 30-byte body: the framing, not just the text, has to work.
     let chunked =
         b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n1e\r\n{\"version\":\"0.2.0\",\"tun\":true}\r\n0\r\n\r\n";
     assert_eq!(
         parse_report(chunked),
-        Some(Report { version: "0.2.0".into(), tun: true })
+        Some(Report { version: "0.2.0".into(), tun: true, note: String::new() })
     );
     // A document that never says it took over has not taken over.
     let no_tun = b"HTTP/1.1 200 OK\r\n\r\n{\"version\":\"0.2.0\",\"tun\":false}";
     assert_eq!(
         parse_report(no_tun),
-        Some(Report { version: "0.2.0".into(), tun: false })
+        Some(Report { version: "0.2.0".into(), tun: false, note: String::new() })
     );
     let no_field = b"HTTP/1.1 200 OK\r\n\r\n{\"version\":\"0.2.0\"}";
     assert_eq!(
         parse_report(no_field),
-        Some(Report { version: "0.2.0".into(), tun: false })
+        Some(Report { version: "0.2.0".into(), tun: false, note: String::new() })
+    );
+    // The engine's own reason travels with the flag: the app's menu shows it
+    // when the control plane is up but the capture is not.
+    let refused = b"HTTP/1.1 200 OK\r\n\r\n{\"version\":\"0.2.0\",\"tun\":false,\"tun_note\":\"utun open failed: Operation not permitted\"}";
+    assert_eq!(
+        parse_report(refused),
+        Some(Report {
+            version: "0.2.0".into(),
+            tun: false,
+            note: "utun open failed: Operation not permitted".into(),
+        })
     );
     assert_eq!(parse_report(b"HTTP/1.1 401 Unauthorized\r\n\r\n"), None);
     assert_eq!(parse_report(b""), None);

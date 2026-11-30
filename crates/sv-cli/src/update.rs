@@ -275,8 +275,13 @@ fn install_slot(root: &Path, exe: &Path, pending: &Pending) -> Result<Slot, Stri
     // for a semver version. The install writes next to the running exe, so the
     // shape is proved again here rather than trusted across a module boundary:
     // nothing absolute, nothing that walks out of the exe directory.
-    let rel = Path::new(&pending.staged_dir);
-    if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+    // The marker carries a platform-native string. On a host whose separator
+    // is `/`, `..\` is one ordinary component and a `C:` prefix is not
+    // absolute, so validate a separator-normalized view and refuse drives.
+    let portable = pending.staged_dir.replace('\\', "/");
+    let rel = Path::new(&portable);
+    let has_drive = pending.staged_dir.as_bytes().get(1) == Some(&b':');
+    if has_drive || rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(format!(
             "the pending marker names {}, which is not a directory under {}",
             pending.staged_dir,
@@ -508,17 +513,20 @@ fn published_child(path: &Path, child: u32) -> Option<(u16, String)> {
     Some((port, token))
 }
 
-/// What `/api/state` says about the engine we started: which build it is, and
-/// whether it has taken over traffic.
+/// What `/api/state` says about the engine we started: which build it is,
+/// whether it has taken over traffic, and — when it has not — the engine's own
+/// one-line reason. The app's menu shows that reason; the updater only needs
+/// the first two.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Report {
-    version: String,
-    tun: bool,
+pub(crate) struct Report {
+    pub(crate) version: String,
+    pub(crate) tun: bool,
+    pub(crate) note: String,
 }
 
 /// One authorized `GET /api/state` over loopback. The token is used and never
 /// logged; the url is never logged either.
-fn engine_report(port: u16, token: &str) -> Result<Report, String> {
+pub(crate) fn engine_report(port: u16, token: &str) -> Result<Report, String> {
     use std::net::TcpStream;
     let hostport = format!("127.0.0.1:{port}");
     let mut sock = TcpStream::connect(("127.0.0.1", port))
@@ -573,6 +581,7 @@ fn parse_report(response: &[u8]) -> Option<Report> {
     Some(Report {
         version: doc["version"].as_str()?.to_string(),
         tun: doc["tun"].as_bool().unwrap_or(false),
+        note: doc["tun_note"].as_str().unwrap_or("").to_string(),
     })
 }
 

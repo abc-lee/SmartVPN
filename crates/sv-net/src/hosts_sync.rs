@@ -378,6 +378,34 @@ pub fn last_outcome() -> Option<Outcome> {
     last_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Records that the managed block was not attempted because this process cannot
+/// own the system hosts file.
+///
+/// Writing `/etc/hosts` needs the account that owns it, and in the product that
+/// is the launchd engine running as root. A user-level panel run is not a
+/// failure of the block: it is a build that has no engine allowed to write it,
+/// so the panel gets a warning with the reason instead of an error that reads
+/// like a bug and a retry timer that can never succeed.
+pub fn note_unprivileged() {
+    let mut outcome = Outcome::default();
+    outcome.warnings.push(PinWarning {
+        domain: String::new(),
+        reason: "需要管理员引擎（launchd）维护 /etc/hosts；当前进程非 root，本次未写入".to_string(),
+    });
+    *last_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+}
+
+/// Feeds one outcome's pins to the macOS name tables through the same path the
+/// startup seed uses. Only a round that actually wrote the block owns its
+/// names: a failed write leaves the tables describing the block still on disk,
+/// while an applied round with no pins takes back every name the block dropped.
+#[cfg(target_os = "macos")]
+pub(crate) fn publish_pins(outcome: &Outcome) {
+    if outcome.applied {
+        crate::relay_mac::note_pins(&outcome.written_pins);
+    }
+}
+
 /// Milliseconds until the next retry, or `None` when idle.
 pub fn pending_retry() -> Option<u64> {
     let at = RETRY_AT.load(Ordering::Acquire);
@@ -525,6 +553,8 @@ fn sync_locked() -> Outcome {
     let outcome = apply_locked(snapshot.as_deref());
     after(&outcome);
     store(outcome.clone());
+    #[cfg(target_os = "macos")]
+    publish_pins(&outcome);
     outcome
 }
 
@@ -570,6 +600,22 @@ pub fn shutdown() -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    /// A run that cannot own `/etc/hosts` must say so as a warning with a
+    /// reason, not as an error: nothing is broken and there is nothing to retry.
+    #[test]
+    fn an_unprivileged_run_reports_why_the_block_is_not_written() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::note_unprivileged();
+        let outcome = super::last_outcome().expect("an outcome");
+        assert!(!outcome.applied);
+        assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(
+            outcome.warnings.iter().any(|w| w.reason.contains("管理员引擎")),
+            "{outcome:?}"
+        );
+    }
+
+
     use super::*;
     use sv_smart::{Domain, Pin, Smart};
 
@@ -1168,6 +1214,7 @@ mod tests {
     #[cfg(all(debug_assertions, windows))]
     #[test]
     fn shutdown_latches_and_prevents_later_syncs() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let seed = format!(
             "127.0.0.1 localhost\n{}\n203.0.113.9\texample.com\n{}\n",
             sv_smart::START_MARKER,
@@ -1202,6 +1249,7 @@ mod tests {
     #[cfg(all(debug_assertions, windows))]
     #[test]
     fn a_retry_after_shutdown_cannot_readd_the_block() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let serial = Serial::new("retry-after-shutdown", "127.0.0.1 localhost\n");
         let calls = Arc::new(AtomicU64::new(0));
         let seen = calls.clone();
@@ -1255,6 +1303,7 @@ mod tests {
 
     #[test]
     fn pending_retry_units_are_milliseconds_until_next() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("pending-units", "127.0.0.1 localhost\n");
         set_writer(|_| Outcome {
             applied: false,
@@ -1320,6 +1369,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn one_probe_round_calls_sync_exactly_once() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("one-round", "127.0.0.1 localhost\n");
         // The seam keeps this test safe in release builds, where SMARTVPN_HOSTS
         // is ignored and a real sync would target the system hosts file.
@@ -1358,6 +1408,7 @@ mod tests {
 
     #[test]
     fn the_first_failure_after_a_success_uses_the_short_backoff() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("retry-attempt-reset", "127.0.0.1 localhost\n");
         set_writer(|_| Outcome {
             applied: true,
@@ -1394,6 +1445,7 @@ mod tests {
 
     #[test]
     fn a_flush_only_error_keeps_the_retry_armed_until_a_clean_sync() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("flush-only-retry", "127.0.0.1 localhost\n");
         set_writer(|_| Outcome {
             applied: true,
@@ -1422,6 +1474,7 @@ mod tests {
 
     #[test]
     fn a_retry_waiting_on_the_gate_does_not_run_after_a_newer_success() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("retry-vs-success", "127.0.0.1 localhost\n");
         set_writer(|_| Outcome {
             applied: false,
@@ -1480,6 +1533,7 @@ mod tests {
 
     #[test]
     fn a_second_sync_cannot_read_the_snapshot_until_the_gate_is_released() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _serial = Serial::new("reverse-order", "127.0.0.1 localhost\n");
         let (entered_tx, entered_rx) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::channel();
@@ -1523,5 +1577,58 @@ mod tests {
         first.join().expect("the first sync panicked");
         second.join().expect("the second sync panicked");
         assert_eq!(SYNC_CALLS.load(Ordering::SeqCst), 2);
+    }
+    /// A pin changed while the relay is up must reach the tables the panel
+    /// reads, not just the block on disk and the end-of-run seed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_successful_sync_feeds_its_written_pins_to_the_name_tables() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = Serial::new("mid-run-re-pin", "127.0.0.1 localhost\n");
+        let name = "repinned.example";
+        let old = "1.2.3.4";
+        let new = "5.6.7.8";
+
+        let first = crate::hosts_file::WrittenPin {
+            domain: name.to_string(),
+            ip: old.to_string(),
+        };
+        set_writer(move |_| Outcome {
+            applied: true,
+            written_pins: vec![first.clone()],
+            ..Outcome::default()
+        });
+        let outcome = sync_now();
+        assert!(outcome.applied, "{outcome:?}");
+        assert_eq!(crate::learned_name(old).as_deref(), Some(name));
+        assert!(crate::names_for_ip(old).iter().any(|n| n == name));
+
+        // The next successful sync moves the same name to a new address. The
+        // address the block gave up must stop answering, in both tables.
+        let second = crate::hosts_file::WrittenPin {
+            domain: name.to_string(),
+            ip: new.to_string(),
+        };
+        set_writer(move |_| Outcome {
+            applied: true,
+            written_pins: vec![second.clone()],
+            ..Outcome::default()
+        });
+        let re_pinned = sync_now();
+        assert!(re_pinned.applied, "{re_pinned:?}");
+        assert_eq!(crate::learned_name(new).as_deref(), Some(name));
+        assert!(crate::names_for_ip(new).iter().any(|n| n == name));
+        assert_eq!(crate::learned_name(old), None, "the old address is forgotten");
+        assert!(crate::names_for_ip(old).is_empty(), "the reverse table forgot it too");
+
+        // A round that writes no pins takes back the names the block dropped.
+        set_writer(|_| Outcome {
+            applied: true,
+            ..Outcome::default()
+        });
+        let cleared = sync_now();
+        assert!(cleared.applied, "{cleared:?}");
+        assert_eq!(crate::learned_name(new), None);
+        assert!(crate::names_for_ip(new).is_empty());
     }
 }

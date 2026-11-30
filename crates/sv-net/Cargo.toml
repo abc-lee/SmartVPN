@@ -8,16 +8,11 @@ rust-version.workspace = true
 tracing = { workspace = true }
 sv-smart = { path = "../sv-smart" }
 url = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 webpki-roots = { workspace = true }
 rcgen = "0.13"
-wintun = "0.5"
-windows-sys = { workspace = true }
-netstack-smoltcp = "0.2"
 futures-util = "0.3"
 tokio = { workspace = true }
 sv-out = { path = "../sv-out" }
@@ -25,11 +20,20 @@ sv-sub = { path = "../sv-sub" }
 sv-model = { path = "../sv-model" }
 sv-rules = { path = "../sv-rules" }
 sv-netinfo = { path = "../sv-netinfo" }
-sv-wfp = { path = "../sv-wfp" }
 reqwest = { workspace = true, features = ["blocking"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-[target.'cfg(not(windows))'.dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
+[target.'cfg(windows)'.dependencies]
+wintun = "0.5"
+windows-sys = { workspace = true }
+sv-wfp = { path = "../sv-wfp" }
+
+# The userspace TCP stack both data paths terminate into: the Windows relay and
+# the macOS engine. It is not a platform crate, so one block names both.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+netstack-smoltcp = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sv-os-mac = { path = "../sv-os-mac" }
+libc = "0.2"

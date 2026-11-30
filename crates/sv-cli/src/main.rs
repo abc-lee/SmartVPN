@@ -16,6 +16,28 @@ mod skill;
 mod tray;
 mod update;
 
+/// The one-engine-per-machine lock. macOS only: Windows takes a named mutex.
+#[cfg(target_os = "macos")]
+mod engine_lock;
+
+/// The macOS menu-bar item. `serve --tray` shows it inside the engine; a
+/// no-argument launch shows it as the app, with an engine behind it.
+#[cfg(target_os = "macos")]
+mod tray_mac;
+
+/// The macOS app's launch, as data: one state per truth, one owner of the
+/// one authorization, and a menu that always says what is happening.
+#[cfg(target_os = "macos")]
+mod app_state;
+
+/// The macOS app: the one authorization, the startup watch and the verified
+/// stop, all of them reporting into [`app_state`].
+#[cfg(target_os = "macos")]
+mod app_launch_mac;
+
+#[cfg(target_os = "macos")]
+mod platform_mac;
+
 use sv_sub::http::{refresh, HttpFetcher, RefreshOutcome};
 use sv_sub::source::{RefreshPolicy, Source};
 
@@ -72,6 +94,12 @@ enum Cmd {
         /// Write {url, port, token, pid} here so a plain `smartvpn` can find us.
         #[arg(long)]
         publish: Option<std::path::PathBuf>,
+        /// macOS: stop when this pid (the app that started the engine) is gone.
+        /// A killed app must not leave a capture running, and the app is not
+        /// there to stop it. One poll every couple of seconds, then the
+        /// ordinary teardown.
+        #[arg(long)]
+        watch_parent: Option<u32>,
     },
     /// The one logon-task process: engine, control plane and tray in it.
     Boot,
@@ -283,16 +311,19 @@ fn stderr_should_redirect(attach_ok: bool, log_path: &Option<std::path::PathBuf>
     !attach_ok && log_path.is_some()
 }
 
-/// What a no-argument start does, decided from what the machine already has.
-/// The logon-task process owns the engine, the panel and the tray, so a
-/// double-click never starts a second tray and never stops an engine it did not
-/// start: it opens the panel and gets out of the way.
+/// What a no-argument start does on Windows, decided from what the machine
+/// already has. The logon-task process owns the engine, panel and tray, so a
+/// double-click opens the panel and gets out of the way. macOS has no separate
+/// task: there the launch is [`app_state::decide`], and one of its answers is
+/// the app itself.
+#[cfg(not(target_os = "macos"))]
 enum StartAction {
     OpenPanel(String),
     Boot,
     Elevate,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn decide_no_arg_start(published: Option<String>, admin: bool) -> StartAction {
     match published {
         Some(url) => StartAction::OpenPanel(url),
@@ -322,9 +353,242 @@ fn open_panel(url: &str) {
     }
 }
 
-#[cfg(not(windows))]
+/// A build with neither Win32 nor AppKit has no handler to hand the URL to, so
+/// the address is printed and the engine keeps the panel. macOS is not here on
+/// purpose: its panel is opened only by the menu-bar item's `打开设置`.
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn open_panel(url: &str) {
     println!("panel: {url}");
+}
+
+/// Hands a URL to the session's default handler. The child is reaped on its own
+/// thread: `/usr/bin/open` exits as soon as the browser has the URL, and a
+/// process that lives for days must not keep a zombie per click.
+#[cfg(target_os = "macos")]
+fn open_url(url: &str) {
+    match std::process::Command::new("/usr/bin/open").arg(url).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("open {url}: {e}"),
+    }
+}
+
+/// The macOS double-click, end to end: no daemon, no install step, no login
+/// item, one binary.
+///
+/// * Already privileged (`sudo`, or a setuid install): this process is the app
+///   and the engine both — menu bar, panel and capture in one, and no dialog at
+///   all.
+/// * Unprivileged, with an engine already answering: the item attaches to it and
+///   asks for nothing, so a second double-click cannot take the first one's
+///   engine down.
+/// * Otherwise: the one authorization, raised by [`app_launch_mac`], which also
+///   owns the startup watch and the verified stop. The item is on screen before
+///   the dialog is, and it stays there whatever the answer.
+#[cfg(target_os = "macos")]
+async fn start_app() -> Result<()> {
+    let mode = app_state::decide(
+        platform_mac::privilege(),
+        app_launch_mac::engine_seen(),
+        platform_mac::helper_is_privileged(),
+    );
+    match mode {
+        // The engine is this process: `serve` publishes, and its own exit path is
+        // the only shutdown there is.
+        app_state::LaunchMode::InProcess => run_app().await,
+        // The menu bar is this process: AppKit takes the main thread for the life
+        // of the item, and the controller does the rest.
+        app_state::LaunchMode::Attach | app_state::LaunchMode::Ask => {
+            tray_mac::run_app(mode);
+            Ok(())
+        }
+    }
+}
+
+/// The app itself, in this process: engine, panel and menu-bar item. `serve`
+/// publishes the endpoint because this run is root, and its own exit path —
+/// routes, hosts block and engine lock — is the only shutdown there is.
+#[cfg(target_os = "macos")]
+async fn run_app() -> Result<()> {
+    serve(None, 0, true, false, true, 0, None, None).await
+}
+
+/// How often the engine asks whether the app that started it is still there.
+/// Two seconds: a crash costs at most one poll of capture, and an idle engine
+/// pays two cheap syscalls for it.
+#[cfg(target_os = "macos")]
+const PARENT_POLL: Duration = Duration::from_secs(2);
+
+/// Whether the app that started this engine is gone: its pid is dead, or a
+/// different program has taken the number.
+#[cfg(target_os = "macos")]
+fn parent_watch_decision(alive: bool, same_image: bool) -> bool {
+    !alive || !same_image
+}
+
+/// macOS: the engine's side of "do not outlive the app". A killed app is not
+/// there to stop its child, so the child watches: once the pid it was told to
+/// watch is gone — or belongs to another program — it asks itself to stop, and
+/// the ordinary teardown (`/api/quit`, SIGTERM and the watchdog all reach the
+/// same flag) removes the routes and the hosts block.
+#[cfg(target_os = "macos")]
+/// The image the watched pid should be running: the app. When this process is
+/// the bundle's helper, that is the sibling `Contents/MacOS/smartvpn`.
+#[cfg(target_os = "macos")]
+fn app_image_for_parent_watch() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos = exe.parent()?;
+    if macos.file_name().and_then(|n| n.to_str()) == Some("Helpers") {
+        if let Some(contents) = macos.parent() {
+            let app = contents.join("MacOS").join("smartvpn");
+            return app.is_file().then_some(app);
+        }
+    }
+    Some(exe)
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_parent_watch(parent: u32) {
+    tokio::spawn(async move {
+        // The engine may be the bundled helper, whose own path differs from the
+        // app that started it: the pid we watch is the app, so compare against
+        // the app's image, not ours.
+        let ours = app_image_for_parent_watch();
+        loop {
+            let alive = pid_alive(parent);
+            let same = match (&ours, process_image_path(parent)) {
+                (Some(exe), Some(image)) => same_path(&image, exe),
+                // Alive but unreadable is not proof of anything: a recycled
+                // pid would have to be alive *and* readable to fool this.
+                _ => true,
+            };
+            if parent_watch_decision(alive, same) {
+                eprintln!("engine: the app that started this engine is gone; stopping");
+                request_quit();
+                return;
+            }
+            tokio::time::sleep(PARENT_POLL).await;
+        }
+    });
+}
+
+/// The environment a setuid caller controls. Every `SMARTVPN_*` is one: they
+/// pick the hosts file, the policy, the node groups, the capture scope and the
+/// log destination, which is exactly the set of decisions a local user must not
+/// be able to make for a process that runs as root.
+#[cfg(target_os = "macos")]
+fn caller_controlled_var(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    // `SMARTVPN_*` picks the hosts file, policy, node groups and log; `SV_*`
+    // picks the subscription cache directory. Both are path decisions a local
+    // user must not make for a process that runs as root, and `TMPDIR` reaches
+    // the engine lock's fallback location for the same reason.
+    name.starts_with("SMARTVPN_") || name.starts_with("SV_") || name == "TMPDIR"
+}
+
+#[cfg(target_os = "macos")]
+fn scrub_caller_env() {
+    let names: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| caller_controlled_var(name))
+        .collect();
+    for name in names {
+        std::env::remove_var(name);
+    }
+}
+
+/// What a setuid launch must settle before anything reads a path: drop the
+/// caller's `SMARTVPN_*` overrides, and point `HOME` at the invoking user's
+/// real account instead of whatever the caller exported. Root already resolves
+/// the machine-wide state, policy and log paths, so nothing else needs forcing.
+///
+/// Everything this reads happens before the first environment or path lookup in
+/// `main`; a guard that ran later would be decoration.
+#[cfg(target_os = "macos")]
+fn guard_setuid_launch() -> platform_mac::Privilege {
+    let privilege = platform_mac::privilege();
+    if privilege == platform_mac::Privilege::Setuid {
+        scrub_caller_env();
+        // SAFETY: `getuid` takes no arguments and touches no memory we own.
+        let uid = unsafe { libc::getuid() };
+        match platform_mac::account_home(uid) {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        eprintln!("setuid: caller's SMARTVPN_* environment cleared; machine-scoped paths only");
+    }
+    // A privileged engine logs at info by default: its log is the support
+    // artefact for a machine that loses its network, and the caller cannot be
+    // trusted to have set the level (the scrub above removed its opinion).
+    if privilege != platform_mac::Privilege::Unprivileged && std::env::var_os("SMARTVPN_LOG").is_none() {
+        std::env::set_var("SMARTVPN_LOG", "info");
+    }
+    privilege
+}
+
+/// The CLI verbs as one flat list, so the setuid refusal is a table instead of
+/// a `match` sprinkled through the dispatcher.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg(target_os = "macos")]
+enum Verb {
+    Probe,
+    Sub,
+    Repair,
+    Conns,
+    Serve,
+    Boot,
+    Quit,
+    Install,
+    TunSmoke,
+    TunRelay,
+}
+
+#[cfg(target_os = "macos")]
+fn verb_of(cmd: &Cmd) -> Verb {
+    match cmd {
+        Cmd::Probe { .. } => Verb::Probe,
+        Cmd::Sub { .. } => Verb::Sub,
+        Cmd::Repair => Verb::Repair,
+        Cmd::Conns { .. } => Verb::Conns,
+        Cmd::Serve { .. } => Verb::Serve,
+        Cmd::Boot => Verb::Boot,
+        Cmd::Quit => Verb::Quit,
+        Cmd::Install { .. } => Verb::Install,
+        Cmd::TunSmoke { .. } => Verb::TunSmoke,
+        Cmd::TunRelay { .. } => Verb::TunRelay,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verb_name(verb: Verb) -> &'static str {
+    match verb {
+        Verb::Probe => "probe",
+        Verb::Sub => "sub",
+        Verb::Repair => "repair",
+        Verb::Conns => "conns",
+        Verb::Serve => "serve",
+        Verb::Boot => "boot",
+        Verb::Quit => "quit",
+        Verb::Install => "install",
+        Verb::TunSmoke => "tun-smoke",
+        Verb::TunRelay => "tun-relay",
+    }
+}
+
+/// Whether a setuid launch must refuse this verb. These rewrite routing or
+/// state, or signal a root process, on behalf of whoever happened to execute
+/// the file. A setuid launch keeps exactly one privilege path worth having —
+/// the app, i.e. the no-argument launch and its `serve` — and an operator who
+/// means the rest runs them as real root (`sudo`), where `getuid()` is 0.
+#[cfg(target_os = "macos")]
+fn verb_refused_by_setuid(verb: Verb) -> bool {
+    matches!(
+        verb,
+        Verb::Repair | Verb::Boot | Verb::Quit | Verb::Install | Verb::TunSmoke | Verb::TunRelay
+    )
 }
 
 /// The wintun driver, compiled into the exe: a release is one executable, and
@@ -408,15 +672,17 @@ fn stage_wintun_at_startup() {
 /// It publishes `%PROGRAMDATA%\SmartVPN\engine.json` (serve does that for an
 /// elevated run), so a later no-argument start can find the panel instead of
 /// starting a second engine.
+#[cfg(not(target_os = "macos"))]
 async fn boot() -> Result<()> {
-    // The task has no shell to set the scope, and the takeover is machine-wide
-    // by intent: every process the user starts goes through the tunnel.
+    // The task has no shell to set the scope, and the takeover is
+    // machine-wide by intent: every process the user starts goes through the
+    // tunnel.
     std::env::set_var("SMARTVPN_SCOPE", "all");
-    serve(None, 0, true, false, true, 0, None).await
+    serve(None, 0, true, false, true, 0, None, None).await
 }
 
 /// `off` (the default) means no persistent log. A user who needs support can
-/// put `info` in `%ProgramData%\SmartVPN\log.cfg`; the env var wins.
+/// put `info` in the machine-wide `log.cfg`; the env var wins.
 fn configured_log_mode() -> Option<String> {
     if let Ok(v) = std::env::var("SMARTVPN_LOG") {
         let v = v.trim();
@@ -424,10 +690,7 @@ fn configured_log_mode() -> Option<String> {
             return Some(v.to_ascii_lowercase());
         }
     }
-    let base = std::env::var_os("ProgramData")?;
-    let path = std::path::PathBuf::from(base)
-        .join("SmartVPN")
-        .join("log.cfg");
+    let path = sv_model::paths::machine_file("log.cfg")?;
     std::fs::read_to_string(path)
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
@@ -481,6 +744,13 @@ fn spawn_log_guard(path: std::path::PathBuf) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // macOS: first statement in the process, before any log setting, state
+    // path or policy is resolved. A 4755 binary runs as root for whoever
+    // executes it, so the caller's environment must be gone before anything
+    // reads it, and the mode must be known before the dispatcher may refuse an
+    // operator verb. Nothing else on any platform is affected.
+    #[cfg(target_os = "macos")]
+    let privilege = guard_setuid_launch();
     // Persistent logging is opt-in. A resident VPN must not fill the system
     // drive by default; `%ProgramData%\SmartVPN\log.cfg` (or SMARTVPN_LOG)
     // turns it on for diagnosis. `info` also enables the memory sampler.
@@ -488,18 +758,23 @@ async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::new(log_filter(log_mode.as_deref()));
     // A double-clicked exe has no console at all, and the logon task has none
     // either, so stderr is unreachable there: keep a copy on disk.
-    // `SMARTVPN_LOG_FILE` overrides the default location.
+    // `SMARTVPN_LOG_FILE` overrides the default location — `%PROGRAMDATA%` on
+    // Windows, `/Library/Logs` for a root run on macOS and the user's own
+    // `Library/Logs` otherwise.
     let log_path = log_enabled(log_mode.as_deref()).then(|| {
         std::env::var_os("SMARTVPN_LOG_FILE")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(
-                    std::env::var_os("ProgramData").unwrap_or_else(|| ".".into()),
-                )
-                .join("SmartVPN")
-                .join("run.log")
-            })
+            .or_else(sv_model::paths::log_file)
+            .unwrap_or_else(|| sv_model::paths::no_base("run.log"))
     });
+    // macOS: the system log directory does not exist until the first write, and
+    // `run.log` prints the panel URL with its token — so the directory is the
+    // engine's own, created `0700`. Windows install creates its own folder and
+    // keeps that behaviour.
+    #[cfg(not(windows))]
+    if let Some(dir) = log_path.as_ref().and_then(|path| path.parent()) {
+        let _ = sv_model::paths::ensure_private_dir(dir);
+    }
     // Every CLI path prints, so attach to the terminal that started us. When
     // there is no parent terminal — the logon task, a double-click — stderr and
     // the panic hook get `run.log` instead. This is before the first write,
@@ -560,51 +835,84 @@ async fn main() -> Result<()> {
         None if cli.boot => Cmd::Boot,
         // Double-click with no arguments.
         None => {
-            // The process that just installed this build started us: go
-            // straight to the engine. Waiting for a published endpoint here
-            // would watch a panel that does not exist yet, and asking for
-            // elevation again would hand the machine to a third copy.
-            if update::applying() {
-                skill::sync_current_user();
-                return boot().await;
-            }
             skill::sync_current_user();
-            // The logon task fires 10s after logon and can still be bringing the
-            // adapter up when a click lands. Without this wait the click would
-            // see no endpoint, elevate, and leave a second engine behind.
-            if published_engine().is_none() {
-                let _ = wait_for_published_engine(Duration::from_secs(20));
-            }
-            return match decide_no_arg_start(published_engine(), running_as_admin()) {
-                // The engine owns the tray, the routes and the panel already:
-                // show its page and get out of the way. A second tray would
-                // duplicate the icon, and a tray that quits must not stop an
-                // engine this process never started.
-                StartAction::OpenPanel(url) => {
-                    open_panel(&url);
-                    Ok(())
+            // macOS: one process, one implementation. Already privileged — root,
+            // setuid, or the copy the one authorization started — means the app
+            // and the engine are this process; otherwise the menu bar is this
+            // process and the engine is its one authorized child. No daemon, no
+            // install step, no login item.
+            #[cfg(target_os = "macos")]
+            {
+                // The process that just installed this build started us: go
+                // straight to the engine.
+                if update::applying() {
+                    return run_app().await;
                 }
-                // Already elevated — the task, or a hand run: take the machine.
-                StartAction::Boot => boot().await,
-                // Nothing is running: one elevation, and the elevated copy is
-                // the process that runs. Everything else stays unprivileged.
-                StartAction::Elevate => match relaunch_elevated("--boot") {
-                    Ok(true) => {
-                        eprintln!("elevation: a second, elevated instance is starting");
+                return start_app().await;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // The process that just installed this build started us: go
+                // straight to the engine. Waiting for a published endpoint here
+                // would watch a panel that does not exist yet, and asking for
+                // elevation again would hand the machine to a third copy.
+                if update::applying() {
+                    return boot().await;
+                }
+                let admin = running_as_admin();
+                // The logon task's engine can still be bringing the adapter
+                // up; a double-click waits it out.
+                if published_engine().is_none() {
+                    let _ = wait_for_published_engine(Duration::from_secs(20));
+                }
+                // A live endpoint is an engine, token in its fragment or not:
+                // its page opens. Sending a tokenless endpoint to Boot/Elevate
+                // instead would leave a second engine fighting the lock behind
+                // a panel that already answers.
+                return match decide_no_arg_start(published_engine().map(|e| e.url()), admin) {
+                    // The engine owns the tray, the routes and the panel
+                    // already: show its page and get out of the way.
+                    StartAction::OpenPanel(url) => {
+                        open_panel(&url);
                         Ok(())
                     }
-                    Ok(false) => {
-                        eprintln!("elevation: declined or unavailable — the panel alone cannot capture traffic");
-                        std::process::exit(1);
-                    }
-                    Err(e) => {
-                        eprintln!("elevation: cannot relaunch: {e}");
-                        std::process::exit(1);
-                    }
-                },
-            };
+                    // Already elevated — the task, or a hand run: take the
+                    // machine.
+                    StartAction::Boot => boot().await,
+                    // Nothing is running: one elevation, and the elevated copy
+                    // is the process that runs.
+                    StartAction::Elevate => match relaunch_elevated("--boot") {
+                        Ok(true) => {
+                            eprintln!("elevation: a second, elevated instance is starting");
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            eprintln!("elevation: declined or unavailable — the panel alone cannot capture traffic");
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            eprintln!("elevation: cannot relaunch: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                };
+            }
         }
     };
+    // A setuid binary runs as root for whoever executes it. The verbs that
+    // rewrite routing or state, or signal a root process, are an operator's,
+    // not a caller's; the app's own launch — the no-argument branch above —
+    // never reaches this check, and real root (`getuid() == 0`) is unaffected.
+    #[cfg(target_os = "macos")]
+    if privilege == platform_mac::Privilege::Setuid {
+        let verb = verb_of(&cmd);
+        if verb_refused_by_setuid(verb) {
+            anyhow::bail!(
+                "{}: this is a setuid launch, not root; refusing. Run it with sudo when you mean it",
+                verb_name(verb)
+            );
+        }
+    }
     match cmd {
         Cmd::Probe { sub, live } => probe(&sub, live).await,
         Cmd::Sub { url } => sub_cmd(&url).await,
@@ -626,10 +934,13 @@ async fn main() -> Result<()> {
         }
         Cmd::Quit => {
             match published_engine() {
-                Some(url) => {
+                Some(engine) => {
                     // The engine clears its own managed section before exiting;
-                    // a stop that times out must leave it untouched.
-                    stop_external_engine(&url).map_err(anyhow::Error::msg)?;
+                    // a stop that times out must leave it untouched. An engine
+                    // that published no credential is stopped by the pid that
+                    // same endpoint file names — a missing token never means
+                    // there is nothing to stop.
+                    stop_external_engine(&engine).map_err(anyhow::Error::msg)?;
                     println!("engine stopped");
                 }
                 None => {
@@ -645,14 +956,39 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(target_os = "macos")]
+        Cmd::Install { .. } => anyhow::bail!("this build has no installer"),
+        #[cfg(not(target_os = "macos"))]
         Cmd::Install { uninstall } => install(uninstall),
-        Cmd::Serve { url, idle, tun, fake_node, tray, port, publish } => {
-            skill::sync_current_user();
-            serve(url, idle, tun, fake_node, tray, port, publish).await
-        }
+        #[cfg(target_os = "macos")]
+        Cmd::Boot => anyhow::bail!("this build has no installer"),
+        #[cfg(not(target_os = "macos"))]
         Cmd::Boot => {
             skill::sync_current_user();
             boot().await
+        }
+        Cmd::Serve {
+            url,
+            idle,
+            tun,
+            fake_node,
+            tray,
+            port,
+            publish,
+            watch_parent,
+        } => {
+            skill::sync_current_user();
+            serve(
+                url,
+                idle,
+                tun,
+                fake_node,
+                tray,
+                port,
+                publish,
+                watch_parent,
+            )
+            .await
         }
         Cmd::TunSmoke {
             dest,
@@ -663,6 +999,7 @@ async fn main() -> Result<()> {
             // dropped inside a tokio runtime.
             tokio::task::spawn_blocking(move || tun_smoke(dest, seconds, report)).await?
         }
+        #[cfg(windows)]
         Cmd::TunRelay {
             sub,
             node,
@@ -716,6 +1053,18 @@ async fn main() -> Result<()> {
             })
             .await?
         }
+        // `tun-relay` is the Windows engine's debug entry: it drives the Windows
+        // relay directly. The macOS data path exists and runs inside `serve
+        // --tun` ([`run_scoped_relay`]), which owns its utun, its routes and its
+        // teardown, so there is no second entry into it here.
+        #[cfg(target_os = "macos")]
+        Cmd::TunRelay { .. } => anyhow::bail!(
+            "`tun-relay` drives the Windows relay; this build's macOS forwarding engine runs inside `serve --tun`"
+        ),
+        #[cfg(not(any(windows, target_os = "macos")))]
+        Cmd::TunRelay { .. } => anyhow::bail!(
+            "`tun-relay` drives the Windows relay; this build has no forwarding engine to drive"
+        ),
     }
 }
 
@@ -798,7 +1147,14 @@ async fn probe(path: &str, live: bool) -> Result<()> {
 
 async fn sub_cmd(url: &str) -> Result<()> {
     let now = Instant::now();
-    let mut src = Source::new(RefreshPolicy::default(), now).with_cache(sv_sub::cache::dir());
+    let mut src = Source::new(RefreshPolicy::default(), now);
+    match sv_sub::cache::dir() {
+        Some(dir) => src = src.with_cache(dir),
+        None => eprintln!(
+            "sub: no per-user state directory (no HOME, or a root run is machine-scoped); \
+             the fetch is not cached"
+        ),
+    }
     src.seed_from_cache(now);
     match refresh(&mut src, &HttpFetcher::new(), url, now).await {
         RefreshOutcome::Applied(sub) => {
@@ -967,6 +1323,7 @@ fn round_receipt(profile: &str, domain: &str) -> &'static str {
 /// flows waiting out their silence deadline and the reaper counters that walk
 /// it. They are read from the same getters the reaper pass itself reports, so
 /// the card cannot drift from the machinery's own numbers.
+#[cfg(any(windows, target_os = "macos"))]
 fn selection_diagnostics() -> Value {
     let pool = sv_net::watchdog::superseded_pool_stats(Instant::now());
     let reaper = sv_net::watchdog::reaper_stats();
@@ -983,6 +1340,13 @@ fn selection_diagnostics() -> Value {
             "panics": reaper.panics,
         },
     })
+}
+
+/// Platforms without a forwarding flow registry report no watchdog counters,
+/// rather than zeros that would read as an idle but healthy engine.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn selection_diagnostics() -> Value {
+    json!({})
 }
 
 fn conns(as_json: bool) -> Result<()> {
@@ -1283,8 +1647,38 @@ async fn probe_pass(
 /// Set by POST /api/quit: the engine must unwind, delete its routes and exit.
 static QUIT_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Ask the engine to stop, from anywhere in this process: `/api/quit`, the
+/// macOS menu-bar item's `退出`, and the test seams all set this one flag.
+/// `Relaxed` is enough because every reader polls it; the work the stop
+/// triggers is ordered by the poll that saw it, not by the store.
+fn request_quit() {
+    QUIT_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A saved URL arrived while the source was locked by a fetch.
 static ALLOW_NOW_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// SIGINT/SIGTERM on the macOS data path mean "quit", not "die".
+///
+/// The default action kills the process with its utun: the interface's own routes
+/// go with it, but a takeover's exemption host routes sit on the physical NIC and
+/// stay behind, still sending a node or a resolver straight out. Setting the same
+/// flag `/api/quit` sets hands the teardown to the code that already owns it —
+/// the relay deletes what it installed, and the shutdown path's bounded sweep
+/// catches whatever it could not.
+#[cfg(target_os = "macos")]
+fn install_macos_quit_handler() {
+    extern "C" fn on_signal(_signal: libc::c_int) {
+        // Async-signal-safe: one atomic store, read by the 200 ms poll loops.
+        QUIT_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // SAFETY: both constants are valid signal numbers; the handler is a plain
+    // function pointer that touches nothing but an atomic.
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+    }
+}
 
 /// False in `--fake-node` runs: the relay uses its own fake profile, and
 /// publishing a cached provider list would make every flow dial the provider.
@@ -1396,14 +1790,44 @@ struct EngineState {
 /// sv-net so the panel cannot drift from the forwarder. `rx_dropped` is the
 /// bounded Wintun→netstack queue's counter: non-zero means netstack could not
 /// keep up and captured frames were dropped instead of queued without bound.
+/// The managed hosts block, on macOS, belongs to the account that owns
+/// `/etc/hosts`: in the product that is the root engine. A user-level run records
+/// why it is not written instead of surfacing an EACCES as a failure with an
+/// endless retry behind it.
+///
+/// Windows keeps its unconditional sync: `is_root()` is a macOS question there,
+/// and the elevator already decided who may write the file.
+#[cfg(target_os = "macos")]
+fn sync_hosts_if_allowed() {
+    if sv_model::paths::is_root() || std::env::var_os("SMARTVPN_HOSTS").is_some() {
+        sv_net::hosts_sync::sync_now();
+    } else {
+        sv_net::hosts_sync::note_unprivileged();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_hosts_if_allowed() {
+    sv_net::hosts_sync::sync_now();
+}
+
+#[cfg(windows)]
+fn relay_counters() -> (u64, u64) {
+    (sv_net::relay::rx_dropped(), sv_net::relay::syn_dropped())
+}
+
+#[cfg(target_os = "macos")]
+use platform_mac::relay_counters;
+
 fn tun_state_json(tun_note: &str) -> Value {
     let (v6_up, v6_note) = sv_net::v6_status();
+    let (rx_dropped, syn_dropped) = relay_counters();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "tun": sv_net::takeover_up(),
         "tun_note": tun_note,
-        "rx_dropped": sv_net::relay::rx_dropped(),
-        "syn_dropped": sv_net::relay::syn_dropped(),
+        "rx_dropped": rx_dropped,
+        "syn_dropped": syn_dropped,
         "resident_sockets": sv_net::resident_sockets(),
         "ipv6": {"up": v6_up, "note": v6_note},
     })
@@ -1489,7 +1913,10 @@ impl Dashboard for EngineState {
     fn nodegroups_changed(&self) {
         // The panel just wrote the file; reload it now instead of waiting for
         // the relay's 2s watcher. An empty/broken load keeps the old groups.
-        let fresh = sv_net::groups::load(&nodegroups_path());
+        let Some(path) = nodegroups_path() else {
+            return;
+        };
+        let fresh = sv_net::groups::load(&path);
         if !fresh.is_empty() {
             sv_net::select::install_groups(fresh);
         }
@@ -1762,13 +2189,13 @@ impl Dashboard for EngineState {
     }
 
     fn request_quit(&self) -> Value {
-        QUIT_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+        request_quit();
         json!({ "ok": true })
     }
 
     fn request_refresh_json(&self) -> Value {
-        let url = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
-            .ok()
+        let url = sv_sub::cache::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join("subscription.url")).ok())
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
         if url.is_none() {
@@ -1787,8 +2214,8 @@ impl Dashboard for EngineState {
             .map(|s| s.clone())
             .unwrap_or_default();
         // The address carries the account token: never send it back whole.
-        let raw = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
-            .ok()
+        let raw = sv_sub::cache::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join("subscription.url")).ok())
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
         let masked = raw.as_deref().map(mask_url);
@@ -1823,12 +2250,24 @@ impl Dashboard for EngineState {
             Ok(url) => url,
             Err(e) => return json!({ "ok": false, "error": e }),
         };
-        let dir = sv_sub::cache::dir();
-        if let Err(e) = std::fs::create_dir_all(&dir)
+        let Some(dir) = sv_sub::cache::dir() else {
+            return json!({
+                "ok": false,
+                "error": "没有可用的用户级状态目录（未设置 HOME，或 root 运行按机器级处理），订阅地址无处保存"
+            });
+        };
+        if let Err(e) = sv_model::paths::ensure_private_dir(&dir)
             .and_then(|_| std::fs::write(dir.join("subscription.url"), &url))
         {
             return json!({ "ok": false, "error": e.to_string() });
         }
+        // A machine-wide base is openable by the console user once an endpoint
+        // is published, and `ensure_private_dir` above may have just re-made it
+        // private around that endpoint. Both sides of that trade are fixed here:
+        // the provider URL drops back to `0600`, and the endpoint poll restores
+        // the directory's own mode on its next tick.
+        #[cfg(target_os = "macos")]
+        seal_credentials(&dir);
         // A new provider means the old hourly gate no longer applies. The
         // source mutex is held across a fetch, so remember the request and let
         // the loop apply it once it owns the lock.
@@ -1844,22 +2283,34 @@ impl Dashboard for EngineState {
 
 }
 
-/// Same test the relay uses: `fltmc` succeeds only for an elevated process and
-/// does not depend on an optional service.
+/// Whether this process already holds the machine.
+///
+/// Windows: `fltmc` succeeds only for an elevated process and does not depend
+/// on an optional service. macOS has no filtered token and no `fltmc`, so the
+/// effective uid is the test.
 fn running_as_admin() -> bool {
-    let mut command = std::process::Command::new("fltmc");
-    no_window(&mut command);
-    command
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("fltmc");
+        no_window(&mut command);
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        sv_model::paths::is_root()
+    }
 }
 
-/// Asks Windows to start this executable again with the "runas" verb and the
-/// given arguments. Returns true when the request was accepted, so the caller
-/// can exit and leave the machine to the elevated instance.
+/// Asks the host to start this executable again with administrator rights and
+/// waits for that command. Windows uses it for the logon-task install; macOS
+/// does not, because its app launch runs in place ([`start_app`]).
+
+#[cfg(windows)]
 fn relaunch_elevated(args: &str) -> Result<bool> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -1885,31 +2336,29 @@ fn relaunch_elevated(args: &str) -> Result<bool> {
     Ok(result as isize > 32)
 }
 
-fn nodegroups_path() -> std::path::PathBuf {
+fn nodegroups_path() -> Option<std::path::PathBuf> {
     // Same override the control plane and the relay honour; ignoring it here
     // made a panel save land in a file the engine never reloads.
     if let Ok(path) = std::env::var("SMARTVPN_NODEGROUPS") {
-        return std::path::PathBuf::from(path);
+        return Some(std::path::PathBuf::from(path));
     }
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    // Prefer the machine-wide copy the engine works with.
-    if let Ok(pd) = std::env::var("PROGRAMDATA") {
-        let shared = std::path::PathBuf::from(&pd).join("SmartVPN").join("nodegroups.json");
-        if shared.exists() {
-            return shared;
-        }
-    }
-    std::path::PathBuf::from(base).join("SmartVPN").join("nodegroups.json")
+    // The machine-wide copy the engine works with wins when it exists; macOS
+    // always answers it, so a root engine never writes a user's home.
+    sv_model::paths::shared_file("nodegroups.json")
 }
 
 /// `SMARTVPN_SMART` wins (tests, hand runs); the engine and the panel share the
-/// machine-wide file otherwise, exactly like `nodegroups.json`.
-fn smart_path() -> std::path::PathBuf {
+/// machine-wide file otherwise, exactly like `nodegroups.json` — `%PROGRAMDATA%`
+/// on Windows, `/Library/Application Support/SmartVPN` on macOS.
+///
+/// `None` means this platform has no machine-wide base at all: the watcher, the
+/// curve writer and the probe scheduler stay off rather than agree on a path no
+/// resolver can find.
+fn smart_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("SMARTVPN_SMART") {
-        return std::path::PathBuf::from(p);
+        return Some(std::path::PathBuf::from(p));
     }
-    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:\\ProgramData".into());
-    std::path::PathBuf::from(base).join("SmartVPN").join("smart.json")
+    sv_model::paths::state_file("smart.json")
 }
 
 /// A previous build kept adaptive curves beside `smart.json`. The file is dead
@@ -2096,16 +2545,56 @@ fn startup_policy_pipeline(policy: &std::path::Path) -> Option<u64> {
     )))
 }
 
+/// True when the installed pipeline keys on domains **and** none of the pinned
+/// names can answer one of its rows.
+///
+/// On macOS the only names a flow can carry come from the managed hosts block:
+/// a pinned address is the record the machine's own resolver answered from, so
+/// `DOMAIN` (exact) and `DOMAIN-SUFFIX` (plain suffix) rows match it. A pin set
+/// that is disjoint from the rows leaves the same silent fall through the
+/// decide stage's `default:` as no pins at all, so the rows are asked — with the
+/// matcher the forwarder itself uses — rather than merely counted.
+#[cfg(target_os = "macos")]
+fn domain_rows_cannot_match(
+    pipeline: &sv_rules::pipeline::Pipeline,
+    pins: &[sv_net::hosts_file::WrittenPin],
+) -> bool {
+    pipeline.uses_domains()
+        && !pins
+            .iter()
+            .any(|pin| pipeline.domain_rule_matches(&pin.domain))
+}
+
+/// One line at startup, and only while it is true: the rule the operator wrote
+/// is not silently absent. Called after the startup hosts sync, because until a
+/// pin set exists the answer is not known yet.
+#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+fn warn_unmatchable_domains() {
+    let routing = sv_net::routing::routing_snapshot();
+    let pins = sv_net::hosts_sync::last_outcome()
+        .map(|outcome| outcome.written_pins)
+        .unwrap_or_default();
+    if domain_rows_cannot_match(&routing.pipeline, &pins) {
+        eprintln!(
+            "macOS: no pinned name matches a DOMAIN/DOMAIN-SUFFIX row (nothing pinned, \
+             or the pins and the rows are disjoint), so those rows cannot match this \
+             round; gate rows fall through to miss/continue and decide rows to the \
+             default"
+        );
+    }
+}
+
 /// One startup order for the managed hosts section: repair a dead run, install
 /// the snapshot the relay and watcher read, then rebuild the block from the
 /// persisted pins before the first probe. Split out so the order itself is a
 /// test rather than a comment.
 fn startup_hosts(
-    path: &std::path::Path,
+    store: Option<&std::path::Path>,
     active_group: Option<&str>,
 ) -> (Arc<sv_smart::Smart>, u64) {
     startup_hosts_at(
-        path,
+        store,
         active_group,
         || {
             let notes = sv_net::repair();
@@ -2119,13 +2608,13 @@ fn startup_hosts(
         // The startup sync's outcome is not a commit receipt: no probe round
         // is waiting on it. The writer reports it on the card either way.
         || {
-            sv_net::hosts_sync::sync_now();
+            sync_hosts_if_allowed();
         },
     )
 }
 
 fn startup_hosts_at<R, I, S>(
-    path: &std::path::Path,
+    store: Option<&std::path::Path>,
     active_group: Option<&str>,
     repair: R,
     install: I,
@@ -2137,7 +2626,12 @@ where
     S: FnOnce(),
 {
     repair();
-    let smart = load_smart_file(path, active_group);
+    // No store is an empty profile, not a failed read: the repair and the hosts
+    // sync still run, because both are about the live run and not the model.
+    let smart = match store {
+        Some(path) => load_smart_file(path, active_group),
+        None => Arc::new(sv_smart::Smart::default()),
+    };
     // Without a policy group the model is empty, and a blank name records no
     // identity, so neither the probe nor the panel can pick a slot to write.
     let gen = install(smart.clone(), active_group.unwrap_or(""));
@@ -2275,14 +2769,213 @@ fn watch_smart(path: &std::path::Path, mut watch: LiveWatch) {
     }
 }
 
-/// %PROGRAMDATA%\SmartVPN\engine.json — written by the engine, read by every
-/// later start: a no-argument run opens that panel instead of hosting a second
-/// one, and the CLI uses it to find the engine to stop. ProgramData is
-/// world-readable, so no elevation is needed to discover the panel; the token
-/// inside is the capability.
-fn publish_path() -> std::path::PathBuf {
-    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:\\ProgramData".into());
-    std::path::PathBuf::from(base).join("SmartVPN").join("engine.json")
+/// `engine.json` in the machine-wide base — written by the engine, read by
+/// every later start: a no-argument run opens that panel instead of hosting a
+/// second one, and the CLI uses it to find the engine to stop. The directory is
+/// world-readable on Windows, so no elevation is needed to discover the panel;
+/// the token inside is the capability.
+///
+/// `None` means this platform has no machine-wide base; there is nothing to
+/// publish and no endpoint to discover.
+fn publish_path() -> Option<std::path::PathBuf> {
+    sv_model::paths::state_file("engine.json")
+}
+
+/// The control token's own file, beside the endpoint file: `0600`, owned by the
+/// console user.
+///
+/// macOS splits what Windows keeps in one file, because the two halves have
+/// different readers: the menu-bar item runs in the console user's session
+/// while the engine runs as root. The address is therefore readable by that
+/// session and the credential is not. Windows keeps the one file that holds
+/// both — its `%PROGRAMDATA%` base is world-readable by design.
+#[cfg(target_os = "macos")]
+fn token_file(endpoint: &std::path::Path) -> Option<std::path::PathBuf> {
+    Some(endpoint.parent()?.join("token"))
+}
+
+/// The token from that file, or `None` when the engine had no console session
+/// to hand it to.
+#[cfg(target_os = "macos")]
+fn panel_token(endpoint: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(token_file(endpoint)?).ok()?;
+    let token = text.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// The uid that owns `/dev/console` — the session the menu-bar item sits in.
+/// macOS chowns `/dev/console` to the console user, so no framework call is
+/// needed. Root-owned means nobody is logged in: there is no session to
+/// authorize, and the engine publishes no token at all.
+#[cfg(target_os = "macos")]
+fn console_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/dev/console").ok()?.uid();
+    (uid != 0).then_some(uid)
+}
+
+/// Files in the machine-wide base the console user's session must be able to
+/// open; everything else inside keeps `0600`.
+#[cfg(target_os = "macos")]
+const PUBLIC_MACHINE_FILES: [&str; 3] = ["engine.json", "panel.url", "cn-cidr.txt"];
+
+/// macOS: once a directory that holds the endpoint is open to `0755`, nothing
+/// that carries a credential may ride that mode. The subscription cache is the
+/// one that matters — it holds the provider URL and every node's credentials —
+/// so it keeps `0600` whatever the directory says. Files the user's session has
+/// to open ([`PUBLIC_MACHINE_FILES`]) are left alone.
+#[cfg(target_os = "macos")]
+fn seal_credentials(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if PUBLIC_MACHINE_FILES.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.permissions().mode() & 0o077 == 0 {
+            continue;
+        }
+        if let Err(e) =
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))
+        {
+            eprintln!("publish: {}: {e}", entry.path().display());
+        }
+    }
+}
+
+/// Give `path` to `uid`, keeping its group. Failing that (an engine that is not
+/// root) leaves the file `0600` and the engine's own: a menu-bar item that
+/// cannot read it, which is said out loud rather than fixed by widening the
+/// mode.
+#[cfg(target_os = "macos")]
+fn hand_to(path: &std::path::Path, uid: u32) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let gid = std::fs::metadata(path).map(|meta| meta.gid()).unwrap_or(0);
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        eprintln!("publish: {} cannot be passed to chown", path.display());
+        return;
+    };
+    // SAFETY: `c_path` is a NUL-terminated path that outlives the call.
+    if unsafe { libc::chown(c_path.as_ptr(), uid, gid) } != 0 {
+        eprintln!(
+            "publish: cannot give {} to uid {uid}: {}; the menu-bar item cannot read the token",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Publish the endpoint the way macOS reads it back: `{pid, port, url}` in
+/// `engine.json` with **no** token in it, and the token in a `0600` file handed
+/// to `owner`.
+///
+/// * In the machine-wide base the directory is opened to `0755` so that session
+///   can open the endpoint file at all — the reachability Windows'
+///   `%PROGRAMDATA%` base already has — and every other file inside is sealed
+///   (see [`seal_credentials`]).
+/// * The token is rotated on every start (see [`serve`]) and re-handed whenever
+///   the console user changes, so a session never reads a token that belongs to
+///   another engine or another user.
+/// * `owner == None` publishes the address alone. The token stays inside this
+///   process: nothing is leaked, and the tray says what it has no way to
+///   authorize with.
+#[cfg(target_os = "macos")]
+fn publish_endpoint_and_token(
+    endpoint: &std::path::Path,
+    port: u16,
+    token: &str,
+    owner: Option<u32>,
+    in_machine_base: bool,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let body = json!({
+        "url": format!("http://127.0.0.1:{port}/"),
+        "port": port,
+        "pid": std::process::id(),
+    });
+    if let Err(e) = std::fs::write(endpoint, body.to_string()) {
+        eprintln!("publish: {}: {e}", endpoint.display());
+        return;
+    }
+    if let Err(e) = std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o644)) {
+        eprintln!("publish: {}: {e}", endpoint.display());
+    }
+    let Some(dir) = endpoint.parent() else {
+        return;
+    };
+    if in_machine_base {
+        if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)) {
+            eprintln!("publish: {}: {e}", dir.display());
+        }
+        seal_credentials(dir);
+    }
+    let Some(token_path) = token_file(endpoint) else {
+        return;
+    };
+    let Some(owner) = owner else {
+        // Fail closed: a token file from an earlier engine must not sit there
+        // with nobody to authorize.
+        match std::fs::remove_file(&token_path) {
+            Ok(()) => {
+                eprintln!("publish: no console session on this machine; the stale token file was removed")
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("publish: no console session on this machine; the control token stays in the engine")
+            }
+            Err(e) => eprintln!("publish: {}: {e}", token_path.display()),
+        }
+        return;
+    };
+    if let Err(e) = std::fs::write(&token_path, format!("{token}\n")) {
+        eprintln!("publish: {}: {e}", token_path.display());
+        return;
+    }
+    // `0600` first, while the file is still the engine's own; only then does it
+    // become that session's to read.
+    if let Err(e) = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)) {
+        eprintln!("publish: {}: {e}", token_path.display());
+    }
+    hand_to(&token_path, owner);
+}
+
+/// macOS: keep the published endpoint usable and the credentials sealed for the
+/// life of the engine. Three things drift after startup, all of them normal:
+/// the next write into the machine-wide base re-creates it `0700` (a
+/// subscription fetch does exactly that), that write leaves a credential file at
+/// the umask default, and the console session can appear or change — a daemon
+/// that booted before anyone logged in had nobody to hand its token to. The
+/// token itself never changes here, only the file that carries it.
+#[cfg(target_os = "macos")]
+fn maintain_endpoint(endpoint: &std::path::Path, port: u16, token: &str) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let in_base = sv_model::paths::machine_dir().as_deref() == endpoint.parent();
+    if in_base {
+        if let Some(dir) = endpoint.parent() {
+            if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)) {
+                eprintln!("publish: {}: {e}", dir.display());
+            }
+            seal_credentials(dir);
+        }
+    }
+    let Some(owner) = console_uid() else {
+        return;
+    };
+    let Some(token_path) = token_file(endpoint) else {
+        return;
+    };
+    let held_by = std::fs::metadata(&token_path).ok().map(|meta| meta.uid());
+    if held_by == Some(owner) && panel_token(endpoint).as_deref() == Some(token) {
+        return;
+    }
+    publish_endpoint_and_token(endpoint, port, token, Some(owner), in_base);
 }
 
 /// The engine's own exit path. It never announces itself over HTTP: the control
@@ -2331,6 +3024,65 @@ const STALL_PROBE: Duration = Duration::from_millis(1500);
 
 /// Budget for `taskkill` and for the wait that follows it.
 const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// An engine the endpoint file names and the machine still shows: which process
+/// it is, which port answers, and — separately — whether this process can
+/// authenticate to it.
+///
+/// Finding an engine and being allowed to command it are two different facts.
+/// A macOS daemon that booted before anyone logged in has no console session to
+/// hand its token to, so macOS' `publish_endpoint_and_token` deliberately
+/// publishes the endpoint and no credential. The machine is still captured: every
+/// caller that needs to know *whether* an engine is running, or has to stop one,
+/// must see it — only the callers that open or command the panel need the token.
+/// Windows keeps both halves in `engine.json`, so there `token` is never
+/// `None` for a file this build wrote.
+struct PublishedEngine {
+    /// The process the endpoint file names, alive when it was read.
+    pid: u32,
+    /// The control port it names, open when it was read.
+    port: u16,
+    /// The control token, when the endpoint publishes one.
+    token: Option<String>,
+}
+
+impl PublishedEngine {
+    /// `host:port` of the control host.
+    fn hostport(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    /// The panel URL: the token in the fragment where there is one, the bare
+    /// address where there is none — so a summary line never invents a
+    /// credential, and never leaks one either.
+    fn url(&self) -> String {
+        match &self.token {
+            Some(token) => format!("http://127.0.0.1:{}/#t={}", self.port, token),
+            None => format!("http://127.0.0.1:{}/", self.port),
+        }
+    }
+
+    /// The URL worth pointing a browser at — only where there is a token to
+    /// authorize with. A page opened without one renders, then fails every call.
+    /// Non-macOS decision tables take [`Self::url`] instead: there a live
+    /// endpoint opens its panel tokenless rather than booting a second engine.
+    #[cfg(target_os = "macos")]
+    fn panel_url(&self) -> Option<String> {
+        self.token.is_some().then(|| self.url())
+    }
+
+    /// Whether that engine is still there. Both halves are asked: a live pid can
+    /// be a recycled number, an open port another process's listener.
+    fn is_alive(&self) -> bool {
+        pid_alive(self.pid) && engine_port_open(self.port)
+    }
+}
+
+impl std::fmt::Display for PublishedEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.url())
+    }
+}
 
 /// True only when the control port answers an actual request. A bare connect
 /// proves nothing: while the accept loop is parked, the listen backlog still
@@ -2387,7 +3139,27 @@ fn process_image_path(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS: `proc_pidpath` answers for a process of the same uid (and for any
+/// process, for root — the uid the root daemon needs to be signalled from
+/// anyway). A process owned by somebody else answers `EPERM`, which is reported
+/// as "unreadable" rather than as "not ours".
+#[cfg(target_os = "macos")]
+fn process_image_path(pid: u32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len() as u32,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    String::from_utf8(buf[..n as usize].to_vec()).ok()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn process_image_path(_pid: u32) -> Option<String> {
     None
 }
@@ -2395,6 +3167,17 @@ fn process_image_path(_pid: u32) -> Option<String> {
 /// Path equality the way Windows reports paths: case-insensitive, and the
 /// `\\?\` prefix the image API sometimes adds is not part of the identity.
 fn same_path(a: &str, b: &std::path::Path) -> bool {
+    // Resolve symlinks first: macOS reports an executable under /private/... for
+    // a build tree reached through /tmp, and a literal compare would then refuse
+    // to recognise the engine as this program.
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(std::path::Path::new(a)),
+        std::fs::canonicalize(b),
+    ) {
+        if a == b {
+            return true;
+        }
+    }
     let norm = |s: &str| {
         s.trim_start_matches("\\\\?\\")
             .replace('\\', "/")
@@ -2404,16 +3187,13 @@ fn same_path(a: &str, b: &std::path::Path) -> bool {
 }
 
 /// Proves a stalled engine is *this program* before anything is killed: the pid
-/// must be the one `engine.json` published for that port, that pid's image path
-/// must be this executable, and its control port must really be silent. Any
-/// check that fails means no kill at all. Killing by image name
-/// (`taskkill /IM smartvpn.exe`) is never used — it would take a healthy engine,
-/// or a second user's process, down with it.
-fn stalled_engine_pid(url: &str) -> Result<u32, String> {
-    let (_hostport, port, _token) =
-        engine_url_parts(url).ok_or_else(|| format!("not a published engine URL: {url}"))?;
-    let pid = published_pid(port)
-        .ok_or_else(|| format!("engine.json names no pid for port {port}"))?;
+/// is the one the endpoint file published for that port (discovery read it and
+/// found the process alive), that pid's image path must be this executable, and
+/// its control port must really be silent. Any check that fails means no kill at
+/// all. Killing by image name (`taskkill /IM smartvpn.exe`) is never used — it
+/// would take a healthy engine, or a second user's process, down with it.
+fn stalled_engine_pid(engine: &PublishedEngine) -> Result<u32, String> {
+    let (pid, port) = (engine.pid, engine.port);
     // The identity checks below need a live process; a pid that is already gone
     // is a good outcome, not something to kill.
     if !pid_alive(pid) {
@@ -2436,9 +3216,40 @@ fn stalled_engine_pid(url: &str) -> Result<u32, String> {
     Ok(pid)
 }
 
+/// Proves a pid is *our* engine before `quit` signals it. Same identity rule as
+/// [`stalled_engine_pid`], minus the stall probe: an engine with no published
+/// token is stopped while it is healthy, so a silent port is not required here.
+/// Where the image path cannot be read — `proc_pidpath` refuses across users —
+/// the engine's own lock file is the other proof: only this program writes that
+/// pid, and the engine holds the flock for its whole life.
+#[cfg(target_os = "macos")]
+fn pid_is_our_engine(pid: u32) -> Result<(), String> {
+    if !pid_alive(pid) {
+        return Err(format!("pid {pid} is not running"));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    match process_image_path(pid) {
+        Some(image) if same_path(&image, &exe) => Ok(()),
+        Some(image) => Err(format!(
+            "pid {pid} runs {image}, not {}; refusing to signal it",
+            exe.display()
+        )),
+        None if engine_lock::owner_pid().as_deref() == Some(pid.to_string().as_str()) => Ok(()),
+        None => Err(format!(
+            "pid {pid} has no readable image path and does not hold the engine lock: refusing to signal it"
+        )),
+    }
+}
+
 /// Ends a stalled engine by its verified pid, then waits (bounded) for the pid
 /// to really go. A failure is reported as a failure: no sweep follows, because
 /// sweeping under a live engine would take down routes it still owns.
+#[cfg(target_os = "macos")]
+fn kill_stalled_engine(pid: u32) -> Result<(), String> {
+    platform_mac::kill_stalled_engine(pid, KILL_WAIT)
+}
+
+#[cfg(windows)]
 fn kill_stalled_engine(pid: u32) -> Result<(), String> {
     let out = sv_net::relay::run_bounded(
         "taskkill",
@@ -2475,24 +3286,28 @@ fn kill_stalled_engine(pid: u32) -> Result<(), String> {
 /// must work with nothing running, and it never creates a TUN. A published
 /// engine that will not answer the stop is treated as stalled: it is identified
 /// before it is ended, and an engine that cannot be identified is never killed.
+/// An engine that published **no token** and is still alive afterwards is a
+/// machine still captured by a process this one could neither ask nor signal to
+/// stop: the sweep is refused outright rather than run under it. Windows and
+/// Linux never take that branch — their endpoint file always carries the token.
 /// `stop`, `stalled`, `kill` and `sweep` are injected so every branch is testable
 /// without touching the machine.
 fn repair_with_engine_check(
-    published: Option<String>,
-    stop: &dyn Fn(&str) -> Result<(), String>,
-    stalled: &dyn Fn(&str) -> Result<u32, String>,
+    published: Option<PublishedEngine>,
+    stop: &dyn Fn(&PublishedEngine) -> Result<(), String>,
+    stalled: &dyn Fn(&PublishedEngine) -> Result<u32, String>,
     kill: &dyn Fn(u32) -> Result<(), String>,
     sweep: &dyn Fn() -> Vec<String>,
 ) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
-    if let Some(url) = &published {
+    if let Some(engine) = &published {
         // A stop that does not finish used to abort the whole command, which left
         // the machine captured with nothing left to try. Now the stalled case is
         // handled: identify first, kill only what is provably ours, and only then
         // sweep. If identity cannot be proven, no process is touched and the
         // routing sweep still runs — that is the part that puts the network back.
-        if let Err(e) = stop(url) {
-            match stalled(url) {
+        if let Err(e) = stop(engine) {
+            match stalled(engine) {
                 Err(why) => notes.push(format!(
                     "engine did not stop ({e}); NOT killing it: {why}; sweeping routes/adapter/hosts only"
                 )),
@@ -2508,50 +3323,89 @@ fn repair_with_engine_check(
                 }
             }
         }
+        // The stalled path above only ends an engine whose control port has gone
+        // silent. A tokenless engine that is still answering — or that this
+        // process had no permission to signal — is still capturing the machine:
+        // sweeping its routes and hosts under it makes the box look clean while
+        // traffic keeps flowing through a live takeover.
+        #[cfg(target_os = "macos")]
+        if engine.token.is_none() && engine.is_alive() {
+            return Err(format!(
+                "engine pid {} on 127.0.0.1:{} published no control token and is still running: \
+                 this process could not stop it, and nothing was swept because it still owns those routes",
+                engine.pid, engine.port,
+            ));
+        }
     }
     notes.extend(sweep());
     Ok(notes)
 }
 
-/// Stops *another* process: POST `/api/quit`, then wait until both its control
-/// port and its pid are gone. A timeout is an error because the engine may
-/// still be writing the managed hosts section; the caller must not clear it.
-fn stop_external_engine(url: &str) -> Result<(), String> {
-    let (hostport, port, token) = engine_url_parts(url)
-        .ok_or_else(|| format!("not a published engine URL: {url}"))?;
-    let pid = published_pid(port).ok_or_else(|| {
-        format!("engine.json does not name a pid for port {port}; refusing to clear hosts")
-    })?;
-    stop_external_engine_at(&hostport, port, &token, pid, EXTERNAL_STOP_WAIT)
-}
-
-/// `http://127.0.0.1:PORT/#t=TOKEN` -> `(host:port, port, token)`.
-fn engine_url_parts(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.trim_start_matches("http://");
-    let (hostport, frag) = rest.split_once("/#t=")?;
-    let port = hostport.rsplit(':').next()?.parse::<u16>().ok()?;
-    Some((hostport.to_string(), port, frag.trim().to_string()))
-}
-
-/// The pid published next to the url. Matched by port so a stale engine.json
-/// for a different process cannot make the wait watch the wrong pid.
-fn published_pid(port: u16) -> Option<u32> {
-    let text = std::fs::read_to_string(publish_path()).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    if v["port"].as_u64()? as u16 != port {
-        return None;
+/// Stops *another* process. With a published token that means POST `/api/quit`
+/// and then waiting until both its control port and its pid are gone. With none
+/// (the macOS daemon that had no console session to hand a token to) the endpoint
+/// file is the pidfile and the stop goes by that pid — see
+/// [`stop_engine_without_token`]. Either way a timeout is an error because the
+/// engine may still be writing the managed hosts section; the caller must not
+/// clear it.
+fn stop_external_engine(engine: &PublishedEngine) -> Result<(), String> {
+    match &engine.token {
+        Some(token) => stop_external_engine_at(
+            &engine.hostport(),
+            engine.port,
+            token,
+            engine.pid,
+            EXTERNAL_STOP_WAIT,
+        ),
+        None => stop_engine_without_token(engine),
     }
-    Some(v["pid"].as_u64()? as u32)
 }
 
-fn stop_external_engine_at(
-    hostport: &str,
-    port: u16,
-    token: &str,
-    pid: u32,
-    wait: Duration,
-) -> Result<(), String> {
-    post_quit(hostport, port, token);
+/// macOS: no token is not a licence to leave the engine running. The endpoint
+/// file names the pid, and that pid is verified to be this executable (or to
+/// hold the engine's own lock) before anything is signalled. `SIGTERM` is the
+/// polite stop: [`install_macos_quit_handler`] sets the same flag `/api/quit`
+/// sets, so the engine unwinds its own routes and managed hosts section. The
+/// wait afterwards is the same bounded one the HTTP path uses.
+#[cfg(target_os = "macos")]
+fn stop_engine_without_token(engine: &PublishedEngine) -> Result<(), String> {
+    pid_is_our_engine(engine.pid).map_err(|why| {
+        format!(
+            "engine on 127.0.0.1:{} published no control token and its pid is not provably ours: {why}; nothing was stopped",
+            engine.port
+        )
+    })?;
+    terminate_pid(engine.pid)?;
+    wait_until_engine_gone(engine.port, engine.pid, EXTERNAL_STOP_WAIT)
+}
+
+/// Windows/Linux: the endpoint file holds the credential, so a published engine
+/// with no token is a file this build never wrote. `/api/quit` is the only stop
+/// these builds know, and the pid of a service host is not ours to signal: the
+/// refusal is the same one the old URL parse produced.
+#[cfg(not(target_os = "macos"))]
+fn stop_engine_without_token(engine: &PublishedEngine) -> Result<(), String> {
+    Err(format!("not a published engine URL: {}", engine.url()))
+}
+
+/// `SIGTERM` to an engine pid already proven to be ours.
+#[cfg(target_os = "macos")]
+fn terminate_pid(pid: u32) -> Result<(), String> {
+    // SAFETY: a valid signal number to a pid this function verified; the handler
+    // installed by `install_macos_quit_handler` only stores an atomic.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(format!(
+            "kill({pid}, SIGTERM): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// The bounded wait both stop paths share: until the control port is closed and
+/// the pid is gone.
+fn wait_until_engine_gone(port: u16, pid: u32, wait: Duration) -> Result<(), String> {
     let deadline = Instant::now() + wait;
     loop {
         let port_up = engine_port_open(port);
@@ -2572,6 +3426,17 @@ fn stop_external_engine_at(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn stop_external_engine_at(
+    hostport: &str,
+    port: u16,
+    token: &str,
+    pid: u32,
+    wait: Duration,
+) -> Result<(), String> {
+    post_quit(hostport, port, token);
+    wait_until_engine_gone(port, pid, wait)
 }
 
 /// Plain HTTP over loopback: the token travels in the fragment of the URL the
@@ -2600,6 +3465,7 @@ fn engine_port_open(port: u16) -> bool {
     .is_ok()
 }
 
+#[cfg(windows)]
 fn pid_alive(pid: u32) -> bool {
     let mut command = std::process::Command::new("tasklist");
     no_window(&mut command);
@@ -2610,17 +3476,74 @@ fn pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-fn published_engine() -> Option<String> {
-    let text = std::fs::read_to_string(publish_path()).ok()?;
+#[cfg(not(windows))]
+fn pid_alive(pid: u32) -> bool {
+    // `kill(pid, 0)` is the question without the signal. Success means it is
+    // there; `EPERM` means it is there and belongs to somebody else — the root
+    // engine, seen from the user's session that launched this app — and only
+    // `ESRCH` means gone. Reading `EPERM` as "gone" made every root engine
+    // invisible to the session that is supposed to reach it.
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// The live engine, or `None` when nothing live is published. Windows keeps the
+/// address and the credential in the one `engine.json`: the token rides in the
+/// url's fragment, so an endpoint that names a live engine names its token too.
+#[cfg(not(target_os = "macos"))]
+fn published_engine() -> Option<PublishedEngine> {
+    let text = std::fs::read_to_string(publish_path()?).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let url = v["url"].as_str()?.to_string();
     let pid = v["pid"].as_u64()? as u32;
     let port = v["port"].as_u64()? as u16;
-    (engine_port_open(port) && pid_alive(pid)).then_some(url)
+    if !(engine_port_open(port) && pid_alive(pid)) {
+        return None;
+    }
+    Some(PublishedEngine {
+        pid,
+        port,
+        token: url
+            .rsplit_once("/#t=")
+            .map(|(_, token)| token.trim().to_string()),
+    })
+}
+
+/// macOS: the address comes from `engine.json` and the token from the `0600`
+/// file beside it. The pid is checked first: it is free to check, and a port left
+/// open by some other process must not make a stale endpoint look live (or stall
+/// the menu bar's status poll on a 300ms connect timeout).
+///
+/// A published endpoint with no token file (nobody was logged in when the engine
+/// started) is still an engine — one this process has nothing to authorize a
+/// request with. That is a field of the answer, not a reason to answer "none".
+#[cfg(target_os = "macos")]
+fn engine_at_endpoint(endpoint: &std::path::Path) -> Option<PublishedEngine> {
+    let text = std::fs::read_to_string(endpoint).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let pid = v["pid"].as_u64()? as u32;
+    let port = v["port"].as_u64()? as u16;
+    if !pid_alive(pid) || !engine_port_open(port) {
+        return None;
+    }
+    Some(PublishedEngine {
+        pid,
+        port,
+        token: panel_token(endpoint),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn published_engine() -> Option<PublishedEngine> {
+    engine_at_endpoint(&publish_path()?)
 }
 
 /// The one scheduled task: the user logon task that runs the engine, the
-/// control plane and the tray in a single process.
+/// control plane and the tray in a single process. macOS has no logon task,
+/// so the task name is only part of a non-macOS build.
+#[cfg(not(target_os = "macos"))]
 const ENGINE_TASK: &str = "SmartVPN Engine";
 
 /// `whoami /user /fo csv /nh` answers `"DOMAIN\\User","S-1-5-..."`, so the SID
@@ -2633,6 +3556,9 @@ fn parse_whoami_sid(output: &str) -> Option<String> {
     sid.starts_with("S-1-").then(|| sid.to_string())
 }
 
+/// The interactive user's SID, which only the task XML below needs: the task
+/// principal is named by SID, and macOS builds no task.
+#[cfg(not(target_os = "macos"))]
 fn current_user_sid() -> Result<String> {
     let mut command = std::process::Command::new("whoami");
     no_window(&mut command);
@@ -2694,7 +3620,9 @@ fn engine_task_xml(exe: &std::path::Path, sid: &str) -> String {
 
 /// The Startup shortcut the previous build wrote so its thin tray would come
 /// back at logon. The logon task carries the tray now, so install and uninstall
-/// only ever delete this name; nothing writes it again.
+/// only ever delete this name; nothing writes it again. A Windows/Startup
+/// concept: macOS has no such shortcut to clear.
+#[cfg(not(target_os = "macos"))]
 fn legacy_shortcut_path() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|base| {
         std::path::PathBuf::from(base)
@@ -2707,6 +3635,7 @@ fn legacy_shortcut_path() -> Option<std::path::PathBuf> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn remove_legacy_shortcut() {
     let Some(path) = legacy_shortcut_path() else {
         return;
@@ -2718,6 +3647,7 @@ fn remove_legacy_shortcut() {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn wait_for_published_engine(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -2732,7 +3662,9 @@ fn wait_for_published_engine(timeout: Duration) -> bool {
 }
 
 /// One place to reach the scheduler: install and uninstall both end, delete and
-/// create the same task name.
+/// create the same task name. `schtasks` exists on no other platform, and the
+/// macOS installer owns its own lifecycle.
+#[cfg(not(target_os = "macos"))]
 fn schtasks(args: &[&str]) -> Result<std::process::Output> {
     let mut command = std::process::Command::new("schtasks");
     no_window(&mut command);
@@ -2742,6 +3674,7 @@ fn schtasks(args: &[&str]) -> Result<std::process::Output> {
 /// Delete the task the previous build registered — a SYSTEM principal running a
 /// `cmd.exe` action — so what is left on the machine is exactly the one logon
 /// task this build owns.
+#[cfg(not(target_os = "macos"))]
 fn delete_engine_task(task: &str) {
     let _ = schtasks(&["/End", "/TN", task]);
     match schtasks(&["/Delete", "/TN", task, "/F"]) {
@@ -2756,6 +3689,8 @@ fn delete_engine_task(task: &str) {
     }
 }
 
+/// The Windows/Linux logon task: register it, or remove it.
+#[cfg(not(target_os = "macos"))]
 fn install(uninstall: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
     let task = ENGINE_TASK;
@@ -2763,8 +3698,8 @@ fn install(uninstall: bool) -> Result<()> {
         // The engine owns the machine while it runs. A stop that does not
         // finish aborts here, before the task/publish file or the managed hosts
         // section is touched.
-        if let Some(url) = published_engine() {
-            stop_external_engine(&url).map_err(anyhow::Error::msg)?;
+        if let Some(engine) = published_engine() {
+            stop_external_engine(&engine).map_err(anyhow::Error::msg)?;
         } else {
             // No engine to clear up after itself: drop a stranded managed
             // section before the task that would rebuild it is removed.
@@ -2775,20 +3710,24 @@ fn install(uninstall: bool) -> Result<()> {
         }
         remove_legacy_shortcut();
         delete_engine_task(task);
-        let _ = std::fs::remove_file(publish_path());
+        if let Some(path) = publish_path() {
+            let _ = std::fs::remove_file(path);
+        }
         println!("uninstall: task {task} removed, engine.json removed");
         return Ok(());
     }
     // Installing over a live engine must not let the new process tear down the
     // old engine's routes while it is still serving traffic.
-    if let Some(url) = published_engine() {
-        stop_external_engine(&url).map_err(anyhow::Error::msg)?;
+    if let Some(engine) = published_engine() {
+        stop_external_engine(&engine).map_err(anyhow::Error::msg)?;
     }
     // The logon task carries the tray now: the Startup entry the previous build
     // wrote would only start a second one.
     remove_legacy_shortcut();
     let sid = current_user_sid()?;
-    let publish = publish_path();
+    let Some(publish) = publish_path() else {
+        return Ok(());
+    };
     let Some(dir) = publish.parent().map(|d| d.to_path_buf()) else {
         return Ok(());
     };
@@ -2859,8 +3798,9 @@ fn install(uninstall: bool) -> Result<()> {
         if dst.exists() {
             continue;
         }
-        for src in [user_dir.join(name)]
-            .into_iter()
+        for src in user_dir
+            .iter()
+            .map(|dir| dir.join(name))
             .chain(exe_dir.as_ref().map(|d| d.join(name)))
         {
             if src.exists() {
@@ -2921,6 +3861,39 @@ fn install(uninstall: bool) -> Result<()> {
 /// mutex refuses) while still serving a panel whose counters never move —
 /// exactly the "counts are frozen" confusion. Returns false when another
 /// instance already owns the name.
+///
+/// macOS takes the machine with `flock` on `/var/run/com.smartvpn.engine.lock`
+/// (see [`engine_lock`]): a second `serve` over a live takeover used to run its
+/// startup `repair`, which deleted the first engine's capture routes while that
+/// engine still reported `tun: true` — every IPv4 packet then left the physical
+/// NIC in the clear. The kernel drops the lock when the owner ends, so a
+/// `kill -9` leaves nothing stale behind.
+#[cfg(target_os = "macos")]
+fn claim_single_instance() -> bool {
+    engine_lock::claim()
+}
+
+/// A platform with no engine lock at all. `true` is the same value the Windows
+/// path returns when it cannot enforce the rule: the caller only prints a
+/// message, so this must not report a clash that never happened.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn claim_single_instance() -> bool {
+    true
+}
+
+/// The refusal a second engine answers with. The pid comes from the lock file:
+/// naming it is what lets the user stop the right process instead of hunting
+/// for whichever `serve` won.
+#[cfg(target_os = "macos")]
+fn engine_already_running() -> ! {
+    match engine_lock::owner_pid() {
+        Some(pid) => eprintln!("macOS: an engine is already running (pid {pid})"),
+        None => eprintln!("macOS: an engine is already running (pid unknown)"),
+    }
+    std::process::exit(2)
+}
+
+#[cfg(windows)]
 fn claim_single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -2948,6 +3921,7 @@ fn claim_single_instance() -> bool {
 /// harness limit that shipped: a working VPN stopped capturing after 256 MiB and
 /// looked like an outage. Only the explicit `tun-relay`/`tun-smoke` commands take
 /// a cap, from their own `--max-mb`.
+#[cfg_attr(not(windows), allow(dead_code))]
 const ENGINE_RELAY_CAP_MB: Option<u64> = None;
 
 /// How long the engine's relay run is allowed to live. `0` = no deadline: the run
@@ -2957,7 +3931,9 @@ const ENGINE_RELAY_CAP_MB: Option<u64> = None;
 /// watchdog, it is a timer that deletes every route and drops every live flow
 /// while the supervision loop reinstalls them. `sv_net::relay::relay_run_budget`
 /// states the contract; `the_engine_relay_run_arms_no_deadline` below keeps it
-/// that way.
+/// that way. macOS has no Windows relay to arm, so the constant only names the
+/// contract there.
+#[cfg_attr(not(windows), allow(dead_code))]
 const ENGINE_RELAY_SECONDS: u64 = 0;
 
 /// How long a relay run has to survive to count as a session rather than a failed
@@ -2980,7 +3956,7 @@ fn relay_run_was_held(ok: bool, held: Duration) -> bool {
 /// The cooldown key for a scope: the endpoint or the route it names, never a
 /// fingerprint or a route *identity* — both move every time the route does, and
 /// a key that moves with them restarts the backoff ladder on every refresh.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn reset_gate_key(scope: &sv_net::watchdog::ResetScope) -> String {
     use sv_net::watchdog::ResetScope;
     match scope {
@@ -2995,7 +3971,7 @@ fn reset_gate_key(scope: &sv_net::watchdog::ResetScope) -> String {
 /// blamed inside `scope`. The cooldown is spent only if something really
 /// closed, so a pass that found nothing leaves the ladder exactly where it was.
 /// `None` means the gate refused this pass.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn close_after_gate(
     gate: &sv_net::watchdog::ResetGate,
     key: &str,
@@ -3013,7 +3989,7 @@ fn close_after_gate(
 
 /// What one §15 failure pass decided, so the verdict is testable apart from a
 /// live model and a TUN, and the coordinator only has to turn it into a log line.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug)]
 enum SmartPass {
     /// The round's commit **verified**: `pooled` direct-origin flows left on the
@@ -3070,7 +4046,7 @@ enum SmartPass {
 /// any entry count (§10.3 step 0). Pool **then** gate is deliberate (P4): a refusal
 /// leaves the flows step (a) pooled to the 20 s grace scan rather than the 300 s
 /// sweep, and still charges nothing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn smart_reset_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -3169,7 +4145,7 @@ async fn smart_reset_pass(
 /// §15.4's verification against the installed model, and §17's order check against
 /// the live node list. The budget is the coordinator's, and it is the only owner of
 /// that timeout (§3.1).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_smart_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -3210,7 +4186,7 @@ async fn run_smart_pass(
 }
 
 /// What one §17 node pass decided.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug)]
 enum NodePass {
     /// A candidate answered the stalled flow's **own request**, the blamed node is
@@ -3246,7 +4222,7 @@ enum NodePass {
 /// It pools nothing, bumps no `selection_rev` and returns no §7 receipt. The flows
 /// it closes are the unhealthy ones inside its own `node:{node}` scope, and it
 /// remains the only closer of a stale **tunnel** flow (§10.2, owner rule 6).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn node_reset_pass<F>(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -3316,7 +4292,7 @@ where
 /// The node pass wired to the live process: the candidates are the group's own dial
 /// order behind the blamed node, and each measurement is the stalled identity's
 /// request through that node (§16's probe, forced).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_node_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -3367,7 +4343,7 @@ async fn run_node_pass(
 /// With no target canary nothing can tell a dead destination from an application
 /// that stopped talking, and a flow with no row has no configured request to
 /// re-measure. The latch is what keeps it from spamming the channel.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn target_stall(scope: &sv_net::watchdog::ResetScope, identity: &sv_net::watchdog::ProbeIdentity) {
     let latched = sv_net::watchdog::note_flow_outcome(
         identity.id,
@@ -3389,7 +4365,7 @@ fn target_stall(scope: &sv_net::watchdog::ResetScope, identity: &sv_net::watchdo
 /// `selection_rev` alone and belongs to §6/§15, never to this check, and a name
 /// with no live row in this profile has no configured request to compare
 /// against, so it is not a move either.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn abandon_if_identity_moved(identity: &sv_net::watchdog::ProbeIdentity) -> bool {
     let live = match sv_net::watchdog::ProbeIdentity::live(&identity.domain) {
         Some(live) if live.profile == identity.profile => live,
@@ -3413,7 +4389,7 @@ fn abandon_if_identity_moved(identity: &sv_net::watchdog::ProbeIdentity) -> bool
 /// The channel is installed once, into [`sv_net::watchdog::intents`], and nothing
 /// replaces it: this task is the only reader it will ever have, so what it must never
 /// be is the thing that dies. See [`reset_coordinator`].
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spawn_reset_coordinator() {
     let (tx, rx) = tokio::sync::mpsc::channel::<sv_net::watchdog::ResetIntent>(64);
     sv_net::watchdog::set_intent_sender(tx);
@@ -3434,7 +4410,7 @@ fn spawn_reset_coordinator() {
 /// [`sv_net::watchdog::reaper_loop`]'s per-scan catch. A dead pass leaves its own
 /// flows `ProbePending`, which is the documented resting state for an unanswered
 /// intent, not a leak.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog::ResetIntent>) {
     let gate = std::sync::Arc::new(sv_net::watchdog::ResetGate::default());
     let mut lost = 0u64;
@@ -3472,7 +4448,7 @@ async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog:
 /// before any measurement: a §17 probe dials with the flow's own request, so an
 /// intent for a request the user has since edited abandons the pass, latches its flow
 /// `Abandoned` and spends nothing.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watchdog::ResetIntent) {
     match intent {
         sv_net::watchdog::ResetIntent::Node(scope, identity) => {
@@ -3514,7 +4490,7 @@ async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watc
 
 /// The arm and the scope of one intent, in the few words a panic log needs. The pass
 /// itself is the thing that died, so this has to be said without running it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn intent_label(intent: &sv_net::watchdog::ResetIntent) -> String {
     let (arm, scope) = match intent {
         sv_net::watchdog::ResetIntent::Node(scope, _) => ("node", scope),
@@ -3529,10 +4505,8 @@ fn intent_label(intent: &sv_net::watchdog::ResetIntent) -> String {
     }
 }
 
-/// On a non-Windows build the relay never starts, so there is no flow registry to
-/// feed: no channel means no flow can report itself unhealthy, and no reset is ever
-/// asked for.
-#[cfg(not(windows))]
+/// On a build with no forwarding flow registry there is no channel to install.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn spawn_reset_coordinator() {}
 
 /// §15.2's probe-side half, for whatever the scope can name: quarantine the address
@@ -3543,7 +4517,7 @@ fn spawn_reset_coordinator() {}
 /// route. A scope with no name of its own (a bare target, or a node) has neither a pin
 /// to quarantine nor a route to move; §17 penalises a node endpoint through
 /// `health::park`, on its own measurement.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn reprobe_scope(scope: &sv_net::watchdog::ResetScope, peer: Option<std::net::SocketAddr>) {
     let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, route } = *scope else {
         return;
@@ -3559,7 +4533,7 @@ fn reprobe_scope(scope: &sv_net::watchdog::ResetScope, peer: Option<std::net::So
 
 /// The name a scope can name, for a log line. A bare target has none: it was never a
 /// configured row, which is the whole reason §18 defers it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn scope_domain(scope: &sv_net::watchdog::ResetScope) -> Option<&str> {
     match scope {
         sv_net::watchdog::ResetScope::Smart { domain, .. } => Some(domain),
@@ -3587,7 +4561,7 @@ fn scope_domain(scope: &sv_net::watchdog::ResetScope) -> Option<&str> {
 /// **close** stays scope-wide: a reset that does run is a reaction to the breach on
 /// this endpoint, and every unhealthy flow sitting on it is inside the blast radius
 /// ([`sv_net::watchdog::cancel_unhealthy_scope`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn no_response_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -3611,7 +4585,7 @@ fn no_response_pass(
 /// (§15.4's three rows): a **node** scope is §17's leg of the same stall, a **smart**
 /// route goes through §15.4's verified arm like any other `Smart` intent, and a bare
 /// **target** has nothing to round-trip and goes straight to the ladder.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn run_no_response_pass(
     gate: &sv_net::watchdog::ResetGate,
     scope: &sv_net::watchdog::ResetScope,
@@ -3637,7 +4611,7 @@ async fn run_no_response_pass(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn log_smart_pass(scope: &sv_net::watchdog::ResetScope, pass: SmartPass) {
     let domain = scope_domain(scope).unwrap_or("?");
     match pass {
@@ -3661,7 +4635,7 @@ fn log_smart_pass(scope: &sv_net::watchdog::ResetScope, pass: SmartPass) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn log_node_pass(scope: &sv_net::watchdog::ResetScope, pass: NodePass) {
     let sv_net::watchdog::ResetScope::Node { node, .. } = scope else {
         return;
@@ -3685,12 +4659,12 @@ fn log_node_pass(scope: &sv_net::watchdog::ResetScope, pass: NodePass) {
 /// nor the confirmation loop (which only exists while a round is in flight), and
 /// it must not become either: the grace window is sampled by this timer alone
 /// (§10.3). One task per engine, no per-domain or per-round loop anywhere.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn spawn_flow_reaper() {
     sv_net::watchdog::spawn_reaper();
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn spawn_flow_reaper() {}
 
 /// A resident relay must report its own footprint: a memory spiral left
@@ -3750,6 +4724,11 @@ fn spawn_memory_log() {
     });
 }
 
+/// The engine process: the control panel, the policy/hosts pipeline and the
+/// watchdog, plus the forwarding data path. `--tun` asks for the takeover, which
+/// on macOS is [`run_scoped_relay`] running `sv_net::relay_mac`: the utun, its
+/// routes and its teardown belong to this process. The Windows relay has a
+/// separate debug entry (`tun-relay`); macOS has this one only.
 async fn serve(
     url: Option<String>,
     idle: u64,
@@ -3758,29 +4737,66 @@ async fn serve(
     tray: bool,
     port: u16,
     publish: Option<std::path::PathBuf>,
+    watch_parent: Option<u32>,
 ) -> Result<()> {
+    // A setuid engine may be started by any local user. The subscription source
+    // and the publish location decide what this root process reads and writes,
+    // so they come from the machine, never from the caller's arguments.
+    #[cfg(target_os = "macos")]
+    let (url, publish) = if platform_mac::privilege() == platform_mac::Privilege::Setuid {
+        (None, sv_model::paths::machine_file("engine.json"))
+    } else {
+        (url, publish)
+    };
+    // macOS: the launch line sends this process's stdout and stderr to the
+    // engine log, so a line here is the first thing a human — or the menu's
+    // status row — can read when a start does not come up. No token, ever:
+    // that file is world-readable.
+    #[cfg(target_os = "macos")]
+    eprintln!(
+        "engine: start pid={} tun={tun} tray={tray} publish={}",
+        std::process::id(),
+        publish
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "default".to_string())
+    );
     spawn_memory_log();
+    // A killed app cannot stop its engine, so the engine watches it instead.
+    // Armed before the takeover: a parent that dies during startup must leave
+    // nothing capturing, and this is the same flag `/api/quit` sets.
+    #[cfg(target_os = "macos")]
+    if let Some(parent) = watch_parent {
+        spawn_parent_watch(parent);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if watch_parent.is_some() {
+        eprintln!("--watch-parent is a macOS lifecycle flag; ignored on this platform");
+    }
     // An elevated run is machine-scoped by nature: publish the endpoint and use
     // the shared profile, whether it was started from a task or a double-click.
-    let publish = publish.or_else(|| running_as_admin().then(publish_path));
+    let publish = publish.or_else(|| running_as_admin().then(publish_path).flatten());
     // A staged update installs itself here — before the single-instance mutex,
     // before wintun is loaded, before anything of this process's is on the
     // machine. The new engine has to be able to take all of it while this one
     // only watches, and a healthy new engine means this start is over.
+    // Windows only: the staged-update handoff renames and spawns files inside
+    // the install directory, and on macOS that directory belongs to the user who
+    // dragged the app in, so a root engine must never act on it.
+    #[cfg(windows)]
     if matches!(update::apply_pending(publish.clone(), tun), update::Applied::Handoff) {
         return Ok(());
     }
     // Adopt the user's group file once, so the panel and the relay agree.
-    if let Ok(pd) = std::env::var("PROGRAMDATA") {
-        let shared = std::path::PathBuf::from(&pd).join("SmartVPN").join("nodegroups.json");
-        if !shared.exists() {
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                let src = std::path::PathBuf::from(local).join("SmartVPN").join("nodegroups.json");
-                if src.exists() {
-                    let _ = std::fs::create_dir_all(shared.parent().unwrap_or(std::path::Path::new(".")));
-                    let _ = std::fs::copy(&src, &shared);
-                }
-            }
+    // Two machine-level bases with nothing between them is a first start; a
+    // per-user file already there is the one the old build edited.
+    if let (Some(shared), Some(src)) = (
+        sv_model::paths::machine_file("nodegroups.json"),
+        sv_model::paths::user_file("nodegroups.json"),
+    ) {
+        if !shared.exists() && src.exists() {
+            let _ = sv_model::paths::ensure_machine_dir();
+            let _ = std::fs::copy(&src, &shared);
         }
     }
     // A first run with nothing machine-wide must not route by an old per-user
@@ -3799,9 +4815,18 @@ async fn serve(
         PUBLISH_NODES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     if !claim_single_instance() {
-        eprintln!("another SmartVPN engine is already running; this instance will exit");
-        return Ok(());
+        // macOS refuses: a second engine would sweep the live one's routes on
+        // its way in. The Windows path keeps its old quiet exit.
+        #[cfg(target_os = "macos")]
+        engine_already_running();
+        #[cfg(not(target_os = "macos"))]
+        {
+            eprintln!("another SmartVPN engine is already running; this instance will exit");
+            return Ok(());
+        }
     }
+    #[cfg(target_os = "macos")]
+    eprintln!("engine: single-instance lock held");
     update::spawn();
     // Smart routing: repaired, installed and rebuilt in one order. `repair`
     // first, because a dead run's routes/records must be gone before this run
@@ -3813,8 +4838,12 @@ async fn serve(
         // (and seeded on a first run) before the store is read: a v1
         // `smart.json` has no group of its own and migrates into this one.
         let group = active_group();
-        let path = smart_path();
-        remove_legacy_curve_file(&path.with_file_name("smart-baseline.json"));
+        let store = smart_path();
+        // The curve file a previous build kept is dead state. A platform with no
+        // machine-wide store has no such file and nothing to clean.
+        if let Some(path) = store.as_deref() {
+            remove_legacy_curve_file(&path.with_file_name("smart-baseline.json"));
+        }
         // The snapshot has to be the active group's **pair** from the first flow
         // on: the routing slot starts on the seeded policy, so a start that
         // never saw a reload would decide every flow with rules the user's file
@@ -3822,41 +4851,61 @@ async fn serve(
         if let Some(epoch) = startup_policy_pipeline(&sv_rules::policy::resolve_path()) {
             tracing::info!("policy: group {group:?} installed at startup (epoch {epoch})");
         }
-        let (smart, gen) = startup_hosts(&path, group.as_deref());
+        let (smart, gen) = startup_hosts(store.as_deref(), group.as_deref());
+        // The warning needs both halves of the answer, and only the sync above
+        // produces one of them: a pin set is what makes a domain row matchable,
+        // so asking before it would warn about a state nothing decided.
+        #[cfg(target_os = "macos")]
+        warn_unmatchable_domains();
         let entries = smart.domains.len();
-        tracing::info!(
-            "smart: {entries} domain(s) of profile {group:?} from {} (gen {gen})",
-            path.display()
-        );
-        let watch_path = path.clone();
-        // The watcher starts from the profile startup installed: an edit that
-        // leaves this profile's bytes alone is not a reload. The group is the
-        // same install's, so a later pair swap it did not cause is visible, and
-        // a pipeline-only install of this group is not.
-        let watch = LiveWatch {
-            digest: profile_digest(group.as_deref(), &smart),
-            group: group.clone().unwrap_or_default(),
-        };
-        std::thread::spawn(move || watch_smart(&watch_path, watch));
-        // Active probing: one task for the process. It waits for `takeover_up`
-        // itself, reads the live snapshot every round (so a file edit needs no
-        // restart), and exits with `stop_requested`. `SMARTVPN_PROBE=off`
-        // disables it for tests and live debugging.
-        sv_net::probe::spawn(path);
+        match store.as_deref() {
+            Some(path) => tracing::info!(
+                "smart: {entries} domain(s) of profile {group:?} from {} (gen {gen})",
+                path.display()
+            ),
+            // Naming a Windows path here was what made a macOS start look like
+            // it had read a store that cannot exist on this platform.
+            None => tracing::info!(
+                "smart: {entries} domain(s) of profile {group:?}; no smart store on this platform yet (gen {gen})"
+            ),
+        }
+        // Everything below follows the store: with no path there is nothing to
+        // reload and nothing for the probe scheduler to write. A start on such a
+        // platform says so once instead of running a thread that can only fail.
+        if let Some(path) = store {
+            let watch_path = path.clone();
+            // The watcher starts from the profile startup installed: an edit that
+            // leaves this profile's bytes alone is not a reload. The group is the
+            // same install's, so a later pair swap it did not cause is visible, and
+            // a pipeline-only install of this group is not.
+            let watch = LiveWatch {
+                digest: profile_digest(group.as_deref(), &smart),
+                group: group.clone().unwrap_or_default(),
+            };
+            std::thread::spawn(move || watch_smart(&watch_path, watch));
+            // Active probing: one task for the process. It waits for `takeover_up`
+            // itself, reads the live snapshot every round (so a file edit needs no
+            // restart), and exits with `stop_requested`. `SMARTVPN_PROBE=off`
+            // disables it for tests and live debugging.
+            sv_net::probe::spawn(path);
+        } else {
+            tracing::info!(
+                "smart: no store on this platform; the watcher and probe scheduler stay off"
+            );
+        }
     }
     // The managed section exists from here on: a clean return and an error
     // return must both clear it, through the one bounded self-exit path.
     let _hosts_exit_guard = HostsExitGuard;
     let now = Instant::now();
     // Running elevated: state (cache, profile, token) lives beside engine.json
-    // in ProgramData, not in a per-user folder a task cannot see.
+    // in the machine-wide base, not in a per-user folder a task cannot see.
     if let Some(dir) = publish.as_ref().and_then(|p| p.parent()) {
         std::env::set_var("SV_CACHE_DIR", dir);
     } else if std::env::var("SV_CACHE_DIR").is_err() {
         // A double-clicked elevated tray has no --publish: use the machine-wide
         // profile if that is where the real subscription lives.
-        if let Ok(pd) = std::env::var("PROGRAMDATA") {
-            let shared = std::path::PathBuf::from(pd).join("SmartVPN");
+        if let Some(shared) = sv_model::paths::machine_dir() {
             if shared.join("sub-cache.yaml").exists() {
                 std::env::set_var("SV_CACHE_DIR", &shared);
             }
@@ -3872,8 +4921,8 @@ async fn serve(
     let url = match url {
         Some(u) => Some(u),
         None if !fetch_disabled => {
-            std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
-                .ok()
+            sv_sub::cache::dir()
+                .and_then(|dir| std::fs::read_to_string(dir.join("subscription.url")).ok())
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
         }
@@ -3898,8 +4947,10 @@ async fn serve(
         src: {
             // Seed from the on-disk cache so a restart does not fetch early and
             // a throttled reply can never replace the last good profile.
-            let mut src = Source::new(RefreshPolicy::default(), now)
-                .with_cache(sv_sub::cache::dir());
+            let mut src = Source::new(RefreshPolicy::default(), now);
+            if let Some(dir) = sv_sub::cache::dir() {
+                src = src.with_cache(dir);
+            }
             src.seed_from_cache(now);
             tokio::sync::Mutex::new(src)
         },
@@ -3920,7 +4971,11 @@ async fn serve(
     // before the control plane can serve /api/selection. A missing file gets
     // the same three defaults the panel shows.
     {
-        let mut fresh = sv_net::groups::load(&nodegroups_path());
+        // A missing base means no saved groups; the panel's three defaults are
+        // still the answer, so the selector is never empty.
+        let mut fresh = nodegroups_path()
+            .map(|path| sv_net::groups::load(&path))
+            .unwrap_or_default();
         if fresh.is_empty() {
             fresh = sv_net::groups::defaults();
         }
@@ -4129,7 +5184,7 @@ async fn serve(
     if engine.last.lock().map(|l| l.is_none()).unwrap_or(false) {
         let cached = [
             publish.as_ref().and_then(|p| p.parent().map(|d| d.join("sub-cache.yaml"))),
-            Some(sv_sub::cache::dir().join("sub-cache.yaml")),
+            sv_sub::cache::dir().map(|d| d.join("sub-cache.yaml")),
         ]
         .into_iter()
         .flatten()
@@ -4158,8 +5213,8 @@ async fn serve(
                 {
                     continue;
                 }
-                let url = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
-                    .ok()
+                let url = sv_sub::cache::dir()
+                    .and_then(|dir| std::fs::read_to_string(dir.join("subscription.url")).ok())
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty());
                 let Some(url) = url else {
@@ -4204,8 +5259,8 @@ async fn serve(
                 // The provider address can be replaced from the panel; a loop
                 // pinned to the address it started with would fetch the old one
                 // and lock the new provider out for an hour.
-                let live = std::fs::read_to_string(sv_sub::cache::dir().join("subscription.url"))
-                    .ok()
+                let live = sv_sub::cache::dir()
+                    .and_then(|dir| std::fs::read_to_string(dir.join("subscription.url")).ok())
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| url.clone());
@@ -4239,6 +5294,10 @@ async fn serve(
     }
 
     let tun_finished = if tun {
+        // A Ctrl-C must run the same teardown `/api/quit` runs, not kill the
+        // process over a table it was still installing routes into.
+        #[cfg(target_os = "macos")]
+        install_macos_quit_handler();
         engine.running.store(true, std::sync::atomic::Ordering::Relaxed);
         *engine.tun_note.lock().expect("tun_note poisoned") = String::new();
         // The channel goes in before the relay can start a flow: a flow that
@@ -4261,7 +5320,7 @@ async fn serve(
                 &quit_requested,
                 // The relay's own heartbeat: routes deleted, adapter released,
                 // adapter wait polling, session (re)started, backoff ticking.
-                &sv_net::relay::progress,
+                &relay_progress,
                 &claim_fallback_teardown,
                 &done,
                 &|| CLEAN_SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst),
@@ -4282,6 +5341,17 @@ async fn serve(
         std::thread::spawn(move || {
             let _finished = RelayFinishedGuard(finished);
             eprintln!("tun: thread start (fake={fake_node})");
+            // macOS: the data path is capture + tunnel/direct/reject, and none
+            // of the body below — subscription fetch, the Windows relay and its
+            // adapter — is part of it. The dispatch only lets a concrete /24
+            // reach this thread, so this is the whole relay.
+            if run_scoped_relay(&running, fake_node) {
+                return;
+            }
+            // Windows: the relay and its adapter, the one capture start/stop
+            // that differs. macOS returned from `run_scoped_relay` above.
+            #[cfg(windows)]
+            {
             let (sub, node) = if fake_node {
                 match fake_profile() {
                     Ok(v) => v,
@@ -4306,8 +5376,8 @@ async fn serve(
                 // installed engine works without being handed a token every run.
                 // Nothing here touches the network.
                 let path = [
-                    publish_path().parent().map(|d| d.join("sub-cache.yaml")),
-                    Some(sv_sub::cache::dir().join("sub-cache.yaml")),
+                    publish_path().and_then(|p| p.parent().map(|d| d.join("sub-cache.yaml"))),
+                    sv_sub::cache::dir().map(|d| d.join("sub-cache.yaml")),
                 ]
                 .into_iter()
                 .flatten()
@@ -4411,6 +5481,7 @@ async fn serve(
             running
                 .running
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         });
         // Never joined: joining a thread parked in the kernel is the hang this
         // path exists to avoid. `serve` polls the flag the thread sets on the way
@@ -4440,6 +5511,11 @@ async fn serve(
         .and_then(|v| v.as_u64())
         .and_then(|p| u16::try_from(p).ok())
         .filter(|p| *p != 0);
+    // Reuse the token as well as the port: an open panel holds the URL it was
+    // given, and a new token turns every one of its polls into a 401 - which the
+    // page cannot show, so the list freezes and its filters stop answering. The
+    // file is 0600 and belongs to the console user, so carrying it across a
+    // restart adds no capability.
     let token = previous
         .as_ref()
         .and_then(|v| v.get("token"))
@@ -4474,29 +5550,97 @@ async fn serve(
     // place so the user never has to guess which port is current.
     let panel_url = format!("http://127.0.0.1:{}/#t={}", addr.port(), token);
     {
-        // Always in the per-user folder, whatever the cache dir is: this is the
-        // path the docs point at and the one a non-elevated reader can open.
-        let dir = sv_sub::cache::dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("panel.url"), &panel_url);
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let user_dir = std::path::PathBuf::from(local).join("SmartVPN");
-            let _ = std::fs::create_dir_all(&user_dir);
+        // Where the cache is: the per-user folder for a hand run, the
+        // machine-wide one when `serve` pointed `SV_CACHE_DIR` at it above.
+        if let Some(dir) = sv_sub::cache::dir() {
+            // `panel.url` carries the control token: the directory private.
+            // macOS' cache directory for an elevated run *is* the machine-wide
+            // base, and that one has to stay openable by the user's session, so
+            // the file there names the address only — the token is the `0600`
+            // file next to it.
+            #[cfg(target_os = "macos")]
+            let here = if sv_model::paths::machine_dir().as_deref() == Some(dir.as_path()) {
+                format!("http://127.0.0.1:{}/", addr.port())
+            } else {
+                panel_url.clone()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let here = panel_url.clone();
+            let _ = sv_model::paths::ensure_private_dir(&dir);
+            let _ = std::fs::write(dir.join("panel.url"), &here);
+        }
+        // The copy a non-elevated reader opens. Windows keeps its `%LOCALAPPDATA%`
+        // write; macOS answers the user's own Library for a user run and no
+        // per-user base at all for root, so a root engine never reaches into a
+        // home it does not own.
+        if let Some(user_dir) = sv_model::paths::user_dir() {
+            let _ = sv_model::paths::ensure_private_dir(&user_dir);
             let _ = std::fs::write(user_dir.join("panel.url"), &panel_url);
         }
     }
     if let Some(path) = &publish {
+        let in_machine_base = path
+            .parent()
+            .is_some_and(|dir| sv_model::paths::machine_dir().as_deref() == Some(dir));
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            // The default parent is the machine-wide base, whose mode the
+            // resolver owns (`0700` on macOS). A custom `--publish` path is the
+            // caller's to create.
+            if in_machine_base {
+                let _ = sv_model::paths::ensure_machine_dir();
+            } else {
+                let _ = std::fs::create_dir_all(dir);
+            }
         }
-        let body = json!({
-            "url": panel_url,
-            "port": addr.port(),
-            "token": token,
-            "pid": std::process::id(),
-        });
-        let _ = std::fs::write(path, body.to_string());
+        // macOS splits the endpoint from the credential; see
+        // [`publish_endpoint_and_token`].
+        #[cfg(target_os = "macos")]
+        publish_endpoint_and_token(
+            path,
+            addr.port(),
+            &token,
+            console_uid(),
+            in_machine_base,
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let body = json!({
+                "url": panel_url,
+                "port": addr.port(),
+                "token": token,
+                "pid": std::process::id(),
+            });
+            let _ = std::fs::write(path, body.to_string());
+        }
     }
+    // macOS: after this point the endpoint and the console session can drift
+    // apart on their own — the next subscription fetch re-creates the base
+    // private, and a daemon that booted before anyone logged in had no session
+    // to hand its token to. One cheap poll keeps the pair honest for the life of
+    // the engine.
+    #[cfg(target_os = "macos")]
+    if let Some(path) = publish.clone() {
+        let token = token.clone();
+        let port = addr.port();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if QUIT_REQ.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                maintain_endpoint(&path, port, &token);
+            }
+        });
+    }
+    // The token lives in a file only on macOS: elsewhere the console print
+    // is the only place the operator reads the panel URL off.
+    #[cfg(target_os = "macos")]
+    println!(
+        "control: http://127.0.0.1:{}/ (token in the token file; idle {}s)",
+        addr.port(),
+        idle
+    );
+    #[cfg(not(target_os = "macos"))]
     println!(
         "control: http://127.0.0.1:{}/#t={} (idle {}s)",
         addr.port(),
@@ -4508,6 +5652,8 @@ async fn serve(
     // leaves only through one path: a stop request, a relay that is really
     // joined, and a forced cleanup if it is not.
     if tray {
+        #[cfg(windows)]
+        {
         let url = format!("http://127.0.0.1:{}/#t={}", addr.port(), token);
         eprintln!("tray: starting with {url}");
         // A quit request (CLI or panel) arrives over HTTP; the tray's own menu
@@ -4531,6 +5677,27 @@ async fn serve(
             _ = tray_loop => {}
             _ = wait_for_quit() => {}
         }
+        }
+        // macOS: the menu-bar item takes the main thread for as long as the
+        // engine is up. AppKit answers nowhere else, and `serve` is on the main
+        // thread here, so handing it over is the whole wiring. It returns once
+        // 退出 (or the item's poll of the engine's quit flag) stops the run
+        // loop, and the teardown below then runs exactly as it does for a CLI or
+        // panel stop: relay unwound, managed hosts section cleared, and the
+        // engine lock dropped when the process leaves.
+        #[cfg(target_os = "macos")]
+        {
+            // No token here: this process's stderr is the engine log, and that
+            // file is readable by every local user.
+            eprintln!(
+                "tray: menu-bar item starting (control port {})",
+                addr.port()
+            );
+            tray_mac::run(panel_url);
+        }
+        // Other non-Windows platforms have no menu-bar item at all.
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        anyhow::bail!("serve --tray is not part of this build");
     } else {
         // A hand run without `--tray` has no tray loop, and nobody owns the
         // panel either, so "stop because the panel closed" must still not fire.
@@ -4609,6 +5776,7 @@ async fn serve(
 }
 
 /// Resolves when an external caller asked the engine to quit.
+#[cfg(windows)]
 async fn wait_for_quit() {
     loop {
         if QUIT_REQ.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4771,10 +5939,28 @@ fn run_watchdog(
     }
 }
 
+/// The forwarding engine's heartbeat, whichever one this platform runs: the
+/// watchdog uses it to tell a slow teardown from a wedged one.
+#[cfg(windows)]
+fn relay_progress() -> u64 {
+    sv_net::relay::progress()
+}
+
+#[cfg(target_os = "macos")]
+fn relay_progress() -> u64 {
+    sv_net::relay_mac::progress()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn relay_progress() -> u64 {
+    0
+}
+
 /// Sleeps in slices, beating the relay's progress heartbeat each slice. Waiting
 /// for a node profile or for the next relay attempt is not a hang, and the
 /// watchdog must not read a 30 s backoff as one — it would sweep and exit a
 /// process that was about to recover on its own.
+#[cfg(windows)]
 fn relay_beating_sleep(ms: u64) {
     let mut left = ms;
     while left > 0 {
@@ -4782,6 +5968,76 @@ fn relay_beating_sleep(ms: u64) {
         std::thread::sleep(Duration::from_millis(step));
         left -= step;
         sv_net::relay::note_progress();
+    }
+}
+
+/// Runs the macOS data path on this thread: one /24 or the full takeover, both
+/// capture + tunnel/direct/reject.
+///
+/// Returns false on every other platform, where the rest of the caller's body is
+/// the relay. This path owns the utun, its routes and its own teardown, so there
+/// is no subscription to fetch and no adapter to stage here.
+fn run_scoped_relay(running: &Arc<EngineState>, fake_node: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // The tunnel leg reads the active list, so a `--fake-node` run installs
+        // its single node before the first flow can ask for one. Nothing else on
+        // this path reads a profile: here the fake node *is* the list, and a
+        // failure to start it must fail the run instead of leaving a capture
+        // with no node behind it.
+        if fake_node {
+            match sv_net::fake::spawn() {
+                Ok(port) => {
+                    eprintln!("relay-mac: --fake-node: trojan node \"fake\" on 127.0.0.1:{port}");
+                    sv_net::set_live_nodes(vec![sv_model::Node::new(
+                        0,
+                        "fake".to_string(),
+                        "127.0.0.1".to_string(),
+                        port,
+                        sv_net::fake::PASSWORD.to_string(),
+                        sv_net::fake::SNI.to_string(),
+                        true,
+                    )]);
+                }
+                Err(e) => {
+                    let why = format!("fake trojan node did not start: {e}");
+                    eprintln!("relay-mac: {why}");
+                    *running.tun_note.lock().expect("tun_note poisoned") = why;
+                    running
+                        .running
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+        match sv_net::relay_mac::run(sv_net::relay_mac::MacRelayArgs { seconds: 0 }) {
+            Ok(report) => {
+                // The run prints its own per-category lines. Returning while no
+                // stop was requested means the data path died (its error list
+                // says how), and the panel must say that instead of looking
+                // healthy. A user stop leaves the note alone: the engine is
+                // already on its way out.
+                if !sv_net::stop_requested() {
+                    if let Some(first) = report.errors.first() {
+                        *running.tun_note.lock().expect("tun_note poisoned") =
+                            format!("数据面已停止：{first}");
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("relay-mac: {e}");
+                *running.tun_note.lock().expect("tun_note poisoned") = e;
+            }
+        }
+        running
+            .running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (running, fake_node);
+        false
     }
 }
 
@@ -4939,7 +6195,9 @@ mod tests {
     /// either. A deadline ends the accept loop, and the tail teardown then
     /// deletes every route and drops every flow that was still carrying traffic.
     /// 3600 here meant a rebuild of the machine once an hour; 120 meant one every
-    /// two minutes, which users reported as periodic disconnects.
+    /// two minutes, which users reported as periodic disconnects. The contract
+    /// is the Windows relay's; `sv_net::relay` is not built on macOS.
+    #[cfg(windows)]
     #[test]
     fn the_engine_relay_run_arms_no_deadline() {
         assert_eq!(
@@ -4955,7 +6213,7 @@ mod tests {
     /// measured in minutes, and the confirmation loop only exists while a round is
     /// in flight, so neither can sample a 20 s grace window: if this spawn is
     /// dropped, a retired direct socket stays open forever.
-    #[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn the_engine_starts_the_superseded_reaper() {
         let before = sv_net::watchdog::reaper_stats().scans;
@@ -5319,6 +6577,54 @@ mod tests {
     /// The routing snapshot and the curve store are process-wide, so the tests
     /// that publish one must not run against each other.
     static ROUTING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// An allowed startup sync must reach the hosts writer. When
+    /// `SMARTVPN_HOSTS` (or root) makes the write legal, the permission gate
+    /// used to call itself: the first real write on macOS overflowed the stack
+    /// before the engine could publish its control endpoint, so the daemon
+    /// restarted forever. A stale managed block in the temp hosts file proves
+    /// the writer actually ran, not merely that the gate returned.
+    #[test]
+    fn an_allowed_startup_sync_reaches_the_writer_instead_of_recursing() {
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sv-sync-allowed-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        std::fs::write(
+            &hosts,
+            format!(
+                "127.0.0.1 localhost\n{}\n",
+                sv_smart::block(&[sv_smart::Entry {
+                    ip: "127.0.0.2".parse().unwrap(),
+                    names: vec!["sync-recursion.example".to_string()],
+                }])
+            ),
+        )
+        .unwrap();
+        std::env::set_var("SMARTVPN_HOSTS", &hosts);
+        // An empty live model: the sync must take the stale block back out.
+        sv_net::install_routing(sv_net::RoutingUpdate::Smart {
+            profile: "",
+            smart: Arc::new(sv_smart::Smart::default()),
+        });
+        sync_hosts_if_allowed();
+        let outcome = sv_net::hosts_sync::last_outcome().expect("a startup sync ran");
+        assert!(outcome.applied, "the allowed sync must reach the writer: {outcome:?}");
+        let text = std::fs::read_to_string(&hosts).unwrap();
+        assert!(
+            !text.contains(sv_smart::START_MARKER),
+            "the stale managed block must be cleared by this sync: {text}"
+        );
+        std::env::remove_var("SMARTVPN_HOSTS");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn startup_removes_a_legacy_curve_file() {
@@ -5984,7 +7290,7 @@ mod tests {
         let events = std::cell::RefCell::new(Vec::new());
 
         let (smart, gen) = startup_hosts_at(
-            &path,
+            Some(&path),
             Some("默认"),
             || events.borrow_mut().push("repair"),
             |model, group| {
@@ -6074,15 +7380,12 @@ mod tests {
             })
         };
 
-        let url = format!("http://127.0.0.1:{port}/#t=t0k");
-        let (hostport, port, token) = engine_url_parts(&url).unwrap();
-        let result = stop_external_engine_at(
-            &hostport,
+        let engine = PublishedEngine {
+            pid: std::process::id(),
             port,
-            &token,
-            std::process::id(),
-            Duration::from_millis(250),
-        );
+            token: Some("t0k".into()),
+        };
+        let result = stop_external_engine(&engine);
         // The caller's contract: clear only after `Ok`, never after `Err`.
         let cleared = result.is_ok();
         stop.store(true, Ordering::SeqCst);
@@ -6499,7 +7802,7 @@ mod tests {
     #[test]
     fn repair_never_kills_an_engine_it_cannot_identify_but_still_sweeps() {
         let out = repair_with_engine_check(
-            Some("http://127.0.0.1:1/#t=t".into()),
+            Some(PublishedEngine { pid: 4242, port: 1, token: Some("t".into()) }),
             &|_| Err("stop timed out".into()),
             &|_| Err("pid 4242 runs C:\\Windows\\System32\\svchost.exe, not our exe".into()),
             &|_| panic!("an unidentified pid must never be killed"),
@@ -6519,7 +7822,7 @@ mod tests {
     fn repair_ends_a_verified_stalled_engine_before_sweeping() {
         let killed: Mutex<Vec<u32>> = Mutex::new(Vec::new());
         let out = repair_with_engine_check(
-            Some("http://127.0.0.1:1/#t=t".into()),
+            Some(PublishedEngine { pid: 4242, port: 1, token: Some("t".into()) }),
             &|_| Err("stop timed out".into()),
             &|_| Ok(4242),
             &|pid| {
@@ -6539,7 +7842,7 @@ mod tests {
     #[test]
     fn repair_reports_a_stalled_engine_it_cannot_end_and_sweeps_nothing() {
         let out = repair_with_engine_check(
-            Some("http://127.0.0.1:1/#t=t".into()),
+            Some(PublishedEngine { pid: 4242, port: 1, token: Some("t".into()) }),
             &|_| Err("stop timed out".into()),
             &|_| Ok(4242),
             &|_| Err("taskkill /F /PID 4242 failed: access denied".into()),
@@ -6548,6 +7851,217 @@ mod tests {
         .unwrap_err();
         assert!(
             out.contains("could not be ended") && out.contains("nothing was swept"),
+            "{out}"
+        );
+    }
+
+    /// An engine that publishes a token keeps the old contract even while it is
+    /// still alive: `/api/quit` was delivered and the stalled path had its
+    /// chance, so the routing sweep runs. That is the Windows path, unchanged.
+    #[test]
+    fn repair_still_sweeps_for_a_live_engine_it_asked_to_quit() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let out = repair_with_engine_check(
+            Some(PublishedEngine {
+                pid: std::process::id(),
+                port,
+                token: Some("t".into()),
+            }),
+            &|_| Err("stop timed out".into()),
+            &|_| Err("still answers the control port: the engine is slow, not stalled".into()),
+            &|_| panic!("an engine that answers its control port is never killed"),
+            &|| vec!["routes swept".into()],
+        )
+        .expect("a tokened engine was asked politely; the sweep still runs");
+        assert_eq!(out.last().unwrap(), "routes swept");
+    }
+
+    /// The case discovery used to hide: a macOS daemon that had no console
+    /// session to hand its token to answers its port, publishes no credential,
+    /// and cannot be identified for a kill. Sweeping its routes and hosts under
+    /// it leaves the machine captured while looking clean, so the sweep is
+    /// refused outright.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn repair_refuses_to_sweep_under_a_live_engine_that_published_no_token() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let out = repair_with_engine_check(
+            Some(PublishedEngine {
+                pid: std::process::id(),
+                port,
+                token: None,
+            }),
+            &|_| Err("its pid is not provably ours: refusing to signal it".into()),
+            &|_| Err("still answers the control port: the engine is slow, not stalled".into()),
+            &|_| panic!("an engine that answers its control port is never killed"),
+            &|| panic!("nothing may be swept while a tokenless engine owns the routes"),
+        )
+        .unwrap_err();
+        assert!(
+            out.contains("published no control token") && out.contains("nothing was swept"),
+            "{out}"
+        );
+    }
+
+    /// The refusal turns on the engine being *alive*, not on the missing token:
+    /// once that engine's pid and port are gone the sweep runs as it always did.
+    #[test]
+    fn repair_sweeps_once_a_tokenless_engine_has_really_stopped() {
+        let out = repair_with_engine_check(
+            Some(PublishedEngine {
+                pid: 4242,
+                port: 1,
+                token: None,
+            }),
+            &|engine| {
+                assert!(engine.token.is_none(), "stopped by pid, not by /api/quit");
+                Ok(())
+            },
+            &|_| panic!("a stopped engine is not stalled"),
+            &|_| panic!("nothing to kill"),
+            &|| vec!["routes swept".into()],
+        )
+        .expect("the tokenless engine is gone, so the sweep may run");
+        assert_eq!(out.last().unwrap(), "routes swept");
+    }
+
+    /// A macOS daemon that booted before anyone logged in publishes its endpoint
+    /// and no token. That is an engine: discovery names its pid and port and
+    /// leaves the credential `None`, so `quit` and `repair` see the capture
+    /// rather than an empty machine.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_endpoint_with_no_token_is_still_a_published_engine() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let endpoint = dir.path().join("engine.json");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &endpoint,
+            format!(
+                r#"{{"url":"http://127.0.0.1:{port}/","port":{port},"pid":{}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+
+        let engine =
+            engine_at_endpoint(&endpoint).expect("a live pid and open port name an engine");
+        assert_eq!(engine.pid, std::process::id());
+        assert_eq!(engine.port, port);
+        assert_eq!(engine.token, None, "no token file beside the endpoint");
+        assert_eq!(
+            engine.url(),
+            format!("http://127.0.0.1:{port}/"),
+            "the address it really publishes, no invented credential"
+        );
+        assert_eq!(engine.panel_url(), None, "nothing to authorize a panel with");
+        assert!(engine.is_alive());
+    }
+
+    /// The same endpoint once a console session appears and the engine hands its
+    /// token over: the engine is the same fact, the credential the new one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_token_file_beside_the_endpoint_adds_the_panel_url() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let endpoint = dir.path().join("engine.json");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &endpoint,
+            format!(
+                r#"{{"url":"http://127.0.0.1:{port}/","port":{port},"pid":{}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("token"), "t0k\n").unwrap();
+
+        let engine = engine_at_endpoint(&endpoint).expect("the same live endpoint");
+        assert_eq!(engine.token.as_deref(), Some("t0k"), "the side file's token");
+        assert_eq!(
+            engine.panel_url().as_deref(),
+            Some(format!("http://127.0.0.1:{port}/#t=t0k").as_str()),
+            "the panel URL is the address plus the token"
+        );
+    }
+
+    /// Liveness is part of discovery: a pid that is gone makes the endpoint
+    /// stale, with a token or without one. That is the state `quit` answers by
+    /// clearing a stranded hosts section instead of stopping something.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_endpoint_naming_a_dead_pid_is_no_engine() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let endpoint = dir.path().join("engine.json");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!pid_alive(pid), "the child must be gone for this to mean anything");
+        std::fs::write(
+            &endpoint,
+            format!(r#"{{"url":"http://127.0.0.1:{port}/","port":{port},"pid":{pid}}}"#),
+        )
+        .unwrap();
+
+        assert!(
+            engine_at_endpoint(&endpoint).is_none(),
+            "a dead pid is a stale endpoint, not an engine"
+        );
+        std::fs::write(dir.path().join("token"), "t0k\n").unwrap();
+        assert!(
+            engine_at_endpoint(&endpoint).is_none(),
+            "a token file does not bring a dead engine back"
+        );
+    }
+
+    /// `quit` may only signal the pid an endpoint names once that pid is provably
+    /// this program. A live process running something else is refused — the same
+    /// rule `repair` follows before it kills.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_pid_running_something_else_is_never_signalled() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let why = pid_is_our_engine(pid).unwrap_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(why.contains("refusing to signal it"), "{why}");
+    }
+
+    /// The other side of that gate: this very test binary's pid is provably
+    /// ours, so a real `quit` running beside a real engine gets through it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_pid_of_this_very_program_passes_the_identity_gate() {
+        pid_is_our_engine(std::process::id()).expect("our own pid runs this executable");
+    }
+
+    /// A tokenless stop that cannot verify the pid says so and signals nothing:
+    /// a missing credential is never a licence to kill a stranger.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tokenless_stop_that_cannot_verify_the_pid_signals_nothing() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!pid_alive(pid));
+        let out = stop_engine_without_token(&PublishedEngine {
+            pid,
+            port: 1,
+            token: None,
+        })
+        .unwrap_err();
+        assert!(
+            out.contains("no control token") && out.contains("nothing was stopped"),
             "{out}"
         );
     }
@@ -6687,15 +8201,107 @@ mod tests {
         assert!(matches!(sub.cmd, Some(Cmd::Boot)));
     }
 
-    /// A double-click must not put a second tray on the desktop next to the
-    /// engine's own, and must not stop an engine it did not start. With
-    /// nothing running it asks for elevation exactly once.
+    /// A quote inside the publish path must not become a second shell argument.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_quote_in_the_publish_path_cannot_end_the_argument() {
+        assert_eq!(platform_mac::sh_quote("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(platform_mac::sh_quote("/tmp/it's"), r#"'/tmp/it'\''s'"#);
+    }
+
+    /// A killed app cannot stop its engine, so the engine watches the app. A
+    /// dead pid, or the number belonging to another program, both mean nobody
+    /// is going to stop it: it takes its own exit path.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_engine_whose_app_died_stops_itself() {
+        assert!(!parent_watch_decision(true, true), "the app is still there");
+        assert!(parent_watch_decision(true, false), "the pid was recycled");
+        assert!(parent_watch_decision(false, true), "the app is gone");
+        assert!(parent_watch_decision(false, false));
+    }
+
+    /// A setuid launch is root for whoever ran the file. The verbs that rewrite
+    /// routing or state, or stop a root process, are an operator's: they must
+    /// refuse unless the caller is real root. The app's own path — the
+    /// no-argument launch and its `serve` — is not one of them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setuid_launch_refuses_the_operator_verbs() {
+        let refused = [
+            Verb::Repair,
+            Verb::Boot,
+            Verb::Quit,
+            Verb::Install,
+            Verb::TunSmoke,
+            Verb::TunRelay,
+        ];
+        let allowed = [Verb::Serve, Verb::Probe, Verb::Sub, Verb::Conns];
+        for verb in refused {
+            assert!(verb_refused_by_setuid(verb), "{}", verb_name(verb));
+        }
+        for verb in allowed {
+            assert!(!verb_refused_by_setuid(verb), "{}", verb_name(verb));
+        }
+        // The dispatcher's own mapping, not a second list kept in a test.
+        assert_eq!(verb_of(&Cmd::Repair), Verb::Repair);
+        assert_eq!(verb_of(&Cmd::Quit), Verb::Quit);
+        assert_eq!(verb_of(&Cmd::Boot), Verb::Boot);
+        assert_eq!(verb_of(&Cmd::Install { uninstall: false }), Verb::Install);
+        assert!(!verb_refused_by_setuid(verb_of(&Cmd::Serve {
+            url: None,
+            idle: 0,
+            tun: true,
+            fake_node: false,
+            tray: true,
+            port: 0,
+            publish: None,
+            watch_parent: None,
+        })));
+    }
+
+    /// The environment a setuid caller controls is the `SMARTVPN_*` family: it
+    /// names the hosts file, the policy, the node groups, the capture scope and
+    /// the log. `HOME` is answered from the password entry instead, and `PATH`
+    /// is left alone because nothing here resolves a program by name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setuid_launch_scrubs_the_callers_environment() {
+        for name in [
+            "SMARTVPN_HOSTS",
+            "SMARTVPN_POLICY",
+            "SMARTVPN_LOG",
+            "SMARTVPN_LOG_FILE",
+            "SMARTVPN_SCOPE",
+            "SMARTVPN_NODEGROUPS",
+            "SMARTVPN_SMART",
+            "SMARTVPN_CN_TABLE",
+            "SMARTVPN_UPDATE",
+        ] {
+            assert!(caller_controlled_var(std::ffi::OsStr::new(name)), "{name}");
+        }
+        for name in ["HOME", "PATH", "USER", "SMARTVPN", "smartvpn_hosts"] {
+            assert!(!caller_controlled_var(std::ffi::OsStr::new(name)), "{name}");
+        }
+    }
+
+    /// The no-argument launch (Windows, and any non-macOS build that keeps
+    /// the tray decision table): a live endpoint opens its panel whether its
+    /// url carries a token or not — the engine is already running either way,
+    /// and a second one behind the lock is the worse answer. With nothing
+    /// live, an admin launch boots and a plain one asks for exactly one boot.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_double_click_reuses_the_running_engine_or_asks_for_one_boot() {
         let url = "http://127.0.0.1:17890/#t=t";
         assert!(
             matches!(decide_no_arg_start(Some(url.into()), false), StartAction::OpenPanel(u) if u == url),
             "the panel is opened, not re-hosted, and the engine stays up"
+        );
+        let bare = "http://127.0.0.1:17890/";
+        assert!(
+            matches!(decide_no_arg_start(Some(bare.into()), false), StartAction::OpenPanel(u) if u == bare),
+            "a tokenless endpoint is still the running engine: open its panel"
         );
         assert!(matches!(decide_no_arg_start(None, true), StartAction::Boot));
         assert!(matches!(decide_no_arg_start(None, false), StartAction::Elevate));
@@ -6882,15 +8488,20 @@ mod tests {
     /// The superseded pool is one process-global table and these cells count its
     /// entries, so the cells that read it run one at a time. Flow registration is
     /// per-domain and needs no such guard; counting the pool does, because a count
-    /// says nothing about which name it came from.
+    /// says nothing about which name it came from. The pool itself is the
+    /// Windows watchdog's, so the cells that guard it are Windows tests too.
+    #[cfg(windows)]
     static PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[cfg(windows)]
     fn pool_guard() -> std::sync::MutexGuard<'static, ()> {
         PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The round outcome a pass waits on, built the way the scheduler publishes
     /// one: the join set is the flow ids that emitted an intent for it (§14.3).
+    /// Only the Windows supervision passes read one.
+    #[cfg(windows)]
     fn round_outcome(
         base_rev: u64,
         joined: &[u64],
@@ -6908,7 +8519,9 @@ mod tests {
     }
 
     /// The flows of [`stalled_trio`] back in the state the watchdog leaves them
-    /// in: breached, and resting on the round this pass is waiting for.
+    /// in: breached, and resting on the round this pass is waiting for. The
+    /// watchdog — and so these controls — is only built on Windows.
+    #[cfg(windows)]
     fn armed(ctls: &[std::sync::Arc<sv_net::watchdog::FlowControl>]) -> Vec<u64> {
         let now = Instant::now();
         ctls
@@ -7597,6 +9210,7 @@ mod tests {
 /// Starts the in-process fake trojan node and writes a one-node profile that
 /// points at it, so the relay exercises the real parse path without touching
 /// the provider, the subscription URL or the quota.
+#[cfg(windows)]
 fn fake_profile() -> Result<(String, String)> {
     let port = sv_net::fake::spawn().context("start fake trojan node")?;
     let yaml = format!(
