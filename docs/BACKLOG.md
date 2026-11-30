@@ -1,0 +1,116 @@
+# SmartVPN Backlog
+
+> 状态：`master` 已合并 macOS 移植，产品版本已升到 `0.3.0`；live 已部署并验证。
+> 本文记录合并后仍未完成、需要逐项立项的事项；不要只记在对话里。
+
+## 合并后验证状态
+
+- 已合并：`021dc76`（macOS 移植 + 两处验收修补 + README 解决）
+- 已部署：live PID `15684`，版本 `0.3.0`，二进制 SHA256 `e2328b07…`
+- 启动时间：2026-11-30 14:08
+- 验证：`/api/state` 返回 `0.3.0`、`tun:true`、`ipv6:true`、79 nodes；百度直连 200、Google 隧道 302
+
+### B-001 合并后二进制部署与运行验证
+
+- 优先级：P0（合并验证）
+- 状态：**完成**
+- 已部署 v0.3.0，PID `15684`，hash `e2328b07…`
+- 验收：
+  1. 记录重启前内存（已记录：Private 64.3 MB / WS 30.6 MB / Handles 597 / Threads 51）
+  2. 停止 live，替换 `target/release/smartvpn.exe` 为合并构建
+  3. 重启引擎，确认 `/api/state`：`0.3.0`、`tun:true`、`ipv6:true`
+  4. 验证直连、隧道、假 IP/DNS、面板、退出清理
+  5. 记录新 PID、二进制 SHA256、内存
+- 前置：需要用户明确同意重启 live
+
+---
+
+## 行为/决策遗留
+
+### B-002 `ANY -> tunnel` 且无域名规则、无 smart 时仍发 `Target::Ip`
+
+- 优先级：P2（DNS 污染边界）
+- 位置：`crates/sv-net/src/relay.rs` / `relay_mac.rs` 的 `wants_domains`
+- 现状：
+  - `wants_domains = pipeline.uses_domains() || smart.has_entries()`
+  - 只有 `ANY: -> tunnel`、没有域名规则、没有 smart 时，不读 SNI
+  - 隧道目标是 `Target::Ip(fake_ip)`，不是 `Target::Domain`
+- 影响：本地 DNS 返回假 IP 时，节点收到假 IP，可能无法访问
+- 现状一致性：Windows 和 Mac 相同
+- 可选修法：
+  - 共享决策层在“可能走隧道”时也读取 SNI
+  - 需要评估对 Windows 行为的影响，不应在 Mac 转发层私改
+- 验收：三种策略的真机测试
+  1. 有域名规则 → `Target::Domain`
+  2. 只有 `ANY -> tunnel`、无域名/smart → 明确记录当前行为
+  3. 有 smart → `Target::Domain`
+
+### B-003 macOS 直接连接建立失败时遥测不完整
+
+- 优先级：P3
+- 位置：`crates/sv-net/src/relay_mac.rs:3560-3571`
+- 现象：连接成功后 `set_nonblocking` / `from_std` 失败直接返回 `(0,0)`，没有 `dial_failed` 或 smart observation
+- 影响：极少数 direct flow 没有记录
+- 验收：失败路径写一条 flow 记录，和 Windows direct arm 对齐
+
+---
+
+## 测试/质量遗留
+
+### B-004 Windows 并行测试 flake
+
+- 优先级：P2（测试稳定性）
+- 测试：`crates/sv-net/src/smart.rs:1077`
+  `smart::tests::an_exit_change_lands_on_the_prompt_channel`
+- 现象：
+  - 全量并行偶发 `1 failed`
+  - 单跑/定向重跑通过
+  - `cargo test --workspace -- --test-threads=1` 全绿
+- 原因：测试共享全局 routing/prompt 状态，部分测试没有完全串行化
+- 验收：全量并行连续跑多次稳定全绿，或明确改为串行测试组
+- 备注：不是生产代码失败
+
+### B-005 Windows 仍保留一份 direct-dial 目标规则
+
+- 优先级：P3（共享路径完整性）
+- 位置：`crates/sv-net/src/relay.rs:2787-2790`
+- 现状：Windows 内联 TEST-NET-3 → `1.1.1.1:80` 替换；共享实现在 `decision.rs:74`，Mac 使用
+- 影响：当前行为一致，未来修改共享函数不会影响 Windows
+- 验收：Windows 改为调用共享 `direct_dial_target`
+
+### B-006 `sv-netinfo` 文档注释挂错函数
+
+- 优先级：P3（文档）
+- 位置：`crates/sv-netinfo/src/lib.rs:51-54`
+- 现象：`io_bytes` 的说明挂在 `snapshot()` 上
+- 验收：把说明恢复到 `io_bytes`，`snapshot()` 单独一行
+
+### B-007 `Utun::configure` 的 `prefix_len` 未使用
+
+- 优先级：P3（API 清晰度）
+- 位置：`crates/sv-os-mac/src/tun.rs:176-190`
+- 现状：校验 `prefix_len`，但 `ifconfig_args` 不使用；路由单独安装
+- 验收：删除参数或文档说明“不在这里设置 netmask”
+
+### B-008 `package-mac.sh` 的 helper 创建在 icon 分支内
+
+- 优先级：P3（打包健壮性）
+- 位置：`scripts/package-mac.sh:67-84`
+- 现状：`Contents/Helpers/smartvpn-engine` 创建位于 `if [ -d "$iconset" ]` 内；当前 `else` 会退出，所以暂不出错
+- 风险：未来若图标缺失改为继续，会生成没有 helper 的 App，codesign 失败
+- 验收：helper 创建移出 icon 条件
+
+### B-009 Task 4 commit message 未记录 caller 文件
+
+- 优先级：P3（历史可读性）
+- 现状：`e1a74a6` 的提交信息没有记录 `watchdog.rs` / `tests/flow_watchdog.rs` 的 `Some(...)` 适配
+- 影响：只在报告里有，历史里看不到
+- 验收：后续相关提交保持 caller 变更写入 commit body
+
+---
+
+## 不属于问题
+
+- `github.com` smart 行 `force_v4` 直连：直连能通就不进 VPN，符合产品原则；瞬时 TLS 失败不应自动把可用站点塞进隧道
+- `feat/macos-port`：Mac 原分支保留
+- `origin/fix/audit-blockers`：更早的旧分支，不是这次合并产生
