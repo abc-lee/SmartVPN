@@ -354,7 +354,8 @@ git commit -m "merge(mac): macOS utun data path"
 ### Task 6: Land Mac shell, control plumbing and packaging
 
 **Files:**
-- Modify: `crates/sv-cli/Cargo.toml`, `crates/sv-cli/src/main.rs`
+- Modify: `crates/sv-cli/Cargo.toml` (Mac deps only; `libc` already landed in Task 2)
+- Do not modify `crates/sv-cli/src/main.rs`; Task 2 already landed the whole tip file plus Windows fixes `f52c039`
 - Add: `crates/sv-cli/src/{platform_mac,engine_lock,app_state,app_launch_mac,tray_mac}.rs`
 - Modify: `crates/sv-control/Cargo.toml`, `crates/sv-control/src/lib.rs`
 - Add: `scripts/package-mac.sh`
@@ -371,7 +372,7 @@ Run:
 ```bash
 cd E:/tools/smartVPN-integrate
 git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
-  crates/sv-cli/Cargo.toml crates/sv-cli/src/main.rs \
+  crates/sv-cli/Cargo.toml \
   crates/sv-cli/src/platform_mac.rs \
   crates/sv-cli/src/engine_lock.rs \
   crates/sv-cli/src/app_state.rs \
@@ -380,6 +381,8 @@ git checkout c615135929b193ecd59c2c9efcd6cf25cda453f3 -- \
   crates/sv-control/Cargo.toml crates/sv-control/src/lib.rs \
   scripts/package-mac.sh docs/STATUS.md README.md
 ```
+
+After the checkout, verify `libc` is still present under `[target.'cfg(unix)'.dependencies]`; it is in both `f52c039` and c615135.
 
 - [ ] **Step 2: Run the focused Windows CLI/control gate**
 
@@ -394,9 +397,9 @@ Expected: both exit 0. The Mac-only tests are gated; no macOS test runs on Windo
 
 Run:
 ```bash
-rg -n "spawn_parent_watch|PARENT_POLL|app_image_for_parent_watch|platform_mac|relay_counters" crates/sv-cli/src/main.rs
+rg -n "control: http://127.0.0.1|decide_no_arg_start|spawn_parent_watch|PARENT_POLL|platform_mac|relay_counters" crates/sv-cli/src/main.rs
 ```
-Expected: every macOS-only definition and call is under `#[cfg(target_os = "macos")]`; Windows `relay_counters` is `(u64, u64)`.
+Expected: Windows banner still prints `#t={token}`, the decision-table test is present, every macOS-only definition is `cfg(target_os = "macos")`, and Windows `relay_counters` is `(u64, u64)`.
 
 - [ ] **Step 4: Run the final Windows gate**
 
