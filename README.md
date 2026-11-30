@@ -57,7 +57,7 @@ SmartVPN 把**每条 TCP 业务流的传输状态**当成路由输入：
 
 ### 从源码构建
 
-需要 Rust 1.80+、Node.js（仅面板构建）和 Windows 10/11 x64。
+需要 Rust 1.80+、Node.js（仅面板构建）以及 Windows 10/11 x64 或 macOS 15+。
 
 ```powershell
 cargo build --release -p sv-cli
