@@ -3319,6 +3319,7 @@ async fn handle_flow(
             group,
             &nodes,
             capture,
+            domain.as_deref(),
             passive_domain.as_deref(),
             smart_entry,
             &routing.profile,
@@ -3729,10 +3730,11 @@ async fn tunnel_dial(
     node: &sv_model::Node,
     target: SocketAddr,
     capture: Capture,
+    name: Option<&str>,
 ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     tokio::time::timeout(
         TUNNEL_DIAL_BUDGET,
-        tunnel_dial_within(node, target, capture),
+        tunnel_dial_within(node, target, capture, name),
     )
     .await
     .unwrap_or_else(|_| {
@@ -3752,6 +3754,7 @@ async fn tunnel_dial_within(
     node: &sv_model::Node,
     target: SocketAddr,
     capture: Capture,
+    name: Option<&str>,
 ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((node.server.as_str(), node.port))
         .await
@@ -3775,7 +3778,14 @@ async fn tunnel_dial_within(
         password: &node.password,
         skip_cert_verify: node.skip_cert_verify,
     };
-    sv_out::open_tunnel(&ep, &sv_out::Target::Ip(target)).await
+    // Prefer the name: the node resolves it with its own (clean) DNS, so a
+    // poisoned local answer cannot make a healthy tunnel answer for the wrong
+    // host. The IP is the fallback when this flow never revealed a name.
+    let tgt = match name {
+        Some(n) if !n.is_empty() => sv_out::Target::Domain(n.to_string(), target.port()),
+        _ => sv_out::Target::Ip(target),
+    };
+    sv_out::open_tunnel(&ep, &tgt).await
 }
 
 /// The node address this path may dial: the first resolved one an unpinned dial
@@ -3825,9 +3835,10 @@ async fn tunnel_attempt(
     capture: Capture,
     max_ms: u32,
     t_dial: std::time::Instant,
+    name: Option<&str>,
     shared: &Shared,
 ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-    match tunnel_dial(node, target, capture).await {
+    match tunnel_dial(node, target, capture, name).await {
         Ok(upstream) => {
             shared.tunnel_ok.fetch_add(1, Ordering::Relaxed);
             // The node's ranking learns from real flows, not from probes alone:
@@ -3837,7 +3848,16 @@ async fn tunnel_attempt(
             let token = crate::health::endpoint_fp(node);
             crate::health::note_ok(&node.name, token, dial_ms as f64);
             crate::health::note_flow_latency(&node.name, token, dial_ms, max_ms);
-            tracing::info!("relay-mac: tunnel_ok node={} target={target}", node.name);
+            // The name, when there is one, is what the node was asked for: it
+            // is the difference between a flow that works and one that dials a
+            // poisoned address.
+            match name {
+                Some(n) if !n.is_empty() => tracing::info!(
+                    "relay-mac: tunnel_ok node={} target={target} as={n}",
+                    node.name
+                ),
+                _ => tracing::info!("relay-mac: tunnel_ok node={} target={target}", node.name),
+            }
             Ok(upstream)
         }
         Err(e) => {
@@ -3897,6 +3917,7 @@ async fn tunnel_leg<S>(
     group: u16,
     nodes: &[sv_model::Node],
     capture: Capture,
+    target_name: Option<&str>,
     passive_domain: Option<&str>,
     smart_entry: Option<&sv_smart::Domain>,
     profile: &str,
@@ -3917,7 +3938,7 @@ where
         .take(crate::decision::MAX_FLOW_NODE_ATTEMPTS)
     {
         let t_dial = std::time::Instant::now();
-        let dialed = tunnel_attempt(node, target, capture, max_ms, t_dial, &shared).await;
+        let dialed = tunnel_attempt(node, target, capture, max_ms, t_dial, target_name, &shared).await;
         let dial_ms = crate::decision::elapsed_ms(t_dial);
         let mut upstream = match dialed {
             Ok(upstream) => upstream,
@@ -4719,7 +4740,7 @@ mod tests {
         // `0` is the group's latency budget: these dial tests install no group,
         // and the health note only needs the number it judges against.
         let dial_started = std::time::Instant::now();
-        let mut upstream = tunnel_attempt(&node, target, capture, 0, dial_started, &shared)
+        let mut upstream = tunnel_attempt(&node, target, capture, 0, dial_started, None, &shared)
             .await
             .expect("TLS plus the trojan header must reach the fake node");
         let mut body = Vec::new();
@@ -4775,7 +4796,7 @@ mod tests {
         let shared = Shared::default();
         // The dial writes the header before the node judges it, so a successful
         // dial is allowed here; a response is not.
-        if let Ok(mut upstream) = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared).await {
+        if let Ok(mut upstream) = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), None, &shared).await {
             let mut body = Vec::new();
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut body)).await;
@@ -4812,7 +4833,7 @@ mod tests {
         let shared = Shared::default();
         let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
         let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared)
+        tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), None, &shared)
             .await
             .expect_err("a closed port cannot answer");
         let report = shared.report();
@@ -4846,7 +4867,7 @@ mod tests {
         let shared = Shared::default();
         let capture = Capture::Prefix(scope);
         let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        let err = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), &shared)
+        let err = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), None, &shared)
             .await
             .expect_err("an address inside the capture must not be dialled");
         assert!(err.to_string().contains("captured"), "{err}");
@@ -7404,6 +7425,7 @@ default            192.168.3.1        UGScg                 en0       \n\
                 0,
                 &nodes,
                 capture,
+                Some("pinned.example"),
                 None,
                 None,
                 "A",
@@ -7589,7 +7611,7 @@ default            192.168.3.1        UGScg                 en0       \n\
         let _groups = GroupsGuard::install(vec![crate::groups::Cfg { id: "fake".into(), members: vec![node.name.clone()], ..Default::default() }]); let nodes = vec![node.clone()];
         let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap()); let target: SocketAddr = "203.0.113.78:443".parse().unwrap(); let (client, app) = tokio::io::duplex(1024);
         let base = crate::live::totals(); let health_before = crate::health::snapshot();
-        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Tunnel(0), visited: vec![], smart: None }; tunnel_leg(client, target, 0, &nodes, capture, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
+        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Tunnel(0), visited: vec![], smart: None }; tunnel_leg(client, target, 0, &nodes, capture, None, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
         let row = row_for(&target.to_string()).await; assert_eq!((row.via, row.state), ("node", "open")); assert!(crate::live::totals().1 > base.1);
         drop(app); let (from_client, to_client) = leg.await.unwrap(); assert_eq!(from_client, 0); assert!(to_client > 0); assert_eq!(crate::live::totals(), base);
         let health_after = crate::health::snapshot(); let sample = health_after.get(&node.name).expect("dial health sample"); let before = health_before.get(&node.name);
