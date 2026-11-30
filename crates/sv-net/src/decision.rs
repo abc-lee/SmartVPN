@@ -73,6 +73,46 @@ pub(crate) fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
     }
 }
 
+/// An Agent Tick decides before the pipeline and is not a smart row: neither
+/// gate may run, and no stage may be attributed. An IP pin is answered outright;
+/// a tunnel pin evaluates stage 3 alone and inherits its decision. `visited`
+/// stays empty and `smart` stays `None`, so accounting keeps the flow out of the
+/// stage, unmatched and smart buckets while `tick` puts it in its own one.
+///
+/// Every data path asks here before it evaluates the pipeline, so one machine's
+/// tick is judged and accounted the same way as the other's.
+pub(crate) fn tick_trace(
+    tick: &crate::tick::ActiveTick,
+    pipeline: &sv_rules::pipeline::Pipeline,
+    ctx: &sv_rules::FlowCtx,
+) -> sv_rules::pipeline::Trace {
+    match tick.mode {
+        crate::tick::Mode::Ip => sv_rules::pipeline::Trace {
+            steps: vec![format!(
+                "Agent Tick: {} -> direct {}",
+                ctx.domain.as_deref().unwrap_or("?"),
+                tick.ip.unwrap()
+            )],
+            decision: sv_rules::pipeline::Decision::Direct,
+            visited: vec![],
+            smart: None,
+            tick: Some(sv_rules::pipeline::TickRoute {
+                mode: "ip".into(),
+                decision: sv_rules::pipeline::Decision::Direct,
+            }),
+        },
+        crate::tick::Mode::Tunnel => {
+            let mut trace = pipeline.eval_decide(ctx);
+            trace.steps.insert(0, "Agent Tick: 交给阶段三".into());
+            trace.tick = Some(sv_rules::pipeline::TickRoute {
+                mode: "tunnel".into(),
+                decision: trace.decision.clone(),
+            });
+            trace
+        }
+    }
+}
+
 /// How the direct dial relates to the capture. Both platforms pin the direct
 /// dial to the physical interface when an egress index is available and fall
 /// back to a plain connect when it is not; the scoped mode additionally refuses
@@ -1311,6 +1351,101 @@ mod direct_dial_tests {
             .unwrap(),
             addr("203.0.113.9:443"),
             "outside the capture the destination is unchanged"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::tick_trace;
+    use crate::tick::{ActiveTick, Mode};
+    use std::time::{Duration, Instant};
+    use sv_rules::pipeline::{Decide, Decision, Gate, Pipeline, TickRoute};
+
+    fn ctx() -> sv_rules::FlowCtx {
+        sv_rules::FlowCtx {
+            domain: Some("tick.example.com".into()),
+            ..Default::default()
+        }
+    }
+
+    /// Both gates block and stage 3 blocks: an IP tick can only be direct if it
+    /// never evaluates any part of this pipeline.
+    fn pipeline_that_blocks_everything() -> Pipeline {
+        let blocking_gate = |name: &str| Gate {
+            name: name.into(),
+            mode: sv_rules::pipeline::Mode::Blacklist,
+            entries: vec![(sv_rules::Conditions::default(), "all".into())],
+        };
+        Pipeline {
+            first: blocking_gate("gate-1"),
+            second: blocking_gate("gate-2"),
+            decide: Decide {
+                name: "decide".into(),
+                entries: Vec::new(),
+                default: Decision::Block,
+            },
+            miss: Decision::Block,
+        }
+    }
+
+    /// The gates block, but stage 3 tunnels: a tunnel tick can only reach
+    /// `Tunnel(0)` if it skips the gates and evaluates the decide list alone.
+    fn pipeline_with_gate_block_but_decide_tunnel() -> Pipeline {
+        let mut pipeline = pipeline_that_blocks_everything();
+        pipeline.decide.entries = vec![(
+            sv_rules::Conditions::default(),
+            Decision::Tunnel(0),
+            "ANY".into(),
+        )];
+        pipeline
+    }
+
+    #[test]
+    fn an_ip_tick_is_direct_without_running_stage3() {
+        let tick = ActiveTick {
+            mode: Mode::Ip,
+            ip: Some("8.8.8.8".parse().unwrap()),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        let pipeline = pipeline_that_blocks_everything();
+        assert_eq!(pipeline.eval(&ctx()).decision, Decision::Block);
+        assert_eq!(pipeline.eval_decide(&ctx()).decision, Decision::Block);
+
+        let trace = tick_trace(&tick, &pipeline, &ctx());
+        assert_eq!(trace.decision, Decision::Direct);
+        assert_eq!(trace.tick.as_ref().unwrap().mode, "ip");
+        assert_eq!(trace.tick.as_ref().unwrap().decision, Decision::Direct);
+        assert!(trace.visited.is_empty());
+        assert!(trace.smart.is_none());
+        assert_eq!(
+            trace.steps,
+            vec!["Agent Tick: tick.example.com -> direct 8.8.8.8"]
+        );
+    }
+
+    #[test]
+    fn a_tunnel_tick_runs_stage3_only() {
+        let tick = ActiveTick {
+            mode: Mode::Tunnel,
+            ip: None,
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        let pipeline = pipeline_with_gate_block_but_decide_tunnel();
+        assert_eq!(pipeline.eval(&ctx()).decision, Decision::Block);
+
+        let trace = tick_trace(&tick, &pipeline, &ctx());
+        assert_eq!(trace.decision, Decision::Tunnel(0));
+        assert!(trace.visited.is_empty());
+        assert!(trace.steps.iter().any(|s| s.contains("阶段三")));
+        assert_eq!(trace.steps[0], "Agent Tick: 交给阶段三");
+        assert!(trace.smart.is_none());
+        assert_eq!(
+            trace.tick,
+            Some(TickRoute {
+                mode: "tunnel".into(),
+                decision: Decision::Tunnel(0),
+            })
         );
     }
 }
