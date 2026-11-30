@@ -3249,7 +3249,7 @@ async fn handle_flow(
     // the same gate the Windows relay applies.
     let wants_domains = routing.pipeline.uses_domains() || smart.is_some();
     let mut early = Vec::new();
-    let domain = if wants_domains {
+    let mut domain = if wants_domains {
         let (domain, head) = learn_domain(
             &mut stream,
             target,
@@ -3329,6 +3329,25 @@ async fn handle_flow(
         trace.steps.join(" | ")
     );
 
+    // The pre-decision peek is skipped when the policy has neither domain rules
+    // nor smart rows. The pipeline has now chosen a tunnel; read the name here,
+    // before the stream is wrapped, so the prefix is replayed exactly once.
+    if apply_proxy_domain(
+        &mut stream,
+        target,
+        &action,
+        wants_domains,
+        &routing.pipeline,
+        smart.as_deref(),
+        &mut domain,
+        &mut early,
+    )
+    .await
+    {
+        if let Some(name) = domain.as_deref() {
+            trace.steps.push(format!("隧道目标补读域名 {name}"));
+        }
+    }
     // Both legs report the bytes they carried, so the flow's record and the
     // runtime's counters are booked with the same totals the live registry saw.
     // The domain peek consumed the start of the client stream. Every forwarding
@@ -3739,10 +3758,7 @@ async fn tunnel_dial_within(
     // Prefer the name: the node resolves it with its own (clean) DNS, so a
     // poisoned local answer cannot make a healthy tunnel answer for the wrong
     // host. The IP is the fallback when this flow never revealed a name.
-    let tgt = match name {
-        Some(n) if !n.is_empty() => sv_out::Target::Domain(n.to_string(), target.port()),
-        _ => sv_out::Target::Ip(target),
-    };
+    let tgt = crate::decision::tunnel_target(name, target);
     sv_out::open_tunnel(&ep, &tgt).await
 }
 
@@ -4125,6 +4141,40 @@ where
     (domain, early)
 }
 
+/// The post-decision half of the domain path, the macOS twin of the Windows
+/// helper in `relay.rs`. The pipeline has already chosen a tunnel, but a policy
+/// with neither domain rules nor smart rows skipped the pre-decision peek, so
+/// the ClientHello is still sitting in the socket. Read it here — before any
+/// node dial — and leave the consumed bytes in `early`, which the single
+/// `Prefixed` replay hands back to the node. `wants_domains` is the
+/// pre-decision flag: when that peek already ran, its bytes are never re-read
+/// or overwritten, and a direct or rejected flow never pays for the read.
+/// Returns whether this flow paid for the peek; when it returns false,
+/// `domain` and `early` are exactly as they came in.
+async fn apply_proxy_domain<S>(
+    stream: &mut S,
+    target: SocketAddr,
+    action: &sv_rules::Action,
+    wants_domains: bool,
+    pipeline: &sv_rules::pipeline::Pipeline,
+    smart: Option<&sv_smart::Smart>,
+    domain: &mut Option<String>,
+    early: &mut Vec<u8>,
+) -> bool
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    if !crate::decision::needs_tunnel_domain(action, domain.as_deref(), wants_domains) {
+        return false;
+    }
+    // The shared learner owns the bounded read, the SNI/Host parse and the
+    // name-table note, so the post-decision peek cannot drift from the
+    // pre-decision one.
+    let (learned, head) = learn_domain(stream, target, pipeline, smart).await;
+    *domain = learned;
+    *early = head;
+    true
+}
 
 /// The process that owns the captured source port, as the connection table sees
 /// it. The client's socket keeps its local port through the utun, so that port
@@ -7408,6 +7458,144 @@ default            192.168.3.1        UGScg                 en0       \n\
         let destination = tokio::spawn(async move { let mut got = Vec::new(); destination.read_to_end(&mut got).await.unwrap(); got });
         let mut stream = crate::flow_identity::Prefixed::new(early, stream); tokio::io::copy_bidirectional(&mut stream, &mut upstream).await.unwrap(); assert_eq!(destination.await.unwrap(), request);
     }
+    /// The policy shape B-002 is about: a tunnel for everything, no domain rule
+    /// and no smart row, so nothing asks for a name before the decision.
+    fn any_only_policy() -> sv_rules::pipeline::Pipeline {
+        sv_rules::pipeline::parse("[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nANY: -> tunnel 0\n").expect("any-only policy")
+    }
+    #[test]
+    fn a_mac_proxy_without_a_name_uses_the_shared_tunnel_target() {
+        let target: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        assert_eq!(
+            crate::decision::tunnel_target(None, target),
+            sv_out::Target::Ip(target)
+        );
+        assert_eq!(
+            crate::decision::tunnel_target(Some("example.com"), target),
+            sv_out::Target::Domain("example.com".into(), 443)
+        );
+    }
+    #[tokio::test]
+    async fn a_mac_proxy_without_a_name_peeks_and_targets_domain() {
+        let _state = state_lock();
+        let target = domain_target(85);
+        let pipeline = any_only_policy();
+        let hello = client_hello("docs.example.test");
+        let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2);
+        app.write_all(&hello).await.unwrap();
+        let mut domain = None;
+        let mut early = Vec::new();
+        assert!(
+            apply_proxy_domain(
+                &mut stream,
+                target,
+                &sv_rules::Action::Proxy(0),
+                false,
+                &pipeline,
+                None,
+                &mut domain,
+                &mut early,
+            )
+            .await,
+            "a tunnel with no name must pay for the peek"
+        );
+        assert_eq!(domain.as_deref(), Some("docs.example.test"));
+        assert_eq!(early, hello, "the peek hands the ClientHello back to the node");
+        assert_eq!(
+            crate::decision::tunnel_target(domain.as_deref(), target),
+            sv_out::Target::Domain("docs.example.test".into(), target.port())
+        );
+    }
+    #[tokio::test]
+    async fn a_mac_pre_decision_peek_is_never_repeated_or_overwritten() {
+        let target = domain_target(86);
+        let pipeline = any_only_policy();
+        let (mut stream, _app) = tokio::io::duplex(64);
+        let mut domain = None;
+        let mut early = vec![0x16, 0x03, 0x01];
+        assert!(
+            !apply_proxy_domain(
+                &mut stream,
+                target,
+                &sv_rules::Action::Proxy(0),
+                true,
+                &pipeline,
+                None,
+                &mut domain,
+                &mut early,
+            )
+            .await,
+            "the pre-decision peek already ran"
+        );
+        assert_eq!(early, vec![0x16, 0x03, 0x01], "the earlier prefix stays as it was");
+        assert!(domain.is_none());
+    }
+    #[tokio::test]
+    async fn a_mac_direct_or_rejected_flow_never_pays_for_the_tunnel_peek() {
+        let target = domain_target(87);
+        let pipeline = any_only_policy();
+        for action in [sv_rules::Action::Direct, sv_rules::Action::Reject] {
+            let hello = client_hello("docs.example.test");
+            let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2);
+            app.write_all(&hello).await.unwrap();
+            let mut domain = None;
+            let mut early = Vec::new();
+            assert!(
+                !apply_proxy_domain(
+                    &mut stream,
+                    target,
+                    &action,
+                    false,
+                    &pipeline,
+                    None,
+                    &mut domain,
+                    &mut early,
+                )
+                .await,
+                "{action:?} must not peek"
+            );
+            assert!(early.is_empty(), "{action:?} must not consume client bytes");
+            assert!(domain.is_none(), "{action:?} must not learn a tunnel name");
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mac_post_decision_prefix_reaches_the_destination_exactly_once() {
+        let _state = state_lock();
+        let target = domain_target(88);
+        let pipeline = any_only_policy();
+        // A ClientHello plus trailing bytes: whatever the peek reads, the node
+        // must see the whole request once, in order, nothing duplicated.
+        let mut request = client_hello("docs.example.test");
+        request.extend_from_slice(&vec![0xa5; DOMAIN_PEEK_BYTES]);
+        let (mut stream, mut app) = tokio::io::duplex(request.len() + 1);
+        let (mut upstream, mut destination) = tokio::io::duplex(request.len() + 1);
+        app.write_all(&request).await.unwrap();
+        drop(app);
+        let mut domain = None;
+        let mut early = Vec::new();
+        assert!(
+            apply_proxy_domain(
+                &mut stream,
+                target,
+                &sv_rules::Action::Proxy(0),
+                false,
+                &pipeline,
+                None,
+                &mut domain,
+                &mut early,
+            )
+            .await
+        );
+        assert_eq!(domain.as_deref(), Some("docs.example.test"));
+        // The read is bounded at `DOMAIN_PEEK_BYTES`: whatever it consumed must
+        // come back through `Prefixed`, and a lost or duplicated byte fails the
+        // drain below.
+        assert!(!early.is_empty() && early.len() <= DOMAIN_PEEK_BYTES);
+        let destination = tokio::spawn(async move { let mut got = Vec::new(); destination.read_to_end(&mut got).await.unwrap(); got });
+        let mut stream = crate::flow_identity::Prefixed::new(early, stream);
+        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await.unwrap();
+        assert_eq!(destination.await.unwrap(), request, "the peeked prefix is replayed exactly once");
+    }
     fn tcp_frame(src: SocketAddr, dst: SocketAddr, seq: u32, ack: Option<u32>, control: TcpControl, payload: &[u8]) -> AnyIpPktFrame {
         let IpAddr::V4(src_ip) = src.ip() else { unreachable!() }; let IpAddr::V4(dst_ip) = dst.ip() else { unreachable!() }; let mut bytes = vec![0; 40 + payload.len()]; let len = bytes.len();
         {
@@ -7542,21 +7730,26 @@ default            192.168.3.1        UGScg                 en0       \n\
         }]);
         let _nodes = NodesGuard::install(vec![node.clone()]);
         let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
+        // The real flow's order, peek included: one client stream, the
+        // pre-decision learner only when the policy asks for a name, then the
+        // decision, then the post-decision peek a tunnel-only policy skipped.
+        let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2);
+        app.write_all(payload).await.unwrap();
         let wants_domains = pipeline.uses_domains() || smart.has_entries();
-        let domain = if wants_domains {
-            let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2);
-            app.write_all(payload).await.unwrap();
-            learn_domain(
+        let smart_model: Option<&sv_smart::Smart> = smart.has_entries().then_some(smart.as_ref());
+        let mut domain = None;
+        let mut early = Vec::new();
+        if wants_domains {
+            let (learned, head) = learn_domain(
                 &mut stream,
                 target,
                 &pipeline,
-                smart.has_entries().then_some(smart.as_ref()),
+                smart_model,
             )
-            .await
-            .0
-        } else {
-            None
-        };
+            .await;
+            domain = learned;
+            early = head;
+        }
         let flow = flow_with_domain(target, domain.as_deref());
         let smart_hit = match (smart.has_entries(), domain.as_deref()) {
             (true, Some(name)) => crate::smart::hit(&smart, name),
@@ -7567,14 +7760,28 @@ default            192.168.3.1        UGScg                 en0       \n\
             || pipeline.eval(&flow),
             || pipeline.eval_decide(&flow),
         );
-        assert_eq!(
-            crate::decision::resolve_action(
-                &trace.decision,
-                &crate::live_nodes(),
-                &crate::select::installed_groups(),
-            ),
-            sv_rules::Action::Proxy(0),
-            "{trace:?}"
+        let action = crate::decision::resolve_action(
+            &trace.decision,
+            &crate::live_nodes(),
+            &crate::select::installed_groups(),
+        );
+        assert_eq!(action, sv_rules::Action::Proxy(0), "{trace:?}");
+        apply_proxy_domain(
+            &mut stream,
+            target,
+            &action,
+            wants_domains,
+            &pipeline,
+            smart_model,
+            &mut domain,
+            &mut early,
+        )
+        .await;
+        // Whatever the two peeks consumed is exactly what the node gets back
+        // through `Prefixed`: the client's own bytes, held once, in order.
+        assert!(
+            !early.is_empty() && payload.starts_with(&early),
+            "the replayable prefix is a prefix of the request: {early:?}"
         );
         let shared = Arc::new(Shared::default());
         let upstream = tunnel_attempt(
@@ -7608,14 +7815,17 @@ default            192.168.3.1        UGScg                 en0       \n\
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_any_only_policy_sends_the_ip_literal_to_the_node() {
+    async fn an_any_only_policy_sends_the_post_decision_name_to_the_node() {
         let target = domain_target(92);
+        // No domain rule and no smart row, so nothing asked for a name before
+        // the decision: the tunnel's own peek reads it and the node gets the
+        // hostname, not the IP literal.
         assert_node_target(
             "[gate] 准入\nmode: blacklist\n[gate] 拦截\nmode: blacklist\n[decide] 分流\nANY: -> tunnel 0\n",
             sv_smart::Smart::default(),
-            &client_hello("unread.example.test"),
+            &client_hello("peeked.example.test"),
             target,
-            sv_out::Target::Ip(target),
+            sv_out::Target::Domain("peeked.example.test".into(), target.port()),
         )
         .await;
     }
