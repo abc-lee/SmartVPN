@@ -1599,5 +1599,7 @@ target\release\smartvpn.exe repair
 - 构建：`cargo build --release -p sv-cli --target-dir target/release-deploy`，12,389,888 字节；安装后 SHA256 与构建产物一致。
 - 测试：`cargo test -p sv-cli` 101 passed；`cargo test -p sv-net --lib` 447 passed；`sv-os-mac` Apple target check 通过。
 - 安全改动：setuid 永久降权、路径变量清理、token 日志/argv 清理、helper 权限收紧、keychain 密码随机化。
+- 冒烟：`https://www.baidu.com/` 200，trace 为 `Direct`；`https://www.google.com/` 302，trace 为 `DOMAIN-SUFFIX: google.com` → `ANY: -> tunnel 0`（Tunnel(0)）。
+- 托盘：同一 PID `31848` 的进程在运行，`MainWindowHandle:0`（托盘程序无主窗口）；计划任务 `SmartVPN Engine` State `Running`。
 - Mac 实机仍需复核 setuid、NSWorkspace 打开面板与 `package-mac.sh`。
 - 未打 tag、未发布 Release；72h soak 未完成。
