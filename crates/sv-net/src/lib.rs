@@ -10,6 +10,7 @@ pub mod select;
 pub mod hosts_file;
 pub mod hosts_sync;
 pub mod smart;
+pub mod tick;
 
 /// Decision helpers shared by both data paths, independent of platform state.
 pub mod decision;
