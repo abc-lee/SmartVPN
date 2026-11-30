@@ -1,23 +1,24 @@
 # SmartVPN Backlog
 
-> 状态：`master` / `origin/master` 已合并 macOS 移植，提交 `021dc76`。
+> 状态：`master` 已合并 macOS 移植，产品版本已升到 `0.3.0`；live 已部署并验证。
 > 本文记录合并后仍未完成、需要逐项立项的事项；不要只记在对话里。
 
 ## 合并后验证状态
 
 - 已合并：`021dc76`（macOS 移植 + 两处验收修补 + README 解决）
-- 已构建：`target/integrate/release/smartvpn.exe`，SHA256 `b03a068e…`
-- **未部署**：live PID `17916` 仍是旧二进制，SHA256 `3903e440…`，启动于 2026-11-30 08:13
-- 因此：合并后的代码只通过了编译/测试，**没有在 live 上验证过**
+- 已部署：live PID `15684`，版本 `0.3.0`，二进制 SHA256 `e2328b07…`
+- 启动时间：2026-11-30 14:08
+- 验证：`/api/state` 返回 `0.3.0`、`tun:true`、`ipv6:true`、79 nodes；百度直连 200、Google 隧道 302
 
 ### B-001 合并后二进制部署与运行验证
 
 - 优先级：P0（合并验证）
-- 现状：live 未替换，不能宣称合并后运行正常
+- 状态：**完成**
+- 已部署 v0.3.0，PID `15684`，hash `e2328b07…`
 - 验收：
   1. 记录重启前内存（已记录：Private 64.3 MB / WS 30.6 MB / Handles 597 / Threads 51）
   2. 停止 live，替换 `target/release/smartvpn.exe` 为合并构建
-  3. 重启引擎，确认 `/api/state`：`0.2.7`、`tun:true`、`ipv6:true`
+  3. 重启引擎，确认 `/api/state`：`0.3.0`、`tun:true`、`ipv6:true`
   4. 验证直连、隧道、假 IP/DNS、面板、退出清理
   5. 记录新 PID、二进制 SHA256、内存
 - 前置：需要用户明确同意重启 live
