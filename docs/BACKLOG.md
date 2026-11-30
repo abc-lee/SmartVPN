@@ -30,20 +30,10 @@
 ### B-002 `ANY -> tunnel` 且无域名规则、无 smart 时仍发 `Target::Ip`
 
 - 优先级：P2（DNS 污染边界）
-- 位置：`crates/sv-net/src/relay.rs` / `relay_mac.rs` 的 `wants_domains`
-- 现状：
-  - `wants_domains = pipeline.uses_domains() || smart.has_entries()`
-  - 只有 `ANY: -> tunnel`、没有域名规则、没有 smart 时，不读 SNI
-  - 隧道目标是 `Target::Ip(fake_ip)`，不是 `Target::Domain`
-- 影响：本地 DNS 返回假 IP 时，节点收到假 IP，可能无法访问
-- 现状一致性：Windows 和 Mac 相同
-- 可选修法：
-  - 共享决策层在“可能走隧道”时也读取 SNI
-  - 需要评估对 Windows 行为的影响，不应在 Mac 转发层私改
-- 验收：三种策略的真机测试
-  1. 有域名规则 → `Target::Domain`
-  2. 只有 `ANY -> tunnel`、无域名/smart → 明确记录当前行为
-  3. 有 smart → `Target::Domain`
+- 状态：**修复已实现；Mac 门待验证**（Windows 门已过，B-002 在 Mac 负责人于 macOS 上跑完验证前不宣布关闭）
+- 修复：决策为 `Action::Proxy` 且没有域名时，在节点拨号前补一次 SNI/Host peek；直连不 peek；Windows/macOS 共用 `decision::needs_tunnel_domain` / `tunnel_target`。
+- 验证（Windows，2026-11-30，分支 `feat/b002-any-tunnel`）：`cargo test --workspace -- --test-threads=1` 通过；`cargo build --release -p sv-cli` 通过。
+- 待办（Mac 负责人，macOS）：`cargo test -p sv-net --lib relay_mac::tests`；`cargo build --release -p sv-cli`；Mac 真机假 IP 场景。
 
 ### B-003 macOS 直接连接建立失败时遥测不完整
 
