@@ -29,9 +29,6 @@ serde_json = { workspace = true }
 url = { workspace = true }
 getrandom = "0.2"
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 sha2 = { workspace = true }
@@ -40,3 +37,35 @@ sha2 = { workspace = true }
 # A non-Windows test build still runs the updater tests, which hash fixtures.
 sha2 = { workspace = true }
 tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The menu-bar item (`tray_mac.rs`): NSStatusItem, its menu, the template
+# symbol image and the timer that watches the engine's quit flag. Only these
+# three crates, and only the classes the module names.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSDate",
+    "NSGeometry",
+    "NSString",
+    "NSTimer",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSButton",
+    "NSCell",
+    "NSControl",
+    "NSEvent",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "objc2-core-foundation",
+] }

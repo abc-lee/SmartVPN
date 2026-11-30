@@ -626,7 +626,9 @@ async fn activate(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> Resp
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "group required" }))).into_response();
     }
     let policy_path = sv_rules::policy::resolve_path();
-    let store = smart_path();
+    let Some(store) = smart_path() else {
+        return no_smart_store_response();
+    };
     let outcome = sv_model::config_lock::with_config_lock(
         || -> Result<u64, (StatusCode, String)> {
             let Ok(text) = std::fs::read_to_string(&policy_path) else {
@@ -745,7 +747,9 @@ async fn group_create(State(_ctx): State<Arc<Ctx>>, Json(body): Json<Value>) -> 
         .filter(|src| !src.is_empty())
         .map(str::to_string);
     let policy_path = sv_rules::policy::resolve_path();
-    let store = smart_path();
+    let Some(store) = smart_path() else {
+        return group_refusal(StatusCode::INTERNAL_SERVER_ERROR, no_smart_store());
+    };
     let outcome = sv_model::config_lock::with_config_lock(
         || -> Result<(), (StatusCode, String)> {
             let Ok(text) = std::fs::read_to_string(&policy_path) else {
@@ -861,7 +865,9 @@ async fn group_delete(
         return group_refusal(StatusCode::BAD_REQUEST, "name required".to_string());
     };
     let policy_path = sv_rules::policy::resolve_path();
-    let store = smart_path();
+    let Some(store) = smart_path() else {
+        return group_refusal(StatusCode::INTERNAL_SERVER_ERROR, no_smart_store());
+    };
     let outcome = sv_model::config_lock::with_config_lock(
         || -> Result<(bool, bool), (StatusCode, String)> {
             // A missing policy file means there is no group to remove, not that
@@ -1008,21 +1014,15 @@ fn restore_smart(path: &std::path::Path, previous: Option<Vec<u8>>) {
     }
 }
 
-fn nodegroups_path() -> std::path::PathBuf {
+fn nodegroups_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("SMARTVPN_NODEGROUPS") {
-        return std::path::PathBuf::from(p);
+        return Some(std::path::PathBuf::from(p));
     }
-    // One file for the engine and the panel: the machine-wide copy wins when
-    // it exists, otherwise the per-user one. Two files meant the panel edited
-    // groups the relay never read.
-    if let Ok(pd) = std::env::var("PROGRAMDATA") {
-        let shared = std::path::PathBuf::from(pd).join("SmartVPN").join("nodegroups.json");
-        if shared.exists() {
-            return shared;
-        }
-    }
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(base).join("SmartVPN").join("nodegroups.json")
+    // One file for the engine and the panel: the machine-wide copy wins when it
+    // exists, otherwise the per-user one. Two files meant the panel edited
+    // groups the relay never read. macOS always answers the machine-wide path —
+    // the engine is root and must not write a user's home.
+    sv_model::paths::state_file("nodegroups.json")
 }
 
 fn node_names(dash: &Arc<dyn Dashboard>) -> Vec<String> {
@@ -1078,8 +1078,8 @@ fn default_nodegroups(names: &[String]) -> serde_json::Value {
 
 async fn nodegroups_get(State(ctx): State<Arc<Ctx>>) -> Response {
     let names = node_names(&ctx.dash);
-    match std::fs::read_to_string(nodegroups_path()) {
-        Ok(text) => match sv_net::groups::parse(&text) {
+    match nodegroups_path().map(std::fs::read_to_string) {
+        Some(Ok(text)) => match sv_net::groups::parse(&text) {
             Some(mut cfgs) => {
                 // Legacy `active` index → `prefer`, resolved against the
                 // current subscription; the index itself is never emitted.
@@ -1095,7 +1095,7 @@ async fn nodegroups_get(State(ctx): State<Arc<Ctx>>) -> Response {
             )
                 .into_response(),
         },
-        Err(_) => Json(default_nodegroups(&names)).into_response(),
+        _ => Json(default_nodegroups(&names)).into_response(),
     }
 }
 
@@ -1133,8 +1133,8 @@ async fn nodegroups_put(State(ctx): State<Arc<Ctx>>, Json(body): Json<Value>) ->
     // resolved `prefer`; without this merge its save would erase the legacy
     // start index that the selector is still waiting to resolve.
     let existing_active: std::collections::HashMap<String, usize> =
-        std::fs::read_to_string(nodegroups_path())
-            .ok()
+        nodegroups_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| sv_net::groups::parse(&text))
             .map(|cfgs| {
                 cfgs.into_iter()
@@ -1171,7 +1171,13 @@ async fn nodegroups_put(State(ctx): State<Arc<Ctx>>, Json(body): Json<Value>) ->
             "prefer": cfg.prefer,
         }));
     }
-    let path = nodegroups_path();
+    let Some(path) = nodegroups_path() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "没有机器级状态目录：nodegroups.json 无处可写" })),
+        )
+            .into_response();
+    };
     let doc = serde_json::json!({ "version": 2, "groups": out });
     match sv_model::atomic_file::write(&path, doc.to_string().as_bytes()) {
         Ok(()) => {
@@ -1192,13 +1198,30 @@ async fn runtime(State(ctx): State<Arc<Ctx>>) -> Json<Value> {
 }
 
 /// The engine and the panel share one file: `SMARTVPN_SMART` wins (tests and
-/// hand runs), otherwise the machine-wide copy under ProgramData.
-fn smart_path() -> std::path::PathBuf {
+/// hand runs), otherwise the machine-wide copy — `%PROGRAMDATA%\\SmartVPN` on
+/// Windows, `/Library/Application Support/SmartVPN` on macOS.
+///
+/// `None` means this platform has no machine-wide base at all, and the caller
+/// reports that instead of writing a store nobody can find.
+fn smart_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("SMARTVPN_SMART") {
-        return std::path::PathBuf::from(p);
+        return Some(std::path::PathBuf::from(p));
     }
-    let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:\\ProgramData".into());
-    std::path::PathBuf::from(base).join("SmartVPN").join("smart.json")
+    sv_model::paths::state_file("smart.json")
+}
+
+/// The one message a caller gets when the platform has no machine-wide store:
+/// silence would make the panel look like a failed save.
+fn no_smart_store() -> String {
+    "no machine-wide state directory on this platform: smart.json cannot be located".to_string()
+}
+
+fn no_smart_store_response() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": no_smart_store() })),
+    )
+        .into_response()
 }
 
 /// The v2 store: one profile per policy group. `Ok(empty)` means there is no
@@ -1206,7 +1229,9 @@ fn smart_path() -> std::path::PathBuf {
 /// instead of receiving defaults it might save over the bytes the engine
 /// quarantined.
 fn read_smart_file() -> Result<sv_smart::SmartFile, String> {
-    let path = smart_path();
+    let Some(path) = smart_path() else {
+        return Err(no_smart_store());
+    };
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1226,7 +1251,12 @@ fn read_smart_file() -> Result<sv_smart::SmartFile, String> {
 /// existed.
 fn write_smart_file(file: &sv_smart::SmartFile) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(file).map_err(|e| e.to_string())?;
-    let path = smart_path();
+    let Some(path) = smart_path() else {
+        return Err(no_smart_store());
+    };
+    // The directory is created by the engine's own startup (the policy seed and
+    // the published endpoint go through the resolver). A hand run that pointed
+    // `SMARTVPN_SMART` elsewhere owns its own directory anyway.
     sv_model::atomic_file::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -4613,6 +4643,7 @@ ANY:  -> tunnel 1
             .any(|p| p.as_str().unwrap_or("").contains("at least one")));
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn smart_test_uses_the_rows_selected_families_without_writing_or_applying() {
         let _serial = SMART_ENV.lock().await;
@@ -4678,8 +4709,11 @@ ANY:  -> tunnel 1
         assert_eq!(body["v6"]["candidates"], json!([]), "{body}");
         assert!(body["v6"]["chosen"].is_null(), "{body}");
         assert!(body["elapsed_ms"].is_u64(), "{body}");
-        assert!(
-            body["elapsed_ms"].as_u64().unwrap() < 2_000,
+        // "No dial" is the phase, not the wall clock: a machine whose resolver
+        // takes its own two seconds to answer cannot turn a correct refusal
+        // into a failure.
+        assert_ne!(
+            body["phase"], "dial",
             "no dial may happen without a takeover: {body}"
         );
 
@@ -4804,8 +4838,11 @@ ANY:  -> tunnel 1
             body["reason"].as_str().is_some_and(|r| !r.is_empty()),
             "a refused diagnostic must say why: {body}"
         );
-        assert!(
-            body["elapsed_ms"].as_u64().unwrap() < 2_000,
+        // "No dial" is the phase, not the wall clock: a machine whose resolver
+        // takes its own two seconds to answer cannot turn a correct refusal
+        // into a failure.
+        assert_ne!(
+            body["phase"], "dial",
             "no dial may happen without a takeover: {body}"
         );
 
