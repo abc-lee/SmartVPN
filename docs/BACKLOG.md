@@ -88,23 +88,27 @@
 ### B-007 `Utun::configure` 的 `prefix_len` 未使用
 
 - 优先级：P3（API 清晰度）
-- 位置：`crates/sv-os-mac/src/tun.rs:176-190`
-- 现状：校验 `prefix_len`，但 `ifconfig_args` 不使用；路由单独安装
-- 验收：删除参数或文档说明“不在这里设置 netmask”
+- 状态：**完成**
+- 位置：`crates/sv-os-mac/src/tun.rs`
+- 处理：保留参数并在文档中说明——`prefix_len` 在这里校验，供调用方随后按同一宽度安装路由；utun 是 point-to-point，不带 netmask，`ifconfig` 不接收该参数
+- 验证：`cargo test -p sv-os-mac --lib` 编译通过（Windows 上 0 tests）
+- 备注：纯文档修正，不改行为，不升版本
 
 ### B-008 `package-mac.sh` 的 helper 创建在 icon 分支内
 
 - 优先级：P3（打包健壮性）
-- 位置：`scripts/package-mac.sh:67-84`
-- 现状：`Contents/Helpers/smartvpn-engine` 创建位于 `if [ -d "$iconset" ]` 内；当前 `else` 会退出，所以暂不出错
-- 风险：未来若图标缺失改为继续，会生成没有 helper 的 App，codesign 失败
-- 验收：helper 创建移出 icon 条件
+- 状态：**完成**
+- 位置：`scripts/package-mac.sh`
+- 修复：`Contents/Helpers/smartvpn-engine` 的创建移到 icon 条件之外；icon 缺失仍会让打包失败，但不会连带跳过 helper
+- 验证：`tr -d '\r' < scripts/package-mac.sh | bash -n` 语法通过
+- 备注：Mac 实机打包未在本轮运行
 
 ### B-009 Task 4 commit message 未记录 caller 文件
 
 - 优先级：P3（历史可读性）
+- 状态：**已收口（历史不改写）**
 - 现状：`e1a74a6` 的提交信息没有记录 `watchdog.rs` / `tests/flow_watchdog.rs` 的 `Some(...)` 适配
-- 影响：只在报告里有，历史里看不到
+- 处理：不重写已推送历史；从 B-005 起，caller 变更写入 commit body
 - 验收：后续相关提交保持 caller 变更写入 commit body
 
 ---

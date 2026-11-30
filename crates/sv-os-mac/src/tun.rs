@@ -184,13 +184,16 @@ impl Utun {
         }
     }
 
-    /// Arms the interface: IPv4 `addr` under the netmask for `prefix_len`, `up`,
-    /// and the MTU. Needs root.
+    /// Arms the interface with IPv4 `addr`, `up`, and the MTU. Needs root.
+    ///
+    /// `prefix_len` is validated here because the caller installs routes at that
+    /// width next; the utun is point-to-point and carries no netmask, so the
+    /// length is deliberately not passed to `ifconfig`. A `/32` leaves the
+    /// interface owning no subnet, so every prefix that has to reach it is
+    /// installed separately with [`crate::route::add_net`].
     ///
     /// `ifconfig` is the supported way to set the address; libc does not declare
-    /// the `ifaliasreq`/`in_aliasreq` pair the equivalent ioctl needs. A `/32`
-    /// leaves the interface owning no subnet, so every prefix that has to reach
-    /// it is installed separately with [`crate::route::add_net`].
+    /// the `ifaliasreq`/`in_aliasreq` pair the equivalent ioctl needs.
     pub fn configure(&self, addr: Ipv4Addr, prefix_len: u8) -> io::Result<()> {
         // The prefix still has to be a real one: the caller installs routes at
         // that width next, and a bad length must fail here rather than there.

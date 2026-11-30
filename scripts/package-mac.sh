@@ -64,6 +64,13 @@ mkdir -p "$contents/MacOS"
 cp "$release_bin" "$bundle_bin"
 chmod 0755 "$bundle_bin"
 
+# The engine helper: the same binary, one file, and the only file in the bundle
+# that may carry the setuid bit (macOS refuses AppKit inside a setugid process,
+# so the privilege cannot sit on the app's own executable).
+mkdir -p "$contents/Helpers"
+cp "$release_bin" "$contents/Helpers/smartvpn-engine"
+chmod 0755 "$contents/Helpers/smartvpn-engine"
+
 # The bundle's icon: the same artwork the Windows build embeds, built into an
 # .icns from the iconset checked into the repo. A Finder window with a generic
 # application icon reads as "something unpacked", not as an installed product.
@@ -71,13 +78,6 @@ iconset="$root/assets/icons/smartvpn.iconset"
 if [ -d "$iconset" ]; then
     mkdir -p "$contents/Resources"
     iconutil -c icns "$iconset" -o "$contents/Resources/AppIcon.icns"
-
-# The engine helper: the same binary, one file, and the only file in the bundle
-# that may carry the setuid bit (macOS refuses AppKit inside a setugid process,
-# so the privilege cannot sit on the app's own executable).
-mkdir -p "$contents/Helpers"
-cp "$release_bin" "$contents/Helpers/smartvpn-engine"
-chmod 0755 "$contents/Helpers/smartvpn-engine"
 else
     echo "package-mac: missing $iconset" >&2
     exit 1
