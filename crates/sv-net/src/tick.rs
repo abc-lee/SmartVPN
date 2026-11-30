@@ -69,7 +69,17 @@ pub fn validate_public_ip(ip: IpAddr) -> Result<(), String> {
     let valid = match ip {
         IpAddr::V4(ip) => {
             let octets = ip.octets();
+            let shared = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            let benchmarking = octets[0] == 198 && (18..=19).contains(&octets[1]);
+            let protocol_assignment = octets[0] == 192
+                && octets[1] == 0
+                && octets[2] == 0
+                && !matches!(octets[3], 9 | 10);
             octets[0] != 0
+                && octets[0] < 240
+                && !shared
+                && !benchmarking
+                && !protocol_assignment
                 && !ip.is_loopback()
                 && !ip.is_link_local()
                 && !ip.is_private()
@@ -309,6 +319,8 @@ mod tests {
         for ip in [
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
             IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 0, 9)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 0, 10)),
             IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111)),
         ] {
             assert!(validate_public_ip(ip).is_ok(), "rejected {ip}");
@@ -320,6 +332,10 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
             IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)),
             IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
