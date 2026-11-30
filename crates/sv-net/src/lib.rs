@@ -10,19 +10,98 @@ pub mod select;
 pub mod hosts_file;
 pub mod hosts_sync;
 pub mod smart;
-/// Windows-only: the sampler is `TCP_INFO_v0` through `WSAIoctl`, so its socket
-/// argument is a Windows `SOCKET`. Nothing on another platform can call it.
-#[cfg(windows)]
+
+/// Decision helpers shared by both data paths, independent of platform state.
+pub mod decision;
+/// Flow identity and scope types shared by the watchdog and the prober.
+pub mod flow_identity;
+/// The packet interface the forwarding path reads and writes. macOS only: the
+/// Windows data path reads `wintun` directly.
+#[cfg(target_os = "macos")]
+pub mod tun;
+/// The macOS data path: utun → netstack → tunnel/direct/reject, one scoped /24
+/// or the full IPv4 takeover.
+#[cfg(target_os = "macos")]
+pub mod relay_mac;
+/// The macOS OS seam: routes, resolvers, elevation and the pinned dial.
+#[cfg(target_os = "macos")]
+pub mod os;
+/// The routes the engine installed, recorded for the start that has to clear
+/// them. macOS only: `repair` on that platform is this sweep.
+#[cfg(target_os = "macos")]
+pub mod route_journal;
+/// Per-socket TCP telemetry: `TCP_INFO_v0` on Windows and
+/// `TCP_CONNECTION_INFO` on macOS.
+#[cfg(any(windows, target_os = "macos"))]
 pub mod tcpinfo;
-/// The flow registry, the reset gate and the guarded copy all take that sample,
-/// so they are built where the sampler exists. Off Windows the relay still
-/// forwards; it just never watches a flow.
-#[cfg(windows)]
+/// The shared flow registry, reset gate, reaper and guarded copy. Platforms
+/// without a TCP sampler expose the prober's truthful empty-registry answers.
 pub mod watchdog;
 pub use routing::{install_routing, routing_snapshot, RoutingSnapshot, RoutingUpdate};
 pub use smart::{route_id, smart_active, smart_snapshot, RouteId};
 use serde::Serialize;
 use std::sync::{Arc, OnceLock};
+
+/// The live node list (`nodes_rev`), the learned-name table, the v6 capture and
+/// the egress interface are process-wide, and so are the routing/smart snapshot
+/// behind `install_routing`/`routing_snapshot`/`smart_snapshot`. A test that
+/// installs or reads any of them has to run alone, whichever module it lives
+/// in, so they all take this lock first — before any narrower per-module test
+/// lock, which keeps one global lock order.
+#[cfg(test)]
+pub(crate) static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The macOS engine's live queue-pressure counters, published for the panel.
+/// The pair mirrors the shape the Windows relay exposes: `rx_dropped` is the
+/// bounded utun→netstack queue, and `syn_dropped` stays zero because this path
+/// has no pre-stack SYN gate (its admission cap is after accept, already part
+/// of the engine's `rejected` count).
+#[cfg(target_os = "macos")]
+static RELAY_RX_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static RELAY_SYN_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records one captured frame the bounded utun→netstack queue had to discard.
+/// Bumped where the drop happens, not sampled from the end-of-run report.
+#[cfg(target_os = "macos")]
+pub(crate) fn note_rx_dropped() {
+    RELAY_RX_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The counters the takeover half of `/api/state` shows. These are the
+/// engine's own atomics, so the panel sees pressure while the engine runs.
+#[cfg(target_os = "macos")]
+pub fn relay_counters() -> (u32, u32) {
+    (
+        RELAY_RX_DROPPED.load(std::sync::atomic::Ordering::Relaxed) as u32,
+        RELAY_SYN_DROPPED.load(std::sync::atomic::Ordering::Relaxed) as u32,
+    )
+}
+
+/// Owns the published counters for one engine run. Clears them on entry and on
+/// drop, so success, error and stop all leave the panel at zero rather than at
+/// the previous run's totals.
+#[cfg(target_os = "macos")]
+pub(crate) struct RelayCountersGuard;
+
+#[cfg(target_os = "macos")]
+impl RelayCountersGuard {
+    pub(crate) fn new() -> Self {
+        Self::clear();
+        Self
+    }
+
+    fn clear() {
+        RELAY_RX_DROPPED.store(0, std::sync::atomic::Ordering::Relaxed);
+        RELAY_SYN_DROPPED.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RelayCountersGuard {
+    fn drop(&mut self) {
+        Self::clear();
+    }
+}
 
 /// Spawn a console helper without a console window. A GUI-subsystem parent
 /// otherwise gives every `route`/`netsh`/`fltmc`/`ping` a fresh console.
@@ -58,6 +137,7 @@ fn adapter_v4_address_args(
     ]
 }
 
+#[cfg(windows)]
 pub(crate) fn set_adapter_v4_address(
     name: &str,
     addr: std::net::Ipv4Addr,
@@ -116,6 +196,7 @@ pub fn set_runtime(rt: Arc<sv_rules::runtime::Runtime>) {
 /// Resident TCP sockets in the netstack, including half-open and draining
 /// sockets. The admission gate counts 4-tuples, not sockets; this is the gauge
 /// that catches a socket-lifecycle leak.
+#[cfg(windows)]
 pub fn resident_sockets() -> usize {
     netstack_smoltcp::resident_sockets()
 }
@@ -277,6 +358,7 @@ pub fn take_extra_exempts() -> Vec<(String, String)> {
 
 /// Deletes the tracked host routes. Used by `repair` and by the relay's stop
 /// path; a stale /32 to a node server survives a NIC change otherwise.
+#[cfg(windows)]
 pub fn remove_extra_exempts() -> usize {
     remove_extra_exempts_bounded(None).0
 }
@@ -285,6 +367,7 @@ pub fn remove_extra_exempts() -> usize {
 /// whose delete failed or timed out, go back on the list so the next pass (or
 /// `repair`) still sees them — a bounded cleanup must never silently forget a
 /// route it was asked to remove. Returns `(removed, left)`.
+#[cfg(windows)]
 pub fn remove_extra_exempts_bounded(deadline: Option<std::time::Instant>) -> (usize, usize) {
     let all = take_extra_exempts();
     let mut removed = 0;
@@ -346,6 +429,7 @@ pub fn note_exempt(ip: &str) {
 
 /// Host routes for node servers that appeared after the takeover. Without
 /// this, our own dial to a new node would be captured by our own TUN.
+#[cfg(windows)]
 pub fn refresh_node_exempts(nodes: &[sv_model::Node]) -> usize {
     let Some(gw) = EXEMPT_GW.get().and_then(|l| l.read().ok()).and_then(|v| v.clone()) else {
         return 0;
@@ -404,6 +488,7 @@ pub fn refresh_node_exempts(nodes: &[sv_model::Node]) -> usize {
 /// True when a host route for `ip` is already in the table. `route.exe print
 /// <dest>` is the cheapest bounded way to ask; the answer decides whether an add
 /// is needed at all.
+#[cfg(windows)]
 fn host_route_present(ip: &str, budget: std::time::Duration) -> bool {
     crate::relay::run_bounded("route", &["print".into(), ip.to_string()], budget)
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(ip))
@@ -462,6 +547,7 @@ fn pick_exempt_addr(
 /// resolved A record is tried in order: the first one that is or becomes exempt
 /// is the one returned, which is what keeps a multi-A / TTL-rotating node from
 /// dialing an address nobody exempted.
+#[cfg(windows)]
 pub fn ensure_node_addr(
     node: &sv_model::Node,
     budget: std::time::Duration,
@@ -552,6 +638,7 @@ pub fn ensure_node_addr(
 }
 
 /// A connect that leaves through the physical NIC when a takeover is active.
+#[cfg(windows)]
 pub fn dial_out(addr: std::net::SocketAddr, timeout: std::time::Duration) -> std::io::Result<std::net::TcpStream> {
     let idx = egress_if();
     if idx > 0 {
@@ -560,6 +647,19 @@ pub fn dial_out(addr: std::net::SocketAddr, timeout: std::time::Duration) -> std
         // completes the handshake — a dead node would look alive and be
         // un-parked.
         return relay::connect_via_if(idx, addr, timeout);
+    }
+    std::net::TcpStream::connect_timeout(&addr, timeout)
+}
+
+/// A connect that leaves through the physical NIC when a takeover is active.
+#[cfg(target_os = "macos")]
+pub fn dial_out(addr: std::net::SocketAddr, timeout: std::time::Duration) -> std::io::Result<std::net::TcpStream> {
+    let idx = egress_if();
+    if idx > 0 {
+        // No plain-connect fallback, for the same reason as the Windows arm:
+        // with the capture routes installed, an unpinned connect enters our own
+        // utun and the netstack answers it — a dead destination looks alive.
+        return os::connect_via_if(idx, addr, timeout);
     }
     std::net::TcpStream::connect_timeout(&addr, timeout)
 }
@@ -657,7 +757,135 @@ pub fn learned_name(ip: &str) -> Option<String> {
     })
 }
 
+/// Names the managed hosts block has fed into the name tables, so the next feed
+/// can take back the ones the block dropped.
+#[cfg(target_os = "macos")]
+static PINNED_NAMES: std::sync::LazyLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+
+/// Publishes the managed block's names in **both** name tables and removes the
+/// names the block no longer holds.
+///
+/// A pin is not a learned observation with a TTL: it is the exact record the
+/// resolver answers from right now. So every name this feed owns — what it
+/// installed last round plus what it installs now — is written from scratch:
+/// its previous addresses are dropped first, which is what stops the old
+/// address answering after a re-pin, and a name that left the block disappears
+/// from both maps on the next feed instead of lingering for the TTL. Names that
+/// were only ever learned from SNI belong to [`note_name`] and are never
+/// touched.
+///
+/// The forward table (`NAMES`, read by `learned_name`) is fed because it is the
+/// only name source the panel has on this platform: `enrich`/`name_of` consult
+/// `learned_name` and a resolver cache that cannot run here. The prune is what
+/// makes that safe — without it a cleared pin would label a row forever.
+#[cfg(target_os = "macos")]
+pub fn set_pinned_names(pins: &[hosts_file::WrittenPin]) {
+    let current: std::collections::HashSet<String> = pins
+        .iter()
+        .map(|pin| pin.domain.to_ascii_lowercase())
+        .collect();
+    let forward = NAMES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    let reverse = NAME_IPS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    let Ok(mut fed) = PINNED_NAMES.write() else {
+        return;
+    };
+    let owned: std::collections::HashSet<String> = fed.union(&current).cloned().collect();
+    let now = std::time::Instant::now();
+    if let Ok(mut m) = forward.write() {
+        // Pins are authoritative records, not learned hints: a re-pin replaces
+        // the forward entry, and a name the block dropped leaves the table with
+        // the reverse entry below. `LEARNED_CAP` pruning still governs names
+        // that arrive from SNI; a cap reset can drop pins until the next hosts
+        // publish, which re-installs them.
+        m.retain(|_, (name, _)| !owned.contains(&name.to_ascii_lowercase()));
+    }
+    if let Ok(mut r) = reverse.write() {
+        r.retain(|name, _| !owned.contains(name));
+        for pin in pins {
+            let name = pin.domain.to_ascii_lowercase();
+            let e = r
+                .entry(name)
+                .or_insert_with(|| (Vec::new(), std::time::Instant::now()));
+            e.1 = std::time::Instant::now();
+            if !e.0.iter().any(|x| *x == pin.ip) {
+                if e.0.len() >= 16 {
+                    e.0.remove(0);
+                }
+                e.0.push(pin.ip.clone());
+            }
+        }
+    }
+    if let Ok(mut m) = forward.write() {
+        for pin in pins {
+            m.insert(pin.ip.clone(), (pin.domain.clone(), now));
+        }
+    }
+    *fed = current;
+}
+
+#[cfg(windows)]
 pub mod relay;
+
+/// The Windows relay re-exports these helpers; the prober on macOS reaches the
+/// same definitions through the same name.
+/// The macOS repair: the journal is the only record of the exemption `/32`s a
+/// dead run left on the physical NIC, so the sweep is the repair. Windows keeps
+/// its own adapter/route sweep in `relay`.
+#[cfg(target_os = "macos")]
+pub fn repair() -> Vec<String> {
+    repair_bounded(REPAIR_BUDGET)
+}
+
+/// [`repair`] with an explicit wall-clock bound. The watchdog uses a tighter one
+/// than the CLI because it runs on the exit path of a wedged process.
+#[cfg(target_os = "macos")]
+pub fn repair_bounded(budget: std::time::Duration) -> Vec<String> {
+    set_v6_status(false, "未接管");
+    // A stranded managed hosts section is part of the damage a repair fixes;
+    // the engine rebuilds it from the pinned snapshot on the next install.
+    let hosts = hosts_sync::clear_now();
+    if let Some(error) = &hosts.error {
+        tracing::warn!("repair: hosts cleanup: {error}");
+    }
+    route_journal::sweep(Some(std::time::Instant::now() + budget))
+}
+
+/// No capture engine is installed by this build, so there is nothing to repair.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn repair() -> Vec<String> {
+    vec!["repair: no capture engine in this build".into()]
+}
+
+/// Host routes for node servers exist so the tunnel's own dials do not fall
+/// into the capture. Without capture nothing needs pinning.
+#[cfg(not(windows))]
+pub fn ensure_node_addr(
+    _node: &sv_model::Node,
+    _budget: std::time::Duration,
+) -> Result<Option<std::net::SocketAddr>, String> {
+    Ok(None)
+}
+
+/// The macOS takeover owns its own exempt set (a live `RwLock` plus the `/32`s
+/// it installed), so the answer comes from the engine: a node a subscription
+/// refresh added has no exemption until this runs, and every flow to it then
+/// fails with "no exemption from the takeover's IPv4 capture".
+#[cfg(target_os = "macos")]
+pub fn refresh_node_exempts(nodes: &[sv_model::Node]) -> usize {
+    relay_mac::refresh_exempts(nodes)
+}
+
+/// Without capture nothing needs pinning.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn refresh_node_exempts(_nodes: &[sv_model::Node]) -> usize {
+    0
+}
+
+#[cfg(not(windows))]
+pub fn resident_sockets() -> usize {
+    0
+}
 
 /// Result of the scoped TUN smoke test. Deliberately narrow: it proves that the
 /// Wintun adapter captures traffic addressed to a *test-only* range, that normal
@@ -696,12 +924,14 @@ pub fn run(_dest: &str, _seconds: u64) -> SmokeReport {
 /// dead adapter, the adapter itself, and a wedged IPv4 loopback binding.
 /// Works with no engine running — that is the whole point: it is the command a
 /// user runs after a force-kill left the machine captured.
+#[cfg(windows)]
 pub fn repair() -> Vec<String> {
     repair_bounded(REPAIR_BUDGET)
 }
 
 /// `repair` with an explicit wall-clock bound. The watchdog uses a tighter one
 /// than the CLI because it runs on the exit path of a wedged process.
+#[cfg(windows)]
 pub fn repair_bounded(budget: std::time::Duration) -> Vec<String> {
     set_v6_status(false, "未接管");
     // A stranded managed hosts section is part of the damage a repair fixes;
@@ -1154,6 +1384,7 @@ mod exempt_sweep_tests {
     /// has already passed, every tracked route has to come back on the list —
     /// otherwise the next `repair` finds nothing to remove and the machine keeps
     /// a /32 that points at a gateway that no longer exists.
+    #[cfg(windows)]
     #[test]
     fn a_bounded_exempt_sweep_keeps_every_route_it_never_reached() {
         let a = "203.0.113.201";
@@ -1299,6 +1530,7 @@ mod nodes_rev_tests {
     /// same node count. The selector tests cover what happens to evidence.
     #[test]
     fn installing_a_subscription_bumps_the_revision_even_with_the_same_count() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = select::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1314,6 +1546,7 @@ mod learned_name_tests {
 
     #[test]
     fn learned_names_are_bounded_and_keep_the_latest_entry() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..LEARNED_CAP + 16 {
             note_name(
                 &format!("198.18.{}.{}", i / 256, i % 256),
@@ -1330,6 +1563,7 @@ mod learned_name_tests {
 
     #[test]
     fn learned_names_without_a_read_do_not_grow_past_the_cap() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..LEARNED_CAP + 16 {
             note_name(&format!("203.0.113.{}", i % 256), &format!("m{i}.example"));
         }
@@ -1337,5 +1571,21 @@ mod learned_name_tests {
         let ips = NAME_IPS.get().expect("map exists").read().unwrap();
         assert!(names.len() <= LEARNED_CAP, "{}", names.len());
         assert!(ips.len() <= LEARNED_CAP, "{}", ips.len());
+    }
+}
+#[cfg(all(test, target_os = "macos"))]
+mod relay_counter_tests {
+    use super::*;
+
+    #[test]
+    fn live_drop_counters_clear_when_the_engine_stops() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = RelayCountersGuard::new();
+        assert_eq!(relay_counters(), (0, 0), "a new run starts at zero");
+        note_rx_dropped();
+        note_rx_dropped();
+        assert_eq!(relay_counters(), (2, 0), "the panel sees drops as they happen");
+        drop(run);
+        assert_eq!(relay_counters(), (0, 0), "a stopped engine reports no stale drops");
     }
 }

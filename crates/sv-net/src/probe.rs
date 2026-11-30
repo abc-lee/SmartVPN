@@ -365,19 +365,43 @@ pub fn resolve_error_sample(err: &crate::resolve::ResolveError) -> Sample {
 /// physical interface a probe would measure our own netstack (or the polluted
 /// default route), so the sample is inconclusive and nothing may migrate.
 pub fn precondition_sample(takeover_up: bool, egress_if: u32) -> Option<Sample> {
-    if !takeover_up || egress_if == 0 {
+    let unpinnable = if !takeover_up { capture_absent_blocks() } else { egress_if == 0 };
+    if unpinnable {
         Some(Sample::Inconclusive)
     } else {
         None
     }
 }
 
+/// Whether "no capture is running" must stop a measurement.
+///
+/// On Windows the relay's routes are the reason a dial has to be pinned, and the
+/// flag is also the only proof the engine is alive, so an unpinned measurement
+/// is refused. On macOS without capture there is nothing to escape: a plain
+/// dial leaves through the kernel exactly like any other process, so the panel's
+/// 节点探测 works in the user-level, panel-only mode too.
+#[cfg(target_os = "macos")]
+fn capture_absent_blocks() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_absent_blocks() -> bool {
+    true
+}
+
 /// The user-facing half of [`precondition_sample`]: why a measurement could
 /// not be pinned. The panel shows this instead of a bare "inconclusive".
 pub fn precondition_reason(takeover_up: bool, egress_if: u32) -> Option<&'static str> {
     if !takeover_up {
-        Some("接管未运行（takeover_up=false），无法固定出口")
-    } else if egress_if == 0 {
+        return if capture_absent_blocks() {
+            Some("接管未运行（takeover_up=false），无法固定出口")
+        } else {
+            // macOS without capture: nothing to pin, so no index is needed.
+            None
+        };
+    }
+    if egress_if == 0 {
         Some("出口网卡未固定（egress_if=0），无法固定出口")
     } else {
         None
@@ -753,7 +777,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Whether the (complete) response head declares an empty body.
-#[cfg(any(windows, test))]
 fn content_length_zero(head: &[u8]) -> bool {
     String::from_utf8_lossy(head).lines().any(|line| {
         line.trim_end_matches('\r')
@@ -766,14 +789,12 @@ fn content_length_zero(head: &[u8]) -> bool {
 
 /// The packet test reads at most this many bytes per read: the first body read
 /// is the whole measurement, and one buffer is enough to prove bytes arrive.
-#[cfg(any(windows, test))]
 const BODY_PROBE_BYTES: usize = 1500;
 
 /// What the first body read decided. `ok` means one read returned >=1 body
 /// byte; the response is then deliberately left unread. A complete head with
 /// no body to deliver (HEAD answer, 204, 304, `Content-Length: 0`, or EOF
 /// before any body byte) is a failure with reason `no body`.
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BodyRead {
     ok: bool,
@@ -785,7 +806,6 @@ struct BodyRead {
 /// Writes `request`, then reads until the response head is complete. Returns
 /// the buffer and the index just past the head. EOF before a complete head is
 /// an error: the diagnostic never guesses at a status it never saw.
-#[cfg(any(windows, test))]
 async fn read_response_head<S>(stream: &mut S, request: &[u8]) -> io::Result<(Vec<u8>, usize)>
 where
     S: tokio::io::AsyncReadExt + tokio::io::AsyncWriteExt + Unpin,
@@ -816,7 +836,6 @@ where
 /// past the head count, otherwise exactly one more read of at most
 /// [`BODY_PROBE_BYTES`] bytes decides. >=1 byte is success; EOF or a
 /// body-less answer is the `no body` failure.
-#[cfg(any(windows, test))]
 async fn first_body_read<S>(
     stream: &mut S,
     buf: &[u8],
@@ -1691,7 +1710,7 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
     // leaves the set when it unregisters ([`leave_rounds`]) or when a failure
     // pass gives up on the round and re-arms it
     // ([`crate::watchdog::rearm_waiting_flows`] via [`leave_round`]).
-    if slot.join_set.len() < crate::relay::MAX_CONCURRENT_FLOWS {
+    if slot.join_set.len() < crate::decision::MAX_CONCURRENT_FLOWS {
         slot.join_set.insert(flow_id);
     }
     Some(slot.clone())
@@ -1788,7 +1807,7 @@ pub fn publish_round_outcome(
     // Both wakes run with the map unlocked: the registry must never be walked
     // while the outcome map is held, or `unregister_flow`'s prune inverts the
     // order and deadlocks (§10.3).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     crate::watchdog::publication_wake(profile, domain, &published, std::time::Instant::now());
     round_wake().notify_waiters();
     Some(published)
@@ -2002,7 +2021,6 @@ pub async fn packet_test(url: &str, timeout_ms: u64) -> PacketReport {
     imp::packet_test(url, timeout_ms).await
 }
 
-#[cfg(windows)]
 mod imp {
     use super::*;
     use crate::resolve::Family;
@@ -2689,7 +2707,7 @@ mod imp {
     /// The stage-three route this round would put the flow on, resolved from the
     /// pieces the caller supplies: the pipeline that decides, the node list the
     /// relay would dial from, and the group configs those nodes belong to. The
-    /// decision is the relay's own — [`crate::relay::resolve_action`] decides
+    /// decision is the relay's own — [`crate::decision::resolve_action`] decides
     /// whether a proxy is diallable at all (the group exists, and at least one of
     /// its nodes is unparked) — and the node is the head of the flow order that
     /// dial would walk. `None` therefore means there is no tunnel to measure: the
@@ -2716,7 +2734,7 @@ mod imp {
             // name the flow's own ClientHello carried.
             domain: Some(name.to_string()),
         });
-        let group = match crate::relay::resolve_action(&trace.decision, nodes, groups) {
+        let group = match crate::decision::resolve_action(&trace.decision, nodes, groups) {
             sv_rules::Action::Proxy(group) => group,
             _ => return None,
         };
@@ -4381,16 +4399,41 @@ mod imp {
         (ok, Some(tcp_ms), elapsed(started))
     }
 
+    /// One dial pinned to the physical interface, through the same platform
+    /// seam the relay dials with: `relay` on Windows, `os` on macOS.
+    fn connect_via_if(if_index: u32, addr: SocketAddr, budget: Duration) -> io::Result<std::net::TcpStream> {
+        #[cfg(windows)]
+        {
+            crate::relay::connect_via_if(if_index, addr, budget)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Without a capture there is no interface to pin to; a plain dial
+            // leaves through the kernel like any other process. With a capture
+            // the index is always set (the precondition requires it).
+            if if_index == 0 {
+                return std::net::TcpStream::connect_timeout(&addr, budget);
+            }
+            crate::os::connect_via_if(if_index, addr, budget)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (if_index, addr, budget);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a pinned dial is not available on this platform",
+            ))
+        }
+    }
+
     async fn connect_pinned(
         if_index: u32,
         addr: SocketAddr,
         budget: Duration,
     ) -> io::Result<tokio::net::TcpStream> {
-        let stream = tokio::task::spawn_blocking(move || {
-            crate::relay::connect_via_if(if_index, addr, budget)
-        })
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))??;
+        let stream = tokio::task::spawn_blocking(move || connect_via_if(if_index, addr, budget))
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))??;
         stream.set_nonblocking(true)?;
         tokio::net::TcpStream::from_std(stream)
     }
@@ -4777,88 +4820,12 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
-mod imp {
-    use super::{
-        family_test, kind_label, resolve_name, target_of, Method, PacketReport, Sample,
-        TestReport,
-    };
-    use std::path::PathBuf;
-
-    pub fn spawn(_path: PathBuf) {
-        tracing::info!("smart probe: not available on this platform");
-    }
-
-    /// There is no scheduler on this platform, so a passive request only
-    /// stays queued; nothing wakes up to honor it.
-    pub(super) fn wake() {}
-
-    /// No pinned dial path exists here, so the honest answer is the same one
-    /// the precondition gives: nothing was measured.
-    pub(super) async fn probe_test(
-        domain: &str,
-        _method: Method,
-        _request: &str,
-        _auto_http: bool,
-        _resolvers: &[String],
-        _families: &[sv_smart::Family],
-    ) -> TestReport {
-        let reason = Some("主动探测只在 Windows 上可用".to_string());
-        let target = target_of(domain, _request, _method);
-        TestReport {
-            ok: true,
-            domain: domain.to_string(),
-            host: resolve_name(domain, &target),
-            port: target.port,
-            tls: target.tls,
-            kind: kind_label(&target.kind),
-            v4: family_test(
-                crate::resolve::Family::V4,
-                Sample::Inconclusive,
-                None,
-                false,
-                None,
-                Vec::new(),
-                reason.clone(),
-            ),
-            v6: family_test(
-                crate::resolve::Family::V6,
-                Sample::Inconclusive,
-                None,
-                false,
-                None,
-                Vec::new(),
-                reason,
-            ),
-            elapsed_ms: 0,
-        }
-    }
-
-    /// No pinned dial path exists here either: the honest answer is a failure
-    /// that says so, with the parsed target echoed back.
-    pub(super) async fn packet_test(url: &str, _timeout_ms: u64) -> PacketReport {
-        let target = target_of("", url, Method::Http);
-        PacketReport {
-            ok: false,
-            host: resolve_name("", &target),
-            port: target.port,
-            tls: target.tls,
-            elapsed_ms: 0,
-            bytes_read: 0,
-            status: None,
-            stalled: false,
-            phase: None,
-            reason: Some("单包诊断只在 Windows 上可用".to_string()),
-        }
-    }
-}
-
 pub use imp::spawn;
 
 /// §17: the node pass's probe side. The coordinator owns the pass because it is
 /// the only place that holds the flow's identity; these are the three calls that
 /// need the node list, the selector's order and the dial.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use imp::{node_candidates, node_order_fixed, node_probe};
 
 #[cfg(all(test, windows))]
@@ -4871,6 +4838,18 @@ pub(crate) use imp::{update_live, ProbeSpec};
 
 #[cfg(test)]
 mod tests {
+    /// macOS without a capture has nothing to pin, so the panel's 节点探测 must
+    /// measure instead of answering "接管未运行". Windows keeps refusing: there
+    /// the flag also proves the engine is alive and its routes own the egress.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_absent_capture_does_not_block_a_measurement() {
+        assert!(super::precondition_sample(false, 0).is_none());
+        assert!(super::precondition_reason(false, 0).is_none());
+        // A capture that is up but has no egress index is still unpinnable.
+        assert!(super::precondition_sample(true, 0).is_some());
+    }
+
     #[test]
     fn scope_is_the_selected_family_set() {
         let mut row = Domain::new("v4-only.example.com");
@@ -4887,6 +4866,7 @@ mod tests {
     fn a_failed_pin_is_quarantined_until_a_replacement_passes() {
         // The quarantine is looked up through the published routing snapshot,
         // so this row must not race another test's `install`.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut row = Domain::new("bad-pin.example.com");
         row.pin = Some(Pin {
@@ -4919,6 +4899,7 @@ mod tests {
 
     #[test]
     fn route_specific_quarantine_refuses_a_newer_pin() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut row = Domain::new("stale-pin.example.com");
         row.pin = Some(Pin {
@@ -5650,6 +5631,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn no_takeover_or_no_pin_is_inconclusive() {
         assert_eq!(precondition_sample(false, 7), Some(Sample::Inconclusive));
@@ -5939,6 +5921,7 @@ mod tests {
 
     #[test]
     fn persist_merges_only_engine_owned_fields() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("merge");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -5993,6 +5976,7 @@ mod tests {
 
     #[test]
     fn legacy_row_exit_set_survives_an_engine_transition() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("legacy-exits");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -6038,6 +6022,7 @@ mod tests {
 
     #[test]
     fn probe_persistence_updates_only_the_active_profile() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("two-profiles");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -6076,9 +6061,9 @@ mod tests {
     /// groups list the same domain**. The row itself cannot tell the two profiles
     /// apart, so the writer has to check the identity it was handed rather than
     /// ask the live routing which profile it owns at write time.
-    #[cfg(windows)]
     #[test]
     fn a_committed_round_cannot_persist_into_the_group_that_replaced_it() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _probe = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _smart = crate::smart::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("activate-race");
@@ -6174,6 +6159,7 @@ mod tests {
 
     #[test]
     fn a_padded_group_name_in_the_file_is_still_the_active_profile() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The policy parser trims group names; a hand-edited store may not have
         // been. The probe still owns that slot, and it leaves the stored name
         // exactly as the user wrote it.
@@ -6211,6 +6197,7 @@ mod tests {
 
     #[test]
     fn a_probe_never_rewrites_a_v1_file() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Migrating the store is the load path's job; a probe result must not
         // half-convert a file the engine has not migrated yet.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6224,6 +6211,7 @@ mod tests {
 
     #[test]
     fn persist_skips_an_unknown_domain_without_touching_the_bytes() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("unknown");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -6237,6 +6225,7 @@ mod tests {
 
     #[test]
     fn persist_leaves_a_malformed_or_missing_file_alone() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = install_active("A", &["example.com"]);
 
@@ -6253,9 +6242,9 @@ mod tests {
         cleanup(&missing);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_pin_change_is_persisted_even_without_a_transition() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // `install` publishes the routing snapshot and queues a prompt for exit
         // changes; serialize with the smart tests.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7090,9 +7079,9 @@ mod tests {
     /// A round that fails without finding a new address must keep the last
     /// published pin when the row stays out of the tunnel: dropping it would
     /// erase the managed hosts record on one transient failure.
-    #[cfg(windows)]
     #[test]
     fn a_direct_transition_without_a_new_pin_keeps_the_previous_one() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "keep-pin.example";
         let old_pin = Pin {
@@ -7176,9 +7165,9 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_round_pin_records_the_name_it_measured() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // `install` publishes the routing snapshot; serialize with the smart
         // tests like the other `update_live` test does.
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7220,9 +7209,9 @@ mod tests {
     /// carrying the rev the receipt published. A round that verifies nothing
     /// leaves the prior round alone; `a_round_is_recorded_only_once_its_commit_verifies`
     /// covers that half.
-    #[cfg(windows)]
     #[test]
     fn a_verified_failed_round_replaces_the_previous_last_probe() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "last-probe.example";
         record_last_probe(
             name,
@@ -7412,6 +7401,7 @@ mod tests {
 
     #[test]
     fn a_committed_transition_survives_a_reload_but_the_streak_does_not() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_path("reload");
         std::fs::write(&path, FIXTURE_V2).unwrap();
@@ -8211,12 +8201,25 @@ mod tests {
 
         // A parked node is already out of the order, so a node this pass parked
         // earlier cannot come back as a candidate.
+        let _reset = HealthReset(&["np-blamed"]);
         crate::health::park("np-blamed");
         assert_eq!(
             super::imp::node_candidates_from(0, &nodes, "np-blamed"),
             ["np-second", "np-third"],
             "parking changes nothing about the cap or the order"
         );
+    }
+
+    /// A node's health is process-wide; a test that parks or credits one has to
+    /// put it back, or the next test in this binary inherits a parked node.
+    struct HealthReset(&'static [&'static str]);
+
+    impl Drop for HealthReset {
+        fn drop(&mut self) {
+            for name in self.0 {
+                crate::health::reset(name);
+            }
+        }
     }
 
     /// §17 (tests 51/52): the stale-order rule. After the park and the `note_ok`,
@@ -8242,6 +8245,7 @@ mod tests {
             "the blamed node is still at the head: the fix is not observable"
         );
 
+        let _reset = HealthReset(&["np-next", "np-head"]);
         crate::health::note_ok("np-next", crate::health::endpoint_fp(&nodes[1]), 60.0);
         crate::health::park("np-head");
         assert!(
@@ -8295,6 +8299,7 @@ mod tests {
                 n
             })
             .collect::<Vec<_>>();
+        let _reset = HealthReset(&["fg-next", "fg-head"]);
         crate::health::note_ok("fg-next", crate::health::endpoint_fp(&nodes[1]), 70.0);
         assert!(
             !super::imp::node_order_fixed_from(0, &nodes, "fg-next", "fg-head"),
@@ -8838,6 +8843,7 @@ mod packet_tests {
         // hosts while holding PROMPT_TEST_LOCK.
         // This test installs routing and reads the snapshot back; every other
         // test that installs routing holds this lock.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Serialize against the hosts-sync tests: they reset SYNC_CALLS.
         let _hosts_serial = crate::hosts_sync::TEST_LOCK
@@ -8933,4 +8939,154 @@ mod packet_tests {
         assert_eq!(out.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
+}
+
+/// Real-socket proof that the shared prober runs here, with no elevation and no
+/// second implementation. Both tests are ignored: they need outbound sockets
+/// and process-wide takeover state, so they never run in the normal suite.
+///
+///     cargo test -p sv-net --lib live_tests -- --ignored --nocapture --test-threads=1
+///
+/// The engine only probes while a takeover is up, so these tests put the same
+/// two process-wide values in place (`mark_takeover`, `set_egress_if`) and prove
+/// the scheduler's own path from there: `resolve` → pinned dial → method. No
+/// route, no utun and no root is involved.
+#[cfg(all(test, target_os = "macos"))]
+mod live_tests {
+    use super::*;
+    use crate::resolve::dns_mock::MockResolver;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One live proof at a time: the takeover flags are process-wide.
+    static LIVE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The engine's post-takeover state, restored on the way out.
+    struct Takeover;
+
+    impl Takeover {
+        fn enter() -> Self {
+            let route = crate::os::default_route().expect("a default route to pin to");
+            crate::set_egress_if(route.index);
+            crate::mark_takeover(true);
+            Self
+        }
+    }
+
+    impl Drop for Takeover {
+        fn drop(&mut self) {
+            crate::mark_takeover(false);
+            crate::set_egress_if(0);
+        }
+    }
+
+    /// A loopback HTTP server that answers 200 with a body, so the method step
+    /// has a real success to report instead of a refused socket.
+    async fn http_ok_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind the proof HTTP server");
+        let addr = listener.local_addr().expect("proof HTTP address");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    // A client may connect and drop without sending; that read
+                    // returns 0 and this connection is done.
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                head.extend_from_slice(&chunk[..n]);
+                                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = stream.write_all(answer).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    #[ignore = "loopback mock resolver and HTTP server; proves the configured resolver list is queried"]
+    async fn the_configured_loopback_resolver_answers_the_probe() {
+        let _serial = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _takeover = Takeover::enter();
+        let resolver = MockResolver::start([127, 0, 0, 1]);
+        let (http, server) = http_ok_server().await;
+        let domain = format!("configured-resolver-{}.invalid", std::process::id());
+        let url = format!("http://{domain}:{}/", http.port());
+        let resolvers = vec![resolver.addr().to_string()];
+        let report = test(
+            &domain,
+            Method::Http,
+            &url,
+            false,
+            &resolvers,
+            &[sv_smart::Family::V4],
+        )
+        .await;
+        println!(
+            "mock resolver {} | queries {:?}\n{}",
+            resolver.addr(),
+            resolver.queried(),
+            serde_json::to_string_pretty(&report).expect("report json")
+        );
+        assert!(
+            resolver.queried().iter().any(|name| name == &domain),
+            "the configured resolver was never asked for {domain}"
+        );
+        assert_eq!(report.v4.sample, Sample::Fast, "{report:?}");
+        assert_eq!(report.v4.chosen.as_deref(), Some("127.0.0.1"), "{report:?}");
+        assert!(report.v4.method_ok, "{report:?}");
+        assert!(report.v4.tcp_ms.is_some(), "{report:?}");
+        assert!(report.v4.method_ms.is_some(), "{report:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs outbound DNS+TLS; proves a real domain is probed on macOS without root"]
+    async fn a_real_domain_is_probed_without_root() {
+        let _serial = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _takeover = Takeover::enter();
+        // A configured resolver, so this also walks the pinned UDP query the
+        // takeover depends on (`IP_BOUND_IF` on the egress interface).
+        let resolvers = vec!["223.5.5.5".to_string()];
+        let report = test(
+            "example.com",
+            Method::Tls,
+            "",
+            false,
+            &resolvers,
+            &[sv_smart::Family::V4],
+        )
+        .await;
+        println!("{}", serde_json::to_string_pretty(&report).expect("report json"));
+        assert!(
+            matches!(report.v4.sample, Sample::Fast | Sample::Slow),
+            "a completed measurement must produce a sample: {report:?}"
+        );
+        assert!(report.v4.method_ok, "{report:?}");
+        assert!(report.v4.tcp_ms.is_some(), "{report:?}");
+        assert!(report.v4.method_ms.is_some(), "{report:?}");
+        assert!(
+            report
+                .v4
+                .attempts
+                .iter()
+                .all(|attempt| attempt.source == "223.5.5.5"),
+            "every answer must come from the configured resolver: {report:?}"
+        );
+    }
 }
