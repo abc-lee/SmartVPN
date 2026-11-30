@@ -1508,6 +1508,43 @@ mod tests {
         );
     }
 
+    /// What the one expiry loop relies on, measured against the real registry:
+    /// a one-second Tick is present in the first plan and gone from the next
+    /// one after `expire_due` has run — expiry is a plan change, and the only
+    /// action is a rebuild. The registry is process-wide, so this test takes
+    /// `TEST_LOCK` like every serialized test below; the wait (1100 ms against
+    /// a 1 s TTL) keeps the expiry real rather than racing it.
+    #[test]
+    fn an_expired_ip_tick_disappears_from_the_next_hosts_plan() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::tick::clear();
+        crate::tick::install(
+            "example.com",
+            crate::tick::Mode::Ip,
+            Some("8.8.8.8".parse::<IpAddr>().unwrap()),
+            1,
+        )
+        .expect("install the one-second tick");
+        let first = plan(None, |_| None, &crate::tick::ip_pins());
+        assert!(
+            first
+                .requests
+                .iter()
+                .any(|request| request.names == ["example.com"]
+                    && request.ips == ["8.8.8.8"]),
+            "{first:?}"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(crate::tick::expire_due(), vec!["example.com".to_string()]);
+        let second = plan(None, |_| None, &crate::tick::ip_pins());
+        assert!(
+            second.requests.iter().all(|request| request.ips != ["8.8.8.8"]),
+            "{second:?}"
+        );
+        crate::tick::clear();
+    }
+
     // -----------------------------------------------------------------------
     // Serialized application, retry and shutdown
     // -----------------------------------------------------------------------

@@ -4974,6 +4974,23 @@ async fn serve(
     // The managed section exists from here on: a clean return and an error
     // return must both clear it, through the one bounded self-exit path.
     let _hosts_exit_guard = HostsExitGuard;
+    // Agent Tick expiry: exactly one loop for the whole process — never per
+    // flow, never per API call. A tick's death has no event of its own, so
+    // this 1 s scan is what takes an expired IP pin out of the hosts block.
+    // It is a plain tokio task on the serving runtime, so it exits with the
+    // process. The registry is memory-only: every start begins empty, and the
+    // startup hosts sync above already rebuilt the block without any pin a
+    // killed previous run left behind.
+    tokio::spawn(async move {
+        let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
+        expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            expiry.tick().await;
+            if !sv_net::tick::expire_due().is_empty() {
+                sv_net::hosts_sync::sync_now();
+            }
+        }
+    });
     let now = Instant::now();
     // Running elevated: state (cache, profile, token) lives beside engine.json
     // in the machine-wide base, not in a per-user folder a task cannot see.

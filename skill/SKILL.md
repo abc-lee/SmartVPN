@@ -1,8 +1,8 @@
 ---
 name: smartvpn
-description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, or wants per-app/per-domain routing changes, or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
+description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, wants per-app/per-domain routing changes, or needs temporary access for one domain (开启临时访问权限（Agent Tick）), or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.23"
+  version: "0.6.24"
   draft: true
 ---
 
@@ -1104,6 +1104,64 @@ a measurement of them, so re-testing a node that just failed needs `names`
 (`select.rs:700-727`, `main.rs:1047-1053`). An unknown `group` is a 400 whose
 message says there is no such node group; a group that resolves to no nodes
 returns empty rows, not a full round (`crates/sv-control/src/lib.rs:988-1008`).
+
+### Agent Tick (temporary access: `POST`/`GET`/`DELETE /api/tick`)
+
+A **Tick** opens **temporary access** for one exact hostname for a bounded time —
+开启临时访问权限 without touching the user's config. It is memory-only: no policy
+file, smart profile or panel setting changes, every tick is gone when the engine
+stops, and the next start's hosts rebuild clears any pin a killed run left
+behind. Expiry is automatic — one 1 s loop per process drops dead ticks and
+rebuilds hosts when any expired; there is no cleanup call to remember
+(`crates/sv-net/src/tick.rs`, `crates/sv-control/src/lib.rs:2102-2260`).
+
+- `POST /api/tick` body `{domain, mode, ip?, ttl_s?}`:
+  - `mode:"ip"` **requires** `ip` — one public unicast address (loopback,
+    private and other reserved ranges are refused). The engine pins that
+    address for the domain in the **hosts file**, and a matching flow goes
+    direct to it **without running stage 3**. The POST only commits when the
+    hosts write actually published the pin; a 409 means the registry entry was
+    rolled back.
+  - `mode:"tunnel"` **forbids** `ip` and changes **stage 3 only**: a flow that
+    reaches stage 3 for that name takes the tunnel its group dials. The gates
+    and any smart hit still decide first, and if stage 3 cannot tunnel (no
+    dialable group) the flow still leaves direct. No hosts write.
+  - `ttl_s` is **1–180 seconds, default 60**. Reply:
+    `{domain,mode,ip,ttl_s,expires_at_ms,replaced}` — first install 201
+    (`replaced:false`), re-POST of the same domain replaces it with 200.
+- `GET /api/tick` → `{ticks:[{domain,mode,ip,expires_in_s,expires_at_ms}]}` in
+  stable domain order, so two reads diff without noise.
+- `DELETE /api/tick?domain=X` → 200 `{ok:true,domain}`; for an `ip` tick the
+  hosts block is rebuilt right away, so the pin never outlives the route. An
+  unknown domain is 404.
+
+Two limits to state before relying on a tick:
+
+- A tick matches only a flow whose **name the engine knows** — TLS SNI or HTTP
+  Host. A raw-IP connection or TLS without SNI never matches, and the match is
+  the exact hostname: a tick for `api.example.com` says nothing about
+  `example.com`.
+- The `ip` pin lands in the **hosts file**, which is machine-global: every
+  process on the machine resolves that name to the pinned address while the
+  tick lives, not only the agent's flows. Delete it, or let the TTL lapse, when
+  done. Live flows are traced in the runtime feed's own `tick` bucket.
+
+Examples (credentials from [Connect](#connect)):
+
+```powershell
+# Windows: pin a domain to a real address for two minutes, then close it early.
+Invoke-RestMethod -Method Post "http://127.0.0.1:$($e.port)/api/tick" -Headers $H `
+  -ContentType "application/json" `
+  -Body '{"domain":"example.com","mode":"ip","ip":"203.0.113.9","ttl_s":120}'
+Invoke-RestMethod -Method Delete "http://127.0.0.1:$($e.port)/api/tick?domain=example.com" -Headers $H
+```
+
+```sh
+# macOS: force the tunnel for one name for the default 60 s, and check what is live.
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"domain":"example.com","mode":"tunnel"}' "http://127.0.0.1:$PORT/api/tick"
+curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/tick"
+```
 
 ### Panel-only (no API, no config effect)
 
