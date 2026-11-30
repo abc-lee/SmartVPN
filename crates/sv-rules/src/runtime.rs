@@ -29,6 +29,15 @@ pub struct SmartCounters {
     pub tunnel: u64,
 }
 
+/// Agent Tick flows by route. A subset of `total`; disjoint from `unmatched`,
+/// from every stage/entry counter and from the smart bucket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TickCounters {
+    pub total: u64,
+    pub direct: u64,
+    pub tunnel: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct TraceRow {
     pub at: String,
@@ -41,6 +50,9 @@ pub struct TraceRow {
     /// Smart attribution, when the snapshot decided this flow before the
     /// pipeline. Such rows have empty `refs`.
     pub smart: Option<crate::pipeline::SmartRoute>,
+    /// Tick attribution, when a temporary route decided this flow before the
+    /// pipeline. Such rows have empty `refs` and `smart: None`.
+    pub tick: Option<crate::pipeline::TickRoute>,
     pub bytes_in: u64,
     pub bytes_out: u64,
 }
@@ -60,6 +72,9 @@ pub struct Runtime {
     /// Flows decided by the smart snapshot, by route. A subset of `total`;
     /// disjoint from `unmatched` and from every stage/entry counter.
     smart: Mutex<SmartCounters>,
+    /// Flows decided by an Agent Tick, by route. A subset of `total`;
+    /// disjoint from `unmatched`, the smart bucket and every stage counter.
+    tick: Mutex<TickCounters>,
 }
 
 const TRACE_RING: usize = 200;
@@ -74,10 +89,10 @@ impl Runtime {
         bytes_in: u64,
         bytes_out: u64,
     ) {
-        // A smart-decided flow ran no gate or decide stage: attributing it to
-        // an entry or to a stage default would be a lie, so both maps are
+        // A smart- or tick-decided flow ran no gate or decide stage: attributing
+        // it to an entry or to a stage default would be a lie, so both maps are
         // skipped entirely. Its own bucket below is the only attribution.
-        if trace.smart.is_none() {
+        if trace.smart.is_none() && trace.tick.is_none() {
             {
                 let mut map = self.counters.lock().unwrap_or_else(|e| e.into_inner());
                 for (stage, entry) in &trace.visited {
@@ -120,10 +135,22 @@ impl Runtime {
                 Decision::Block => {}
             }
         }
+        if let Some(tick) = &trace.tick {
+            let mut bucket = self.tick.lock().unwrap_or_else(|e| e.into_inner());
+            bucket.total += 1;
+            match tick.decision {
+                Decision::Tunnel(_) => bucket.tunnel += 1,
+                Decision::Direct => bucket.direct += 1,
+                // A blocked tick has no route to attribute; count the total only.
+                Decision::Block => {}
+            }
+        }
         // "Unmatched" means the flow was not decided by an entry; a whitelist
         // that lets a flow fall through to a stage default counts as unmatched.
-        // A smart flow is not unmatched: it was decided, just not by a stage.
+        // A smart or tick flow is not unmatched: it was decided, just not by a
+        // stage.
         if trace.smart.is_none()
+            && trace.tick.is_none()
             && trace
                 .visited
                 .last()
@@ -149,6 +176,7 @@ impl Runtime {
             steps: trace.steps.clone(),
             decision: trace.decision.clone(),
             smart: trace.smart.clone(),
+            tick: trace.tick.clone(),
             bytes_in,
             bytes_out,
         });
@@ -181,6 +209,12 @@ impl Runtime {
     /// `unmatched` and never in a stage/entry counter.
     pub fn smart(&self) -> SmartCounters {
         *self.smart.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Agent Tick-decided flows by route. These are also in `totals`, but never
+    /// in `unmatched`, the smart bucket or a stage/entry counter.
+    pub fn tick_counters(&self) -> TickCounters {
+        *self.tick.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `(arrived, left)` per stage.
@@ -221,6 +255,7 @@ mod tests {
             decision: Decision::Direct,
             visited,
             smart: None,
+            tick: None,
         }
     }
 
@@ -260,6 +295,7 @@ mod decision_tests {
             decision: d,
             visited,
             smart: None,
+            tick: None,
         }
     }
 
@@ -304,6 +340,7 @@ mod smart_tests {
             // No gate or decide stage ran.
             visited: Vec::new(),
             smart: Some(SmartRoute { entry, decision }),
+            tick: None,
         }
     }
 
@@ -359,6 +396,7 @@ mod smart_tests {
             decision: Decision::Tunnel(0),
             visited: vec![(0, None), (1, None), (2, Some(0))],
             smart: None,
+            tick: None,
         };
         rt.record(&normal, "a", "b", 1, 10, 20);
 
@@ -380,11 +418,125 @@ mod smart_tests {
                 decision: Decision::Direct,
                 visited: vec![(0, None), (1, None), (2, None)],
                 smart: None,
+                tick: None,
             };
             rt.record(&normal, "a", "b", 1, 0, 0);
         }
         assert_eq!(rt.smart(), SmartCounters::default());
         assert_eq!(rt.totals().0.hits, 3);
         assert_eq!(rt.totals().1.hits, 3);
+    }
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::*;
+    use crate::pipeline::{Decision, TickRoute};
+
+    fn tick(mode: &str, decision: Decision) -> crate::pipeline::Trace {
+        crate::pipeline::Trace {
+            steps: vec!["Agent Tick".into()],
+            decision: decision.clone(),
+            visited: Vec::new(),
+            smart: None,
+            tick: Some(TickRoute {
+                mode: mode.into(),
+                decision,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_tick_trace_is_not_unmatched_or_smart() {
+        let rt = Runtime::default();
+        rt.record(
+            &tick("ip", Decision::Direct),
+            "unknown",
+            "203.0.113.9:443",
+            1,
+            0,
+            0,
+        );
+        assert_eq!(rt.kinds()[1], 1, "the decision bucket still moves");
+        assert_eq!(rt.totals().1.hits, 0, "a tick is decided, not unmatched");
+        assert_eq!(rt.smart(), SmartCounters::default(), "not a smart hit");
+        assert_eq!(
+            rt.tick_counters(),
+            TickCounters {
+                total: 1,
+                direct: 1,
+                tunnel: 0
+            }
+        );
+        assert_eq!(rt.totals().0.hits, 1, "still a real connection");
+        assert_eq!(rt.stage_counts(), [(0, 0); 3], "no stage ran");
+        for stage in 0..3 {
+            for entry in 0..4 {
+                assert!(rt.entry(stage, entry).is_none(), "stage {stage} entry {entry}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tunnel_tick_lands_in_the_tunnel_bucket() {
+        let rt = Runtime::default();
+        rt.record(
+            &tick("tunnel", Decision::Tunnel(2)),
+            "unknown",
+            "example.com:443",
+            1,
+            10,
+            20,
+        );
+        assert_eq!(rt.kinds(), [1, 0, 0]);
+        assert_eq!(rt.tick_counters().tunnel, 1);
+        assert_eq!(rt.tick_counters().direct, 0);
+        assert_eq!(rt.totals().0.bytes_out, 20);
+    }
+
+    #[test]
+    fn a_tick_row_carries_its_route_in_the_ring() {
+        let rt = Runtime::default();
+        rt.record(
+            &tick("ip", Decision::Direct),
+            "unknown",
+            "203.0.113.9:443",
+            1,
+            0,
+            0,
+        );
+        let rows = rt.traces(10);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].refs.is_empty());
+        assert_eq!(rows[0].smart, None);
+        assert_eq!(
+            rows[0].tick,
+            Some(TickRoute {
+                mode: "ip".into(),
+                decision: Decision::Direct
+            })
+        );
+    }
+
+    #[test]
+    fn a_block_tick_counts_in_total_only() {
+        let rt = Runtime::default();
+        rt.record(
+            &tick("tunnel", Decision::Block),
+            "unknown",
+            "example.com:443",
+            1,
+            0,
+            0,
+        );
+        assert_eq!(rt.kinds(), [0, 0, 1]);
+        assert_eq!(
+            rt.tick_counters(),
+            TickCounters {
+                total: 1,
+                direct: 0,
+                tunnel: 0
+            }
+        );
     }
 }

@@ -62,6 +62,11 @@ pub struct Trace {
     /// attributed, so accounting keeps it out of the stage counters and the
     /// "unmatched" bucket while still showing the row.
     pub smart: Option<SmartRoute>,
+    /// Set when an Agent Tick decided the flow before the pipeline ran. A tick
+    /// trace has no gate/decide attribution to give: `visited` is empty and
+    /// `smart` stays `None`, so accounting keeps it out of the stage counters,
+    /// the "unmatched" bucket and the smart bucket while still showing the row.
+    pub tick: Option<TickRoute>,
 }
 
 /// Attribution for a smart decision: the snapshot entry that matched and the
@@ -70,6 +75,15 @@ pub struct Trace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmartRoute {
     pub entry: usize,
+    pub decision: Decision,
+}
+
+/// Attribution for an Agent Tick decision: the mode that was installed and the
+/// route it produced. A tick is not a smart hit and ran no pipeline stage, so
+/// this is the only place its decision can be accounted from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickRoute {
+    pub mode: String,
     pub decision: Decision,
 }
 
@@ -157,14 +171,14 @@ impl Pipeline {
         visited.push((0, i1));
         if let Some(d) = d1 {
             steps.push(format!("结束 → {d:?}"));
-            return Trace { steps, decision: d, visited, smart: None };
+            return Trace { steps, decision: d, visited, smart: None, tick: None };
         }
 
         let (i2, d2) = self.second.check(ctx, &mut steps, &self.miss);
         visited.push((1, i2));
         if let Some(d) = d2 {
             steps.push(format!("结束 → {d:?}"));
-            return Trace { steps, decision: d, visited, smart: None };
+            return Trace { steps, decision: d, visited, smart: None, tick: None };
         }
 
         let hit = self
@@ -187,7 +201,7 @@ impl Pipeline {
         };
         visited.push((2, hit));
         steps.push(format!("结束 → {decision:?}"));
-        Trace { steps, decision, visited, smart: None }
+        Trace { steps, decision, visited, smart: None, tick: None }
     }
 
     /// Stage 3 alone: the access list and its `default`, no gate and no `miss`.
@@ -222,6 +236,9 @@ impl Pipeline {
             decision,
             visited: Vec::new(),
             smart: None,
+            // A tick caller fills this in after stage 3 answers; a plain
+            // smart-routed flow must never look like a tick.
+            tick: None,
         }
     }
 }

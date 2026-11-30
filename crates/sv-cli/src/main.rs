@@ -1959,6 +1959,11 @@ impl Dashboard for EngineState {
                     "smart": t.smart.as_ref().map(|s| json!({
                         "entry": s.entry, "decision": label(&s.decision),
                     })),
+                    // Present when an Agent Tick decided the flow before the
+                    // pipeline; such rows have empty refs and no smart entry.
+                    "tick": t.tick.as_ref().map(|r| json!({
+                        "mode": r.mode, "decision": label(&r.decision),
+                    })),
                     "bytesIn": t.bytes_in, "bytesOut": t.bytes_out,
                 })
             })
@@ -1985,6 +1990,7 @@ impl Dashboard for EngineState {
             .collect();
         let kinds = self.runtime.kinds();
         let smart = self.runtime.smart();
+        let tick = self.runtime.tick_counters();
         json!({
             "entries": entries,
             "stages": stages,
@@ -2001,6 +2007,10 @@ impl Dashboard for EngineState {
             "smart_hits": {"total": smart.total, "direct": smart.direct,
                            "tunnel": smart.tunnel,
                            "domain_unknown": sv_net::smart::domain_unknown()},
+            // Agent Tick flows are also in totals/kinds and the ring, but
+            // never in `entries`/`stages`/`unmatched`/`smart_hits`.
+            "tick_hits": {"total": tick.total, "direct": tick.direct,
+                          "tunnel": tick.tunnel},
             "traces": traces,
         })
     }

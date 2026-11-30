@@ -53,6 +53,9 @@ pub(crate) fn resolve_action(
 /// `Runtime::record` counts, so a flow that never opened a tunnel is not
 /// booked as one.
 ///
+/// The same rewrite is applied to a smart or tick attribution carried by the
+/// trace, so their buckets report the route the flow actually took.
+///
 /// Every data path calls this the moment `resolve_action` answers `Direct` to a
 /// `Tunnel` decision — the Windows relay and the macOS one log and count the
 /// degradation with the same two lines, so the report of one machine cannot
@@ -64,6 +67,9 @@ pub(crate) fn degrade_to_direct(trace: &mut sv_rules::pipeline::Trace) {
     trace.decision = sv_rules::pipeline::Decision::Direct;
     if let Some(smart) = trace.smart.as_mut() {
         smart.decision = sv_rules::pipeline::Decision::Direct;
+    }
+    if let Some(tick) = trace.tick.as_mut() {
+        tick.decision = sv_rules::pipeline::Decision::Direct;
     }
 }
 
@@ -141,6 +147,7 @@ pub(crate) fn route_flow(
                 entry: hit.entry,
                 decision,
             }),
+            tick: None,
         };
     }
     let mut trace = eval_decide();
@@ -543,6 +550,7 @@ mod smart_flow_tests {
                 entry: 0,
                 decision: sv_rules::pipeline::Decision::Direct,
             }),
+            tick: None,
         };
         let mut trace = direct_trace();
         assert_eq!(
@@ -615,6 +623,7 @@ mod smart_flow_tests {
             decision: sv_rules::pipeline::Decision::Tunnel(0),
             visited: vec![(0, None), (1, None), (2, Some(0))],
             smart: None,
+            tick: None,
         }
     }
 
@@ -626,7 +635,57 @@ mod smart_flow_tests {
             decision: sv_rules::pipeline::Decision::Tunnel(0),
             visited: Vec::new(),
             smart: None,
+            tick: None,
         }
+    }
+
+    /// A tick is set by its caller, never by the shared pipeline helpers: a
+    /// normal or smart-routed flow must not leak into the tick bucket.
+    #[test]
+    fn pipeline_and_smart_traces_carry_no_tick_attribution() {
+        let pipeline = sv_rules::pipeline::parse(
+            "[gate] a\nmode: blacklist\n[gate] b\nmode: blacklist\n\
+             [decide] c\ndefault: direct\n",
+        )
+        .expect("parses");
+        let ctx = sv_rules::FlowCtx::default();
+        assert!(pipeline.eval(&ctx).tick.is_none(), "the gates are not a tick");
+        assert!(
+            pipeline.eval_decide(&ctx).tick.is_none(),
+            "stage 3 alone is not a tick"
+        );
+        let hit = crate::smart::hit(&model("example.com", State::ForceV4), "example.com")
+            .expect("a managed domain matches");
+        let trace = route_flow(
+            Some(hit),
+            || panic!("a direct smart hit must not evaluate the pipeline"),
+            || panic!("a direct smart hit must not evaluate stage 3"),
+        );
+        assert!(trace.tick.is_none(), "a smart hit is not a tick");
+    }
+
+    /// A tunnel tick whose group cannot be dialled leaves directly. Its tick
+    /// bucket must say direct as well, or the panel books a route that never
+    /// opened a tunnel.
+    #[test]
+    fn a_degraded_tunnel_tick_is_recorded_as_direct() {
+        let mut trace = sv_rules::pipeline::Trace {
+            steps: vec![],
+            decision: sv_rules::pipeline::Decision::Tunnel(0),
+            visited: Vec::new(),
+            smart: None,
+            tick: Some(sv_rules::pipeline::TickRoute {
+                mode: "tunnel".into(),
+                decision: sv_rules::pipeline::Decision::Tunnel(0),
+            }),
+        };
+        degrade_to_direct(&mut trace);
+        assert_eq!(trace.decision, sv_rules::pipeline::Decision::Direct);
+        assert_eq!(
+            trace.tick.expect("the tick attribution survives").decision,
+            sv_rules::pipeline::Decision::Direct,
+            "the tick bucket reports the route actually taken"
+        );
     }
 
     /// A tunnel-state hit runs stage 3 only: the full pipeline (gates first)
@@ -1013,6 +1072,7 @@ mod record_tests {
                 decision: sv_rules::pipeline::Decision::Tunnel(0),
                 visited: vec![(2, Some(0))],
                 smart: None,
+                tick: None,
             },
             "203.0.113.9:443",
             1,
@@ -1049,6 +1109,7 @@ mod record_tests {
                     entry: 0,
                     decision: sv_rules::pipeline::Decision::Tunnel(0),
                 }),
+                tick: None,
             },
             "203.0.113.10:443",
             1,

@@ -7320,6 +7320,7 @@ default            192.0.2.1        UGScg                 en0       \n\
                 decision: sv_rules::pipeline::Decision::Direct,
                 visited: vec![(0, None), (1, None)],
                 smart: None,
+                tick: None,
             };
             direct_leg(
                 client,
@@ -7409,6 +7410,7 @@ default            192.0.2.1        UGScg                 en0       \n\
                 decision: sv_rules::pipeline::Decision::Tunnel(0),
                 visited: vec![(2, Some(0))],
                 smart: None,
+                tick: None,
             };
             tunnel_leg(
                 client,
@@ -7728,7 +7730,7 @@ default            192.0.2.1        UGScg                 en0       \n\
         let _state = state_lock(); let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let dial = listener.local_addr().unwrap();
         let echo = tokio::spawn(async move { let (stream, _) = listener.accept().await.unwrap(); let (mut r, mut w) = stream.into_split(); tokio::io::copy(&mut r, &mut w).await.unwrap(); });
         let (client, mut app) = tokio::io::duplex(1024); let target: SocketAddr = "203.0.113.77:443".parse().unwrap(); let base = crate::live::totals();
-        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Direct, visited: vec![], smart: None }; direct_leg(client, target, dial, real_direct_setup, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
+        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Direct, visited: vec![], smart: None, tick: None }; direct_leg(client, target, dial, real_direct_setup, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
         app.write_all(b"ping").await.unwrap(); let mut got = [0; 4]; app.read_exact(&mut got).await.unwrap(); assert_eq!(&got, b"ping");
         let row = row_for(&target.to_string()).await; assert_eq!((row.via, row.state, row.outcome), ("direct", "open", "open")); assert!(row.dial_ms.is_some());
         assert_eq!((crate::live::totals().0 - base.0, crate::live::totals().1 - base.1), (4, 4)); drop(app); assert_eq!(leg.await.unwrap(), (4, 4)); assert_eq!(crate::live::totals(), base);
@@ -7740,7 +7742,7 @@ default            192.0.2.1        UGScg                 en0       \n\
         let _groups = GroupsGuard::install(vec![crate::groups::Cfg { id: "fake".into(), members: vec![node.name.clone()], ..Default::default() }]); let nodes = vec![node.clone()];
         let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap()); let target: SocketAddr = "203.0.113.78:443".parse().unwrap(); let (client, app) = tokio::io::duplex(1024);
         let base = crate::live::totals(); let health_before = crate::health::snapshot();
-        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Tunnel(0), visited: vec![], smart: None }; tunnel_leg(client, target, 0, &nodes, capture, None, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
+        let leg = tokio::spawn(async move { let mut trace = sv_rules::pipeline::Trace { steps: vec![], decision: sv_rules::pipeline::Decision::Tunnel(0), visited: vec![], smart: None, tick: None }; tunnel_leg(client, target, 0, &nodes, capture, None, None, None, "A", Instant::now(), &mut trace, Arc::new(Shared::default())).await });
         let row = row_for(&target.to_string()).await; assert_eq!((row.via, row.state), ("node", "open")); assert!(crate::live::totals().1 > base.1);
         drop(app); let (from_client, to_client) = leg.await.unwrap(); assert_eq!(from_client, 0); assert!(to_client > 0); assert_eq!(crate::live::totals(), base);
         let health_after = crate::health::snapshot(); let sample = health_after.get(&node.name).expect("dial health sample"); let before = health_before.get(&node.name);
@@ -7926,6 +7928,7 @@ default            192.0.2.1        UGScg                 en0       \n\
             decision: sv_rules::pipeline::Decision::Direct,
             visited: vec![],
             smart: None,
+            tick: None,
         };
         let refused: DirectSetup = |_socket| Err("test seam: from_std".to_string());
         let carried = direct_leg(
@@ -7999,6 +8002,7 @@ default            192.0.2.1        UGScg                 en0       \n\
             decision: sv_rules::pipeline::Decision::Direct,
             visited: vec![],
             smart: None,
+            tick: None,
         };
         let t_flow = Instant::now();
         let t_dial = Instant::now();
