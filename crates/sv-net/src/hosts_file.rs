@@ -57,7 +57,21 @@ pub struct Outcome {
     pub skipped: Vec<SkippedPin>,
     pub warnings: Vec<PinWarning>,
     pub written_pins: Vec<WrittenPin>,
+    /// The "do not dial this family" records of a single-family row. macOS only:
+    /// Windows hosts take the whole name, so it never writes one.
+    #[cfg(target_os = "macos")]
+    pub blackholes: Vec<Blackhole>,
     pub error: Option<String>,
+}
+
+/// One unspecified-address record: the family the row forbids.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blackhole {
+    pub domain: String,
+    pub ip: String,
+    /// `v4` for a `0.0.0.0` record (the name may not use IPv4), `v6` for `::`.
+    pub family: String,
 }
 
 /// Applies the full desired pin set. Empty `requests` removes our section.
@@ -335,6 +349,8 @@ where
                 skipped,
                 warnings: Vec::new(),
                 written_pins,
+                #[cfg(target_os = "macos")]
+                blackholes: scan_blackholes(&desired),
                 error: None,
             },
             &flush,
@@ -379,8 +395,46 @@ where
         skipped,
         warnings: Vec::new(),
         written_pins,
+        #[cfg(target_os = "macos")]
+        blackholes: scan_blackholes(desired),
         error: flush_error.map(|why| format!("hosts written, DNS cache flush failed: {why}")),
     }
+}
+
+/// The unspecified-address records in the managed section. macOS only: no other
+/// platform writes one.
+#[cfg(target_os = "macos")]
+fn scan_blackholes(text: &str) -> Vec<Blackhole> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line == sv_smart::START_MARKER {
+            inside = true;
+            continue;
+        }
+        if line == sv_smart::END_MARKER {
+            break;
+        }
+        if !inside {
+            continue;
+        }
+        let mut parts = line.splitn(2, '\t');
+        if let (Some(ip), Some(name)) = (parts.next(), parts.next()) {
+            let family = match ip.trim() {
+                "::" => "v6",
+                "0.0.0.0" => "v4",
+                _ => continue,
+            };
+            if !name.is_empty() {
+                out.push(Blackhole {
+                    domain: name.to_string(),
+                    ip: ip.trim().to_string(),
+                    family: family.to_string(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The records present in the managed section after a successful write,
@@ -401,7 +455,10 @@ fn scan_written_pins(text: &str) -> Vec<WrittenPin> {
         }
         let mut parts = line.splitn(2, '\t');
         if let (Some(ip), Some(name)) = (parts.next(), parts.next()) {
-            if !ip.is_empty() && !name.is_empty() {
+            // The unspecified address is a deliberate "do not dial" record, not
+            // an address the row chose.
+            let blackhole = matches!(ip.trim(), "::" | "0.0.0.0");
+            if !ip.is_empty() && !name.is_empty() && !blackhole {
                 out.push(WrittenPin {
                     domain: name.to_string(),
                     ip: ip.to_string(),
@@ -847,6 +904,39 @@ mod tests {
         let again = apply_at(&path, &[pin("a.example.com", "203.0.113.9")], no_flush);
         assert_eq!(first.written_pins, again.written_pins);
         assert_eq!(again.written_pins[0].ip, "203.0.113.9");
+    }
+
+    /// macOS publishes a "do not dial this family" record beside a single-family
+    /// pin. It is written into the same managed section, reported on its own, and
+    /// gone as soon as the row allows both families again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_blackhole_is_written_reported_and_removed_with_its_row() {
+        let path = temp_path("blackhole");
+        std::fs::write(&path, "127.0.0.1 localhost\n10.0.0.9 keep.example\n").unwrap();
+        let v4 = pin("a.example.com", "203.0.113.9");
+        let hole = pin("a.example.com", "::");
+
+        let first = apply_at(&path, &[v4.clone(), hole], no_flush);
+        assert!(first.applied, "{first:?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("203.0.113.9\ta.example.com"), "{text}");
+        assert!(text.contains("::\ta.example.com"), "{text}");
+        assert!(text.contains("10.0.0.9 keep.example"), "user lines stay: {text}");
+        assert_eq!(first.written_pins.len(), 1, "the pin only: {first:?}");
+        assert_eq!(first.blackholes.len(), 1, "{first:?}");
+        assert_eq!(first.blackholes[0].domain, "a.example.com");
+        assert_eq!(first.blackholes[0].ip, "::");
+        assert_eq!(first.blackholes[0].family, "v6");
+
+        // The row allows both families now: the record has to disappear.
+        let second = apply_at(&path, &[v4], no_flush);
+        assert!(second.applied, "{second:?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("::\ta.example.com"), "blackhole removed: {text}");
+        assert!(text.contains("203.0.113.9\ta.example.com"), "{text}");
+        assert!(text.contains("10.0.0.9 keep.example"), "{text}");
+        assert!(second.blackholes.is_empty(), "{second:?}");
     }
 
     #[test]

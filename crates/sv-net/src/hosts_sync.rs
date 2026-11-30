@@ -149,10 +149,42 @@ where
             skip(&mut plan, &domain.domain, INVALID_NAME);
             continue;
         }
+        let names_for_blackhole = names.clone();
         plan.requests.push(PinRequest {
             names,
             ips: vec![ip.trim().to_string()],
-        });
+        });        // macOS merges /etc/hosts per record type: an A pin beside a DNS AAAA
+        // still sends clients over IPv6, where a v4-only row's family gate
+        // refuses every flow instead of carrying it. So a row that allows one
+        // family also publishes the unspecified address of the other: the
+        // kernel refuses it at once and the client falls back to the address
+        // the row does allow. Windows hosts take the whole name instead, so the
+        // record is written there only by this macOS branch.
+        #[cfg(target_os = "macos")]
+        {
+            let exits = domain.exit_set();
+            let families = &exits.families;
+            let pin_family = ip.trim().parse::<IpAddr>().ok().map(|address| match address {
+                IpAddr::V4(_) => sv_smart::Family::V4,
+                IpAddr::V6(_) => sv_smart::Family::V6,
+            });
+            let single = families.len() == 1;
+            if single
+                && !exits.tunnel
+                && domain.state != State::Tunnel
+                && pin_family == Some(families[0])
+            {
+                let hole = match families[0] {
+                    sv_smart::Family::V4 => "::",
+                    sv_smart::Family::V6 => "0.0.0.0",
+                };
+                plan.requests.push(PinRequest {
+                    names: names_for_blackhole,
+                    ips: vec![hole.to_string()],
+                });
+            }
+        }
+
     }
     plan
 }
@@ -698,6 +730,107 @@ mod tests {
         let mut round = probe((Sample::Failed, Some(ip), None), (Sample::NotMeasured, None, None));
         round.v4.tcp_ms = Some(5);
         round
+    }
+
+    /// Windows hosts take the whole name, so a single-family row must not grow
+    /// a blackhole there: the writer stays exactly as it was.
+    #[cfg(windows)]
+    #[test]
+    fn windows_publishes_no_blackhole_record() {
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
+        let plan = plan(Some(&snapshot(vec![entry])), |_| None);
+        let ips: Vec<&str> = plan
+            .requests
+            .iter()
+            .flat_map(|request| request.ips.iter().map(String::as_str))
+            .collect();
+        assert_eq!(ips, ["203.0.113.9"], "no unspecified-address record");
+    }
+
+    /// A row that allows one family also publishes the unspecified address of
+    /// the other: on macOS hosts merge per record type, so an A pin alone still
+    /// lets the resolver hand out a DNS AAAA the family gate will refuse.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_v4_only_row_publishes_a_blackhole_aaaa() {
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
+        let plan = plan(Some(&snapshot(vec![entry])), |_| None);
+        let ips: Vec<&str> = plan
+            .requests
+            .iter()
+            .flat_map(|request| request.ips.iter().map(String::as_str))
+            .collect();
+        assert_eq!(ips, ["203.0.113.9", "::"], "the pin, then the blackhole");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_v6_only_row_publishes_a_blackhole_a() {
+        let mut entry = domain(State::Free, false, Some("2001:db8::9"));
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V6], false));
+        entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
+        let plan = plan(Some(&snapshot(vec![entry])), |_| None);
+        let ips: Vec<&str> = plan
+            .requests
+            .iter()
+            .flat_map(|request| request.ips.iter().map(String::as_str))
+            .collect();
+        assert_eq!(ips, ["2001:db8::9", "0.0.0.0"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dual_family_row_never_publishes_a_blackhole() {
+        // Even when the row's state forces v4 for this round, the exit set
+        // allows v6: a v6 client is a whole-family decision, not this round's.
+        let mut entry = domain(State::ForceV4, false, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(
+            vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            false,
+        ));
+        let plan = plan(Some(&snapshot(vec![entry])), |_| None);
+        let ips: Vec<&str> = plan
+            .requests
+            .iter()
+            .flat_map(|request| request.ips.iter().map(String::as_str))
+            .collect();
+        assert_eq!(ips, ["203.0.113.9"], "only the pin");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tunnel_or_unpinned_row_publishes_no_blackhole() {
+        let mut tunnel = domain(State::Free, false, Some("203.0.113.9"));
+        tunnel.exits = Some(sv_smart::Exits::new(vec![], true));
+        assert!(plan(Some(&snapshot(vec![tunnel])), |_| None).requests.is_empty());
+
+        let mut tunnelled = domain(State::Tunnel, false, Some("203.0.113.9"));
+        tunnelled.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        assert!(plan(Some(&snapshot(vec![tunnelled])), |_| None).requests.is_empty());
+
+        let mut unpinned = domain(State::Free, false, None);
+        unpinned.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
+        assert!(plan(Some(&snapshot(vec![unpinned])), |_| None).requests.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_alias_gets_the_blackhole_too() {
+        let mut entry = domain(State::Free, false, Some("203.0.113.9"));
+        entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
+        entry.aliases = vec!["alias.example.com".into()];
+        let plan = plan(Some(&snapshot(vec![entry])), |_| None);
+        let hole = plan
+            .requests
+            .iter()
+            .find(|request| request.ips == vec!["::".to_string()])
+            .expect("a blackhole request");
+        assert_eq!(
+            hole.names,
+            ["example.com".to_string(), "alias.example.com".to_string()]
+        );
     }
 
     #[test]

@@ -1574,19 +1574,29 @@ async fn smart(
         .iter()
         .map(|p| serde_json::json!({"domain": p.domain, "ip": p.ip}))
         .collect();
-    out.insert(
-        "hosts".into(),
-        serde_json::json!({
-            "applied": hosts.applied,
-            "written": hosts.written,
-            "conflicts": hosts.conflicts,
-            "skipped": skipped,
-            "warnings": warnings,
-            "written_pins": written_pins,
-            "pending": sv_net::hosts_sync::pending_retry(),
-            "error": hosts.error,
-        }),
-    );
+    let mut hosts_json = serde_json::json!({
+        "applied": hosts.applied,
+        "written": hosts.written,
+        "conflicts": hosts.conflicts,
+        "skipped": skipped,
+        "warnings": warnings,
+        "written_pins": written_pins,
+        "pending": sv_net::hosts_sync::pending_retry(),
+        "error": hosts.error,
+    });
+    // macOS publishes a "do not dial this family" record beside a single-family
+    // pin; it is reported on its own so `written_pins` stays the set of addresses
+    // the rows chose. Windows never writes one and keeps the older shape.
+    #[cfg(target_os = "macos")]
+    {
+        let blackholes: Vec<Value> = hosts
+            .blackholes
+            .iter()
+            .map(|b| serde_json::json!({"domain": b.domain, "ip": b.ip, "family": b.family}))
+            .collect();
+        hosts_json["blackholes"] = serde_json::json!(blackholes);
+    }
+    out.insert("hosts".into(), hosts_json);
 
     if !out.contains_key("enabled") {
         let enabled = out
