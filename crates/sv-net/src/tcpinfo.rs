@@ -1,10 +1,12 @@
-//! Windows TCP_INFO_v0 sampling. The relay is the TCP endpoint, so this is
-//! the only honest source of upstream RTT/retransmit/in-flight numbers.
+//! Per-socket TCP telemetry for the forwarding layer's real upstream socket.
+//! Windows reads `TCP_INFO_v0`; macOS reads `TCP_CONNECTION_INFO`.
 
 use std::io;
 
 #[cfg(windows)]
-use std::os::windows::io::RawSocket;
+pub use std::os::windows::io::RawSocket;
+#[cfg(target_os = "macos")]
+pub use std::os::fd::RawFd as RawSocket;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TcpSample {
@@ -12,7 +14,7 @@ pub struct TcpSample {
     pub rtt_us: u32,
     pub bytes_in_flight: u32,
     pub bytes_retrans: u64,
-    pub timeout_episodes: u64,
+    pub timeout_episodes: Option<u64>,
     pub bytes_in: u64,
     pub bytes_out: u64,
 }
@@ -21,7 +23,13 @@ pub trait TcpInfoSource: Send + Sync {
     fn sample(&self, socket: RawSocket) -> io::Result<TcpSample>;
 }
 
+#[cfg(windows)]
 pub struct WindowsTcpInfo;
+
+/// macOS `TCP_CONNECTION_INFO` sampler. Its state numbering and byte-based
+/// retransmission threshold match the shared watchdog's Windows contract.
+#[cfg(target_os = "macos")]
+pub struct MacTcpInfo;
 
 /// TCPSTATE_ESTABLISHED is 4 in the Windows enum.
 pub fn established(sample: &TcpSample) -> bool {
@@ -75,10 +83,232 @@ impl TcpInfoSource for WindowsTcpInfo {
             rtt_us: info.RttUs,
             bytes_in_flight: info.BytesInFlight,
             bytes_retrans: info.BytesRetrans as u64,
-            timeout_episodes: info.TimeoutEpisodes as u64,
             bytes_in: info.BytesIn,
             bytes_out: info.BytesOut,
+            timeout_episodes: Some(info.TimeoutEpisodes as u64),
         })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{MacTcpInfo, RawSocket, TcpInfoSource, TcpSample};
+    use std::io;
+    use std::mem::size_of;
+
+    /// `struct tcp_connection_info` from `<netinet/tcp.h>`, mirrored field for
+    /// field. `pad1` and the TFO bitfield storage are named so every following
+    /// offset is checked, not merely the fields this sampler happens to read.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct TcpConnectionInfo {
+        tcpi_state: u8,
+        tcpi_snd_wscale: u8,
+        tcpi_rcv_wscale: u8,
+        pad1: u8,
+        tcpi_options: u32,
+        tcpi_flags: u32,
+        tcpi_rto: u32,
+        tcpi_maxseg: u32,
+        tcpi_snd_ssthresh: u32,
+        tcpi_snd_cwnd: u32,
+        tcpi_snd_wnd: u32,
+        tcpi_snd_sbbytes: u32,
+        tcpi_rcv_wnd: u32,
+        tcpi_rttcur: u32,
+        tcpi_srtt: u32,
+        tcpi_rttvar: u32,
+        tcpi_tfo: u32,
+        tcpi_txpackets: u64,
+        tcpi_txbytes: u64,
+        tcpi_txretransmitbytes: u64,
+        tcpi_rxpackets: u64,
+        tcpi_rxbytes: u64,
+        tcpi_rxoutoforderbytes: u64,
+        tcpi_txretransmitpackets: u64,
+    }
+
+    fn convert(info: &TcpConnectionInfo) -> TcpSample {
+        TcpSample {
+            // TCPS_ESTABLISHED is 4 on both Darwin and Windows.
+            state: u32::from(info.tcpi_state),
+            // Darwin's smoothed RTT is whole milliseconds.
+            rtt_us: info.tcpi_srtt.saturating_mul(1000),
+            bytes_in_flight: info.tcpi_snd_sbbytes,
+            bytes_retrans: info.tcpi_txretransmitbytes,
+            // Darwin exposes no cumulative timeout-episode counter.
+            timeout_episodes: None,
+            bytes_in: info.tcpi_rxbytes,
+            bytes_out: info.tcpi_txbytes,
+        }
+    }
+
+    impl TcpInfoSource for MacTcpInfo {
+        fn sample(&self, socket: RawSocket) -> io::Result<TcpSample> {
+            let mut info: TcpConnectionInfo = unsafe { std::mem::zeroed() };
+            let mut len = size_of::<TcpConnectionInfo>() as libc::socklen_t;
+            // SAFETY: the kernel gets a live struct and may write at most `len`
+            // bytes into it; all mirrored fields are plain integers.
+            let rc = unsafe {
+                libc::getsockopt(
+                    socket,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_CONNECTION_INFO,
+                    (&mut info as *mut TcpConnectionInfo).cast(),
+                    &mut len,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                return if err.raw_os_error() == Some(libc::ENOPROTOOPT) {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "TCP_CONNECTION_INFO is not implemented by this kernel",
+                    ))
+                } else {
+                    Err(err)
+                };
+            }
+            if len < size_of::<TcpConnectionInfo>() as libc::socklen_t {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "TCP_CONNECTION_INFO answered with a shorter structure than this build knows",
+                ));
+            }
+            Ok(convert(&info))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::mem::offset_of;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn tcp_connection_info_layout_matches_the_sdk() {
+            // Measured with clang against this machine's
+            // /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/netinet/tcp.h.
+            assert_eq!(size_of::<TcpConnectionInfo>(), 112);
+            assert_eq!(std::mem::align_of::<TcpConnectionInfo>(), 8);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_state), 0);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_snd_wscale), 1);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_rcv_wscale), 2);
+            assert_eq!(offset_of!(TcpConnectionInfo, pad1), 3);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_options), 4);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_flags), 8);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_rto), 12);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_maxseg), 16);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_snd_ssthresh), 20);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_snd_cwnd), 24);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_snd_wnd), 28);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_snd_sbbytes), 32);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_rcv_wnd), 36);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_rttcur), 40);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_srtt), 44);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_rttvar), 48);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_tfo), 52);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_txpackets), 56);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_txbytes), 64);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_txretransmitbytes), 72);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_rxpackets), 80);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_rxbytes), 88);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_rxoutoforderbytes), 96);
+            assert_eq!(offset_of!(TcpConnectionInfo, tcpi_txretransmitpackets), 104);
+        }
+
+        #[test]
+        fn conversion_uses_retransmitted_bytes_and_keeps_absence() {
+            let mut info: TcpConnectionInfo = unsafe { std::mem::zeroed() };
+            info.tcpi_state = 4;
+            info.tcpi_srtt = 12;
+            info.tcpi_snd_sbbytes = 8_192;
+            info.tcpi_txretransmitbytes = 4_096;
+            info.tcpi_txretransmitpackets = 7;
+            info.tcpi_rxbytes = 100;
+            info.tcpi_txbytes = 200;
+            let sample = convert(&info);
+            assert_eq!(sample.state, 4);
+            assert_eq!(sample.rtt_us, 12_000);
+            assert_eq!(sample.bytes_in_flight, 8_192);
+            assert_eq!(sample.bytes_retrans, 4_096);
+            assert_eq!(sample.timeout_episodes, None);
+            assert_eq!((sample.bytes_in, sample.bytes_out), (100, 200));
+        }
+
+        #[test]
+        fn live_loopback_sampler_reports_rtt_and_growing_bytes() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut client = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+            client.set_nodelay(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut server = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "loopback accept timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("loopback accept failed: {e}"),
+                }
+            };
+            server.set_nonblocking(false).unwrap();
+            server.set_nodelay(true).unwrap();
+
+            let sampler = MacTcpInfo;
+            let sample_ready = |stream: &TcpStream| {
+                let ready_by = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match sampler.sample(stream.as_raw_fd()) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < ready_by, "TCP_CONNECTION_INFO stayed not-ready");
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        other => return other.unwrap(),
+                    }
+                }
+            };
+            let mut first = None;
+            for attempt in 0..100 {
+                client.write_all(&[attempt as u8]).unwrap();
+                let mut byte = [0; 1];
+                server.read_exact(&mut byte).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                let sample = sample_ready(&server);
+                if sample.rtt_us > 0 {
+                    first = Some(sample);
+                    break;
+                }
+            }
+            let first = first.expect("a loopback request/ack must produce a nonzero srtt");
+            let _retransmitted_bytes: u64 = first.bytes_retrans;
+
+            let request = [0x5a; 32];
+            client.write_all(&request).unwrap();
+            let mut received = [0; 32];
+            server.read_exact(&mut received).unwrap();
+            server.write_all(&request).unwrap();
+            client.read_exact(&mut received).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let second = sample_ready(&server);
+            assert!(second.rtt_us > 0);
+            assert!(second.bytes_out > first.bytes_out);
+            assert!(second.bytes_in > first.bytes_in);
+            println!(
+                "live TCP_CONNECTION_INFO: srtt={}us ({}ms), retrans_bytes={}, tx_delta={}, rx_delta={}",
+                second.rtt_us,
+                second.rtt_us / 1000,
+                second.bytes_retrans,
+                second.bytes_out - first.bytes_out,
+                second.bytes_in - first.bytes_in,
+            );
+        }
     }
 }
 
@@ -100,7 +330,7 @@ mod tests {
             rtt_us: 12_000,
             bytes_in_flight: 4096,
             bytes_retrans: 2,
-            timeout_episodes: 1,
+            timeout_episodes: Some(1),
             bytes_in: 100,
             bytes_out: 200,
         };

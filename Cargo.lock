@@ -1805,6 +1805,7 @@ name = "sv-net"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "libc",
  "netstack-smoltcp",
  "rcgen",
  "reqwest",
@@ -1814,6 +1815,7 @@ dependencies = [
  "serde_json",
  "sv-model",
  "sv-netinfo",
+ "sv-os-mac",
  "sv-out",
  "sv-rules",
  "sv-smart",
@@ -1832,7 +1834,15 @@ dependencies = [
 name = "sv-netinfo"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "sv-os-mac"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

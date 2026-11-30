@@ -129,7 +129,7 @@ impl TcpInfoSource for StuckSource {
     fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
         Ok(TcpSample {
             state: 4, rtt_us: 10_000, bytes_in_flight: 8192, bytes_retrans: 3,
-            timeout_episodes: 0, bytes_in: 100, bytes_out: 200,
+            timeout_episodes: Some(0), bytes_in: 100, bytes_out: 200,
         })
     }
 }
@@ -163,7 +163,7 @@ async fn the_guarded_copy_refreshes_the_flow_record_while_the_flow_lives() {
     let t0 = Instant::now();
     let stuck = TcpSample {
         state: 4, rtt_us: 10_000, bytes_in_flight: 8192, bytes_retrans: 3,
-        timeout_episodes: 0, bytes_in: 100, bytes_out: 200,
+        timeout_episodes: Some(0), bytes_in: 100, bytes_out: 200,
     };
     let mut watchdog = Watchdog::new(Mode::Node, 500, t0 - Duration::from_secs(120));
     watchdog.observe(&stuck, t0 - Duration::from_secs(120));
