@@ -238,27 +238,43 @@ mod tests {
     /// run the swap as root.
     #[test]
     fn only_a_helper_that_only_root_can_change_skips_authorization() {
+        // This machine's own groups, for the assertions that must not depend on
+        // which account runs the suite.
+        let admin: Option<u32> = Some(80);
+        let staff: Option<u32> = Some(20);
+        let secure = |uid: u32, gid: u32, mode: u32, is_file: bool, admin_gid| {
+            helper_secure_with(uid, gid, mode, is_file, admin_gid)
+        };
         // The shape the README installs: root:admin, group-executable only, so
         // the console user can start it and nobody else can.
-        assert!(helper_is_secure(0, 80, 0o4750, true));
-        assert!(helper_is_secure(0, 0, 0o4750, true));
-        // World-executable is refused: every account on the machine could run
-        // this as root.
-        assert!(!helper_is_secure(0, 80, 0o4755, true));
-        assert!(!helper_is_secure(0, 0, 0o4755, true));
+        assert!(secure(0, 80, 0o4750, true, admin));
+        assert!(secure(0, 0, 0o4750, true, admin));
+        // `staff` is every ordinary account; it must never be trusted.
+        assert!(!secure(0, 20, 0o4750, true, admin));
+        assert!(!secure(0, 20, 0o4750, true, None));
+        // Other-execute: every account on the machine could run this as root.
+        assert!(!secure(0, 80, 0o4755, true, admin));
+        assert!(!secure(0, 0, 0o4755, true, admin));
+        // Other-execute with other-read off is still the same hole.
+        assert!(!secure(0, 80, 0o4751, true, admin));
         // Group- or world-writable.
-        assert!(!helper_is_secure(0, 0, 0o4775, true));
-        assert!(!helper_is_secure(0, 0, 0o4757, true));
-        assert!(!helper_is_secure(0, 80, 0o4770, true));
+        assert!(!secure(0, 0, 0o4775, true, admin));
+        assert!(!secure(0, 0, 0o4757, true, admin));
+        assert!(!secure(0, 80, 0o4770, true, admin));
+        assert!(!secure(0, 80, 0o4752, true, admin));
+        // Group-execute is required: a helper only root can run is useless.
+        assert!(!secure(0, 80, 0o4700, true, admin));
         // Not root-owned, or not a regular file (a symlink, a device).
-        assert!(!helper_is_secure(501, 0, 0o4750, true));
-        assert!(!helper_is_secure(0, 0, 0o4750, false));
+        assert!(!secure(501, 0, 0o4750, true, admin));
+        assert!(!secure(0, 0, 0o4750, false, admin));
         // No bit: an ordinary helper, so the launch asks.
-        assert!(!helper_is_secure(0, 0, 0o0755, true));
+        assert!(!secure(0, 0, 0o0755, true, admin));
         // A setgid bit beside the setuid one hands a foreign group over too.
-        assert!(!helper_is_secure(0, 0, 0o6750, true));
+        assert!(!secure(0, 0, 0o6750, true, admin));
         // The bit without an execute bit is not an executable.
-        assert!(!helper_is_secure(0, 0, 0o4644, true));
+        assert!(!secure(0, 0, 0o4644, true, admin));
+        // The advertised policy on this machine: admin resolves to a gid.
+        assert!(secure(0, 80, 0o4750, true, admin));
     }
 }
 
@@ -283,24 +299,53 @@ pub fn engine_helper() -> Option<std::path::PathBuf> {
 /// account can replace - and the authorization skipped here would then run
 /// whoever's code it became, as root, with no dialog in the way.
 fn helper_is_secure(uid: u32, gid: u32, mode: u32, is_file: bool) -> bool {
-    // The group is deliberately free: the helper is installed root:admin so the
-    // console user (an admin) can execute it, and requiring gid 0 would leave
-    // only root able to start the engine - the opposite of what the setuid bit
-    // is for. What the group must not do is write the file, and no one outside
-    // root and that group may execute it at all.
-    let _ = gid;
+    helper_secure_with(uid, gid, mode, is_file, admin_group_gid())
+}
+
+/// The gid of `admin`, resolved from the group database rather than compared
+/// with a magic number: the console user is an admin, and that is the one group
+/// outside root that may execute the helper. When the group cannot be resolved,
+/// only root's own group is trusted.
+fn admin_group_gid() -> Option<u32> {
+    static ADMIN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ADMIN.get_or_init(|| {
+        let name = std::ffi::CString::new("admin").ok()?;
+        // SAFETY: `getgrnam` takes a NUL-terminated name and returns a borrowed
+        // record owned by libc; it is read immediately and never stored.
+        let group = unsafe { libc::getgrnam(name.as_ptr()) };
+        if group.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null result from `getgrnam` points at a `struct group`.
+        Some(unsafe { (*group).gr_gid })
+    })
+}
+
+/// The rule itself, with the admin gid supplied: a test states which group it
+/// means instead of inheriting this machine's.
+fn helper_secure_with(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    is_file: bool,
+    admin_gid: Option<u32>,
+) -> bool {
+    // The helper runs as root, so the only accounts that may start it are root
+    // and the admins who installed it. `staff` is every ordinary account on
+    // macOS - `root:staff 4750` would hand root to the whole machine.
+    let trusted_group = gid == 0 || admin_gid == Some(gid);
     is_file
         && uid == 0
+        && trusted_group
         // The setuid bit carries the privilege; no setgid bit sits beside it.
         && mode & 0o4000 != 0
         && mode & 0o2000 == 0
-        // No group or other write bit. The owner is root, so root's own write
-        // bit is expected and harmless.
+        // Group or other writable: the group (or anyone) could swap the file.
         && mode & 0o022 == 0
-        // And it really is an executable, not some file that picked up a bit,
-        // and not one the whole machine may start as root.
+        // Owner executes it, the group may too, and nobody outside that pair.
         && mode & 0o100 != 0
-        && mode & 0o004 == 0
+        && mode & 0o010 != 0
+        && mode & 0o001 == 0
 }
 
 /// Whether that helper is a root-owned setuid executable only root can change:
