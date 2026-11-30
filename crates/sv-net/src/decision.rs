@@ -312,6 +312,33 @@ pub(crate) fn node_blames_endpoint(
         && matches!(outcome, crate::watchdog::CopyOutcome::Done(Ok(_)))
 }
 
+/// A tunnel can carry the original hostname only when the flow revealed one.
+/// The pre-decision peek already pays for domain rules and smart rows; this
+/// rule covers the remaining case (`ANY -> tunnel` with neither) without
+/// making every direct flow wait for a ClientHello.
+pub(crate) fn needs_tunnel_domain(
+    action: &sv_rules::Action,
+    domain: Option<&str>,
+    pre_decision_peek_ran: bool,
+) -> bool {
+    matches!(action, sv_rules::Action::Proxy(_))
+        && domain.is_none()
+        && !pre_decision_peek_ran
+}
+
+/// The node gets the hostname when the flow revealed one; otherwise it gets
+/// the address the application dialled. Keeping this in one place prevents the
+/// Windows and macOS paths from drifting.
+pub(crate) fn tunnel_target(
+    domain: Option<&str>,
+    target: std::net::SocketAddr,
+) -> sv_out::Target {
+    match domain {
+        Some(name) if !name.is_empty() => sv_out::Target::Domain(name.to_string(), target.port()),
+        _ => sv_out::Target::Ip(target),
+    }
+}
+
 /// The final state, outcome and reset reason of one guarded copy.
 pub(crate) fn flow_verdict(
     outcome: &crate::watchdog::CopyOutcome,
@@ -1083,5 +1110,42 @@ mod direct_threshold_tests {
             profile: "A",
             smart: Arc::new(Smart::default()),
         });
+    }
+}
+
+#[cfg(test)]
+mod tunnel_target_tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_without_a_name_needs_a_domain_peek() {
+        assert!(needs_tunnel_domain(&sv_rules::Action::Proxy(0), None, false));
+        assert!(!needs_tunnel_domain(
+            &sv_rules::Action::Proxy(0),
+            Some("example.com"),
+            false,
+        ));
+        assert!(!needs_tunnel_domain(&sv_rules::Action::Direct, None, false));
+        assert!(!needs_tunnel_domain(&sv_rules::Action::Reject, None, false));
+        assert!(!needs_tunnel_domain(
+            &sv_rules::Action::Proxy(0),
+            None,
+            true,
+        ));
+    }
+
+    #[test]
+    fn a_tunnel_target_prefers_the_domain_and_falls_back_to_the_captured_ip() {
+        let target: std::net::SocketAddr = "203.0.113.9:443".parse().unwrap();
+        assert_eq!(
+            tunnel_target(Some("example.com"), target),
+            sv_out::Target::Domain("example.com".into(), 443)
+        );
+        assert_eq!(tunnel_target(None, target), sv_out::Target::Ip(target));
+        assert_eq!(
+            tunnel_target(Some(""), target),
+            sv_out::Target::Ip(target),
+            "an empty name is not a tunnel target"
+        );
     }
 }
