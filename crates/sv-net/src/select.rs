@@ -1079,7 +1079,6 @@ mod tests {
 
     #[test]
     fn same_endpoint_refresh_keeps_selection() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let a = node("sel-same-A", 1);
         let b = node("sel-same-B", 2);
@@ -1104,7 +1103,6 @@ mod tests {
 
     #[test]
     fn endpoint_change_resets_only_that_node() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let a = node("sel-ep-A", 0);
         let b = node("sel-ep-B", 1);
@@ -1137,7 +1135,6 @@ mod tests {
 
     #[test]
     fn revision_is_material_only() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let a = node("sel-rev-A", 1);
         let b = node("sel-rev-B", 2);
@@ -1173,7 +1170,6 @@ mod tests {
 
     #[test]
     fn snapshot_revision_changes_when_selected_changes() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let a = node("sel-sel-A", 1);
         let b = node("sel-sel-B", 2);
@@ -1194,7 +1190,6 @@ mod tests {
 
     #[test]
     fn stale_probe_round_is_discarded() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let a = node("sel-stale-A", 1);
         crate::set_live_nodes(vec![a.clone()]);
@@ -1227,7 +1222,6 @@ mod tests {
 
     #[test]
     fn reconcile_carries_evidence_across_a_unique_rename() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let old = node("sel-old-name", 1);
         install_groups(vec![Cfg {
@@ -1256,7 +1250,6 @@ mod tests {
 
     #[test]
     fn probe_skips_parked_unless_named() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let a = node("sel-probe-A", 1);
         let b = node("sel-probe-B", 2);
@@ -1287,7 +1280,6 @@ mod tests {
 
     #[test]
     fn selector_is_seeded_by_run_relay_when_unset() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         // The `tun-relay` entry never calls set_live_nodes before its first
         // flow; an empty selector must fall back to the list the relay parsed.
@@ -1303,7 +1295,6 @@ mod tests {
 
     #[test]
     fn parked_node_never_becomes_selectable_without_unpark_after_real_probe() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = guard();
         let a = node("sel-unpark-A", 1);
         crate::set_live_nodes(vec![a.clone()]);

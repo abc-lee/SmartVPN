@@ -352,7 +352,6 @@ mod tests {
 
     #[test]
     fn a_round_from_the_old_snapshot_cannot_move_the_new_profile() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         install("A", &["example.com"]);
         let old = spec_for("example.com");
@@ -366,7 +365,6 @@ mod tests {
 
     #[test]
     fn a_round_for_the_same_profile_stays_current_across_its_own_epoch() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         install("A", &["epoch-current.example"]);
         let spec = spec_for("epoch-current.example");
@@ -421,7 +419,6 @@ mod tests {
 
     #[test]
     fn one_automatic_vote_moves_each_profile_independently() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         let name = "carry.example";
 
@@ -461,7 +458,6 @@ mod tests {
     /// old one.
     #[test]
     fn the_new_profile_is_live_before_the_failure_counter_is_pruned() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         let name = "prune-order.example";
         install("A", &[name]);
@@ -516,7 +512,6 @@ mod tests {
     /// publish installed.
     #[test]
     fn a_concurrent_pipeline_swap_never_reverts_the_installed_model() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         let pipeline = pipeline();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -592,7 +587,6 @@ mod tests {
 
     #[test]
     fn activating_b_moves_both_halves_in_one_epoch() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         let _hosts = hosts_seam();
         let dir = activate_dir("round-trip");
@@ -651,7 +645,6 @@ mod tests {
     /// nor the new rules under the old profile, and the epoch moves once.
     #[test]
     fn a_reader_never_catches_a_half_swapped_pair() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         let _hosts = hosts_seam();
         let dir = activate_dir("pair");
@@ -724,7 +717,6 @@ mod tests {
     /// answer 400.
     #[test]
     fn an_unusable_target_profile_refuses_the_activation_and_leaves_the_pair_alone() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = lock();
         let _hosts = hosts_seam();
         let dir = activate_dir("refuse");

@@ -6,6 +6,9 @@
 ![Current build](https://img.shields.io/badge/current%20build-Windows%2010%2F11%20x64-blue)
 ![Status](https://img.shields.io/badge/status-beta-orange)
 
+- 适用场景：需要长时间保证外网访问能力，只把必要流量送入 VPN 通道，其他流量自动选择最优路线。例如，长期开启的 Agent，既能保证它的外网访问能力，又可以由它自己控制访问策略、排查故障。
+- 不适用场景：不差钱的，以及临时打开 VPN 访问完即关闭的。
+
 > **SmartVPN：智能 VPN。不是“连上就算成功”，而是逐条 TCP 流看传输状态：卡住、重传、假死就换路；能直连就不烧 VPN 流量，必须走隧道才用节点，节点按价格和延迟自动选。**
 >
 > TUN 接管整机路由，按应用、域名、目的地址和端口决定直连、走节点或拒绝。没有 SOCKS/HTTP 入站，应用不需要任何代理配置。当前转发 TCP，UDP 不转发。支持 Clash/Mihomo 订阅（例如快柠檬）。
@@ -54,7 +57,7 @@ SmartVPN 把**每条 TCP 业务流的传输状态**当成路由输入：
 
 ### 从源码构建
 
-需要 Rust 1.80+、Node.js（仅面板构建）和 Windows 10/11 x64。
+需要 Rust 1.80+、Node.js（仅面板构建）以及 Windows 10/11 x64 或 macOS 15+。
 
 ```powershell
 cargo build --release -p sv-cli

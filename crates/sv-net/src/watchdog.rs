@@ -7,7 +7,10 @@ use crate::live::LiveBytes;
 use crate::tcpinfo::{established, tcp_established, TcpSample};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use crate::tcpinfo::RawSocket;
+#[cfg(windows)]
+use std::os::windows::io::RawSocket;
+#[cfg(target_os = "macos")]
+use std::os::fd::RawFd as RawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1691,7 +1694,6 @@ mod tests {
     use crate::smart::RouteId;
     use crate::tcpinfo::TcpInfoSource;
     use std::net::SocketAddr;
-    use crate::tcpinfo::RawSocket;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1699,7 +1701,7 @@ mod tests {
 
     fn sample(rtt_us: u32, in_flight: u32, bytes_in: u64, bytes_out: u64) -> TcpSample {
         TcpSample { state: 4, rtt_us, bytes_in_flight: in_flight,
-            bytes_retrans: 0, timeout_episodes: None, bytes_in, bytes_out }
+            bytes_retrans: 0, timeout_episodes: Some(0), bytes_in, bytes_out }
     }
 
     #[test]
@@ -1759,7 +1761,7 @@ mod tests {
             rtt_us: 1_000,
             bytes_in_flight: 0,
             bytes_retrans: 2_000,
-            timeout_episodes: None,
+            timeout_episodes: Some(0),
             bytes_in: 100,
             bytes_out: 100,
         };
@@ -4199,7 +4201,7 @@ mod tests {
         let (g_closing, closing) = register_flow(pool_meta("pool-state5.example", "direct", 7));
         let no_rtt = TcpSample {
             state: 4, rtt_us: 0, bytes_in_flight: 0,
-            bytes_retrans: 0, timeout_episodes: None, bytes_in: 0, bytes_out: 0,
+            bytes_retrans: 0, timeout_episodes: Some(0), bytes_in: 0, bytes_out: 0,
         };
         // `TcpSample::state` is a `TCPSTATE`: 4 = ESTABLISHED, 5 = FIN_WAIT_1.
         // (`MIB_TCP_STATE`, which numbers ESTABLISHED as 5, is a different enum.)
@@ -4528,7 +4530,7 @@ mod tests {
 
         let no_rtt = TcpSample {
             state: 4, rtt_us: 0, bytes_in_flight: 0,
-            bytes_retrans: 0, timeout_episodes: None, bytes_in: 0, bytes_out: 0,
+            bytes_retrans: 0, timeout_episodes: Some(0), bytes_in: 0, bytes_out: 0,
         };
         let fin_wait = TcpSample { state: 5, rtt_us: 9_000, ..no_rtt };
         let source = SwitchSource { first: no_rtt, second: fin_wait, switched: AtomicBool::new(false) };

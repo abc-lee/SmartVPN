@@ -115,7 +115,8 @@ define_class!(
                 eprintln!("tray: no live panel to open");
                 return;
             };
-            eprintln!("tray: 打开设置 -> {url}");
+            let shown = url.split('#').next().unwrap_or(url);
+            eprintln!("tray: 打开设置 -> {shown}");
             crate::open_url(url);
         }
 

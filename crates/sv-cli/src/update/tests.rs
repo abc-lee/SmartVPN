@@ -271,7 +271,6 @@ fn a_new_process_that_will_not_start_leaves_the_old_one_in_place() {
 
 /// The install writes next to the running exe, so a marker that names anything
 /// else — an absolute path, or one that walks out — is refused outright.
-#[cfg(windows)]
 #[test]
 fn a_marker_that_walks_out_of_the_exe_directory_is_refused() {
     let root = staged_root();
