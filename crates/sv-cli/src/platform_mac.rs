@@ -238,21 +238,25 @@ mod tests {
     /// run the swap as root.
     #[test]
     fn only_a_helper_that_only_root_can_change_skips_authorization() {
-        // The shape the packaging script installs.
-        assert!(helper_is_secure(0, 0, 0o4755, true));
+        // The shape the README installs: root:admin, group-executable only, so
+        // the console user can start it and nobody else can.
+        assert!(helper_is_secure(0, 80, 0o4750, true));
         assert!(helper_is_secure(0, 0, 0o4750, true));
+        // World-executable is refused: every account on the machine could run
+        // this as root.
+        assert!(!helper_is_secure(0, 80, 0o4755, true));
+        assert!(!helper_is_secure(0, 0, 0o4755, true));
         // Group- or world-writable.
         assert!(!helper_is_secure(0, 0, 0o4775, true));
         assert!(!helper_is_secure(0, 0, 0o4757, true));
-        // Root-owned but somebody else's group.
-        assert!(!helper_is_secure(0, 80, 0o4755, true));
+        assert!(!helper_is_secure(0, 80, 0o4770, true));
         // Not root-owned, or not a regular file (a symlink, a device).
-        assert!(!helper_is_secure(501, 0, 0o4755, true));
-        assert!(!helper_is_secure(0, 0, 0o4755, false));
+        assert!(!helper_is_secure(501, 0, 0o4750, true));
+        assert!(!helper_is_secure(0, 0, 0o4750, false));
         // No bit: an ordinary helper, so the launch asks.
         assert!(!helper_is_secure(0, 0, 0o0755, true));
         // A setgid bit beside the setuid one hands a foreign group over too.
-        assert!(!helper_is_secure(0, 0, 0o6755, true));
+        assert!(!helper_is_secure(0, 0, 0o6750, true));
         // The bit without an execute bit is not an executable.
         assert!(!helper_is_secure(0, 0, 0o4644, true));
     }
@@ -279,17 +283,24 @@ pub fn engine_helper() -> Option<std::path::PathBuf> {
 /// account can replace - and the authorization skipped here would then run
 /// whoever's code it became, as root, with no dialog in the way.
 fn helper_is_secure(uid: u32, gid: u32, mode: u32, is_file: bool) -> bool {
+    // The group is deliberately free: the helper is installed root:admin so the
+    // console user (an admin) can execute it, and requiring gid 0 would leave
+    // only root able to start the engine - the opposite of what the setuid bit
+    // is for. What the group must not do is write the file, and no one outside
+    // root and that group may execute it at all.
+    let _ = gid;
     is_file
         && uid == 0
-        && gid == 0
         // The setuid bit carries the privilege; no setgid bit sits beside it.
         && mode & 0o4000 != 0
         && mode & 0o2000 == 0
         // No group or other write bit. The owner is root, so root's own write
         // bit is expected and harmless.
         && mode & 0o022 == 0
-        // And it really is an executable, not some file that picked up a bit.
+        // And it really is an executable, not some file that picked up a bit,
+        // and not one the whole machine may start as root.
         && mode & 0o100 != 0
+        && mode & 0o004 == 0
 }
 
 /// Whether that helper is a root-owned setuid executable only root can change:

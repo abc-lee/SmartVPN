@@ -5565,12 +5565,16 @@ async fn serve(
     // page cannot show, so the list freezes and its filters stop answering. The
     // file is 0600 and belongs to the console user, so carrying it across a
     // restart adds no capability.
-    let token = previous
+    // The token is not in the endpoint document - that file is world-readable and
+    // must never carry a credential - so the previous one is read from the 0600
+    // token file beside it. Reusing it keeps an open panel working across a
+    // restart; its polls would otherwise all become 401s the page cannot show.
+    let token = publish
         .as_ref()
-        .and_then(|v| v.get("token"))
-        .and_then(|v| v.as_str())
+        .and_then(|path| token_file(path))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.trim().to_string())
         .filter(|t| t.len() >= 16)
-        .map(str::to_string)
         .unwrap_or_else(new_token);
     let config = |port: u16| ControlConfig {
         token: token.clone(),
