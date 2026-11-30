@@ -11,11 +11,18 @@ pub enum Target {
     Domain(String, u16),
 }
 
-/// trojan request header: hex(SHA224(password)) CRLF cmd atyp addr port CRLF
-pub fn request_header(password: &str, target: &Target) -> Vec<u8> {
+/// `hex(SHA224(password))`: the first field of a trojan request header, and the
+/// only place the password is visible on the wire. Split out so a server-side
+/// check (the fake node) compares the same bytes a client sends.
+pub fn password_hex(password: &str) -> String {
     let mut h = Sha224::new();
     h.update(password.as_bytes());
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// trojan request header: hex(SHA224(password)) CRLF cmd atyp addr port CRLF
+pub fn request_header(password: &str, target: &Target) -> Vec<u8> {
+    let hex = password_hex(password);
 
     let mut out = Vec::with_capacity(hex.len() + 32);
     out.extend_from_slice(hex.as_bytes());

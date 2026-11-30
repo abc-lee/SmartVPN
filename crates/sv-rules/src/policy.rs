@@ -33,8 +33,8 @@ pub struct Policy {
     pub active: usize,
 }
 
-/// Where the policy file lives: `SMARTVPN_POLICY`, else
-/// `%LOCALAPPDATA%\SmartVPN\policy.cfg`.
+/// Where the policy file lives: `SMARTVPN_POLICY`, else the per-user
+/// `policy.cfg` under the platform's user base, else the machine-wide one.
 pub fn default_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("SMARTVPN_POLICY") {
         return std::path::PathBuf::from(p);
@@ -42,25 +42,45 @@ pub fn default_path() -> std::path::PathBuf {
     // A machine-wide policy (written by the installed engine) wins over the
     // per-user copy: one file, one truth, whoever is looking.
     if let Some(shared) = shared_path() {
-        if shared.exists() {
+        // macOS seals the machine files to the engine's own account (0600), so a
+        // user-level run can stat them but never read them: choosing the
+        // machine copy there would fail the whole control plane. Prefer it only
+        // when it can actually be opened. Windows keeps the old existence test.
+        if prefers_shared(&shared) {
             return shared;
         }
     }
+    // Windows answers `%LOCALAPPDATA%` with its shipped `.` fallback, macOS the
+    // user's own Library or — without `HOME` — the fixed machine-wide path.
+    // Both arms are absolute; nothing here can land in the working directory.
     local_path()
+        .or_else(shared_path)
+        .unwrap_or_else(|| sv_model::paths::no_base("policy.cfg"))
 }
 
-/// The machine-wide policy file: `%PROGRAMDATA%\SmartVPN\policy.cfg`, or
-/// nothing where `PROGRAMDATA` is not set.
+/// True when the machine-wide policy should win over the per-user copy.
+#[cfg(target_os = "macos")]
+fn prefers_shared(path: &std::path::Path) -> bool {
+    std::fs::File::open(path).is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prefers_shared(path: &std::path::Path) -> bool {
+    path.exists()
+}
+
+/// The machine-wide policy file: `%PROGRAMDATA%\SmartVPN\policy.cfg` on
+/// Windows, `/Library/Application Support/SmartVPN/policy.cfg` on macOS.
 fn shared_path() -> Option<std::path::PathBuf> {
-    let pd = std::env::var_os("PROGRAMDATA")?;
-    Some(std::path::PathBuf::from(pd).join("SmartVPN").join("policy.cfg"))
+    sv_model::paths::machine_file("policy.cfg")
 }
 
-/// The per-user policy file: `%LOCALAPPDATA%\SmartVPN\policy.cfg` — what
-/// `default_path` answers when nothing machine-wide exists.
-fn local_path() -> std::path::PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(base).join("SmartVPN").join("policy.cfg")
+/// The per-user policy file: `%LOCALAPPDATA%\SmartVPN\policy.cfg` — or the
+/// same name under `$HOME/Library/Application Support/SmartVPN` on macOS,
+/// where a missing `HOME` (or a root run, which is machine-scoped) answers
+/// nothing instead of `.`.
+fn local_path() -> Option<std::path::PathBuf> {
+    sv_model::paths::user_or_cwd_file("policy.cfg")
 }
 
 /// Seeds the machine-wide policy on a fresh install: with no explicit
@@ -82,6 +102,10 @@ pub fn seed_shared_policy() -> std::io::Result<Option<std::path::PathBuf>> {
     let Some(shared) = shared_path() else {
         return Ok(None);
     };
+    // Create the machine-wide base on first use, through the resolver that owns
+    // its mode: macOS wants `0700` and root here, and the write helper's plain
+    // `create_dir_all` would leave it world-readable.
+    sv_model::paths::ensure_machine_dir()?;
     // An old install kept its rules in a per-user `policy.txt`, and the seed
     // would have buried them: from here on `default_path` prefers the
     // machine-wide file, so `resolve_path`'s migration only ever looks for a
@@ -110,7 +134,10 @@ pub fn seed_shared_policy() -> std::io::Result<Option<std::path::PathBuf>> {
 /// temp-and-rename helper every other policy write uses, so the adopted file is
 /// never a half-written one either.
 fn adopt_local_legacy(shared: &std::path::Path) -> std::io::Result<bool> {
-    let local = local_path();
+    let Some(local) = local_path() else {
+        // No per-user base to adopt from; the seed answers.
+        return Ok(false);
+    };
     if local.exists() {
         return Ok(false);
     }
@@ -423,6 +450,24 @@ impl Policy {
 
 #[cfg(test)]
 mod tests {
+    /// A machine policy the engine's own account sealed must never be chosen by
+    /// a user-level run: it exists, it cannot be read, and picking it fails the
+    /// whole control plane instead of falling back to the user's copy.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unreadable_machine_policy_is_not_preferred() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sv-policy-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("policy.cfg");
+        std::fs::write(&file, "GROUP: a\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!super::prefers_shared(&file), "0600 root-owned policy was chosen");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(super::prefers_shared(&file), "readable policy must still win");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     const TEXT: &str = "\
@@ -613,7 +658,7 @@ ANY:  -> tunnel 2
             ("D", Some("missing"), "missing"),
         ] {
             let err = policy
-                .create_group(name, from.as_deref())
+                .create_group(name, from)
                 .expect_err(&format!("{name:?} from {from:?} is not a legal new group"));
             assert!(err.contains(wanted), "{name} from {from:?}: got {err}");
             assert_eq!(policy.groups.len(), 3, "a refusal changes nothing");
@@ -719,7 +764,11 @@ mod migrate_tests {
     }
 }
 
-#[cfg(test)]
+/// `PROGRAMDATA`/`LOCALAPPDATA` shape these tests, and the macOS resolver
+/// deliberately does not read either: gated so a macOS run never writes a
+/// machine-wide path the test did not mean to touch. The Windows arms are
+/// asserted in `sv_model::paths` through its pure seam.
+#[cfg(all(test, windows))]
 mod seed_tests {
     use super::*;
     use std::ffi::OsString;
@@ -971,5 +1020,93 @@ mod seed_tests {
             assert_eq!(default_path(), explicit);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The macOS half of the resolver: a fixed machine-wide file and a per-user one
+/// under `HOME`. Nothing here may be relative — that was the bug: with no
+/// `%LOCALAPPDATA%` the old `local_path` answered `.`, so a root engine dropped
+/// a `SmartVPN/` directory into whatever directory started it.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_path_tests {
+    use super::*;
+
+    /// `HOME` is process-wide; tests that repoint it take turns.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct HomeGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_machine_policy_lives_under_library() {
+        assert_eq!(
+            shared_path(),
+            Some(std::path::PathBuf::from(
+                "/Library/Application Support/SmartVPN/policy.cfg"
+            )),
+        );
+        assert!(shared_path().unwrap().is_absolute());
+    }
+
+    #[test]
+    fn the_user_policy_follows_home_and_is_never_relative() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("sv-policy-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let previous = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        let guard = HomeGuard { previous };
+
+        if sv_model::paths::is_root() {
+            // `sudo` keeps the caller's HOME; a root run is machine-scoped and
+            // must not resolve that user's Library for engine state.
+            assert_eq!(local_path(), None, "root has no per-user policy file");
+        } else {
+            let local = local_path().expect("HOME answers a per-user policy file");
+            assert_eq!(
+                local,
+                home.join("Library")
+                    .join("Application Support")
+                    .join("SmartVPN")
+                    .join("policy.cfg"),
+            );
+            assert!(local.is_absolute());
+
+            // With no machine-wide file the per-user one answers; whichever
+            // wins, the answer is absolute.
+            let resolved = default_path();
+            assert!(resolved.is_absolute(), "{} is relative", resolved.display());
+            if !shared_path().unwrap().exists() {
+                assert_eq!(
+                    resolved,
+                    local,
+                    "the per-user file answers when the machine has none"
+                );
+            }
+
+            std::env::remove_var("HOME");
+            assert_eq!(
+                local_path(),
+                None,
+                "no HOME is no per-user base, not the working directory"
+            );
+        }
+        assert!(
+            default_path().is_absolute(),
+            "the machine-wide path still answers absolutely",
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
