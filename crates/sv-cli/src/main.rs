@@ -4987,7 +4987,10 @@ async fn serve(
         loop {
             expiry.tick().await;
             if !sv_net::tick::expire_due().is_empty() {
-                sv_net::hosts_sync::sync_now();
+                // The rebuild is blocking file I/O on the hosts file: keep it
+                // off the serving runtime, and await it so one sweep's rebuild
+                // finishes before the next one can start.
+                let _ = tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await;
             }
         }
     });
