@@ -112,7 +112,6 @@ pub(crate) fn no_window(cmd: &mut std::process::Command) {
 }
 
 #[cfg(not(windows))]
-#[cfg(windows)]
 pub(crate) fn no_window(_cmd: &mut std::process::Command) {}
 
 /// The `netsh` arguments for assigning the TUN's IPv4 address.

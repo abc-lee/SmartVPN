@@ -658,7 +658,7 @@ ANY:  -> tunnel 2
             ("D", Some("missing"), "missing"),
         ] {
             let err = policy
-                .create_group(name, from.as_deref())
+                .create_group(name, from)
                 .expect_err(&format!("{name:?} from {from:?} is not a legal new group"));
             assert!(err.contains(wanted), "{name} from {from:?}: got {err}");
             assert_eq!(policy.groups.len(), 3, "a refusal changes nothing");

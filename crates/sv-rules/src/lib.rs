@@ -8,10 +8,11 @@ use std::net::SocketAddr;
 
 pub type RuleId = u32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Proto {
     Tcp,
     Udp,
+    #[default]
     Any,
 }
 
@@ -114,12 +115,6 @@ pub struct FlowCtx {
     pub dst: Option<SocketAddr>,
     pub proto: Proto,
     pub domain: Option<String>,
-}
-
-impl Default for Proto {
-    fn default() -> Self {
-        Proto::Any
-    }
 }
 
 #[derive(Debug, Clone)]

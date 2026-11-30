@@ -161,7 +161,9 @@ pub fn machine_file_or_default(name: &str) -> Option<PathBuf> {
 /// nor save. The probe is created and removed; a directory that refuses it is
 /// not this process's store.
 pub fn dir_accepts_writes(dir: &std::path::Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
+    // Born 0700: the machine-wide store holds the policy, the node groups and
+    // the token, and a `create_dir_all` would leave it world-readable.
+    if ensure_private_dir(dir).is_err() {
         return false;
     }
     let probe = dir.join(format!(".write-probe-{}", std::process::id()));

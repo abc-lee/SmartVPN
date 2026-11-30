@@ -84,6 +84,7 @@ impl TcpInfoSource for WindowsTcpInfo {
             bytes_in_flight: info.BytesInFlight,
             bytes_retrans: info.BytesRetrans as u64,
             bytes_in: info.BytesIn,
+            bytes_out: info.BytesOut,
             timeout_episodes: Some(info.TimeoutEpisodes as u64),
         })
     }

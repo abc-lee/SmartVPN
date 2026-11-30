@@ -479,7 +479,12 @@ fn spawn_parent_watch(parent: u32) {
 /// be able to make for a process that runs as root.
 #[cfg(target_os = "macos")]
 fn caller_controlled_var(name: &std::ffi::OsStr) -> bool {
-    name.to_string_lossy().starts_with("SMARTVPN_")
+    let name = name.to_string_lossy();
+    // `SMARTVPN_*` picks the hosts file, policy, node groups and log; `SV_*`
+    // picks the subscription cache directory. Both are path decisions a local
+    // user must not make for a process that runs as root, and `TMPDIR` reaches
+    // the engine lock's fallback location for the same reason.
+    name.starts_with("SMARTVPN_") || name.starts_with("SV_") || name == "TMPDIR"
 }
 
 #[cfg(target_os = "macos")]
@@ -4736,6 +4741,15 @@ async fn serve(
     publish: Option<std::path::PathBuf>,
     watch_parent: Option<u32>,
 ) -> Result<()> {
+    // A setuid engine may be started by any local user. The subscription source
+    // and the publish location decide what this root process reads and writes,
+    // so they come from the machine, never from the caller's arguments.
+    #[cfg(target_os = "macos")]
+    let (url, publish) = if platform_mac::privilege() == platform_mac::Privilege::Setuid {
+        (None, sv_model::paths::machine_file("engine.json"))
+    } else {
+        (url, publish)
+    };
     // macOS: the launch line sends this process's stdout and stderr to the
     // engine log, so a line here is the first thing a human — or the menu's
     // status row — can read when a start does not come up. No token, ever:
@@ -4768,6 +4782,10 @@ async fn serve(
     // before wintun is loaded, before anything of this process's is on the
     // machine. The new engine has to be able to take all of it while this one
     // only watches, and a healthy new engine means this start is over.
+    // Windows only: the staged-update handoff renames and spawns files inside
+    // the install directory, and on macOS that directory belongs to the user who
+    // dragged the app in, so a root engine must never act on it.
+    #[cfg(windows)]
     if matches!(update::apply_pending(publish.clone(), tun), update::Applied::Handoff) {
         return Ok(());
     }
@@ -5495,13 +5513,11 @@ async fn serve(
         .and_then(|v| v.as_u64())
         .and_then(|p| u16::try_from(p).ok())
         .filter(|p| *p != 0);
-    // macOS rotates the token on every start: the credential is a file the
-    // console user owns, so carrying an old engine's token into a new one would
-    // leave a capability lying around that nothing re-signed it. The port is
-    // still reused for the stale-tab reason above.
-    #[cfg(target_os = "macos")]
-    let token = new_token();
-    #[cfg(not(target_os = "macos"))]
+    // Reuse the token as well as the port: an open panel holds the URL it was
+    // given, and a new token turns every one of its polls into a 401 - which the
+    // page cannot show, so the list freezes and its filters stop answering. The
+    // file is 0600 and belongs to the console user, so carrying it across a
+    // restart adds no capability.
     let token = previous
         .as_ref()
         .and_then(|v| v.get("token"))

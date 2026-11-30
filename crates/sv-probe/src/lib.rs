@@ -68,11 +68,7 @@ impl NodeHealth {
                 }
                 match self.state {
                     Health::Unknown => self.state = Health::Healthy,
-                    Health::Fault => {
-                        if self.oks >= RECOVER_AFTER {
-                            self.state = Health::Healthy;
-                        }
-                    }
+                    Health::Fault if self.oks >= RECOVER_AFTER => self.state = Health::Healthy,
                     _ => {}
                 }
                 if let (Some(best), Some(ewma)) = (best_ms, self.ewma_ms) {

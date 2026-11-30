@@ -4709,8 +4709,11 @@ ANY:  -> tunnel 1
         assert_eq!(body["v6"]["candidates"], json!([]), "{body}");
         assert!(body["v6"]["chosen"].is_null(), "{body}");
         assert!(body["elapsed_ms"].is_u64(), "{body}");
-        assert!(
-            body["elapsed_ms"].as_u64().unwrap() < 2_000,
+        // "No dial" is the phase, not the wall clock: a machine whose resolver
+        // takes its own two seconds to answer cannot turn a correct refusal
+        // into a failure.
+        assert_ne!(
+            body["phase"], "dial",
             "no dial may happen without a takeover: {body}"
         );
 
@@ -4835,8 +4838,11 @@ ANY:  -> tunnel 1
             body["reason"].as_str().is_some_and(|r| !r.is_empty()),
             "a refused diagnostic must say why: {body}"
         );
-        assert!(
-            body["elapsed_ms"].as_u64().unwrap() < 2_000,
+        // "No dial" is the phase, not the wall clock: a machine whose resolver
+        // takes its own two seconds to answer cannot turn a correct refusal
+        // into a failure.
+        assert_ne!(
+            body["phase"], "dial",
             "no dial may happen without a takeover: {body}"
         );
 
