@@ -2470,6 +2470,25 @@ mod imp {
                             // is the live list the action was decided against,
                             // so the order cannot be built from a subscription
                             // the decision already rejected.
+                            // The pipeline already ran. If it chose a tunnel but
+                            // this policy has no domain rules and no smart row,
+                            // the pre-decision path skipped the peek. Read the
+                            // ClientHello now, while the bytes can still be
+                            // replayed by the `Prefixed` below.
+                            if super::apply_proxy_domain(
+                                &mut stream,
+                                target,
+                                &action,
+                                wants_domains,
+                                &mut domain,
+                                &mut early,
+                            )
+                            .await
+                            {
+                                if let Some(name) = domain.as_deref() {
+                                    trace.steps.push(format!("隧道目标补读域名 {name}"));
+                                }
+                            }
                             // The selector owns the order: first candidate is
                             // the selected node (or `next_to_try` when nothing
                             // is verified yet). Parked nodes are never dialled.
@@ -2541,12 +2560,8 @@ mod imp {
                                 // own (clean) DNS. Connecting by a poisoned
                                 // local address makes Google answer 000 even
                                 // though the tunnel is healthy.
-                                let tgt = match domain.as_deref() {
-                                    Some(name) if !name.is_empty() => {
-                                        sv_out::Target::Domain(name.to_string(), target.port())
-                                    }
-                                    _ => sv_out::Target::Ip(target),
-                                };
+                                let tgt =
+                                    crate::decision::tunnel_target(domain.as_deref(), target);
                                 let t_dial = std::time::Instant::now();
                                 // A black-holed node must not eat the client's
                                 // whole request: bound the dial and move on to
@@ -4314,6 +4329,36 @@ async fn peek_head<S: tokio::io::AsyncRead + Unpin>(
     head
 }
 
+/// The post-decision half of the domain path. The pipeline has already chosen a
+/// tunnel, but a policy with neither domain rules nor smart rows skipped the
+/// pre-decision peek, so the ClientHello is still sitting in the socket. Read it
+/// here — before any node dial — and leave the consumed bytes in `early`, which
+/// the single `Prefixed` replay hands back to the node. `wants_domains` is the
+/// pre-decision flag: when the peek already ran, its bytes are never re-read or
+/// overwritten. Returns whether this flow paid for the peek.
+async fn apply_proxy_domain<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    target: std::net::SocketAddr,
+    action: &sv_rules::Action,
+    wants_domains: bool,
+    domain: &mut Option<String>,
+    early: &mut Vec<u8>,
+) -> bool {
+    if !crate::decision::needs_tunnel_domain(action, domain.as_deref(), wants_domains) {
+        return false;
+    }
+    *early = peek_head(stream, target).await;
+    *domain = sni_of(early)
+        .or_else(|| http_host_of(early))
+        .map(|s| s.to_string());
+    // `peek_head` records an SNI; an HTTP Host is ours to record, so a later
+    // flow to the same address can take the name-table fast path.
+    if let Some(name) = domain.as_deref() {
+        crate::note_name(&target.ip().to_string(), name);
+    }
+    true
+}
+
 /// Direct dial budget: 4 s by default. `SMARTVPN_DIRECT_DIAL_MS` overrides it,
 /// with a 500 ms floor so a mistyped value cannot make every direct flow fail.
 fn direct_dial_budget() -> std::time::Duration {
@@ -5038,6 +5083,169 @@ mod http_host_tests {
     fn ignores_non_http() {
         assert_eq!(http_host_of(&[0x16, 0x03, 0x01, 0x00]), None);
         assert_eq!(http_host_of(b"\x00\x01garbage"), None);
+    }
+}
+
+/// The post-decision peek on the Windows data path: an `ANY -> tunnel` flow with
+/// neither domain rules nor smart rows has no name when the pipeline answers, so
+/// the ClientHello is read right before the node dial. The bytes it consumes must
+/// reach the node exactly once, and a direct or rejected flow must never pay for
+/// the read.
+#[cfg(test)]
+mod tunnel_target_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Minimal TLS ClientHello carrying one SNI extension; the same builder the
+    /// macOS relay tests use, kept byte-for-byte identical here.
+    fn client_hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let mut list = vec![0];
+        list.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        list.extend_from_slice(name);
+        let mut ext_body = (list.len() as u16).to_be_bytes().to_vec();
+        ext_body.extend_from_slice(&list);
+        let mut ext = vec![0, 0];
+        ext.extend_from_slice(&(ext_body.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&ext_body);
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0, 2, 0x13, 1, 1, 0]);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut handshake = vec![1, 0, 0, 0];
+        handshake[1..4].copy_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 1, 0, 0];
+        record[3..5].copy_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn a_proxy_without_a_learned_name_uses_the_shared_tunnel_target() {
+        let target: std::net::SocketAddr = "203.0.113.9:443".parse().unwrap();
+        assert_eq!(
+            crate::decision::tunnel_target(Some("example.com"), target),
+            sv_out::Target::Domain("example.com".into(), 443)
+        );
+        assert_eq!(
+            crate::decision::tunnel_target(None, target),
+            sv_out::Target::Ip(target)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_without_a_name_peeks_and_targets_domain() {
+        let target: std::net::SocketAddr = "203.0.113.9:443".parse().unwrap();
+        let hello = client_hello("docs.example.test");
+        let (mut stream, mut app) = tokio::io::duplex(8192);
+        app.write_all(&hello).await.unwrap();
+
+        let mut domain = None;
+        let mut early = Vec::new();
+        assert!(
+            super::apply_proxy_domain(
+                &mut stream,
+                target,
+                &sv_rules::Action::Proxy(0),
+                false,
+                &mut domain,
+                &mut early,
+            )
+            .await
+        );
+        assert_eq!(domain.as_deref(), Some("docs.example.test"));
+        assert_eq!(early, hello, "the peek hands the ClientHello back to the node");
+        assert_eq!(
+            crate::decision::tunnel_target(domain.as_deref(), target),
+            sv_out::Target::Domain("docs.example.test".into(), 443)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pre_decision_peek_is_never_repeated_or_overwritten() {
+        let target: std::net::SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let (mut stream, _app) = tokio::io::duplex(64);
+        let mut domain = None;
+        let mut early = vec![0x16, 0x03, 0x01];
+
+        assert!(
+            !super::apply_proxy_domain(
+                &mut stream,
+                target,
+                &sv_rules::Action::Proxy(0),
+                true,
+                &mut domain,
+                &mut early,
+            )
+            .await
+        );
+        assert_eq!(early, vec![0x16, 0x03, 0x01]);
+        assert!(domain.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_direct_or_rejected_flow_never_pays_for_the_tunnel_peek() {
+        let target: std::net::SocketAddr = "203.0.113.13:443".parse().unwrap();
+        for action in [sv_rules::Action::Direct, sv_rules::Action::Reject] {
+            let hello = client_hello("docs.example.test");
+            let (mut stream, mut app) = tokio::io::duplex(8192);
+            app.write_all(&hello).await.unwrap();
+            let mut domain = None;
+            let mut early = Vec::new();
+
+            assert!(
+                !super::apply_proxy_domain(
+                    &mut stream,
+                    target,
+                    &action,
+                    false,
+                    &mut domain,
+                    &mut early,
+                )
+                .await,
+                "{action:?} must not peek"
+            );
+            assert!(early.is_empty(), "{action:?} must not consume client bytes");
+            assert!(domain.is_none(), "{action:?} must not learn a tunnel name");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_peeked_prefix_reaches_the_destination_exactly_once() {
+        let target: std::net::SocketAddr = "203.0.113.14:443".parse().unwrap();
+        // A ClientHello plus trailing bytes: whatever the peek reads, the node
+        // must see the whole request once, in order, nothing duplicated.
+        let mut request = client_hello("docs.example.test");
+        request.extend_from_slice(&vec![0xa5; 512]);
+        let (mut stream, mut app) = tokio::io::duplex(request.len() + 1);
+        app.write_all(&request).await.unwrap();
+        drop(app);
+
+        let mut domain = None;
+        let mut early = Vec::new();
+        assert!(
+            super::apply_proxy_domain(
+                &mut stream,
+                target,
+                &sv_rules::Action::Proxy(0),
+                false,
+                &mut domain,
+                &mut early,
+            )
+            .await
+        );
+        assert_eq!(domain.as_deref(), Some("docs.example.test"));
+        // The read is bounded at 4096 bytes: whatever it consumed must come back
+        // through `Prefixed`, and a lost or duplicated byte fails the drain below.
+        assert!(!early.is_empty() && early.len() <= 4096);
+
+        let mut node = Vec::new();
+        let mut replay = Prefixed::new(early, stream);
+        replay.read_to_end(&mut node).await.unwrap();
+        assert_eq!(node, request, "the peeked prefix is replayed exactly once");
     }
 }
 
