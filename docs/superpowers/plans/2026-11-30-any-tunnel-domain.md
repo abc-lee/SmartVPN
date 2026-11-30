@@ -419,3 +419,159 @@ git commit -m "docs: close the ANY-tunnel domain backlog item"
 - **Placeholder scan:** no TBD/TODO; each task contains exact files, tests, commands, expected results, and commit.
 - **Type consistency:** `needs_tunnel_domain(action: &sv_rules::Action, domain: Option<&str>, pre_decision_peek_ran: bool) -> bool` and `tunnel_target(domain: Option<&str>, target: SocketAddr) -> sv_out::Target` are used unchanged in both relays. The third argument is `wants_domains`, so a pre-decision peek that already consumed bytes is never repeated or overwritten.
 - **Out of scope:** live deployment and Mac packaging; this plan stops before restarting the engine.
+
+## Execution Addendum (authoritative for Tasks 2–4)
+
+The feasibility review found that helper-only tests do not prove the runtime path. These requirements override the test steps above.
+
+### A. Extract the post-decision peek into a real helper
+
+Windows, in `relay.rs`:
+
+```rust
+async fn apply_proxy_domain<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    target: std::net::SocketAddr,
+    action: &sv_rules::Action,
+    wants_domains: bool,
+    domain: &mut Option<String>,
+    early: &mut Vec<u8>,
+) -> bool {
+    if !crate::decision::needs_tunnel_domain(action, domain.as_deref(), wants_domains) {
+        return false;
+    }
+    *early = peek_head(stream, target).await;
+    *domain = sni_of(early)
+        .or_else(|| http_host_of(early))
+        .map(|s| s.to_string());
+    true
+}
+```
+
+The `Action::Proxy` arm must call this helper before building `picks`, and then use `crate::decision::tunnel_target(domain.as_deref(), target)`.
+
+macOS, in `relay_mac.rs`:
+
+```rust
+async fn apply_proxy_domain<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    target: std::net::SocketAddr,
+    action: &sv_rules::Action,
+    wants_domains: bool,
+    domain: &mut Option<String>,
+    early: &mut Vec<u8>,
+    pipeline: &sv_rules::pipeline::Pipeline,
+    smart: Option<&sv_smart::Smart>,
+) -> bool {
+    if !crate::decision::needs_tunnel_domain(action, domain.as_deref(), wants_domains) {
+        return false;
+    }
+    let (learned, head) = learn_domain(stream, target, pipeline, smart).await;
+    *domain = learned;
+    *early = head;
+    true
+}
+```
+
+Call it immediately before `Prefixed::new(early, stream)`, then use `crate::decision::tunnel_target(domain.as_deref(), target)` in `tunnel_dial_within`.
+
+### B. Required runtime tests
+
+Windows `relay::tunnel_target_tests` must include the existing Mac `client_hello` builder copied into the module, plus:
+
+```rust
+#[tokio::test]
+async fn a_proxy_without_a_name_peeks_and_targets_domain() {
+    let target: std::net::SocketAddr = "203.0.113.9:443".parse().unwrap();
+    let hello = client_hello("docs.example.test");
+    let (mut stream, mut app) = tokio::io::duplex(8192);
+    app.write_all(&hello).await.unwrap();
+
+    let mut domain = None;
+    let mut early = Vec::new();
+    assert!(super::apply_proxy_domain(
+        &mut stream,
+        target,
+        &sv_rules::Action::Proxy(0),
+        false,
+        &mut domain,
+        &mut early,
+    ).await);
+    assert_eq!(domain.as_deref(), Some("docs.example.test"));
+    assert_eq!(
+        crate::decision::tunnel_target(domain.as_deref(), target),
+        sv_out::Target::Domain("docs.example.test".into(), 443)
+    );
+}
+
+#[tokio::test]
+async fn a_pre_decision_peek_is_never_repeated_or_overwritten() {
+    let target: std::net::SocketAddr = "203.0.113.10:443".parse().unwrap();
+    let (mut stream, _app) = tokio::io::duplex(64);
+    let mut domain = None;
+    let mut early = vec![0x16, 0x03, 0x01];
+
+    assert!(!super::apply_proxy_domain(
+        &mut stream,
+        target,
+        &sv_rules::Action::Proxy(0),
+        true,
+        &mut domain,
+        &mut early,
+    ).await);
+    assert_eq!(early, vec![0x16, 0x03, 0x01]);
+    assert!(domain.is_none());
+}
+```
+
+Mac `relay_mac::tests` must cover the same two cases using the existing `client_hello`. In `assert_node_target`, replace the old `wants_domains`/`learn_domain` block with:
+
+```rust
+let (mut stream, mut app) = tokio::io::duplex(DOMAIN_PEEK_BYTES * 2);
+app.write_all(payload).await.unwrap();
+let (mut domain, mut early) = if wants_domains {
+    let (name, head) = learn_domain(
+        &mut stream,
+        target,
+        &pipeline,
+        smart.has_entries().then_some(smart.as_ref()),
+    ).await;
+    (name, head)
+} else {
+    (None, Vec::new())
+};
+let action = sv_rules::Action::Proxy(0);
+apply_proxy_domain(
+    &mut stream,
+    target,
+    &action,
+    wants_domains,
+    &mut domain,
+    &mut early,
+    &pipeline,
+    smart.has_entries().then_some(smart.as_ref()),
+).await;
+```
+
+Then `tunnel_attempt` receives `domain.as_deref()`. Change `an_any_only_policy_sends_the_ip_literal_to_the_node` to expect:
+
+```rust
+sv_out::Target::Domain("unread.example.test".into(), target.port())
+```
+
+The Direct/Reject cases must assert `apply_proxy_domain` returns false and leaves `early` unchanged.
+
+### C. Task 4 Mac gate
+
+Task 4 must additionally run on macOS:
+
+```bash
+cargo test -p sv-net --lib relay_mac::tests
+cargo build --release -p sv-cli
+```
+
+Do not claim B-002 fixed from Windows tests alone.
+
+### D. Exact-once replay
+
+Both platforms must add a test that writes a ClientHello plus trailing bytes to a duplex stream, calls `apply_proxy_domain`, wraps the stream in `Prefixed::new(early, stream)`, drains it into a destination, and asserts the destination received exactly the original bytes once.
