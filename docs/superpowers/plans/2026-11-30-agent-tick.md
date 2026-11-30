@@ -246,7 +246,7 @@ struct TickPost { domain: String, mode: String, ip: Option<std::net::IpAddr>, tt
 
 - Parse mode; reject unknown.
 - Validate IP is **public unicast**: reject loopback, link-local, RFC1918/ULA, unspecified, multicast, broadcast, IPv4-mapped IPv6, zone IDs, ports, schemes, and multiple addresses. Apply the same validator in `tick::install` and in the hosts plan so API validation cannot be bypassed. Reject `ip` for tunnel.
-- `install`; for `ip`, call `hosts_sync::sync_now()`; if the domain is not in `written_pins`, remove and return 500 with the hosts error.
+- `install`; for `ip`, call `hosts_sync::sync_now()`; if the domain is not in `written_pins`, remove only the tick this request installed and return 409 with the hosts error.
 - For `tunnel`, no hosts call.
 - GET returns 200 `{"ticks":[...]}`; DELETE returns 200/404 and, for a removed IP Tick, calls `sync_now()`.
 - Add routes in the existing router and reuse auth middleware.

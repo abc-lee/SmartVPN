@@ -226,6 +226,25 @@ pub fn remove(domain: &str) -> bool {
     lock_ticks().remove(&domain).is_some()
 }
 
+/// Removes a domain only while its live entry is still the one the caller
+/// installed. The comparison and the removal share one registry lock: a
+/// replacement installed while the caller was writing hosts must not be
+/// deleted by that caller's rollback.
+pub fn remove_if_matching(domain: &str, mode: Mode, ip: Option<IpAddr>) -> bool {
+    let Ok(domain) = normalize(domain) else {
+        return false;
+    };
+    let mut registry = lock_ticks();
+    let now = Instant::now();
+    if !registry
+        .get(&domain)
+        .is_some_and(|entry| entry.expires_at > now && entry.mode == mode && entry.ip == ip)
+    {
+        return false;
+    }
+    registry.remove(&domain).is_some()
+}
+
 /// Whether at least one unexpired tick exists.
 pub fn active() -> bool {
     let registry = lock_ticks();
@@ -375,6 +394,28 @@ mod tests {
         assert!(active());
         assert_eq!(expire_due(), vec!["expired.example"]);
         assert!(lookup("expired.example").is_none());
+    }
+
+    #[test]
+    fn a_rollback_removes_only_the_tick_it_installed() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear();
+        let old = install("race.example", Mode::Ip, Some("8.8.8.8".parse().unwrap()), 60).unwrap();
+        // A second request replaces the domain while the first is still
+        // waiting for its hosts receipt.
+        let newer = install("race.example", Mode::Tunnel, None, 60).unwrap();
+        assert!(newer.replaced);
+        assert!(!remove_if_matching(&old.domain, old.mode, old.ip));
+        assert_eq!(lookup("race.example").unwrap().mode, Mode::Tunnel);
+
+        // A different IP under the same mode is not the caller's tick either.
+        assert!(!remove_if_matching("race.example", Mode::Ip, Some("1.1.1.1".parse().unwrap())));
+        assert_eq!(lookup("race.example").unwrap().mode, Mode::Tunnel);
+
+        // The owner's own rollback still works.
+        let own = install("solo.example", Mode::Ip, Some("8.8.8.8".parse().unwrap()), 60).unwrap();
+        assert!(remove_if_matching(&own.domain, own.mode, own.ip));
+        assert!(lookup("solo.example").is_none());
     }
 
     #[cfg(test)]

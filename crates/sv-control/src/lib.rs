@@ -2171,7 +2171,9 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
     if mode == sv_net::tick::Mode::Ip {
         let receipt = sv_net::hosts_sync::sync_now();
         if !receipt.written_pins.iter().any(|pin| pin.domain.eq(&outcome.domain)) {
-            sv_net::tick::remove(&outcome.domain);
+            // A concurrent POST may have replaced this domain while sync ran;
+            // the registry only removes the entry this request installed.
+            sv_net::tick::remove_if_matching(&outcome.domain, outcome.mode, outcome.ip);
             let why = receipt.error.unwrap_or_else(|| {
                 format!("hosts pin for {} was not written", outcome.domain)
             });
