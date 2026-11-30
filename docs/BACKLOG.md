@@ -68,6 +68,7 @@
 - 位置：`crates/sv-net/src/relay.rs:2787-2790`
 - 现状：Windows 内联 TEST-NET-3 → `1.1.1.1:80` 替换；共享实现在 `decision.rs:74`，Mac 使用
 - 影响：当前行为一致，未来修改共享函数不会影响 Windows
+- 位置细节：Windows 内联在 `crates/sv-net/src/relay.rs:2799-2805`；共享实现在 `crates/sv-net/src/decision.rs:74-91`。
 - 设计警告：不能直接把 Windows 内联替换改成 `direct_dial_target(target, inside_capture, capture)`。
   - `inside_capture=false` 时共享函数原样返回 target，不会把 TEST-NET-3 换成 `1.1.1.1:80`
   - `inside_capture=true` 时共享函数会拒绝所有非 TEST-NET-3 目标
