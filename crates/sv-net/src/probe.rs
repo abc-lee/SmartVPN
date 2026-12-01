@@ -2602,6 +2602,7 @@ mod imp {
             now,
             jitter,
         );
+        let dropped = updated.is_none() && sample_dropped(&spec);
         let mut persisted = false;
         if let Some(updated) = updated.as_ref() {
             // A committed round is fresh evidence: the next two failures are a
@@ -2692,6 +2693,7 @@ mod imp {
                 receipt.as_ref(),
                 verdict.as_ref(),
                 measured,
+                dropped,
             ) {
                 Some((outcome, validated_rev)) => match publish_round_outcome(
                     &spec.profile,
@@ -3214,6 +3216,23 @@ mod imp {
         }
     }
 
+    /// Whether `update_live` refused this sample because the row moved on
+    /// (generation/CAS), rather than because the round measured a stable row
+    /// and found no reason to commit. The caller must not turn this into
+    /// `NoAlternative`: that would latch a joining flow onto routing the sample
+    /// never belonged to.
+    pub(crate) fn sample_dropped(spec: &ProbeSpec) -> bool {
+        let live = crate::routing::routing_snapshot();
+        if spec.profile != live.profile || spec.epoch != live.epoch {
+            return true;
+        }
+        live.smart
+            .domains
+            .iter()
+            .find(|entry| same_name(&entry.domain, &spec.domain))
+            .is_none_or(|entry| entry.generation != spec.generation)
+    }
+
     /// §14.2 with §15.2: what this round answers the flows waiting on it, and the
     /// selection identity that answer is valid for (`0` = none).
     ///
@@ -3247,7 +3266,15 @@ mod imp {
         receipt: Option<&CommitReceipt>,
         verdict: Option<&TunnelVerdict>,
         measured: bool,
+        dropped: bool,
     ) -> Option<(Outcome, u64)> {
+        if dropped {
+            tracing::info!(
+                "smart probe: {} sample was dropped for a moved row; nothing published",
+                spec.domain
+            );
+            return None;
+        }
         let live = crate::routing::routing_snapshot();
         if spec.profile != live.profile || spec.epoch != live.epoch {
             tracing::info!(
@@ -8684,6 +8711,7 @@ mod tests {
             Some(&direct),
             None,
             true,
+            false,
         )
         .expect("the round measured the live routing");
         assert_eq!(rev, 7, "the receipt's rev, not the round's base rev");
@@ -8705,6 +8733,7 @@ mod tests {
             Some(&tunnel_receipt),
             Some(&validated),
             true,
+            false,
         )
         .expect("the round measured the live routing");
         assert_eq!(rev, 8);
@@ -8721,27 +8750,27 @@ mod tests {
         // A row that reached stage three without a measured tunnel (a tunnel-only
         // row) is not a promise the failing flows can bank on.
         assert_eq!(
-            super::imp::round_publication(&spec, Some(&row(State::Tunnel)), Some(&tunnel_receipt), None, true),
+            super::imp::round_publication(&spec, Some(&row(State::Tunnel)), Some(&tunnel_receipt), None, true, false),
             Some((Outcome::Inconclusive, 0)),
             "no §16 verdict, no tunnel answer"
         );
 
         // A move the receipt did not confirm is not an answer either.
         assert_eq!(
-            super::imp::round_publication(&spec, Some(&row(State::ForceV4)), None, None, true),
+            super::imp::round_publication(&spec, Some(&row(State::ForceV4)), None, None, true, false),
             Some((Outcome::Inconclusive, 0)),
             "the state moved but the hosts record or the file did not"
         );
 
         // Nothing moved and the round measured: an answer, and a fact.
         assert_eq!(
-            super::imp::round_publication(&spec, None, None, None, true),
+            super::imp::round_publication(&spec, None, None, None, true, false),
             Some((Outcome::NoAlternative, 0)),
             "test 24: nothing better, so the flow latches and keeps its connection"
         );
         // Nothing moved and nothing trustworthy was measured.
         assert_eq!(
-            super::imp::round_publication(&spec, None, None, None, false),
+            super::imp::round_publication(&spec, None, None, None, false, false),
             Some((Outcome::Inconclusive, 0)),
             "an empty round is not evidence that there is no alternative"
         );
@@ -8778,10 +8807,18 @@ mod tests {
         // `None` because the row did not move, and that stays a publishable
         // answer.
         assert_eq!(
-            super::imp::round_publication(&make_spec("stale-profile", epoch), None, None, None, true),
+            super::imp::round_publication(&make_spec("stale-profile", epoch), None, None, None, true, false),
             Some((Outcome::NoAlternative, 0)),
             "a real no-change round still answers the joiners"
         );
+
+        // A row that was reconfigured after the round started is a dropped
+        // sample too, even though the profile/epoch are unchanged. It must not
+        // become a terminal NoAlternative.
+        let mut moved = make_spec("stale-profile", epoch);
+        moved.generation = moved.generation.saturating_add(1);
+        assert!(super::imp::sample_dropped(&moved));
+        assert!(!super::imp::sample_dropped(&make_spec("stale-profile", epoch)));
 
         // The round measured a routing that is no longer live — the profile was
         // swapped, or a new install bumped the epoch. Its samples were dropped,
@@ -8791,17 +8828,17 @@ mod tests {
             ("a new install moved the epoch", make_spec("stale-profile", epoch + 1)),
         ] {
             assert_eq!(
-                super::imp::round_publication(&spec, None, None, None, true),
+                super::imp::round_publication(&spec, None, None, None, true, false),
                 None,
                 "{why}: dropped samples are not a NoAlternative"
             );
             assert_eq!(
-                super::imp::round_publication(&spec, None, None, None, false),
+                super::imp::round_publication(&spec, None, None, None, false, false),
                 None,
                 "{why}: not even an Inconclusive for a routing nobody owns"
             );
             assert_eq!(
-                super::imp::round_publication(&spec, Some(&Domain::new(name)), None, None, true),
+                super::imp::round_publication(&spec, Some(&Domain::new(name)), None, None, true, false),
                 None,
                 "{why}: a move against the old routing publishes no answer either"
             );

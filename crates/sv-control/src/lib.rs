@@ -1653,6 +1653,19 @@ fn keep_engine_revs(
                 .and_then(Value::as_u64)
         })
         .unwrap_or(0);
+    // A user save is a new configuration generation. Advancing it invalidates
+    // a probe that was measured against the old row even while the new file is
+    // still waiting for the watcher: without this, a generation reset to 0
+    // lets that round apply its stale sample to the user's fresh edit.
+    row.generation = live_row
+        .map(|entry| entry.generation)
+        .or_else(|| {
+            stored_row
+                .and_then(|entry| entry.get("generation"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0)
+        .saturating_add(1);
     if let Some(pin) = row.pin.as_mut() {
         pin.rev_stamp = live_row
             .and_then(|entry| entry.pin.as_ref())
@@ -1752,9 +1765,15 @@ async fn smart_put(
     // The live rows this write could regress: only when this group is the one
     // the engine actually runs, and then the snapshot is the same live state
     // the probe layer compares its rounds against.
-    let live_smart = live.then(|| sv_net::routing::routing_snapshot().smart.clone());
     let written = sv_model::config_lock::with_config_lock(
-        || -> Result<(), (StatusCode, Vec<String>)> {
+        || -> Result<bool, (StatusCode, Vec<String>)> {
+            // Read the live model and invalidate in-flight probes under the
+            // same config lock as the write. Outside it, a probe can persist
+            // the old row between this save's file write and the epoch bump
+            // and overwrite the user's edit.
+            let live_now = active.as_deref() == Some(group.as_str());
+            let live_smart = live_now
+                .then(|| sv_net::routing::routing_snapshot().smart.clone());
             let mut file = match read_smart_file() {
                 Ok(file) => file,
                 Err(problem) => return Err((StatusCode::INTERNAL_SERVER_ERROR, vec![problem])),
@@ -1769,18 +1788,19 @@ async fn smart_put(
             file.upsert(profile.clone());
             write_smart_file(&file)
                 .map_err(|problem| (StatusCode::INTERNAL_SERVER_ERROR, vec![problem]))?;
-            Ok(())
+            if live_now {
+                // The file is the source of truth; the watcher reloads it.
+                // Bumping the epoch here makes a probe already in flight drop
+                // its result instead of overwriting the user's fresh save.
+                sv_net::routing::invalidate_probes();
+            }
+            Ok(live_now)
         },
     );
-    if let Err((status, problems)) = written {
-        return smart_problems(status, problems);
-    }
-    if live {
-        // The file is the source of truth; the watcher reloads it. Bumping the
-        // epoch here makes a probe already in flight drop its result instead of
-        // overwriting the user's fresh save.
-        sv_net::routing::invalidate_probes();
-    }
+    let live = match written {
+        Ok(live) => live,
+        Err((status, problems)) => return smart_problems(status, problems),
+    };
     tracing::info!("smart PUT accepted for profile {group:?} ({domains} domains)");
     (
         StatusCode::OK,
