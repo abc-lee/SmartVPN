@@ -2309,7 +2309,7 @@ mod imp {
     async fn run(path: PathBuf) {
         let mut last_probe: HashMap<String, u64> = HashMap::new();
         let mut in_flight: HashSet<String> = HashSet::new();
-        let mut jobs: JoinSet<(String, u64, bool)> = JoinSet::new();
+        let mut jobs: JoinSet<(String, u64, bool, bool)> = JoinSet::new();
         let mut triggers = TriggerGate::default();
         let mut round: u64 = 0;
 
@@ -2383,7 +2383,11 @@ mod imp {
                     continue;
                 }
                 if !triggers.allow(&domain, now) {
-                    tracing::debug!("smart probe: passive trigger {domain} refused by backoff");
+                    // Keep the request: a refused trigger is not answered by a
+                    // committed round, so dropping it would leave the streak
+                    // disarmed with no retry. The set coalesces it to one.
+                    tracing::debug!("smart probe: passive trigger {domain} requeued by backoff");
+                    requeue_pending(domain);
                     continue;
                 }
                 tracing::info!("smart probe: passive trigger -> probing {domain}");
@@ -2441,7 +2445,7 @@ mod imp {
         path: &Path,
         round: u64,
         now: u64,
-        jobs: &mut JoinSet<(String, u64, bool)>,
+        jobs: &mut JoinSet<(String, u64, bool, bool)>,
         in_flight: &mut HashSet<String>,
     ) {
         let seed = entry
@@ -2467,18 +2471,26 @@ mod imp {
     }
 
     fn finish(
-        joined: Result<(String, u64, bool), tokio::task::JoinError>,
+        joined: Result<(String, u64, bool, bool), tokio::task::JoinError>,
         in_flight: &mut HashSet<String>,
         last_probe: &mut HashMap<String, u64>,
         triggers: &mut TriggerGate,
     ) {
         match joined {
-            Ok((name, at, failed)) => {
+            Ok((name, at, failed, dropped)) => {
                 in_flight.remove(&name);
-                last_probe.insert(name.clone(), at);
-                // A triggered probe that found a working path earns a faster
-                // retry; a round with no working exit keeps the doubled gap.
-                triggers.note_probe(&name, failed);
+                if dropped {
+                    // A sample refused by a moved row is not a probe of the
+                    // current configuration: counting it would delay the next
+                    // timed round and feed the trigger gate stale evidence.
+                    tracing::debug!("smart probe: {name} round dropped; not counting it");
+                } else {
+                    last_probe.insert(name.clone(), at);
+                    // A triggered probe that found a working path earns a
+                    // faster retry; a round with no working exit keeps the
+                    // doubled gap.
+                    triggers.note_probe(&name, failed);
+                }
             }
             Err(e) => {
                 // A panicking probe task must not keep its slot forever. The
@@ -2513,7 +2525,7 @@ mod imp {
         jitter: i32,
         round: Option<RoundToken>,
         tunnel: bool,
-    ) -> (String, u64, bool) {
+    ) -> (String, u64, bool, bool) {
         let scope = probe_scope(&spec.families);
         let (v4, v6) = tokio::join!(
             async {
@@ -2733,14 +2745,14 @@ mod imp {
                 ),
             }
         }
-        (spec.domain, now, failed)
+        (spec.domain, now, failed, dropped)
     }
 
     /// One real [`evaluate`] round that measures nothing: an empty family set
     /// puts both families out of scope, so the round is deterministic and never
     /// touches the network. Used by the hosts-sync wiring test.
     #[cfg(test)]
-    pub(crate) async fn evaluate_sync_round(domain: &str) -> (String, u64, bool) {
+    pub(crate) async fn evaluate_sync_round(domain: &str) -> (String, u64, bool, bool) {
         let routing = crate::routing::routing_snapshot();
         let spec = ProbeSpec {
             domain: domain.to_string(),
