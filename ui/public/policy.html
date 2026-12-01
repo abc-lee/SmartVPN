@@ -86,16 +86,6 @@ body.resizing{cursor:ns-resize;user-select:none}
 .spine i:nth-child(2){animation-delay:1.7s} .spine i:nth-child(3){animation-delay:3.4s}
 @keyframes flow{0%{top:-8px;opacity:0}5%{opacity:.9}90%{opacity:.9}100%{top:100%;opacity:0}}
 body.paused .spine i{display:none}
-/* 暂停刷新：中间这一栏得有它自己「停了」的样子。顶栏的引擎状态照旧在走，只靠
-   「暂停刷新/继续刷新」那个按钮换字不够 —— 栏里冻住、栏外还在动，读的人会以为
-   数字是真的。横幅常驻 DOM，只有 body.paused 才显示，轮询那头什么都不用写。 */
-.lanepause{display:none;position:sticky;top:0;z-index:3;align-items:baseline;gap:10px;
-  margin:-16px -18px 10px -44px;padding:8px 14px 8px 50px;font-size:12.5px;color:var(--tx2);
-  background:repeating-linear-gradient(135deg,#1a222c 0 10px,#141b23 10px 20px);
-  border-bottom:1px solid var(--ln2)}
-.lanepause b{font-family:var(--mono);font-size:12px;letter-spacing:.1em;color:var(--di)}
-body.paused .lanepause{display:flex}
-body.paused #laneIn .stcnt,body.paused #laneIn .hits{opacity:.45}
 
 /* ---------- 组轨 ---------- */
 h4.sect{margin:0 0 8px;font-size:12px;letter-spacing:.14em;color:var(--tx3);font-weight:600}
@@ -499,7 +489,6 @@ html{color-scheme:dark}
   <aside id="rail"></aside>
   <section id="lane">
     <div class="spine"><i></i><i></i><i></i></div>
-    <div class="lanepause" role="status"><b>已暂停刷新</b><span>这一栏的计数停在最后一次读取，不再更新（顶栏的引擎状态仍在走）。点右上「继续刷新」恢复两秒一刷。</span></div>
     <div id="apibar"></div>
     <div id="laneIn"></div>
   </section>
@@ -682,10 +671,6 @@ const decOf=s=>{const v=String(s==null?"":s).trim();
   return m?"T"+m[1]:null};
 const decText=d=>d==="direct"?"direct":d==="block"?"block":"tunnel "+String(d).slice(1);
 const destKind=d=>d==="direct"?"direct":d==="block"?"reject":"proxy";
-/* .pbar 的分段只认 go/px/di/rj 这几个类（见 CSS）：把 destKind 的答案
-   （direct/proxy/reject）当类名写进去一个都匹配不到，那一段就是透明的。 */
-const SEGCLS={direct:"di",proxy:"px",reject:"rj"};
-const destCls=d=>SEGCLS[destKind(d)];
 const destLabel=d=>d==="direct"?"直连":d==="block"?"拦截":
   "走 "+(NGBY(NGIDX(d))?NGBY(NGIDX(d)).name:"节点组 "+String(d).slice(1));
 
@@ -965,7 +950,7 @@ function entRow(e,i,stageIdx){
     :`<span class="arw">→</span><span class="dest note">${stageIdx===0?"进阶段二":"进分流"}</span>`;
   return `<div class="erow" data-eid="${key}">
     <div class="fields">${e.lines.map(l=>chipFor(l)).join("")}${tail}</div>
-    <div class="right">${liveView()?`<span class="hits" title="次＝到达这条的连接数：新连接到达才 +1，不是逐包；包/字节＝这些连接上的量"><s><b data-stat="e|${key}|c">0</b><u>次</u></s><s><span data-stat="e|${key}|p">0</span><u>包</u></s><s><span data-stat="e|${key}|b">0</span></s></span>`
+    <div class="right">${liveView()?`<span class="hits"><s><b data-stat="e|${key}|c">0</b><u>次</u></s><s><span data-stat="e|${key}|p">0</span><u>包</u></s><s><span data-stat="e|${key}|b">0</span></s></span>`
       :`<span class="hits na" title="这个组不是当前激活组：条目计数只属于激活组，不能画到这里">—</span>`}
       <span class="ops">
         <button class="hide" data-act="up" data-e="${e.id}" data-st="${stageIdx}" title="上移一位">▲</button>
@@ -973,31 +958,23 @@ function entRow(e,i,stageIdx){
         <button data-act="edit" data-e="${e.id}" data-st="${stageIdx}" title="编辑条目">编辑</button>
         <button data-act="del" data-e="${e.id}" data-st="${stageIdx}" title="删除条目">&times;</button></span></div></div>`;
 }
-/* 阶段一、二的计数条共用这一份 markup：进入/离开都是引擎 stages[i] 报的连接数
-   （一条连接到达本阶段计一次，不是逐包）。离开段染成统一处置的去向色（miss: 一行）。
-   宽度取整到 0.1% 写进 data-w，syncStats 只在它真的变了才重写。 */
-const stageFlow=idx=>{
-  const S=STATS.s[idx],live=liveView(),tot=Math.max(S.in,1);
-  const pct=v=>Math.round((live&&S.in?v/tot*100:0)*10)/10;
-  const w=[pct(S.go),pct(S.x)];
-  return `<div class="stflow">
-        <div class="pbar" data-bar="${idx}" title="进入 ${nf(S.in)} 条连接：继续 ${nf(S.go)} · 离开 ${nf(S.x)}">
-          <s class="go" data-w="${w[0]}%" style="width:${w[0]}%"></s>
-          <s class="${destCls(MISS)}" data-w="${w[1]}%" style="width:${w[1]}%"></s></div>
-        <div class="stcnt" title="按新连接计：一条连接到达本阶段计一次，不是逐包累加">
-          <s>进入<b data-stat="s|${idx}|in">0</b></s><s class="k-go">继续<b data-stat="s|${idx}|go">0</b></s></div>
-      </div>`;
-};
 function stageBlock(idx){
-  const g=group(),sg=idx===0?g.s1:g.s2;
+  const g=group(),sg=idx===0?g.s1:g.s2,S=STATS.s[idx],live=liveView();
   const nm="阶段"+(idx+1);
+  const tot=Math.max(S.in,1);
+  const exitKind=destKind(MISS);                 // 统一处置是全局的：miss: 一行
   return `<div class="stage">
     <div class="sthd"><span class="stix">${nm}</span>
       <div class="seg">
         <button class="${sg.mode==="白"?"on wl":""}" data-act="mode" data-st="${idx}" data-v="白">白名单</button>
         <button class="${sg.mode==="黑"?"on":""}" data-act="mode" data-st="${idx}" data-v="黑">黑名单</button></div>
       <span class="mini mono">条目 ${sg.entries.length}</span>
-      ${stageFlow(idx)}</div>
+      <div class="stflow">
+        <div class="pbar">
+          <s class="go" style="width:${live&&S.in?S.go/tot*100:0}%"></s>
+          <s class="${exitKind}" style="width:${live&&S.in?S.x/tot*100:0}%"></s></div>
+        <div class="stcnt"><s>进入<b data-stat="s|${idx}|in">0</b></s><s class="k-go">继续<b data-stat="s|${idx}|go">0</b></s></div>
+      </div></div>
     <div class="ents">${sg.entries.map((e,i)=>entRow(e,i,idx)).join("")||
       '<div class="stadd"><span class="note">无条目：任何连接都在此阶段处置</span></div>'}</div>
     <div class="stadd">${idx===2?'<button class="btn sm" data-act="preset-cn">＋ 国内直连 / 其余走节点</button>':""}
@@ -1947,10 +1924,6 @@ function renderOutlet(){
 /* ================= 统计写入 ================= */
 function setStat(el,v){if(el.textContent!==v){el.textContent=v;el.classList.remove("bump");void el.offsetWidth;
   el.classList.add("bump")}}
-/* 宽度只在取整到 0.1% 后真的变了才写：每 2s 无条件重写会让 transition:width .5s
-   每次都重放一遍，那条窄段就永远在呼吸。data-w 由 stageFlow 首次渲染时带进模板。 */
-function setBar(el,pct){if(!el)return;const w=(Math.round(pct*10)/10)+"%";
-  if(el.dataset.w===w)return;el.dataset.w=w;el.style.width=w}
 function syncStats(){
   const S=STATS,live=liveView();
   document.querySelectorAll("[data-stat]").forEach(el=>{
@@ -1974,11 +1947,10 @@ function syncStats(){
     : `<span>共 <b>${nf(S.conns)}</b> 条</span><span>未命中默认 <b>${nf(S.d.c)}</b> 条</span>
        <span>本组 ${esc(group().name)}</span>`;
   if(h && fn.dataset.h!==h){fn.dataset.h=h;fn.innerHTML=h}
-  // 一条阶段一条计数条：按 data-bar 认，不用 NodeList 的位置（任何多出来的 .pbar
-  // 都会把写入挪到别的阶段上）。
-  [0,1].forEach(i=>{const s=S.s[i],b=document.querySelector(`.pbar[data-bar="${i}"]`);
-    if(!b||!s)return;const t=Math.max(s.in,1);
-    setBar(b.children[0],live?s.go/t*100:0);setBar(b.children[1],live?s.x/t*100:0);});
+  const bars=document.querySelectorAll(".pbar");
+  [0,1].forEach(i=>{const s=S.s[i],b=bars[i];if(!b)return;const t=Math.max(s.in,1);
+    b.children[0].style.width=(live?s.go/t*100:0)+"%";
+    b.children[1].style.width=(live?s.x/t*100:0)+"%";});
   renderHitRow();
 }
 
