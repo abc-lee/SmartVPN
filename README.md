@@ -36,7 +36,7 @@ SmartVPN 把**每条 TCP 业务流的传输状态**当成路由输入：
 
 ## 特性
 
-1. 自带 Skill，可让 Agent 完全接管软件配置，并为 Agent 提供网络监测工具，分析网络质量；
+1. 自带 Skill，可让 Agent 完全接管软件配置，并为 Agent 提供网络监测工具，分析网络质量；支持 Agent Tick：为单个域名临时开启直连或阶段三权限，最长 180 秒后自动失效；
 2. 带有完整访问控制引擎，可根据应用、访问目的地、访问端口等制定访问策略；
 3. 监控可用 VPN 节点的可用性以及转发速度，并根据用户对节点价格和速度的要求，动态选择节点的流量分配；
 4. 没有 VPN 订阅的用户也可以只使用智能路由功能。软件可自动根据多个域名解析得到的地址，评测网络出口速度以及 IPv4 和 IPv6 的网络延时差异，智能选路，解决运营商繁忙时段国际出口内容过滤防火墙排队的问题。例如，GitHub 通过智能路由后，可完全不使用 VPN 流量，解决网络时断时续的问题。
@@ -145,9 +145,12 @@ sudo chown "$(whoami):admin" "/Applications/SmartVPN.app/Contents/Helpers/smartv
 ```mermaid
 flowchart TD
     A["应用流量"] --> B["SmartVPN TUN"]
-    B --> C{"智能路由命中？"}
-    C -->|"命中：直连出口"| D["直连"]
-    C -->|"命中：隧道出口"| E["阶段三 分流"]
+    B --> T{"Agent Tick 命中？"}
+    T -->|"ip：直连指定地址"| D["直连"]
+    T -->|"tunnel：只进阶段三"| E["阶段三 分流"]
+    T -->|"未命中"| C{"智能路由命中？"}
+    C -->|"命中：直连出口"| D
+    C -->|"命中：隧道出口"| E
     C -->|"未命中"| P["阶段一 白名单 → 阶段二 黑名单 → 阶段三 分流"]
     P --> R["按 first-match 决定"]
     E --> R
@@ -172,6 +175,7 @@ flowchart TD
 | 策略组 | 场景档：三段规则 + 一份智能路由 profile；只有「当前激活」组参与判定 |
 | 节点组 | 一组订阅节点的集合，按计费倍率/延迟排序；空成员表示全部节点 |
 | 智能路由 | 按确切主机名勾选 IPv4/IPv6/隧道出口，并用 hosts 固定评测到的直连地址 |
+| Agent Tick | 临时、内存态的域名覆盖：`ip` 直接直连指定地址，`tunnel` 强制阶段三；最长 180 秒自动失效 |
 | 慢线（`slow_ms`） | 每行一条延迟线：完整请求时间不超过它标「快」，超过标「慢」，两边都承载流量；同一个数字也是该行直连连接的 RTT 观察线 |
 
 查看组 ≠ 激活组：面板点组只改变「查看中」，切换运行配置只走 `POST /api/activate`（带确认）。
@@ -194,6 +198,29 @@ flowchart TD
 `github.com` → `release-assets.githubusercontent.com`（有时 `objects.githubusercontent.com`）
 
 建议把这三个域名加入智能路由，出口勾选 IPv4 + IPv6，不勾隧道。私有仓库期间 Release 资产需要登录，自动检查会静默休眠；仓库转公开后生效。
+
+## Agent Tick（临时访问权限）
+
+Agent 可以为单个域名临时打开一条出口，不需要改 policy、smart 或 nodegroups，也不需要事后手工关闭。Tick 只存在内存里，默认 60 秒，最长 180 秒，到期自动删除并重建 hosts。
+
+```http
+POST /api/tick
+{"domain":"github.com","mode":"tunnel","ttl_s":120}
+```
+
+```http
+POST /api/tick
+{"domain":"example.com","mode":"ip","ip":"8.8.8.8","ttl_s":60}
+```
+
+- `ip`：跳过 smart、两个 gate 和阶段三，直接直连指定公网地址；hosts 写 pin，macOS 同时写对端黑洞。
+- `tunnel`：跳过 smart 和两个 gate，强制阶段三；阶段三仍可能返回 direct、`tunnel N` 或 block。
+- `GET /api/tick` 查看剩余时间；`DELETE /api/tick?domain=...` 提前撤销。
+- 只按确切域名匹配；没有 SNI/Host 或已学习域名的纯 IP 流不会命中。
+- 同一域名重复 POST 覆盖旧 Tick；TTL 从最后一次安装开始。
+- 纯内存：引擎崩溃后 IP Tick 的 hosts pin 可能保留到下次启动，启动重建会清掉。
+
+完整端点、状态码和限制见 [skill/SKILL.md](skill/SKILL.md)。
 
 ## Agent Skill
 
@@ -234,7 +261,7 @@ flowchart TD
 ## 已知限制
 
 - Windows x64 使用 Wintun + Win32 路由/WFP；macOS 使用 utun + PF_ROUTE，两者的接管能力各自实现；逐流 RTT/重传/在途字节采样与半死流看门狗共用同一套规则。
-- 智能路由只匹配确切主机名，不做通配，也不枚举子域。
+- 智能路由和 Agent Tick 都只匹配确切主机名，不做通配，也不枚举子域。
 - 不自建 DNS；如果系统解析器本身被污染，hosts 只能修应用侧。
 - 路由是易失的；进程被强杀后残留路由需重启或 `repair` 清理。
 - 没有安装器；升级依赖可写的程序目录。

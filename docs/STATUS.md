@@ -2,7 +2,7 @@
 
 > **隐私说明：** 本文历史真机记录中的真实主机名、IP、服务商名与配额已归一化为文档/合成值；保留行为、时序和判定语义，不是原始抓包。
 
-> **当前：v0.4.1 Agent Tick 质量修正已上线；live PID `25864`（`0.4.1`），`tun:true`；未打 tag、未发布 Release。**
+> **当前：v0.4.2 Agent Tick 控制面回滚修正已上线；live PID `23048`（`0.4.2`），`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -12,9 +12,9 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `25864`（`0.4.1`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `23048`（`0.4.2`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「五十二、v0.4.1 Agent Tick 质量修正（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「五十三、v0.4.2 Agent Tick 控制面回滚修正（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-30
 
@@ -1623,4 +1623,14 @@ target\release\smartvpn.exe repair
 - 实测：`example.com -> 8.8.8.8`，TTL 3 秒；POST/GET `expires_at_ms` 完全相等；到期后 Tick 为空、hosts 无 `example.com`。
 - 备份：`target/release/smartvpn.exe.pre-0.4.1`。
 - 验证：workspace serial exit 0；`sv-net tick` 9、`sv-control tick_` 3、`sv-cli` 102。
+- Mac 实机仍未复核。
+
+
+## 五十三、v0.4.2 Agent Tick 控制面回滚修正（2026-12-01）
+
+- 版本：`0.4.2`；live PID `23048`；SHA256 `c564f99e2f710e85fdba2910dbf9fd11491bce43caffd6c565db248520a81a7b`。
+- 修正：`POST /api/tick` 的 `spawn_blocking` hosts 重建失败/恐慌时，先按 domain+mode+ip 回滚本次 Tick，再返回 500，不留下“已注册但没有 hosts 写入”的 Tick。
+- 验证：`sv-control tick_` 3 passed；`sv-net tick` 9 passed；workspace serial exit 0。
+- README 增加 Agent Tick 使用说明，工作方式流程图加入 Tick 优先分支。
+- 备份：`target/release/smartvpn.exe.pre-0.4.2`。
 - Mac 实机仍未复核。
