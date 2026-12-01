@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, wants per-app/per-domain routing changes, or needs temporary access for one domain (开启临时访问权限（Agent Tick）), or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.24"
+  version: "0.6.25"
   draft: true
 ---
 
@@ -207,7 +207,16 @@ Facts that explain most user questions:
 - **A hosts pin is not a routing decision.** The pin only changes what the
   *application* resolves; the decision still comes from the row's exit set plus
   its derived state (direct exits → direct, stage-3 exit → stage 3) or the rules
-  pipeline. A tunnel-only row, or a row currently in `tunnel` state, never gets a
+  pipeline.
+- **Browser Secure DNS / DoH can bypass a hosts pin.** Chromium-based browsers
+  may resolve through their own encrypted resolver instead of the OS hosts
+  file, so the smart row can report a pin while the flow dials a different
+  address. Before blaming the probe, compare `/api/smart`'s `pin` with the
+  flow's actual `dst` in `/api/connections` or `/api/runtime`. The engine
+  cannot override a browser's Secure DNS; disable Secure DNS for that browser
+  (or use a flow-level path that does not depend on hosts) and re-test. A
+  matching target plus `智能路由: 命中` means the pin is effective; a different
+  target means the browser bypassed it. A tunnel-only row, or a row currently in `tunnel` state, never gets a
   pin at all — stage 3 owns its exit — so "this tunnel domain is missing from
   hosts" is normal, not a sync failure (`crates/sv-net/src/hosts_sync.rs:111-114`).
 - **A proxy decision with nothing to dial is direct.** When stage 3 answers
