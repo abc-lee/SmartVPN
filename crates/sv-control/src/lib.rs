@@ -1722,8 +1722,6 @@ async fn smart_put(
             )
         }
     };
-    let live = active.as_deref() == Some(group.as_str());
-
     // `group` names the slot; a payload without it (the panel's no-query save)
     // belongs to the group this request is scoped to.
     let mut body = body;
@@ -2190,10 +2188,16 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
     // A replacement can remove an IP pin (IP -> tunnel) even though the new
     // mode is tunnel; rebuild hosts for every replacement, not only for the
     // IP mode that is currently being installed.
+    let mut hosts_warning: Option<String> = None;
     if mode == sv_net::tick::Mode::Ip || outcome.replaced {
-        let receipt = match tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await {
-            Ok(receipt) => receipt,
-            Err(_) => {
+        let receipt = match tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now),
+        )
+        .await
+        {
+            Ok(Ok(receipt)) => receipt,
+            Ok(Err(_)) => {
                 // The installed tick has no hosts write behind it; remove only
                 // this request's exact entry before reporting the internal
                 // failure, or a concurrent replacement would be deleted too.
@@ -2202,6 +2206,17 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "hosts sync task failed".into(),
                 );
+            }
+            Err(_) => {
+                if mode == sv_net::tick::Mode::Ip {
+                    sv_net::tick::remove_if_matching(&outcome.domain, outcome.mode, outcome.ip);
+                    return tick_refusal(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "hosts sync timed out".into(),
+                    );
+                }
+                hosts_warning = Some("hosts rebuild timed out".into());
+                sv_net::hosts_file::Outcome::default()
             }
         };
         if mode == sv_net::tick::Mode::Ip {
@@ -2218,6 +2233,8 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
                 });
                 return tick_refusal(StatusCode::CONFLICT, why);
             }
+        } else if !receipt.applied || receipt.error.is_some() {
+            hosts_warning = receipt.error.or_else(|| Some("hosts rebuild did not apply".into()));
         }
     }
 
@@ -2231,6 +2248,7 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
             "ttl_s": ttl_s,
             "expires_at_ms": outcome.expires_at_ms,
             "replaced": outcome.replaced,
+            "hosts_warning": hosts_warning,
         })),
     )
         .into_response()
@@ -2264,18 +2282,25 @@ async fn tick_delete(
     else {
         return tick_refusal(StatusCode::BAD_REQUEST, "domain is required".into());
     };
-    let Some(removed) = sv_net::tick::remove(domain) else {
+    let Some(_removed) = sv_net::tick::remove(domain) else {
         return tick_refusal(StatusCode::NOT_FOUND, format!("no tick for {domain}"));
     };
+    let hosts_warning = match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now),
+    )
+    .await
     {
-        // Rebuild for tunnel removals too: a tunnel tick may have replaced an
-        // IP tick, and the replacement's sync may have failed. The writer
-        // no-ops when the bytes already match, logs its own failures and
-        // retries them; the domain is already gone from the registry and the
-        // answer must stay a plain 200.
-        let _ = tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await;
-    }
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "domain": domain }))).into_response()
+        Ok(Ok(outcome)) if outcome.applied && outcome.error.is_none() => None,
+        Ok(Ok(outcome)) => outcome.error,
+        Ok(Err(e)) => Some(format!("hosts sync task failed: {e}")),
+        Err(_) => Some("hosts sync timed out".into()),
+    };
+    (StatusCode::OK, Json(serde_json::json!({
+        "ok": true,
+        "domain": domain,
+        "hosts_warning": hosts_warning,
+    }))).into_response()
 }
 
 #[cfg(test)]

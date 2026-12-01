@@ -647,6 +647,10 @@ pub fn sync_now() -> Outcome {
             }
             Err(std::sync::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
+                    // The writer holding the gate read the registry before this
+                    // caller's change. Arm the bounded retry instead of leaving
+                    // the block stale with no re-arm.
+                    schedule_retry();
                     return Outcome {
                         applied: false,
                         error: Some("hosts writer busy for 3s; not syncing".into()),
@@ -1650,6 +1654,18 @@ mod tests {
     }
 
     #[cfg(all(debug_assertions, windows))]
+    #[test]
+    fn a_held_gate_returns_busy_instead_of_parking_forever() {
+        let guard = gate().lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = sync_now();
+        assert!(!outcome.applied);
+        assert!(
+            outcome.error.as_deref().is_some_and(|e| e.contains("busy")),
+            "{outcome:?}"
+        );
+        drop(guard);
+    }
+
     #[test]
     fn shutdown_latches_and_prevents_later_syncs() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

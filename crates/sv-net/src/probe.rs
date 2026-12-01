@@ -2373,6 +2373,9 @@ mod imp {
                     continue;
                 }
                 if in_flight.contains(&domain) {
+                    // A dropped in-flight round can publish nothing; keep the
+                    // edge for the next tick instead of losing it.
+                    requeue_pending(domain);
                     continue;
                 }
                 let Some(entry) = snapshot.domains.iter().find(|entry| entry.domain == domain)
