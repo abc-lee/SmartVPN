@@ -2637,13 +2637,28 @@ mod imp {
         // is what makes address changes reach the hosts file immediately. The
         // value is this call's outcome (§7): a receipt read back through
         // `last_outcome()` could belong to a newer sync that raced this round.
-        let hosts = tokio::task::spawn_blocking(crate::hosts_sync::sync_now)
-            .await
-            .unwrap_or_else(|e| crate::hosts_file::Outcome {
+        // The hosts writer can block on its own gate (antivirus, another
+        // writer). A round must not hold the probe's in-flight slot forever:
+        // after the deadline it records an unconfirmed sync and lets the round
+        // finish; the detached task may still apply the file for a later round.
+        let hosts = match tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(crate::hosts_sync::sync_now),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(e)) => crate::hosts_file::Outcome {
                 applied: false,
                 error: Some(format!("hosts sync task failed: {e}")),
                 ..Default::default()
-            });
+            },
+            Err(_) => crate::hosts_file::Outcome {
+                applied: false,
+                error: Some("hosts sync timed out after 3s".to_string()),
+                ..Default::default()
+            },
+        };
         let receipt = if let Some(updated) = updated.as_ref() {
             record_committed_round(
                 &spec,

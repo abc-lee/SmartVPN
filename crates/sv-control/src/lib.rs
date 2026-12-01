@@ -2187,7 +2187,10 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
         Ok(outcome) => outcome,
         Err(problem) => return tick_refusal(StatusCode::BAD_REQUEST, problem),
     };
-    if mode == sv_net::tick::Mode::Ip {
+    // A replacement can remove an IP pin (IP -> tunnel) even though the new
+    // mode is tunnel; rebuild hosts for every replacement, not only for the
+    // IP mode that is currently being installed.
+    if mode == sv_net::tick::Mode::Ip || outcome.replaced {
         let receipt = match tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await {
             Ok(receipt) => receipt,
             Err(_) => {
@@ -2201,18 +2204,20 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
                 );
             }
         };
-        let installed_ip = outcome.ip;
-        if !receipt.written_pins.iter().any(|pin| {
-            pin.domain.eq(&outcome.domain)
-                && installed_ip.is_some_and(|ip| pin.ip == ip.to_string())
-        }) {
-            // A concurrent POST may have replaced this domain while sync ran;
-            // the registry only removes the entry this request installed.
-            sv_net::tick::remove_if_matching(&outcome.domain, outcome.mode, outcome.ip);
-            let why = receipt.error.unwrap_or_else(|| {
-                format!("hosts pin for {} was not written", outcome.domain)
-            });
-            return tick_refusal(StatusCode::CONFLICT, why);
+        if mode == sv_net::tick::Mode::Ip {
+            let installed_ip = outcome.ip;
+            if !receipt.written_pins.iter().any(|pin| {
+                pin.domain.eq(&outcome.domain)
+                    && installed_ip.is_some_and(|ip| pin.ip == ip.to_string())
+            }) {
+                // A concurrent POST may have replaced this domain while sync r
+                // the registry only removes the entry this request installed.
+                sv_net::tick::remove_if_matching(&outcome.domain, outcome.mode, outcome.ip);
+                let why = receipt.error.unwrap_or_else(|| {
+                    format!("hosts pin for {} was not written", outcome.domain)
+                });
+                return tick_refusal(StatusCode::CONFLICT, why);
+            }
         }
     }
 
@@ -2262,12 +2267,12 @@ async fn tick_delete(
     let Some(removed) = sv_net::tick::remove(domain) else {
         return tick_refusal(StatusCode::NOT_FOUND, format!("no tick for {domain}"));
     };
-    if removed.mode == sv_net::tick::Mode::Ip {
-        // The removal itself reported the mode, so a concurrent POST that
-        // swapped the domain between an earlier lookup and this removal cannot
-        // make the rebuild decision read the wrong entry. The writer logs its
-        // own failures and retries them; the domain is already gone from the
-        // registry and the answer must stay a plain 200.
+    {
+        // Rebuild for tunnel removals too: a tunnel tick may have replaced an
+        // IP tick, and the replacement's sync may have failed. The writer
+        // no-ops when the bytes already match, logs its own failures and
+        // retries them; the domain is already gone from the registry and the
+        // answer must stay a plain 200.
         let _ = tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await;
     }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true, "domain": domain }))).into_response()
