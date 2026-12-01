@@ -3369,6 +3369,12 @@ async fn handle_flow(
     // arm reads through this prefix first, so those bytes are neither lost nor
     // sent twice.
     let stream = crate::flow_identity::Prefixed::new(early, stream);
+    // The decision is booked here, while the action and the trace are final and
+    // no leg has run yet: a keep-alive connection that lives for minutes would
+    // otherwise leave the panel's stage counters, decision counts and kind
+    // counters at zero for as long as it lives. No traffic is claimed and no trace
+    // row is written; `record_flow_io` below books both when the leg finishes.
+    crate::decision::record_decision(&trace);
     let (piped_in, piped_out) = match action {
         sv_rules::Action::Reject => {
             shared.rejected.fetch_add(1, Ordering::Relaxed);
@@ -3429,9 +3435,12 @@ async fn handle_flow(
             }
         },
     };
-    // One record per finished flow: this is where the panel's stage counters,
-    // decision counts and trace ring come from.
-    crate::decision::record_flow(&trace, &target.to_string(), 1, piped_in, piped_out);
+    // The flow's traffic and its trace-ring row land here: the decision, the entry
+    // hits and the counters came from the booking above, so nothing here counts a
+    // flow twice. The row carries the steps the legs appended — the node a tunnel
+    // dialled, an interrupted transfer — with the bytes they carried, exactly as the
+    // single end-of-flow record used to.
+    crate::decision::record_flow_io(&trace, &target.to_string(), piped_in, piped_out);
 }
 
 /// The per-flow record for a flow the policy refused before a socket existed:
