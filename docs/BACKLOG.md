@@ -6,9 +6,9 @@
 ## 合并后验证状态
 
 - 已合并：`021dc76`（macOS 移植 + 两处验收修补 + README 解决）
-- 已部署：live PID `31848`，版本 `0.3.3`，SHA256 `f990a6a8…`
+- 已部署：live PID `4980`，版本 `0.4.0`，SHA256 `9b127c23…`
 - 启动时间：2026-11-30 14:08
-- 验证：`/api/state` 返回 `0.3.3`、`tun:true`、`ipv6:true`、79 nodes
+- 验证：`/api/state` 返回 `0.4.0`、`tun:true`、`ipv6:true`、75 nodes；Agent Tick POST/GET/DELETE 实测通过
 
 ### B-001 合并后二进制部署与运行验证
 

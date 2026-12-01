@@ -2,7 +2,7 @@
 
 > **隐私说明：** 本文历史真机记录中的真实主机名、IP、服务商名与配额已归一化为文档/合成值；保留行为、时序和判定语义，不是原始抓包。
 
-> **当前：v0.3.3 安全/隐私加固已上线；live PID `31848`（`0.3.3`），`tun:true`；未打 tag、未发布 Release。**
+> **当前：v0.4.0 Agent Tick 已上线；live PID `4980`（`0.4.0`），`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -12,9 +12,9 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `31848`（`0.3.3`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `4980`（`0.4.0`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「五十、v0.3.3 安全/隐私加固上线（2026-11-30）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「五十一、v0.4.0 Agent Tick 上线（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-30
 
@@ -1603,3 +1603,14 @@ target\release\smartvpn.exe repair
 - 托盘：同一 PID `31848` 的进程在运行，`MainWindowHandle:0`（托盘程序无主窗口）；计划任务 `SmartVPN Engine` State `Running`。
 - Mac 实机仍需复核 setuid、NSWorkspace 打开面板与 `package-mac.sh`。
 - 未打 tag、未发布 Release；72h soak 未完成。
+
+
+## 五十一、v0.4.0 Agent Tick 上线（2026-12-01）
+
+- 版本：`0.4.0`；live PID `4980`；SHA256 `9b127c23038dc643ce2f19c9d3f06c8a634297b6c844608b0c4960f2d40554d9`。
+- 启动时间：2026-12-01；`/api/state`：`version:0.4.0`、`tun:true`、`ipv6:true`、75 nodes。
+- 新增 `/api/tick`：域名级临时 Tick，TTL 1–180 秒，默认 60；`ip` 直连，`tunnel` 强制阶段三。
+- 实测：POST `example.com` tunnel 10 秒返回 201；GET 返回剩余 9 秒；DELETE 成功；百度 200 直连、Google 200 隧道。
+- 备份：`target/release/smartvpn.exe.pre-0.4.0`（0.3.3）。
+- 提交：`a8dcad8 release: bump to 0.4.0 for Agent Tick`。
+- Mac 实机编译和 Tick 行为仍未复核；未打 tag、未发布 Release。
