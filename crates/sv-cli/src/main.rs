@@ -2694,6 +2694,12 @@ fn reload_smart_if_changed(
     group: Option<&str>,
     watch: &mut LiveWatch,
 ) -> bool {
+    // A committed probe writes smart.json itself. Reloading that write would
+    // install a file snapshot over newer in-memory rows, bump the global epoch
+    // and discard every in-flight round; only an external edit may do that.
+    if sv_net::probe::is_self_write(path) {
+        return false;
+    }
     let live = sv_net::routing::routing_snapshot();
     let wanted = group.unwrap_or("").trim();
     // A hand-edited `active:` line and a live pair can disagree: the file says

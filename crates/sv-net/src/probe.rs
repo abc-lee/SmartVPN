@@ -1059,12 +1059,51 @@ fn write_profile_row(path: &Path, profile: &str, domain: &str, updated: &Domain)
         }
     };
     match sv_model::atomic_file::write(path, &bytes) {
-        Ok(()) => true,
+        Ok(()) => {
+            note_self_write(path);
+            true
+        }
         Err(e) => {
             tracing::warn!("smart probe: cannot write {}: {e}", path.display());
             false
         }
     }
+}
+
+/// Recent smart.json writes made by this process. The file watcher must not
+/// treat its own probe's persistence as an external edit: doing so installs the
+/// file snapshot over newer in-memory rows, bumps the global routing epoch and
+/// discards every in-flight round. Keyed by path + mtime + size; a user edit
+/// changes at least one of them and still reloads.
+static SELF_WRITES: OnceLock<Mutex<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>> =
+    OnceLock::new();
+
+fn self_writes() -> &'static Mutex<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>> {
+    SELF_WRITES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn note_self_write(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    let Ok(modified) = meta.modified() else { return };
+    let mut writes = self_writes().lock().unwrap_or_else(|e| e.into_inner());
+    writes.push((path.to_path_buf(), modified, meta.len()));
+    if writes.len() > 16 {
+        let excess = writes.len() - 16;
+        writes.drain(..excess);
+    }
+}
+
+/// Whether `path` currently matches a write this process made. The watcher
+/// consumes this as "not an external edit"; it never suppresses a file whose
+/// mtime or size changed after the probe wrote it.
+pub fn is_self_write(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let Ok(modified) = meta.modified() else { return false };
+    self_writes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(saved, at, len)| saved == path && *at == modified && *len == meta.len())
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -4860,6 +4899,20 @@ mod tests {
         row.exits = Some(sv_smart::Exits::new(vec![], true));
         assert_eq!(probe_scope(&row.exit_set().families), Scope { v4: false, v6: false });
         assert!(!probing_enabled(&row), "tunnel-only must not be probed");
+    }
+
+    #[test]
+    fn a_probe_self_write_is_not_an_external_edit() {
+        let path = std::env::temp_dir().join(format!(
+            "smartvpn-self-write-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, "{}").unwrap();
+        super::note_self_write(&path);
+        assert!(super::is_self_write(&path), "the probe's own write is recognized");
+        std::fs::write(&path, "{\"changed\":true}").unwrap();
+        assert!(!super::is_self_write(&path), "a later edit is not suppressed");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
