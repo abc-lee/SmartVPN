@@ -3,7 +3,7 @@
 <img src="assets/icons/smartvpn-128.png" width="72" align="right" alt="SmartVPN icon">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Current build](https://img.shields.io/badge/current%20build-Windows%2010%2F11%20x64-blue)
+![Current build](https://img.shields.io/badge/current%20build-Windows%2010%2F11%20%7C%20macOS%2015%2B-blue)
 ![Status](https://img.shields.io/badge/status-beta-orange)
 
 - 适用场景：需要长时间保证外网访问能力，只把必要流量送入 VPN 通道，其他流量自动选择最优路线。例如，长期开启的 Agent，既能保证它的外网访问能力，又可以由它自己控制访问策略、排查故障。
