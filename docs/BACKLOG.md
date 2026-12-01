@@ -125,19 +125,20 @@
 ## 智能路由全链路审查（2026-12-01）
 
 - F1（critical，已修未部署，`b653e44`）：probe 自写 `smart.json` 被 watcher 当外部修改，全局 epoch +1，in-flight round 被丢弃或回退；source 已修，live 仍 `0.4.5`。
-- F2（high，open）：`update_live` 的 dropped sample 被发布成 `NoAlternative`，flow 被终态 latch，不再重试。
-- F3（high，open）：`PUT /api/smart` 的 live read 与 `invalidate_probes` 不在同一 config lock 区，probe persist 可覆盖用户刚保存的行。
-- F4（high，open）：probe 的 `hosts_sync::sync_now` 无超时；hosts gate 阻塞会占满 in_flight，冻结全部探测。
+- F2（high，已修源码 `60efaeb`，未部署）：`update_live` 的 dropped sample 不再发布 `NoAlternative`。
+- F3（high，已修源码 `60efaeb`，未部署）：`PUT /api/smart` 的 live read、generation 推进与 `invalidate_probes` 进入同一 config lock。
+- F4（high，已修源码 `9d772b7`，未部署）：probe 的 `hosts_sync::sync_now` 有 3s 超时，不再无限占槽。
 - F5（medium）：probe scheduler 一次性 `tokio::spawn`，无 supervisor；panic 后探测永久停止。
-- F6（medium）：passive 触发被 TriggerGate/in-flight 拒后丢弃，streak 已 disarm，不重试。
-- F7（medium）：被丢弃的 round 仍更新 `last_probe`，延迟下一次定时轮。
+- F6（medium，已修源码 `af95ae1`，未部署）：backoff 拒绝的 passive 触发重新入队，不再丢边沿。
+- F7（medium，已修源码 `af95ae1`，未部署）：被丢弃的 round 不再更新 `last_probe` 或 trigger backoff。
 - F8（medium）：quarantine 的 route/profile TOCTOU，可能隔离新健康 pin 或写错 profile key。
 - F9（medium）：一个 probe task panic 清空整个 `in_flight`，允许重复轮。
 - F10（medium）：coordinator rearm/publication 按 `(profile,domain)` 而非 join set/intent time，可能搁置 flow。
 - F11（medium）：切换 profile 后旧 flow 的 reset pass 每 19.25s 超时重排，livelock + prompt spam。
-- F12（low，open）：IP Tick 被 Tunnel Tick 替换或删除 Tunnel Tick 时不重建 hosts，旧 A 记录留到 TTL/无关同步。
+- F12（low，已修源码 `9d772b7`，未部署）：IP Tick 被 Tunnel Tick 替换时同步 hosts；删除 Tick 一律同步。
 - F13（low）：shutdown 与 in-flight hosts sync 竞态；poisoned gate 路径绕过 writer lock。
 - F14（info）：未发现锁顺序环。
 - 测试缺口：无 `fail_events -> prompt/round -> state move` 端到端测试；无 `smart_reset_pass` 决策表测试；无 100 次稳定性 gate。
 - 复现约束：只 `PUT /api/smart` 改 `pin` 不会重建 hosts；必须走 probe/prompt 或测试 seam，确认 hosts 已是坏 IP 后再驱动流量，否则测的还是旧健康 pin。
 - 公开 Release 仍 `v0.4.2`；Apple Silicon DMG 待补。
+- 当前源码 HEAD `af95ae1`；live 仍 `0.4.5`，以上修复均未部署。
