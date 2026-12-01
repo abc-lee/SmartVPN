@@ -24,6 +24,8 @@ mod engine_lock;
 /// no-argument launch shows it as the app, with an engine behind it.
 #[cfg(target_os = "macos")]
 mod tray_mac;
+#[cfg(target_os = "macos")]
+mod update_notice;
 
 /// The macOS app's launch, as data: one state per truth, one owner of the
 /// one authorization, and a menu that always says what is happening.

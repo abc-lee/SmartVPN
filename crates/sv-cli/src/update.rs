@@ -67,7 +67,9 @@ pub fn applying() -> bool {
 }
 
 /// `SMARTVPN_UPDATE=0` turns the whole updater off, checks and install alike.
-fn opted_out() -> bool {
+/// The menu bar's read-only release marker asks the same switch: one policy,
+/// one place that answers it.
+pub(crate) fn opted_out() -> bool {
     std::env::var("SMARTVPN_UPDATE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
         .unwrap_or(false)

@@ -1,5 +1,5 @@
-//! The macOS menu-bar item: a status row, `打开设置`, `重试启动`, the engine log's
-//! path and `退出`.
+//! The macOS menu-bar item: the release row, a status row, `打开设置`, `重试启动`,
+//! the engine log's path and `退出`.
 //!
 //! Two shapes, one implementation:
 //!
@@ -27,7 +27,7 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{class, define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSVariableStatusItemLength,
+    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSSize, NSString, NSTimer};
 
@@ -59,8 +59,13 @@ enum Mode {
     App,
 }
 
-/// The five rows, in the order they are added.
+/// The six rows, in the order they are added to the menu.
 struct MenuItems {
+    /// First, so the one row the user can act on is at the top; hidden until
+    /// the release checker answers. [`TrayActions::paint_notice`] paints it from
+    /// [`crate::update_notice`], never from the launch state machine, so it is
+    /// not in [`MenuItems::pairs`].
+    update: Retained<NSMenuItem>,
     status: Retained<NSMenuItem>,
     open: Retained<NSMenuItem>,
     retry: Retained<NSMenuItem>,
@@ -69,8 +74,9 @@ struct MenuItems {
 }
 
 impl MenuItems {
-    /// The rows and the state they paint, zipped once so no build can add a row
-    /// that the state machine does not fill.
+    /// The five rows the state machine fills, and the state they paint, zipped
+    /// once so no build can add a row that the state machine does not fill. The
+    /// release row is not here: the checker, not the launch state, owns it.
     fn pairs<'a>(&'a self, menu: &'a Menu) -> [(&'a NSMenuItem, &'a crate::app_state::Row); 5] {
         [
             (&self.status, &menu.status),
@@ -90,6 +96,13 @@ struct TrayIvars {
     /// The rows as last painted. Painting only on change keeps an idle menu bar
     /// from rewriting five titles four times a second.
     painted: RefCell<Option<Menu>>,
+    /// The release tag the marker is showing, so the item is touched only when
+    /// the answer changes.
+    notice: RefCell<Option<String>>,
+    /// The status button and the word it shows without a marker, so the marker
+    /// can be added and taken away without losing a fallback title.
+    button: RefCell<Option<Retained<NSStatusBarButton>>>,
+    base_title: RefCell<String>,
     /// The strong self-reference the menu needs (it holds its target weakly).
     target: RefCell<Option<Retained<AnyObject>>>,
     /// The main-thread proof from `run_inner`: menu actions arrive there.
@@ -118,6 +131,14 @@ define_class!(
             let shown = url.split('#').next().unwrap_or(url);
             eprintln!("tray: 打开设置 -> {shown}");
             open_in_browser(url);
+        }
+
+        /// `发现新版本`: the browser opens the download page. Nothing is
+        /// installed from here - macOS replaces the bundle by hand.
+        #[unsafe(method(openDownload:))]
+        fn open_download(&self, _sender: Option<&AnyObject>) {
+            eprintln!("tray: 有更新 -> {}", crate::update_notice::DOWNLOAD_URL);
+            open_in_browser(crate::update_notice::DOWNLOAD_URL);
         }
 
         /// `重试启动`: the user's own next attempt. The controller raises at
@@ -157,6 +178,7 @@ define_class!(
                 Mode::App => {
                     let state = app::snapshot();
                     self.paint(&state.menu());
+                    self.paint_notice();
                     if state.is_finished()
                         && !QUIT_HANDLED.swap(true, std::sync::atomic::Ordering::Relaxed)
                     {
@@ -177,6 +199,9 @@ impl TrayActions {
             mode,
             items: RefCell::new(None),
             painted: RefCell::new(None),
+            notice: RefCell::new(None),
+            button: RefCell::new(None),
+            base_title: RefCell::new(String::new()),
             target: RefCell::new(None),
             mtm,
         });
@@ -202,6 +227,35 @@ impl TrayActions {
             item.setHidden(row.hidden);
         }
         *painted = Some(menu.clone());
+    }
+
+    /// Show or withdraw the release row and the marker on the glyph. The
+    /// checker is the only writer of the tag, so a `None` here also withdraws a
+    /// marker that was shown before.
+    fn paint_notice(&self) {
+        let tag = crate::update_notice::available();
+        {
+            let mut painted = self.ivars().notice.borrow_mut();
+            if *painted == tag {
+                return;
+            }
+            *painted = tag.clone();
+        }
+        if let Some(items) = self.ivars().items.borrow().as_ref() {
+            match &tag {
+                Some(tag) => {
+                    items
+                        .update
+                        .setTitle(&NSString::from_str(&crate::update_notice::row_title(tag)));
+                    items.update.setHidden(false);
+                }
+                None => items.update.setHidden(true),
+            }
+        }
+        if let Some(button) = self.ivars().button.borrow().as_ref() {
+            let base = self.ivars().base_title.borrow().clone();
+            button.setTitle(&NSString::from_str(&marker_title(&base, tag.is_some())));
+        }
     }
 
     /// Engine mode's `退出`: set the engine's own quit flag, stop the run loop,
@@ -307,6 +361,18 @@ fn status_item_content() -> (Option<Retained<NSImage>>, Option<&'static str>) {
     (image, title)
 }
 
+/// The word a menu-bar slot shows, with or without the update marker. A dot
+/// beside the word is the whole "an update is waiting" signal in the bar; the
+/// release row says what it is. With a symbol there is no word, so the marker is
+/// the dot alone; with neither the symbol nor an update the slot says nothing.
+fn marker_title(base: &str, has_update: bool) -> String {
+    if has_update {
+        format!("{base}•")
+    } else {
+        base.to_string()
+    }
+}
+
 /// Add one sentence-only row: no action, no target, nothing to click. The two
 /// rows that say what is happening are labels, not controls.
 unsafe fn add_label(menu: &NSMenu) -> Retained<NSMenuItem> {
@@ -358,15 +424,32 @@ fn run_inner(mode: Mode, start: Option<LaunchMode>) {
 
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NSVariableStatusItemLength);
+    let mut status_button: Option<Retained<NSStatusBarButton>> = None;
+    let mut base_title = String::new();
     if let Some(button) = item.button(mtm) {
         let (image, title) = status_item_content();
         button.setImage(image.as_deref());
         if let Some(title) = title {
             button.setTitle(&NSString::from_str(title));
+            base_title = title.to_string();
         }
+        status_button = Some(button);
     }
 
     let actions = TrayActions::new(mtm, mode);
+    *actions.ivars().button.borrow_mut() = status_button;
+    *actions.ivars().base_title.borrow_mut() = base_title;
+    // One read-only check for the whole process: the menu bar paints whatever it
+    // reports. Nothing is downloaded or installed from here.
+    //
+    // The app shape only: engine mode's poll never calls `paint_notice`, so its
+    // item cannot show the row or the marker, and asking it to poll GitHub for
+    // an answer nothing paints would be a network call for a menu that can never
+    // change. A root/`serve --tray` launch follows releases through the
+    // updater's own path, not through this marker.
+    if mode == Mode::App {
+        crate::update_notice::start();
+    }
     // The menu keeps its target weakly, so this strong reference is what keeps
     // the actions alive; `app.run()` below does not return until the item is
     // finished, so it lives as long as the item does.
@@ -377,7 +460,12 @@ fn run_inner(mode: Mode, start: Option<LaunchMode>) {
     menu.setTitle(&NSString::from_str("SmartVPN"));
     menu.setAutoenablesItems(false);
     let items = unsafe {
+        // Added first so the release row sits at the top of the menu; the order
+        // `MenuItems` declares its fields in is this add order.
+        let update = add_item(&menu, &target, "", sel!(openDownload:));
+        update.setHidden(true);
         MenuItems {
+            update,
             status: add_label(&menu),
             open: add_item(&menu, &target, crate::app_state::OPEN_TITLE, sel!(openSettings:)),
             retry: add_item(&menu, &target, crate::app_state::RETRY_TITLE, sel!(retryStart:)),
@@ -427,6 +515,16 @@ mod tests {
     fn the_item_falls_back_to_a_word_when_there_is_no_symbol() {
         assert_eq!(fallback_title(true), None, "a glyph needs no word");
         assert_eq!(fallback_title(false), Some("SmartVPN"));
+    }
+
+    /// The marker is a dot on the word or on nothing: it comes and goes with the
+    /// release checker, and takes the fallback word with it when there is none.
+    #[test]
+    fn the_marker_is_a_dot_on_the_word_or_the_dot_alone() {
+        assert_eq!(marker_title("SmartVPN", true), "SmartVPN•");
+        assert_eq!(marker_title("SmartVPN", false), "SmartVPN");
+        assert_eq!(marker_title("", true), "•", "a symbol slot shows the dot");
+        assert_eq!(marker_title("", false), "", "no word, no update: nothing");
     }
 
     /// The item is never a dead end: `退出` is always there, a start is on offer
