@@ -216,9 +216,10 @@ Facts that explain most user questions:
   cannot override a browser's Secure DNS; disable Secure DNS for that browser
   (or use a flow-level path that does not depend on hosts) and re-test. A
   matching target plus `智能路由: 命中` means the pin is effective; a different
-  target means the browser bypassed it. A tunnel-only row, or a row currently in `tunnel` state, never gets a
-  pin at all — stage 3 owns its exit — so "this tunnel domain is missing from
-  hosts" is normal, not a sync failure (`crates/sv-net/src/hosts_sync.rs:111-114`).
+  target means the browser bypassed it.
+- **A tunnel-only row, or a row currently in `tunnel` state, never gets a
+  pin.** Stage 3 owns its exit, so "this tunnel domain is missing from hosts"
+  is normal, not a sync failure (`crates/sv-net/src/hosts_sync.rs:111-114`).
 - **A proxy decision with nothing to dial is direct.** When stage 3 answers
   `tunnel N` — from a smart tunnel hit or from the ordinary pipeline — the relay
   checks the live node list before dialling: no subscription nodes, a group index
