@@ -2190,33 +2190,40 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
     // IP mode that is currently being installed.
     let mut hosts_warning: Option<String> = None;
     if mode == sv_net::tick::Mode::Ip || outcome.replaced {
-        let receipt = match tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now),
-        )
-        .await
-        {
-            Ok(Ok(receipt)) => receipt,
-            Ok(Err(_)) => {
-                // The installed tick has no hosts write behind it; remove only
-                // this request's exact entry before reporting the internal
-                // failure, or a concurrent replacement would be deleted too.
-                sv_net::tick::remove_if_matching(&outcome.domain, outcome.mode, outcome.ip);
-                return tick_refusal(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "hosts sync task failed".into(),
-                );
-            }
-            Err(_) => {
-                if mode == sv_net::tick::Mode::Ip {
+        // IP installs must not use an outer timeout: dropping the join handle
+        // leaves a blocking sync that can write the pin after rollback. The
+        // sync itself bounds gate acquisition, and this await owns the task.
+        let receipt = if mode == sv_net::tick::Mode::Ip {
+            match tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await {
+                Ok(receipt) => receipt,
+                Err(_) => {
+                    // The installed tick has no hosts write behind it; remove
+                    // only this request's exact entry before reporting the
+                    // internal failure, or a concurrent replacement would be
+                    // deleted too.
                     sv_net::tick::remove_if_matching(&outcome.domain, outcome.mode, outcome.ip);
                     return tick_refusal(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "hosts sync timed out".into(),
+                        "hosts sync task failed".into(),
                     );
                 }
-                hosts_warning = Some("hosts rebuild timed out".into());
-                sv_net::hosts_file::Outcome::default()
+            }
+        } else {
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now),
+            )
+            .await
+            {
+                Ok(Ok(receipt)) => receipt,
+                Ok(Err(e)) => {
+                    hosts_warning = Some(format!("hosts sync task failed: {e}"));
+                    sv_net::hosts_file::Outcome::default()
+                }
+                Err(_) => {
+                    hosts_warning = Some("hosts rebuild timed out".into());
+                    sv_net::hosts_file::Outcome::default()
+                }
             }
         };
         if mode == sv_net::tick::Mode::Ip {
