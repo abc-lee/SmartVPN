@@ -201,7 +201,7 @@ flowchart TD
 
 ## Agent Tick（临时访问权限）
 
-Agent 可以为单个域名临时打开一条出口，不需要改 policy、smart 或 nodegroups，也不需要事后手工关闭。Tick 只存在内存里，默认 60 秒，最长 180 秒，到期自动删除并重建 hosts。
+Agent 可以为单个域名临时打开一条出口，不需要改 policy、smart 或 nodegroups，也不需要事后手工关闭。Tick 只存在内存里，默认 60 秒，最长 180 秒；到期自动删除。`ip` Tick 还会立即重建 hosts，`tunnel` Tick 不写 hosts。
 
 ```http
 POST /api/tick
@@ -213,10 +213,11 @@ POST /api/tick
 {"domain":"example.com","mode":"ip","ip":"8.8.8.8","ttl_s":60}
 ```
 
-- `ip`：跳过 smart、两个 gate 和阶段三，直接直连指定公网地址；hosts 写 pin，macOS 同时写对端黑洞。
-- `tunnel`：跳过 smart 和两个 gate，强制阶段三；阶段三仍可能返回 direct、`tunnel N` 或 block。
+- `ip`：跳过 smart、阶段一、阶段二和阶段三，直接直连指定公网地址；hosts 写 pin，macOS 同时写对端黑洞。
+- `tunnel`：跳过 smart、阶段一、阶段二，强制阶段三；阶段三仍可能返回 direct、`tunnel N` 或 block。
 - `GET /api/tick` 查看剩余时间；`DELETE /api/tick?domain=...` 提前撤销。
 - 只按确切域名匹配；没有 SNI/Host 或已学习域名的纯 IP 流不会命中。
+- **不做别名扩展**：同一 IP 上实际学习到的是别名/兄弟域名时，Tick 不会命中。
 - 同一域名重复 POST 覆盖旧 Tick；TTL 从最后一次安装开始。
 - 纯内存：引擎崩溃后 IP Tick 的 hosts pin 可能保留到下次启动，启动重建会清掉。
 
