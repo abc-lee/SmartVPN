@@ -2,7 +2,7 @@
 
 > **隐私说明：** 本文历史真机记录中的真实主机名、IP、服务商名与配额已归一化为文档/合成值；保留行为、时序和判定语义，不是原始抓包。
 
-> **当前：v0.4.0 Agent Tick 已上线；live PID `4980`（`0.4.0`），`tun:true`；未打 tag、未发布 Release。**
+> **当前：v0.4.1 Agent Tick 质量修正已上线；live PID `25864`（`0.4.1`），`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -12,9 +12,9 @@
 > 选择诊断（行上的 `selection_rev`/`receipt`/`round` 与卡片根 `diagnostics`）。
 > 最新代码另含控制台闪窗修复：不再调用 `wintun` 内部无 `CREATE_NO_WINDOW` 的 `netsh`。
 >
-> **live：PID `4980`（`0.4.0`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
+> **live：PID `25864`（`0.4.1`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「五十一、v0.4.0 Agent Tick 上线（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「五十二、v0.4.1 Agent Tick 质量修正（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-30
 
@@ -1614,3 +1614,13 @@ target\release\smartvpn.exe repair
 - 备份：`target/release/smartvpn.exe.pre-0.4.0`（0.3.3）。
 - 提交：`a8dcad8 release: bump to 0.4.0 for Agent Tick`。
 - Mac 实机编译和 Tick 行为仍未复核；未打 tag、未发布 Release。
+
+
+## 五十二、v0.4.1 Agent Tick 质量修正（2026-12-01）
+
+- 版本：`0.4.1`；live PID `25864`；SHA256 `8271e697a2d543d4fb19e0d37b36de227b63b507a17f958d5678682548184374`。
+- 修正：IP Tick receipt 同时校验 domain+IP；hosts 重建走 `spawn_blocking`；`expires_at_ms` 安装时持久化；API 与 registry 共用 canonical domain。
+- 实测：`example.com -> 8.8.8.8`，TTL 3 秒；POST/GET `expires_at_ms` 完全相等；到期后 Tick 为空、hosts 无 `example.com`。
+- 备份：`target/release/smartvpn.exe.pre-0.4.1`。
+- 验证：workspace serial exit 0；`sv-net tick` 9、`sv-control tick_` 3、`sv-cli` 102。
+- Mac 实机仍未复核。
