@@ -621,21 +621,42 @@ fn schedule_retry() {
 /// writer say so instead of pretending to be idle, and they deliberately leave
 /// the stored outcome alone — nothing happened to report.
 pub fn sync_now() -> Outcome {
-    let Ok(_gate) = gate().lock() else {
-        return Outcome {
-            applied: false,
-            error: Some("hosts writer lock is poisoned; not syncing".into()),
-            ..Outcome::default()
-        };
-    };
-    if STOPPED.load(Ordering::Acquire) {
-        return Outcome {
-            applied: false,
-            error: Some("hosts writer is stopped; not syncing".into()),
-            ..Outcome::default()
-        };
+    // The probe wraps this call in a timeout, but dropping a blocking task
+    // does not cancel it. If the gate is held by a stuck writer, a blocking
+    // lock would park every later sync behind it. Acquire with a deadline so
+    // the writer reports busy instead of starving all callers.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match gate().try_lock() {
+            Ok(_gate) => {
+                if STOPPED.load(Ordering::Acquire) {
+                    return Outcome {
+                        applied: false,
+                        error: Some("hosts writer is stopped; not syncing".into()),
+                        ..Outcome::default()
+                    };
+                }
+                return sync_locked();
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Outcome {
+                    applied: false,
+                    error: Some("hosts writer lock is poisoned; not syncing".into()),
+                    ..Outcome::default()
+                };
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Outcome {
+                        applied: false,
+                        error: Some("hosts writer busy for 3s; not syncing".into()),
+                        ..Outcome::default()
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
-    sync_locked()
 }
 
 /// One application of the live snapshot. Callers must hold the gate and have
