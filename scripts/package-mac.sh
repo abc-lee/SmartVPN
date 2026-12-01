@@ -1,6 +1,8 @@
 #!/bin/sh
 # Build the macOS app bundle and its DMG: dist/SmartVPN.app and
-# dist/SmartVPN-<version>.dmg.
+# dist/SmartVPN-v<version>-mac-x64.dmg, plus the `.sha256` sidecar the release
+# page publishes next to it, written in the same format
+# scripts/package-release.ps1 uses for the Windows zip.
 #
 # The bundle is signed with a self-signed code-signing identity, created on this
 # machine the first time and reused after that: the subject is fixed, so a
@@ -104,7 +106,11 @@ echo "version: $version"
 app="$root/dist/SmartVPN.app"
 contents="$app/Contents"
 bundle_bin="$contents/MacOS/smartvpn"
-dmg="$root/dist/SmartVPN-$version.dmg"
+# The asset name the release page and README link to: the platform suffix keeps
+# the Intel build distinct from the Apple Silicon one that joins the same tag.
+dmg_name="SmartVPN-v${version}-mac-x64.dmg"
+dmg="$root/dist/$dmg_name"
+dmg_sha256="$dmg.sha256"
 
 rm -rf "$app"
 mkdir -p "$contents/MacOS"
@@ -324,6 +330,15 @@ hdiutil verify "$dmg"
 rm -rf "$stage"
 stage=
 
+# The sidecar: hex digest, two spaces, the bare file name (no path), one
+# newline, UTF-8 without a BOM - byte for byte what `package-release.ps1` writes
+# for the zip, so one publish script can read either. `shasum -a 256` prints the
+# digest followed by the path as it was given, so only the digest is taken from
+# it and the name is re-added.
+digest=$(shasum -a 256 "$dmg" | cut -d' ' -f1)
+printf '%s  %s\n' "$digest" "$dmg_name" > "$dmg_sha256"
+
 echo "bundle: $app"
 echo "dmg   : $dmg"
+echo "sha256: $dmg_sha256"
 "$bundle_bin" --version
