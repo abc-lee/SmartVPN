@@ -3039,8 +3039,13 @@ mod imp {
                                         0,
                                         true,
                                     );
+                                    // Use the learned name, not only the smart
+                                    // entry: a domain can be known and routed
+                                    // direct even when this snapshot did not
+                                    // produce a smart hit. The probe request is
+                                    // ignored if no row owns the name.
                                     crate::decision::note_direct_dial_failure(
-                                        passive_domain.as_deref(),
+                                        domain.as_deref(),
                                         &routing.profile,
                                         target,
                                     );
