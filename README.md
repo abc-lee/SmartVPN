@@ -49,8 +49,8 @@ SmartVPN 把**每条 TCP 业务流的传输状态**当成路由输入：
 
 | 平台 | 下载 |
 | --- | --- |
-| Windows 10/11 x64 | [SmartVPN-v0.4.2-win-x64.zip](https://github.com/abc-lee/SmartVPN/releases/latest/download/SmartVPN-v0.4.2-win-x64.zip) |
-| macOS Intel | [SmartVPN-v0.4.2-mac-x64.dmg](https://github.com/abc-lee/SmartVPN/releases/latest/download/SmartVPN-v0.4.2-mac-x64.dmg) |
+| Windows 10/11 x64 | [SmartVPN-v0.4.8-win-x64.zip](https://github.com/abc-lee/SmartVPN/releases/latest/download/SmartVPN-v0.4.8-win-x64.zip) |
+| macOS Intel | [SmartVPN-v0.4.8-mac-x64.dmg](https://github.com/abc-lee/SmartVPN/releases/latest/download/SmartVPN-v0.4.8-mac-x64.dmg) |
 | macOS Apple Silicon | 待补：M 系列机器构建后加入同一 Release |
 
 Windows zip 解压到固定目录；内有 `smartvpn.exe`、README、`skill/SKILL.md`、许可证和 `VERSION.json`，没有外部 `wintun.dll`，驱动已内嵌在 exe 里。
