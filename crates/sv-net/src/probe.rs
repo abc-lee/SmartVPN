@@ -2602,7 +2602,7 @@ mod imp {
         } else {
             None
         };
-        let updated = update_live(
+        let (updated, dropped) = update_live_status(
             &spec,
             v4_sample,
             v6_sample,
@@ -2614,7 +2614,6 @@ mod imp {
             now,
             jitter,
         );
-        let dropped = updated.is_none() && sample_dropped(&spec);
         let mut persisted = false;
         if let Some(updated) = updated.as_ref() {
             // A committed round is fresh evidence: the next two failures are a
@@ -3243,23 +3242,6 @@ mod imp {
         }
     }
 
-    /// Whether `update_live` refused this sample because the row moved on
-    /// (generation/CAS), rather than because the round measured a stable row
-    /// and found no reason to commit. The caller must not turn this into
-    /// `NoAlternative`: that would latch a joining flow onto routing the sample
-    /// never belonged to.
-    pub(crate) fn sample_dropped(spec: &ProbeSpec) -> bool {
-        let live = crate::routing::routing_snapshot();
-        if spec.profile != live.profile || spec.epoch != live.epoch {
-            return true;
-        }
-        live.smart
-            .domains
-            .iter()
-            .find(|entry| same_name(&entry.domain, &spec.domain))
-            .is_none_or(|entry| entry.generation != spec.generation)
-    }
-
     /// §14.2 with §15.2: what this round answers the flows waiting on it, and the
     /// selection identity that answer is valid for (`0` = none).
     ///
@@ -3386,7 +3368,7 @@ mod imp {
     /// `TunnelSample::Validated`; a round that did not measure the tunnel — no
     /// tunnel exit, or the probe never ran because a direct family answered —
     /// hands `NotMeasured`, which is not evidence and keeps the row where it was.
-    pub(crate) fn update_live(
+    pub(crate) fn update_live_status(
         spec: &ProbeSpec,
         v4: Sample,
         v6: Sample,
@@ -3394,7 +3376,7 @@ mod imp {
         probes: (ProbeFamily, ProbeFamily),
         now_ms: u64,
         jitter: i32,
-    ) -> Option<Domain> {
+    ) -> (Option<Domain>, bool) {
         for _ in 0..4 {
             let current = crate::routing::routing_snapshot();
             if spec.profile != current.profile || spec.epoch != current.epoch {
@@ -3406,7 +3388,7 @@ mod imp {
                     current.profile,
                     current.epoch
                 );
-                return None;
+                return (None, true);
             }
             let snapshot = Arc::clone(&current.smart);
             let mut touched = false;
@@ -3538,20 +3520,35 @@ mod imp {
             });
             if applied {
                 if touched {
-                    return committed;
+                    return (committed, false);
                 }
                 tracing::info!(
                     "smart probe: {} changed while probing; sample dropped",
                     spec.domain
                 );
-                return None;
+                return (None, true);
             }
         }
         tracing::debug!(
             "smart probe: {} sample not installed (snapshot kept changing)",
             spec.domain
         );
-        None
+        (None, true)
+    }
+
+    /// Option-shaped wrapper for callers that only need the committed row.
+    /// Production uses [`update_live_status`] so a CAS-exhausted drop is not
+    /// mistaken for a stable no-change round.
+    pub(crate) fn update_live(
+        spec: &ProbeSpec,
+        v4: Sample,
+        v6: Sample,
+        tunnel: TunnelSample,
+        probes: (ProbeFamily, ProbeFamily),
+        now_ms: u64,
+        jitter: i32,
+    ) -> Option<Domain> {
+        update_live_status(spec, v4, v6, tunnel, probes, now_ms, jitter).0
     }
 
     /// What a commit has to prove before anything downstream may act on it
@@ -8839,13 +8836,36 @@ mod tests {
             "a real no-change round still answers the joiners"
         );
 
-        // A row that was reconfigured after the round started is a dropped
-        // sample too, even though the profile/epoch are unchanged. It must not
-        // become a terminal NoAlternative.
+        // A generation change is the same class of drop: `update_live_status`
+        // reports it directly, so the caller cannot mistake it for a stable
+        // no-change round and publish a terminal NoAlternative.
         let mut moved = make_spec("stale-profile", epoch);
         moved.generation = moved.generation.saturating_add(1);
-        assert!(super::imp::sample_dropped(&moved));
-        assert!(!super::imp::sample_dropped(&make_spec("stale-profile", epoch)));
+        let (updated, dropped) = super::imp::update_live_status(
+            &moved,
+            Sample::NotMeasured,
+            Sample::NotMeasured,
+            TunnelSample::NotMeasured,
+            (
+                ProbeFamily {
+                    sample: Sample::NotMeasured,
+                    addr: None,
+                    method_ms: None,
+                    tcp_ms: None,
+                    ok: false,
+                },
+                ProbeFamily {
+                    sample: Sample::NotMeasured,
+                    addr: None,
+                    method_ms: None,
+                    tcp_ms: None,
+                    ok: false,
+                },
+            ),
+            1_000,
+            0,
+        );
+        assert!(updated.is_none() && dropped);
 
         // The round measured a routing that is no longer live — the profile was
         // swapped, or a new install bumped the epoch. Its samples were dropped,
