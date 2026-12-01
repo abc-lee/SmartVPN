@@ -53,7 +53,8 @@ static RX_DROPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) use crate::decision::{
     degrade_to_direct, direct_target_with_tick, dial_nodes, direct_threshold, elapsed_ms,
     flow_verdict, flow_wants_domain_names, learned_flow_name, note_passive, node_blames_endpoint,
-    record_flow, refuse_unselected_family, smart_hit_for_flow, tick_action, tick_or_smart_trace,
+    record_decision, record_flow, record_flow_io, refuse_unselected_family, smart_hit_for_flow,
+    tick_action, tick_or_smart_trace,
     MAX_CONCURRENT_FLOWS, MAX_FLOW_NODE_ATTEMPTS,
 };
 use crate::flow_identity::{http_host_of, node_meta, sni_of, Prefixed};
@@ -2468,6 +2469,11 @@ mod imp {
                         }
                     }
 
+                    // Book the decision now, not when the connection closes:
+                    // a keep-alive flow otherwise leaves the panel's stage,
+                    // entry and kind counters at zero for its whole lifetime.
+                    // The byte totals and the trace-ring row follow at the end.
+                    super::record_decision(&trace);
                     let mut piped_in = 0u64;
                     let mut piped_out = 0u64;
 
@@ -3073,7 +3079,7 @@ mod imp {
                     }
                     from_client.fetch_add(piped_in, Ordering::Relaxed);
                     to_client.fetch_add(piped_out, Ordering::Relaxed);
-                    super::record_flow(&trace, &target.to_string(), 1, piped_in, piped_out);
+                    super::record_flow_io(&trace, &target.to_string(), piped_in, piped_out);
                     // Flush a snapshot now: the final write happens only after
                     // the accept window closes, which is far too late for a
                     // script that wants to show results immediately.
