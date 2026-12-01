@@ -4863,6 +4863,24 @@ mod tests {
     }
 
     #[test]
+    fn a_live_direct_dial_failure_quarantines_the_peer() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "direct-fail.example.com";
+        let target: std::net::SocketAddr = "203.0.113.9:443".parse().unwrap();
+        super::clear_bad_pin("A", name);
+
+        crate::decision::note_direct_dial_failure(Some(name), "A", target);
+
+        assert_eq!(
+            super::bad_pin_ips("A", name),
+            vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()],
+            "the exact peer a live direct dial failed on is quarantined"
+        );
+        super::clear_bad_pin("A", name);
+    }
+
+    #[test]
     fn a_failed_pin_is_quarantined_until_a_replacement_passes() {
         // The quarantine is looked up through the published routing snapshot,
         // so this row must not race another test's `install`.

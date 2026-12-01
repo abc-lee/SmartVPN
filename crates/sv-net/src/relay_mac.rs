@@ -3533,6 +3533,7 @@ fn direct_meta(
 fn note_direct_dial_failure(
     target: SocketAddr,
     passive_domain: Option<&str>,
+    profile: &str,
     trace: &mut sv_rules::pipeline::Trace,
     shared: &Shared,
     t_flow: std::time::Instant,
@@ -3570,6 +3571,7 @@ fn note_direct_dial_failure(
         0,
         true,
     );
+    crate::decision::note_direct_dial_failure(passive_domain, profile, target);
 }
 
 /// Runs the two setup steps that turn the dial's blocking socket into a tokio
@@ -3650,7 +3652,7 @@ where
             // The policy said direct and the dial did not complete: the flow's own
             // record and the smart row's window both have to see it, exactly as the
             // Windows direct arm reports it.
-            note_direct_dial_failure(target, passive_domain, trace, &shared, t_flow, t_dial, why);
+            note_direct_dial_failure(target, passive_domain, profile, trace, &shared, t_flow, t_dial, why);
             return (0, 0);
         }
     };
@@ -3662,6 +3664,7 @@ where
             note_direct_dial_failure(
                 target,
                 passive_domain,
+                profile,
                 trace,
                 &shared,
                 t_flow,
@@ -8053,6 +8056,7 @@ default            192.0.2.1        UGScg                 en0       \n\
             note_direct_dial_failure(
                 target,
                 managed,
+                "A",
                 &mut trace,
                 &shared,
                 t_flow,

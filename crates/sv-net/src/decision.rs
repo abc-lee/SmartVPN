@@ -425,6 +425,24 @@ pub(crate) fn note_passive(
     );
 }
 
+/// A live direct dial failed before any socket existed. This is stronger than a
+/// passive sample: the address the flow actually used is bad now. Quarantine
+/// that exact peer and request a prompt round, bypassing the passive trigger
+/// backoff so the next selection does not wait up to ten minutes. The prompt
+/// still has to verify a replacement before it commits, so a transient failure
+/// cannot silently move a row.
+pub(crate) fn note_direct_dial_failure(
+    passive_domain: Option<&str>,
+    profile: &str,
+    target: std::net::SocketAddr,
+) {
+    let Some(domain) = passive_domain else {
+        return;
+    };
+    crate::probe::mark_address_bad(profile, domain, target.ip());
+    crate::probe::request_prompt(domain);
+}
+
 pub(crate) fn elapsed_ms(start: std::time::Instant) -> u32 {
     start.elapsed().as_millis().min(u32::MAX as u128) as u32
 }

@@ -3039,6 +3039,11 @@ mod imp {
                                         0,
                                         true,
                                     );
+                                    crate::decision::note_direct_dial_failure(
+                                        passive_domain.as_deref(),
+                                        &routing.profile,
+                                        target,
+                                    );
                                 }
                             }
                         }
