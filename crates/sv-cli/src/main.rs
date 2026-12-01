@@ -526,12 +526,9 @@ fn guard_setuid_launch() -> platform_mac::Privilege {
         }
         eprintln!("setuid: caller's path-selecting environment cleared; machine-scoped paths only");
     }
-    // A privileged engine logs at info by default: its log is the support
-    // artefact for a machine that loses its network, and the caller cannot be
-    // trusted to have set the level (the scrub above removed its opinion).
-    if privilege != platform_mac::Privilege::Unprivileged && std::env::var_os("SMARTVPN_LOG").is_none() {
-        std::env::set_var("SMARTVPN_LOG", "info");
-    }
+    // Persistent logging is opt-in on every platform, including a privileged
+    // launch. A support log can be enabled through the machine-wide log.cfg;
+    // installing the VPN must not start filling the user's disk by default.
     privilege
 }
 
