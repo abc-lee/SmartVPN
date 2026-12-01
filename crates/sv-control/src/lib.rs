@@ -2117,7 +2117,7 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
     // The hosts writer's name rules are the authority for what a tick domain
     // may be: a wildcard or a name it cannot publish must not be accepted even
     // in tunnel mode, where this POST does not reach the writer.
-    let domain = domain.trim().to_ascii_lowercase();
+    let domain = sv_net::tick::canonical_key(domain);
     if let Err(problem) = sv_smart::validate_names(&[domain.clone()]) {
         return tick_refusal(StatusCode::BAD_REQUEST, problem);
     }
@@ -2163,14 +2163,25 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
         return tick_refusal(StatusCode::BAD_REQUEST, "tunnel mode requires no IP address".into());
     }
 
-    let issued_ms = sv_net::probe::now_ms();
     let outcome = match sv_net::tick::install(&domain, mode, ip, ttl_s) {
         Ok(outcome) => outcome,
         Err(problem) => return tick_refusal(StatusCode::BAD_REQUEST, problem),
     };
     if mode == sv_net::tick::Mode::Ip {
-        let receipt = sv_net::hosts_sync::sync_now();
-        if !receipt.written_pins.iter().any(|pin| pin.domain.eq(&outcome.domain)) {
+        let receipt = match tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await {
+            Ok(receipt) => receipt,
+            Err(_) => {
+                return tick_refusal(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "hosts sync task failed".into(),
+                )
+            }
+        };
+        let installed_ip = outcome.ip;
+        if !receipt.written_pins.iter().any(|pin| {
+            pin.domain.eq(&outcome.domain)
+                && installed_ip.is_some_and(|ip| pin.ip == ip.to_string())
+        }) {
             // A concurrent POST may have replaced this domain while sync ran;
             // the registry only removes the entry this request installed.
             sv_net::tick::remove_if_matching(&outcome.domain, outcome.mode, outcome.ip);
@@ -2189,7 +2200,7 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
             "mode": tick_mode_name(outcome.mode),
             "ip": outcome.ip.map(|ip| ip.to_string()),
             "ttl_s": ttl_s,
-            "expires_at_ms": issued_ms.saturating_add(ttl_s.saturating_mul(1000)),
+            "expires_at_ms": outcome.expires_at_ms,
             "replaced": outcome.replaced,
         })),
     )
@@ -2200,7 +2211,6 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
 /// thing here — the registry's deterministic domain order is kept so agents
 /// can diff two reads without noise.
 async fn tick_list() -> Json<Value> {
-    let now_ms = sv_net::probe::now_ms();
     let ticks: Vec<Value> = sv_net::tick::list()
         .into_iter()
         .map(|view| {
@@ -2209,7 +2219,7 @@ async fn tick_list() -> Json<Value> {
                 "mode": tick_mode_name(view.mode),
                 "ip": view.ip.map(|ip| ip.to_string()),
                 "expires_in_s": view.expires_in_s,
-                "expires_at_ms": now_ms.saturating_add(view.expires_in_s.saturating_mul(1000)),
+                "expires_at_ms": view.expires_at_ms,
             })
         })
         .collect();
@@ -2234,7 +2244,7 @@ async fn tick_delete(
         // make the rebuild decision read the wrong entry. The writer logs its
         // own failures and retries them; the domain is already gone from the
         // registry and the answer must stay a plain 200.
-        let _ = sv_net::hosts_sync::sync_now();
+        let _ = tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await;
     }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true, "domain": domain }))).into_response()
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -24,6 +24,7 @@ pub struct TickView {
     pub mode: Mode,
     pub ip: Option<IpAddr>,
     pub expires_in_s: u64,
+    pub expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +33,7 @@ pub struct InstallOutcome {
     pub mode: Mode,
     pub ip: Option<IpAddr>,
     pub expires_in_s: u64,
+    pub expires_at_ms: u64,
     pub replaced: bool,
 }
 
@@ -39,6 +41,9 @@ struct Entry {
     mode: Mode,
     ip: Option<IpAddr>,
     expires_at: Instant,
+    /// Wall-clock deadline persisted so `POST` and every later `GET` return the
+    /// same value; `expires_at` remains the monotonic expiry decision.
+    expires_at_ms: u64,
 }
 
 static TICKS: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
@@ -139,6 +144,14 @@ fn validate_mode(mode: Mode, ip: Option<IpAddr>) -> Result<(), String> {
     }
 }
 
+fn wall_deadline_ms(ttl_s: u64) -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+        .saturating_add(ttl_s.saturating_mul(1000))
+}
+
 fn install_at_instant(
     domain: &str,
     mode: Mode,
@@ -158,6 +171,7 @@ fn install_at_instant(
     let expires_at = now
         .checked_add(Duration::from_secs(ttl_s))
         .ok_or_else(|| "tick expiry is out of range".to_string())?;
+    let expires_at_ms = wall_deadline_ms(ttl_s);
 
     let mut registry = lock_ticks();
     let replaced = match registry.get(&domain) {
@@ -173,6 +187,7 @@ fn install_at_instant(
             mode,
             ip,
             expires_at,
+            expires_at_ms,
         },
     );
 
@@ -181,6 +196,7 @@ fn install_at_instant(
         mode,
         ip,
         expires_in_s: ttl_s,
+        expires_at_ms,
         replaced,
     })
 }
@@ -232,6 +248,7 @@ pub fn list() -> Vec<TickView> {
             mode: entry.mode,
             ip: entry.ip,
             expires_in_s: entry.expires_at.saturating_duration_since(now).as_secs(),
+            expires_at_ms: entry.expires_at_ms,
         })
         .collect();
     views.sort_by(|a, b| a.domain.cmp(&b.domain));
