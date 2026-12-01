@@ -20,6 +20,13 @@ impl Counters {
         self.bytes_in += bytes_in;
         self.bytes_out += bytes_out;
     }
+
+    /// The byte half of [`Counters::add`] on its own: the flow it belongs to has
+    /// already been counted, only its traffic was not known yet.
+    fn add_bytes(&mut self, bytes_in: u64, bytes_out: u64) {
+        self.bytes_in += bytes_in;
+        self.bytes_out += bytes_out;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -80,6 +87,11 @@ pub struct Runtime {
 const TRACE_RING: usize = 200;
 
 impl Runtime {
+    /// Books one finished flow in one call — the shape the Windows relay uses,
+    /// where the byte totals are known the moment the flow ends. It is the
+    /// decision half plus the trace-ring row; a data path that decides before it
+    /// carries uses [`Runtime::record_decision`] and [`Runtime::record_io`]
+    /// instead.
     pub fn record(
         &self,
         trace: &crate::pipeline::Trace,
@@ -89,34 +101,45 @@ impl Runtime {
         bytes_in: u64,
         bytes_out: u64,
     ) {
+        self.record_decision(trace, packets, bytes_in, bytes_out);
+        self.push_trace(trace, app, dst, bytes_in, bytes_out);
+    }
+
+    /// Books the flow's decision: the stage arrivals and exits, the hits and
+    /// packets on the entries it visited, the kind counters, the smart and tick
+    /// buckets, `unmatched` when the pipeline decided nothing, and the grand
+    /// total's flow count. It writes no trace-ring row — nothing it books is keyed
+    /// by the destination, so it does not ask for one — so the panel's feed list
+    /// still comes from [`Runtime::record_io`], with the traffic the flow carried.
+    ///
+    /// The byte arguments are what the caller already knows at this point: real
+    /// totals for a data path that books at the end, zero for the macOS relay,
+    /// which books the decision and hands the totals to [`Runtime::record_io`]
+    /// when the leg finishes.
+    pub fn record_decision(
+        &self,
+        trace: &crate::pipeline::Trace,
+        packets: u64,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) {
         // A smart- or tick-decided flow ran no gate or decide stage: attributing
-        // it to an entry or to a stage default would be a lie, so both maps are
+        // it to a stage default would be a lie, so the stage arithmetic is
         // skipped entirely. Its own bucket below is the only attribution.
         if trace.smart.is_none() && trace.tick.is_none() {
-            {
-                let mut map = self.counters.lock().unwrap_or_else(|e| e.into_inner());
-                for (stage, entry) in &trace.visited {
-                    if let Some(entry) = entry {
-                        map.entry((*stage as u8, *entry as u32))
-                            .or_default()
-                            .add(packets, bytes_in, bytes_out);
-                    }
+            let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
+            for (stage, _) in &trace.visited {
+                if *stage < 3 {
+                    stages[*stage].0 += 1;
                 }
             }
-            {
-                let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
-                for (stage, _) in &trace.visited {
-                    if *stage < 3 {
-                        stages[*stage].0 += 1;
-                    }
-                }
-                if let Some((last, _)) = trace.visited.last() {
-                    if *last < 3 {
-                        stages[*last].1 += 1;
-                    }
+            if let Some((last, _)) = trace.visited.last() {
+                if *last < 3 {
+                    stages[*last].1 += 1;
                 }
             }
         }
+        self.charge_decided_rows(trace, true, packets, bytes_in, bytes_out);
         {
             let mut kinds = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
             match trace.decision {
@@ -145,28 +168,49 @@ impl Runtime {
                 Decision::Block => {}
             }
         }
-        // "Unmatched" means the flow was not decided by an entry; a whitelist
-        // that lets a flow fall through to a stage default counts as unmatched.
-        // A smart or tick flow is not unmatched: it was decided, just not by a
-        // stage.
-        if trace.smart.is_none()
-            && trace.tick.is_none()
-            && trace
-                .visited
-                .last()
-                .map(|(_, e)| e.is_none())
-                .unwrap_or(true)
-        {
-            self.unmatched
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .add(packets, bytes_in, bytes_out);
-        }
         self.total
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .add(packets, bytes_in, bytes_out);
+    }
 
+    /// Books the traffic of a flow whose decision was booked earlier by
+    /// [`Runtime::record_decision`]: the bytes go to the entry rows that decision
+    /// charged, to `unmatched` if that is where it left the flow, and to the grand
+    /// total; nothing else is counted twice — no hit, no packet, no stage, no kind,
+    /// no bucket. The trace-ring row is written here, as it always was, carrying
+    /// the flow's real byte totals; no existing row is ever edited, so the panel's
+    /// feed list only ever sees a row appear, never one change.
+    ///
+    /// `trace` is the decision the flow was booked with: the legs append `steps`
+    /// while they run — and those are the steps this row shows — but they never
+    /// change `visited`, which is all the attribution reads.
+    pub fn record_io(
+        &self,
+        trace: &crate::pipeline::Trace,
+        app: &str,
+        dst: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) {
+        self.charge_decided_rows(trace, false, 0, bytes_in, bytes_out);
+        self.total
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_bytes(bytes_in, bytes_out);
+        self.push_trace(trace, app, dst, bytes_in, bytes_out);
+    }
+
+    /// One judged connection into the ring the panel reads: newest first, capped,
+    /// with the bytes its data path reported for it.
+    fn push_trace(
+        &self,
+        trace: &crate::pipeline::Trace,
+        app: &str,
+        dst: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) {
         let mut ring = self.traces.lock().unwrap_or_else(|e| e.into_inner());
         ring.push_front(TraceRow {
             at: now_stamp(),
@@ -182,6 +226,48 @@ impl Runtime {
         });
         while ring.len() > TRACE_RING {
             ring.pop_back();
+        }
+    }
+
+    /// The rows a flow's decision pays for: the entries it visited, and
+    /// `unmatched` when the pipeline decided nothing. `book_flow` is false for a
+    /// byte top-up: the flow is already in those rows, only its traffic was
+    /// unknown when the decision booked it.
+    fn charge_decided_rows(
+        &self,
+        trace: &crate::pipeline::Trace,
+        book_flow: bool,
+        packets: u64,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) {
+        // A smart- or tick-decided flow ran no gate or decide stage: attributing
+        // it to an entry or to a stage default would be a lie, so both are
+        // skipped entirely. Its own bucket is the only attribution, and the
+        // grand total still carries its bytes.
+        if trace.smart.is_some() || trace.tick.is_some() {
+            return;
+        }
+        {
+            let mut map = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+            for (stage, entry) in &trace.visited {
+                if let Some(entry) = entry {
+                    let row = map.entry((*stage as u8, *entry as u32)).or_default();
+                    if book_flow {
+                        row.add(packets, bytes_in, bytes_out);
+                    } else {
+                        row.add_bytes(bytes_in, bytes_out);
+                    }
+                }
+            }
+        }
+        if is_unmatched(trace) {
+            let mut row = self.unmatched.lock().unwrap_or_else(|e| e.into_inner());
+            if book_flow {
+                row.add(packets, bytes_in, bytes_out);
+            } else {
+                row.add_bytes(bytes_in, bytes_out);
+            }
         }
     }
 
@@ -233,6 +319,19 @@ impl Runtime {
     }
 }
 
+/// "Unmatched" means the flow was not decided by an entry; a whitelist that lets
+/// a flow fall through to a stage default counts as unmatched. A smart or tick
+/// flow is not unmatched: it was decided, just not by a stage.
+fn is_unmatched(trace: &crate::pipeline::Trace) -> bool {
+    trace.smart.is_none()
+        && trace.tick.is_none()
+        && trace
+            .visited
+            .last()
+            .map(|(_, e)| e.is_none())
+            .unwrap_or(true)
+}
+
 fn now_stamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -281,6 +380,218 @@ mod tests {
         let (_, unmatched) = rt.totals();
         assert_eq!(unmatched.hits, 1);
         assert_eq!(rt.traces(10).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod io_tests {
+    use super::*;
+    use crate::pipeline::{Decision, SmartRoute};
+
+    fn t(visited: Vec<(usize, Option<usize>)>, d: Decision) -> crate::pipeline::Trace {
+        crate::pipeline::Trace {
+            steps: vec!["阶段三: 命中 默认".into()],
+            decision: d,
+            visited,
+            smart: None,
+            tick: None,
+        }
+    }
+
+    /// `hits / kinds / stages / buckets` are booked at the decision, `bytes` only
+    /// at the end, and each exactly once. This is the macOS relay's pair of calls:
+    /// the flow is visible in every counter the decision owns before a byte is
+    /// known, the ring row appears with the traffic at the end, and the second call
+    /// adds no hit, packet, stage, kind, bucket or row.
+    #[test]
+    fn hits_are_booked_at_the_decision_and_bytes_at_the_end() {
+        let rt = Runtime::default();
+        let dst = "142.250.197.14:443";
+        let decided = || t(vec![(0, None), (2, Some(1))], Decision::Tunnel(0));
+        rt.record_decision(&decided(), 1, 0, 0);
+
+        assert_eq!(
+            rt.entry(2, 1).expect("the entry that decided").hits,
+            1,
+            "the decision is on the panel before a byte is known"
+        );
+        assert_eq!((rt.entry(2, 1).unwrap().packets, 1), (1, 1), "one packet, as before");
+        assert_eq!(rt.kinds(), [1, 0, 0]);
+        assert_eq!(rt.stage_counts(), [(1, 0), (0, 0), (1, 1)]);
+        let (total, unmatched) = rt.totals();
+        assert_eq!((total.hits, total.packets), (1, 1));
+        assert_eq!((total.bytes_in, total.bytes_out), (0, 0), "nothing carried yet");
+        assert_eq!(unmatched, Counters::default());
+        assert!(rt.traces(10).is_empty(), "no feed row before the flow ends");
+
+        rt.record_io(&decided(), "curl", dst, 512, 8_192);
+
+        let hit = rt.entry(2, 1).expect("the entry that decided");
+        assert_eq!((hit.hits, hit.packets), (1, 1), "no second flow is booked");
+        assert_eq!(
+            (hit.bytes_in, hit.bytes_out),
+            (512, 8_192),
+            "the bytes land on the entry that decided"
+        );
+        assert_eq!(rt.kinds(), [1, 0, 0], "the decision buckets are untouched");
+        assert_eq!(rt.stage_counts(), [(1, 0), (0, 0), (1, 1)], "and so are the stages");
+        assert_eq!(rt.smart(), SmartCounters::default());
+        assert_eq!(rt.tick_counters(), TickCounters::default());
+        let (total, unmatched) = rt.totals();
+        assert_eq!((total.hits, total.packets), (1, 1));
+        assert_eq!(
+            (total.bytes_in, total.bytes_out),
+            (512, 8_192),
+            "the bytes are counted once in the total too"
+        );
+        assert_eq!(unmatched, Counters::default(), "an entry decided this flow");
+        let rows = rt.traces(10);
+        assert_eq!(rows.len(), 1, "the feed row arrives with the flow's end");
+        assert_eq!(rows[0].dst, dst);
+        assert_eq!(rows[0].app, "curl");
+        assert_eq!((rows[0].bytes_in, rows[0].bytes_out), (512, 8_192));
+    }
+
+    /// A flow the policy refused never dials a socket and carries nothing: it is
+    /// still one flow in every counter, and its feed row still arrives when the
+    /// data path finishes with it.
+    #[test]
+    fn a_blocked_flow_is_counted_once_and_still_gets_its_row() {
+        let rt = Runtime::default();
+        let dst = "203.0.113.9:443";
+        let decided = || t(vec![(1, Some(4))], Decision::Block);
+        rt.record_decision(&decided(), 1, 0, 0);
+
+        assert_eq!(rt.kinds(), [0, 0, 1], "blocked, and blocked once");
+        assert_eq!(rt.entry(1, 4).expect("the block rule").hits, 1);
+        assert!(rt.traces(10).is_empty());
+
+        rt.record_io(&decided(), "curl", dst, 0, 0);
+
+        assert_eq!(rt.kinds(), [0, 0, 1], "the end of the flow books no second one");
+        assert_eq!(rt.entry(1, 4).expect("the block rule").hits, 1);
+        assert_eq!(rt.totals().0.hits, 1);
+        let rows = rt.traces(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].decision, Decision::Block);
+        assert_eq!((rows[0].bytes_in, rows[0].bytes_out), (0, 0));
+    }
+
+    /// A tunnel decision whose dial failed carries nothing: one flow, zero bytes,
+    /// one feed row — the same record the single end-of-flow call used to write.
+    #[test]
+    fn a_failed_dial_books_one_flow_with_zero_bytes() {
+        let rt = Runtime::default();
+        let dst = "203.0.113.30:443";
+        let decided = || t(vec![(0, None), (2, Some(0))], Decision::Tunnel(0));
+        rt.record_decision(&decided(), 1, 0, 0);
+        rt.record_io(&decided(), "curl", dst, 0, 0);
+
+        assert_eq!(rt.kinds(), [1, 0, 0]);
+        assert_eq!(rt.stage_counts(), [(1, 0), (0, 0), (1, 1)]);
+        let hit = rt.entry(2, 0).expect("the decide entry");
+        assert_eq!((hit.hits, hit.packets, hit.bytes_in, hit.bytes_out), (1, 1, 0, 0));
+        let (total, unmatched) = rt.totals();
+        assert_eq!((total.hits, total.packets, total.bytes_in, total.bytes_out), (1, 1, 0, 0));
+        assert_eq!(unmatched, Counters::default());
+        assert_eq!(rt.traces(10).len(), 1);
+    }
+
+    /// Two live flows to one destination: nothing is shared between them, because
+    /// neither call edits a row another call wrote.
+    #[test]
+    fn two_flows_to_one_destination_never_share_a_row() {
+        let rt = Runtime::default();
+        let dst = "10.0.0.1:443";
+        let decided = || t(vec![(2, Some(0))], Decision::Tunnel(0));
+        rt.record_decision(&decided(), 1, 0, 0);
+        rt.record_decision(&decided(), 1, 0, 0);
+        assert_eq!(rt.entry(2, 0).expect("the decide entry").hits, 2, "two decisions");
+        assert_eq!(rt.kinds(), [2, 0, 0]);
+        assert!(rt.traces(10).is_empty(), "and no row yet");
+
+        rt.record_io(&decided(), "curl", dst, 10, 20);
+        rt.record_io(&decided(), "curl", dst, 30, 40);
+
+        let rows = rt.traces(10);
+        assert_eq!(rows.len(), 2, "one row per flow that ended");
+        assert_eq!((rows[0].bytes_in, rows[0].bytes_out), (30, 40));
+        assert_eq!((rows[1].bytes_in, rows[1].bytes_out), (10, 20), "the first one kept its own");
+        assert_eq!(rt.entry(2, 0).expect("the decide entry").hits, 2, "still two flows");
+        assert_eq!(rt.kinds(), [2, 0, 0]);
+        let (total, _) = rt.totals();
+        assert_eq!((total.hits, total.packets, total.bytes_in, total.bytes_out), (2, 2, 40, 60));
+    }
+
+    /// A flow the pipeline left to a stage default has no entry row: its bytes
+    /// belong to `unmatched`, and the flow is still not a second flow.
+    #[test]
+    fn the_bytes_of_a_stage_default_flow_land_on_unmatched() {
+        let rt = Runtime::default();
+        let dst = "203.0.113.7:443";
+        let decided = || t(vec![(0, None)], Decision::Direct);
+        rt.record_decision(&decided(), 1, 0, 0);
+        assert!(rt.entry(0, 0).is_none(), "a stage default charges no entry row");
+
+        rt.record_io(&decided(), "curl", dst, 40, 90);
+
+        let (total, unmatched) = rt.totals();
+        assert_eq!(
+            (unmatched.hits, unmatched.packets, unmatched.bytes_in, unmatched.bytes_out),
+            (1, 1, 40, 90),
+            "one unmatched flow, its bytes once"
+        );
+        assert_eq!((total.hits, total.bytes_in, total.bytes_out), (1, 40, 90));
+        assert_eq!(rt.kinds(), [0, 1, 0]);
+        assert_eq!((rt.traces(10)[0].bytes_in, rt.traces(10)[0].bytes_out), (40, 90));
+    }
+
+    /// A smart-decided flow ran no stage, so its bytes can only reach the grand
+    /// total; its bucket counts flows, not traffic, and its row keeps the smart
+    /// attribution whoever wrote it.
+    #[test]
+    fn the_bytes_of_a_smart_flow_add_no_rows() {
+        let rt = Runtime::default();
+        let dst = "example.com:443";
+        let decided = || crate::pipeline::Trace {
+            steps: vec!["智能路由: 命中 example.com → 直连".into()],
+            decision: Decision::Direct,
+            visited: Vec::new(),
+            smart: Some(SmartRoute {
+                entry: 3,
+                decision: Decision::Direct,
+            }),
+            tick: None,
+        };
+        rt.record_decision(&decided(), 1, 0, 0);
+        assert_eq!(rt.stage_counts(), [(0, 0); 3], "no stage ran");
+        assert!(rt.traces(10).is_empty(), "the smart row waits for the end too");
+
+        rt.record_io(&decided(), "curl", dst, 7, 9);
+
+        assert_eq!(
+            rt.smart(),
+            SmartCounters {
+                total: 1,
+                direct: 1,
+                tunnel: 0
+            },
+            "still one smart flow"
+        );
+        assert_eq!(rt.kinds(), [0, 1, 0]);
+        for stage in 0..3 {
+            for entry in 0..4 {
+                assert!(rt.entry(stage, entry).is_none(), "stage {stage} entry {entry}");
+            }
+        }
+        let (total, unmatched) = rt.totals();
+        assert_eq!((total.hits, total.bytes_in, total.bytes_out), (1, 7, 9));
+        assert_eq!(unmatched, Counters::default(), "and no unmatched bytes");
+        let rows = rt.traces(10);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].smart.is_some(), "the row still says the smart model decided it");
+        assert!((rows[0].refs).is_empty());
+        assert_eq!((rows[0].bytes_in, rows[0].bytes_out), (7, 9));
     }
 }
 

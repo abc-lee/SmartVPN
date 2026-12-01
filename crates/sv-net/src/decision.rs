@@ -447,10 +447,15 @@ pub(crate) fn elapsed_ms(start: std::time::Instant) -> u32 {
     start.elapsed().as_millis().min(u32::MAX as u128) as u32
 }
 
-/// Books one finished flow in the shared `Runtime`: the stage counters, the kind
-/// counters, the smart bucket and the trace ring the panel reads all come from
-/// this one call. Both data paths make it once per flow, at the moment the flow
-/// ended, with the flow's own byte totals.
+/// Books one finished flow in the shared `Runtime` in one call: the stage
+/// counters, the kind counters, the smart bucket and the trace ring the panel
+/// reads all come from this one call, with the flow's own byte totals. That is the
+/// shape the Windows relay uses, once per flow, at the moment the flow ended.
+///
+/// The macOS relay splits the same observation in two, because a keep-alive
+/// connection has to show up in the panel when it is decided, not when it ends:
+/// [`record_decision`] when the action is final, [`record_flow_io`] when its leg
+/// finishes. Neither of them writes what the other already booked.
 ///
 /// The app column is a placeholder on purpose: the panel reads the real process
 /// name out of the OS connection table, and this is the value the Windows relay
@@ -464,6 +469,39 @@ pub(crate) fn record_flow(
 ) {
     if let Some(rt) = crate::runtime() {
         rt.record(trace, "unknown", dst, packets, bytes_in, bytes_out);
+    }
+}
+
+/// Books one flow's decision in the shared `Runtime`: the stage counters, the hits
+/// on the entries that decided it, the kind counters, the smart and tick buckets,
+/// `unmatched` when the pipeline decided nothing, and the grand total's flow count.
+/// No traffic is claimed and no trace-ring row is written — the macOS relay makes
+/// this call the moment its action is final, and the flow's bytes and its ring row
+/// follow through [`record_flow_io`] when its leg ends. `packets = 1` and zero
+/// bytes are what the single end-of-flow record used to carry for a flow; the
+/// destination belongs to that record, not to these counters.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn record_decision(trace: &sv_rules::pipeline::Trace) {
+    if let Some(rt) = crate::runtime() {
+        rt.record_decision(trace, 1, 0, 0);
+    }
+}
+
+/// Adds one finished flow's byte totals to the decision [`record_decision`]
+/// booked, and writes its trace-ring row: the entry rows that decision charged,
+/// `unmatched` if that is where it left the flow, and the grand total get the
+/// bytes; no hit, packet, stage, kind or bucket is counted a second time. The row
+/// carries the steps the legs appended and the bytes the legs carried, exactly as
+/// the single end-of-flow record did, and no existing row is ever edited.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn record_flow_io(
+    trace: &sv_rules::pipeline::Trace,
+    dst: &str,
+    bytes_in: u64,
+    bytes_out: u64,
+) {
+    if let Some(rt) = crate::runtime() {
+        rt.record_io(trace, "unknown", dst, bytes_in, bytes_out);
     }
 }
 
@@ -1216,6 +1254,79 @@ mod record_tests {
         Arc::clone(crate::runtime().expect("set_runtime installed one"))
     }
 
+    /// The two tests below book into the same process-wide `Runtime`, so they take
+    /// turns: without this, the second one's booking could land between the first
+    /// one's baseline read and its assertions.
+    static BOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The macOS relay books the flow when the decision is final and hands the
+    /// byte totals and the trace row to the end of its leg, so the panel has to see
+    /// the decision — the hits on the entries that made it, the kind counter, the
+    /// stage counters — before a single byte is known, while the feed row still
+    /// only appears once the flow has ended. Unique entry indices and a unique
+    /// destination keep this test's rows its own.
+    #[test]
+    fn a_booked_decision_is_visible_before_a_byte_is_recorded() {
+        let rt = runtime();
+        let _booking = BOOKING.lock().unwrap_or_else(|e| e.into_inner());
+        let dst = "198.51.100.77:443";
+        let trace = sv_rules::pipeline::Trace {
+            steps: vec![
+                "（白名单）: 命中 DOMAIN-SUFFIX: example.test".into(),
+                "阶段三: 命中 默认".into(),
+            ],
+            decision: sv_rules::pipeline::Decision::Tunnel(0),
+            visited: vec![(0, Some(61)), (2, Some(63))],
+            smart: None,
+            tick: None,
+        };
+        let kinds = rt.kinds();
+        assert!(
+            rt.entry(0, 61).is_none() && rt.entry(2, 63).is_none(),
+            "nothing is booked before the flow"
+        );
+
+        super::record_decision(&trace);
+
+        assert_eq!(
+            rt.entry(0, 61).expect("the whitelist hit").hits,
+            1,
+            "the gate hit is there while the leg has carried nothing"
+        );
+        let decided = rt.entry(2, 63).expect("the decide hit");
+        assert_eq!(decided.hits, 1);
+        assert_eq!(
+            (decided.packets, decided.bytes_in, decided.bytes_out),
+            (1, 0, 0),
+            "the flow is counted, its traffic is not"
+        );
+        assert!(
+            rt.kinds()[0] >= kinds[0] + 1,
+            "the tunnel count moved with the decision: {:?} -> {:?}",
+            kinds,
+            rt.kinds()
+        );
+        assert_eq!(
+            rt.traces(200).iter().filter(|r| r.dst == dst).count(),
+            0,
+            "no feed row until the flow ends"
+        );
+
+        super::record_flow_io(&trace, dst, 512, 8_192);
+
+        let decided = rt.entry(2, 63).expect("the decide hit");
+        assert_eq!(decided.hits, 1, "the byte record books no second flow");
+        assert_eq!((decided.bytes_in, decided.bytes_out), (512, 8_192));
+        assert_eq!(rt.entry(0, 61).expect("the whitelist hit").hits, 1);
+        let rows: Vec<_> = rt.traces(200).into_iter().filter(|r| r.dst == dst).collect();
+        assert_eq!(rows.len(), 1, "the feed row arrives with the flow's end");
+        assert_eq!(
+            (rows[0].bytes_in, rows[0].bytes_out),
+            (512, 8_192),
+            "and carries the leg's totals"
+        );
+    }
+
     /// One call feeds the panel: a finished flow moves the kind counter, the stage
     /// attribution and the trace ring together, carrying the flow's own byte
     /// totals, and a smart-decided flow is booked in the panel's smart bucket and
@@ -1223,11 +1334,13 @@ mod record_tests {
     /// the same point of their flow path, which is why a flow this machine carried
     /// has to show up in the same counters and the same lines a Windows flow does.
     ///
-    /// One test, not two: the counters and the ring are the process-wide runtime's,
-    /// and two tests booking into it at once would read each other's records.
+    /// This is the Windows shape: one call per flow, made at the end, with the
+    /// bytes already known. The macOS relay splits the same observation into
+    /// `record_decision` plus `record_flow_io`, which the test above covers.
     #[test]
     fn the_shared_record_books_a_plain_and_a_smart_flow() {
         let rt = runtime();
+        let _booking = BOOKING.lock().unwrap_or_else(|e| e.into_inner());
         let kinds = rt.kinds();
         let ring = rt.traces(1).len();
         let stage = rt.entry(2, 0).map(|c| c.hits).unwrap_or(0);
