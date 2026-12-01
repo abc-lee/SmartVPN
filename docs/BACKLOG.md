@@ -7,6 +7,7 @@
 
 - 已合并：`021dc76`（macOS 移植 + 两处验收修补 + README 解决）
 - 已部署：live PID `23048`，版本 `0.4.2`，SHA256 `c564f99e…`
+- 已公开发布：GitHub Release `v0.4.2`（Windows x64 + macOS Intel；Apple Silicon 待补）
 - 启动时间：2026-12-01（当前进程）
 - 验证：`/api/state` 返回 `0.4.2`、`tun:true`、`ipv6:true`、75 nodes；Agent Tick POST/GET/DELETE 实测通过
 

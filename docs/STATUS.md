@@ -2,7 +2,7 @@
 
 > **隐私说明：** 本文历史真机记录中的真实主机名、IP、服务商名与配额已归一化为文档/合成值；保留行为、时序和判定语义，不是原始抓包。
 
-> **当前：v0.4.2 Agent Tick 已在 Windows PID `23048` 与 macOS PID `80899` 实机验收；`tun:true`；未打 tag、未发布 Release。**
+> **当前：v0.4.2 已公开发布（Windows + macOS Intel）；仓库已转 public；Apple Silicon DMG 待补。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -14,7 +14,7 @@
 >
 > **live：PID `23048`（`0.4.2`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「五十四、macOS v0.4.2 Agent Tick 实机验收（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「五十五、v0.4.2 公开发布（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-30
 
@@ -1650,3 +1650,16 @@ target\release\smartvpn.exe repair
   - `/api/runtime`：`tick_hits {direct:1,tunnel:1,total:2}` 与 `smart_hits {total:1}` 分离。
   - `/api/smart` 智能行和 pin 未被 Tick 污染。
 - 0.4.2 的 macOS 实机复核缺口关闭。
+
+
+## 五十五、v0.4.2 公开发布（2026-12-01）
+
+- 仓库 `abc-lee/SmartVPN` 已转为 public。
+- GitHub Release `v0.4.2` 已发布。
+- 资产：
+  - `SmartVPN-v0.4.2-win-x64.zip` + `.sha256`
+  - `SmartVPN-v0.4.2-mac-x64.dmg` + `.sha256`
+  - `latest.json` + `latest.json.sig`
+- README 下载表已加入 Windows x64 和 macOS Intel 链接。
+- Apple Silicon（arm64）DMG 尚未构建；公开后由 M 系列机器补入同一 Release，README 暂标“待补”。
+- Windows live `0.4.2` PID `23048`；macOS Intel `0.4.2` 已验收。
