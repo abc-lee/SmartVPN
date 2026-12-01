@@ -2,7 +2,7 @@
 
 > **隐私说明：** 本文历史真机记录中的真实主机名、IP、服务商名与配额已归一化为文档/合成值；保留行为、时序和判定语义，不是原始抓包。
 
-> **当前：v0.4.2 Agent Tick 控制面回滚修正已上线；live PID `23048`（`0.4.2`），`tun:true`；未打 tag、未发布 Release。**
+> **当前：v0.4.2 Agent Tick 已在 Windows PID `23048` 与 macOS PID `80899` 实机验收；`tun:true`；未打 tag、未发布 Release。**
 >
 > 远端 Release 仍为空；tag `v0.1.0`–`v0.2.6` 保留，但没有可下载资产。
 >
@@ -14,7 +14,7 @@
 >
 > **live：PID `23048`（`0.4.2`），`tun:true`；持久日志默认关闭，`run.log` 不增长。**
 >
-> 最新状态见文末「五十三、v0.4.2 Agent Tick 控制面回滚修正（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
+> 最新状态见文末「五十四、macOS v0.4.2 Agent Tick 实机验收（2026-12-01）」；前面章节按时间保留，作为开发历史，不代表当前能力。
 
 最后更新：2026-11-30
 
@@ -1634,3 +1634,19 @@ target\release\smartvpn.exe repair
 - README 增加 Agent Tick 使用说明，工作方式流程图加入 Tick 优先分支。
 - 备份：`target/release/smartvpn.exe.pre-0.4.2`。
 - Mac 实机仍未复核。
+
+
+## 五十四、macOS v0.4.2 Agent Tick 实机验收（2026-12-01）
+
+- Mac 分支 `feat/macos-port` fast-forward 到 `f7973e5`（0 个独有提交，落后 31 个），已推送。
+- 结论：主仓共享 refactor 已把 macOS 数据面接上，本轮不需要改 macOS 代码。
+- `cargo test --workspace -- --test-threads=1`：968 passed / 0 failed / 10 ignored。
+- release + `package-mac.sh`：`SmartVPN-0.4.2.dmg`。
+- `/api/state`：`version:0.4.2`、`tun:true`、`ipv6:true`；App 服务 `smartvpn-app` PID `80899`。
+- 真机 Tick：
+  - `ip`：`tick-probe.example -> 1.1.1.1`，hosts 写入 A + `::` 黑洞，trace `Agent Tick ... direct 1.1.1.1`。
+  - `tunnel`：`www.google.com`，trace `Agent Tick -> 阶段三`，节点 `as=www.google.com`，curl 200。
+  - GET/DELETE 正常；TTL 5 秒后 tick 和 hosts 两行一起消失。
+  - `/api/runtime`：`tick_hits {direct:1,tunnel:1,total:2}` 与 `smart_hits {total:1}` 分离。
+  - `/api/smart` 智能行和 pin 未被 Tick 污染。
+- 0.4.2 的 macOS 实机复核缺口关闭。
