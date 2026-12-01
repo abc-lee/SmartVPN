@@ -1,21 +1,34 @@
 //! A read-only "a newer release exists" check for the macOS menu bar.
 //!
 //! The Windows updater stages and swaps binaries; this module never installs
-//! anything. It asks the release feed for the latest tag, compares it with the
-//! running build with the same comparator the updater uses
-//! ([`sv_update::is_newer`]), and the menu bar shows a marker plus one row that
-//! opens the download page in the browser.
+//! anything. It asks GitHub's releases API ([`RELEASES_API`]) for the newest
+//! tag, compares it with the running build with the same comparator the updater
+//! uses ([`sv_update::is_newer`]), and the menu bar shows a marker plus one row
+//! that opens the download page in the browser.
 //!
-//! `SMARTVPN_UPDATE_LATEST` overrides the feed answer. It is a debug-only
-//! diagnostic - a release build never reads it - so it can demonstrate the
-//! marker, or show a release candidate on a machine whose feed is not
-//! reachable, without ever making a shipped build claim a release the feed does
-//! not publish.
+//! It deliberately does not read `SMARTVPN_UPDATE_FEED`. That variable names the
+//! updater's signed manifest - version, assets and hashes, verified against the
+//! compiled-in key - which is what you need in order to install something, not
+//! what this asks: the marker wants the newest published *tag*, and it never
+//! installs anything. A manifest URL is not a release tag, so pointing the
+//! notice at the feed would make one switch mean two different things. The feed
+//! stays the updater's alone; the notice asks the releases API above.
+//!
+//! `SMARTVPN_UPDATE_LATEST` overrides what the check would report. It is a
+//! debug-only diagnostic - a release build never reads it - so it can
+//! demonstrate the marker, or show a release candidate on a machine whose
+//! releases API is not reachable, without ever making a shipped build claim a
+//! release the API does not publish.
 
 use std::sync::Mutex;
 
 /// Where the marker's row sends the browser. The release page lists the DMG.
 pub const DOWNLOAD_URL: &str = "https://github.com/abc-lee/SmartVPN/releases/latest";
+
+/// Where the check asks for the newest published tag - the API form of
+/// [`DOWNLOAD_URL`], which is the same "newest release" answer in the form a
+/// browser wants. Not `SMARTVPN_UPDATE_FEED`: see the module doc.
+const RELEASES_API: &str = "https://api.github.com/repos/abc-lee/SmartVPN/releases/latest";
 
 /// How often the check repeats. Releases are rare; an hourly poll would be
 /// noise against a public API.
@@ -111,7 +124,7 @@ fn latest_tag() -> Option<String> {
             "10",
             "-H",
             "Accept: application/vnd.github+json",
-            "https://api.github.com/repos/abc-lee/SmartVPN/releases/latest",
+            RELEASES_API,
         ])
         .output()
         .ok()?;
@@ -151,7 +164,10 @@ fn version(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{available, is_newer, next_slot, row_title, tag_from_env, CURRENT};
+    use super::{
+        available, is_newer, next_slot, row_title, tag_from_env, CURRENT, DOWNLOAD_URL,
+        RELEASES_API,
+    };
 
     #[test]
     fn nothing_is_claimed_before_a_check_has_answered() {
@@ -244,6 +260,29 @@ mod tests {
         assert_eq!(tag_from_env(Some("   ")), None);
         assert_eq!(tag_from_env(Some(" v0.5.0-rc1 ")).as_deref(), Some("v0.5.0-rc1"));
         assert_eq!(tag_from_env(Some("0")).as_deref(), Some("0"));
+    }
+
+    /// The check asks the releases API, never `SMARTVPN_UPDATE_FEED`: that
+    /// variable names the updater's signed manifest (version, assets, hashes),
+    /// and a manifest URL cannot answer "which tag is the newest release" - the
+    /// one question the marker asks, for a marker that installs nothing. The
+    /// endpoint is a constant so the exemption above and the URL the fetch uses
+    /// are the same fact, and both rows point at the newest release rather than
+    /// at a pinned tag that could drift apart silently.
+    #[test]
+    fn the_notice_asks_the_releases_api_not_the_updater_feed() {
+        assert_eq!(
+            RELEASES_API,
+            "https://api.github.com/repos/abc-lee/SmartVPN/releases/latest"
+        );
+        assert!(
+            RELEASES_API.ends_with("/releases/latest"),
+            "the newest published release, not a pinned tag"
+        );
+        assert!(
+            DOWNLOAD_URL.ends_with("/releases/latest"),
+            "the browser row lands on the same newest release"
+        );
     }
 
     #[test]
