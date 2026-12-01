@@ -7,8 +7,8 @@
 
 - 已合并：`021dc76`（macOS 移植 + 两处验收修补 + README 解决）
 - 已部署：live PID `25864`，版本 `0.4.1`，SHA256 `8271e697…`
-- 启动时间：2026-11-30 14:08
-- 验证：`/api/state` 返回 `0.4.0`、`tun:true`、`ipv6:true`、75 nodes；Agent Tick POST/GET/DELETE 实测通过
+- 启动时间：2026-12-01（当前进程）
+- 验证：`/api/state` 返回 `0.4.1`、`tun:true`、`ipv6:true`、75 nodes；Agent Tick POST/GET/DELETE 实测通过
 
 ### B-001 合并后二进制部署与运行验证
 

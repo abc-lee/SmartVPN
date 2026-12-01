@@ -2171,10 +2171,14 @@ async fn tick_post(body: Result<Json<Value>, JsonRejection>) -> Response {
         let receipt = match tokio::task::spawn_blocking(sv_net::hosts_sync::sync_now).await {
             Ok(receipt) => receipt,
             Err(_) => {
+                // The installed tick has no hosts write behind it; remove only
+                // this request's exact entry before reporting the internal
+                // failure, or a concurrent replacement would be deleted too.
+                sv_net::tick::remove_if_matching(&outcome.domain, outcome.mode, outcome.ip);
                 return tick_refusal(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "hosts sync task failed".into(),
-                )
+                );
             }
         };
         let installed_ip = outcome.ip;
