@@ -4729,7 +4729,34 @@ fn memory_snapshot() -> Option<(u64, u64, u64)> {
     (ok != 0).then_some((c.PrivateUsage as u64, c.WorkingSetSize as u64, c.PagefileUsage as u64))
 }
 
-#[cfg(not(windows))]
+/// macOS has no per-process commit charge, so the Windows triple maps as
+/// follows: `private` takes `ri_phys_footprint`, the footprint the kernel
+/// holds for this process and the number Activity Monitor prints as "Memory"
+/// — it is the one that grows when a leak grows, which is what the 512 MiB
+/// warning line is watching. `working_set` takes `ri_resident_size`, the pages
+/// resident in RAM right now. `pagefile` has no macOS counterpart (compressed
+/// memory and swap are not attributed per process the way a pagefile is), so
+/// it stays 0; the log line itself is shared with the Windows reporter and
+/// must keep its format.
+#[cfg(target_os = "macos")]
+fn mac_memory_fields(footprint: u64, resident: u64) -> (u64, u64, u64) {
+    (footprint, resident, 0)
+}
+
+#[cfg(target_os = "macos")]
+fn memory_snapshot() -> Option<(u64, u64, u64)> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            std::process::id() as i32,
+            libc::RUSAGE_INFO_V4,
+            &mut info as *mut _ as *mut libc::rusage_info_t,
+        )
+    };
+    (rc == 0).then(|| mac_memory_fields(info.ri_phys_footprint, info.ri_resident_size))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn memory_snapshot() -> Option<(u64, u64, u64)> {
     None
 }
@@ -6296,6 +6323,23 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(previous_token(Some(&path)), None);
         assert_eq!(previous_token(None), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_memory_fields_maps_footprint_to_private_and_leaves_pagefile_zero() {
+        assert_eq!(mac_memory_fields(1234, 999), (1234, 999, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_memory_snapshot_reports_the_test_process_footprint() {
+        let Some((private, working, pagefile)) = memory_snapshot() else {
+            panic!("proc_pid_rusage must succeed for the current process");
+        };
+        assert!(private > 0, "physical footprint must be non-zero");
+        assert!(working > 0, "resident size must be non-zero");
+        assert_eq!(pagefile, 0, "macOS has no per-process pagefile slot");
     }
 
     #[test]
