@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Proto {
     Tcp,
     Udp,
@@ -618,24 +618,30 @@ impl Conn {
 /// repeated IP Helper / libproc walks from turning into a hot loop.
 pub struct Poller {
     interval: Duration,
-    cache: Mutex<(Instant, Vec<Conn>)>,
+    cache: Mutex<(Instant, Arc<Vec<Conn>>)>,
 }
 
 impl Poller {
     pub fn new(interval: Duration) -> Self {
         Self {
             interval,
-            cache: Mutex::new((Instant::now() - interval, Vec::new())),
+            cache: Mutex::new((Instant::now() - interval, Arc::new(Vec::new()))),
         }
     }
 
-    pub fn snapshot(&self) -> Vec<Conn> {
+    /// The shared snapshot: callers that only read it do not copy the whole
+    /// socket table on every tick.
+    pub fn snapshot_shared(&self) -> Arc<Vec<Conn>> {
         let mut guard = self.cache.lock().expect("netinfo cache poisoned");
         if guard.0.elapsed() >= self.interval {
-            let fresh = snapshot();
+            let fresh = Arc::new(snapshot());
             *guard = (Instant::now(), fresh);
         }
-        guard.1.clone()
+        Arc::clone(&guard.1)
+    }
+
+    pub fn snapshot(&self) -> Vec<Conn> {
+        (*self.snapshot_shared()).clone()
     }
 }
 
