@@ -1384,6 +1384,17 @@ impl EngineState {
     /// when someone asks: a flow that lives 100ms is invisible to a 2s poll.
     /// Refresh IP→name every 15s while someone is watching. PowerShell is not
     /// cheap, so this never runs on the request path.
+    fn names_due(&self) -> bool {
+        const TTL: Duration = Duration::from_secs(15);
+        if self.names_dead.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        self.names
+            .lock()
+            .map(|guard| guard.0.elapsed() >= TTL)
+            .unwrap_or(false)
+    }
+
     fn refresh_names(&self) {
         const TTL: Duration = Duration::from_secs(15);
         if self.names_dead.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1539,9 +1550,9 @@ impl EngineState {
         const KEEP: Duration = Duration::from_secs(10);
         let now = Instant::now();
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        for c in self.poller.snapshot().into_iter().filter(|c| c.is_visible()) {
-            let key = format!("{:?}|{}|{:?}|{}", c.proto, c.local, c.remote, c.pid);
-            recent.insert(key, (c, now));
+        for c in self.poller.snapshot_shared().iter().filter(|c| c.is_visible()) {
+            let key = (c.proto, c.local, c.remote, c.pid);
+            recent.insert(key, (c.clone(), now));
         }
         recent.retain(|_, (_, seen)| now.duration_since(*seen) <= KEEP);
     }
@@ -1767,7 +1778,12 @@ struct EngineState {
     /// Recently seen flows. The table is an instant: a request that opens and
     /// closes between two polls would otherwise never appear at all, which read
     /// as "only port 443 exists".
-    recent: std::sync::Mutex<std::collections::HashMap<String, (sv_netinfo::Conn, Instant)>>,
+    recent: std::sync::Mutex<
+        std::collections::HashMap<
+            (sv_netinfo::Proto, std::net::SocketAddr, Option<std::net::SocketAddr>, u32),
+            (sv_netinfo::Conn, Instant),
+        >,
+    >,
     /// Last time a page asked for connections. Sampling only runs while someone
     /// is looking: a 100ms poll forever would burn CPU for nothing.
     watching: std::sync::Mutex<Option<Instant>>,
@@ -5265,7 +5281,7 @@ async fn serve(
                     .unwrap_or(false);
                 if watching {
                     sampler.sample_flows();
-                    {
+                    if sampler.names_due() {
                         // PowerShell takes a few hundred ms; never block a
                         // runtime worker that the panel's handlers share.
                         let s2 = sampler.clone();
