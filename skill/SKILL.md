@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, wants per-app/per-domain routing changes, or needs temporary access for one domain (开启临时访问权限（Agent Tick）), or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.25"
+  version: "0.6.26"
   draft: true
 ---
 
@@ -10,8 +10,8 @@ metadata:
 
 ## Overview
 
-SmartVPN is a whole-machine **TUN router**, not a proxy. Every flow is captured at
-the IP layer and decided by an ordered rules pipeline; the pipeline's third stage
+SmartVPN is a whole-machine **flow-based TUN client**, not a packet router or
+proxy. Every flow is captured at the IP layer and decided by an ordered rules pipeline; the pipeline's third stage
 (the decide stage, 阶段三「策略路由」) picks which node group a tunneled flow dials. A separate
 **smart routing** layer probes individual domains and, when needed, pins the best
 address in the **hosts file**. Each row carries an **exit set** — which address
@@ -23,6 +23,25 @@ there until the next probe round re-derives it. Stage 3 answers direct / node
 group / block. Each **policy group** owns its own smart profile; exactly one group (the
 active one) is live, and only its profile is probed, published to hosts and
 consulted for decisions.
+
+### Switching is per-flow, with detection latency
+
+A flow is decided when it starts and keeps that path until it ends or is
+reaped. The engine does **not** rewrite packets mid-flow and is not a
+millisecond packet-level router. Recovery is deliberate and takes time:
+
+- a probe method has a 4 s budget; a failed live flow quarantines its address
+  and opens a prompt round;
+- the recovery pass waits up to `PROBE_PASS_BUDGET_MS` = 19.25 s for that
+  round's verified answer before moving anything;
+- a superseded direct flow is closed only after **20 s of silence** by the 1 s
+  reaper; a flow still carrying data keeps running;
+- the half-dead watchdog closes a stuck direct flow after `NO_PROGRESS` = 60 s.
+
+So a user may see a flow fail or a page stall for seconds while the engine
+measures and confirms the next path. Do not describe this as router-style
+millisecond failover. New connections use the new pin; existing connections
+keep their original path until they end or are reaped.
 
 Core principle: the engine is the single source of truth for **its own routing
 state and measurements**; that is not the same as the user's full application
