@@ -643,6 +643,12 @@ impl Poller {
     pub fn snapshot(&self) -> Vec<Conn> {
         (*self.snapshot_shared()).clone()
     }
+
+    /// Drop the cached table when nobody is watching any more.
+    pub fn clear(&self) {
+        let mut guard = self.cache.lock().expect("netinfo cache poisoned");
+        *guard = (Instant::now() - self.interval, Arc::new(Vec::new()));
+    }
 }
 
 impl Default for Poller {

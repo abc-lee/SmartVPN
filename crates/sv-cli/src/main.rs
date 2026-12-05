@@ -1546,13 +1546,44 @@ impl EngineState {
         })
     }
 
+    /// The page stopped watching: drop the connection snapshot and DNS table.
+    /// Both are session-scoped views, not engine state; keeping them after the
+    /// last poll pins a table the user is no longer looking at.
+    fn release_idle_state(&self) {
+        self.poller.clear();
+        if let Ok(mut recent) = self.recent.lock() {
+            if !recent.is_empty() {
+                recent.clear();
+                recent.shrink_to_fit();
+            }
+        }
+        if let Ok(mut names) = self.names.lock() {
+            if !names.1.is_empty() {
+                names.1.clear();
+                names.1.shrink_to_fit();
+            }
+        }
+    }
+
     fn sample_flows(&self) {
         const KEEP: Duration = Duration::from_secs(10);
         let now = Instant::now();
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         for c in self.poller.snapshot_shared().iter().filter(|c| c.is_visible()) {
+            use std::collections::hash_map::Entry;
             let key = (c.proto, c.local, c.remote, c.pid);
-            recent.insert(key, (c.clone(), now));
+            match recent.entry(key) {
+                Entry::Occupied(mut slot) => {
+                    let (kept, seen) = slot.get_mut();
+                    *seen = now;
+                    if kept != c {
+                        *kept = c.clone();
+                    }
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert((c.clone(), now));
+                }
+            }
         }
         recent.retain(|_, (_, seen)| now.duration_since(*seen) <= KEEP);
     }
@@ -5292,10 +5323,13 @@ async fn serve(
                         let s2 = sampler.clone();
                         let _ = tokio::task::spawn_blocking(move || s2.refresh_names()).await;
                     }
-                    // The poller cache is 200ms; sampling faster only re-reads
-                    // the same MIB tables and re-opens the same process handles.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    // The panel itself polls every 2s. Sampling at 5 Hz rebuilt
+                    // four MIB tables and a Conn tree five times per second for
+                    // no UI benefit; one second still catches flows that span a
+                    // poll without pinning a high-water allocation every cycle.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 } else {
+                    sampler.release_idle_state();
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
