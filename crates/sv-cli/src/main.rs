@@ -1879,6 +1879,11 @@ fn check_subscription_url(text: &str) -> Result<String, String> {
 }
 
 impl Dashboard for EngineState {
+    fn request_quit(&self) -> Value {
+        request_quit();
+        serde_json::json!({ "ok": true })
+    }
+
     fn state_json(&self) -> Value {
         // Selection-related fields come from one selector snapshot; `try_lock`
         // only decides whether the refresh bookkeeping is available. Both
@@ -2146,95 +2151,68 @@ impl Dashboard for EngineState {
     }
 
     fn connections_json(&self) -> Value {
-        const KEEP: Duration = Duration::from_secs(10);
         *self.watching.lock().expect("watching poisoned") = Some(Instant::now());
         self.sample_flows();
         let now = Instant::now();
         let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows: Vec<Value> = recent
+        // Fold on borrowed socket records first. The old path built a full
+        // `Value` (and ran `enrich`/`io_bytes`) for every recent row before
+        // folding to 200; a 17k TimeWait table therefore allocated 17k trees
+        // every two seconds. The panel only needs the surviving rows.
+        let mut folded: std::collections::HashMap<
+            (Option<std::sync::Arc<str>>, Option<std::net::IpAddr>),
+            (sv_netinfo::Conn, Instant, u32),
+        > = std::collections::HashMap::new();
+        for (c, seen) in recent.values() {
+            let key = (c.process.clone(), c.remote.map(|r| r.ip()));
+            match folded.get_mut(&key) {
+                Some((kept, kept_at, conns)) => {
+                    *conns += 1;
+                    if seen < kept_at {
+                        *kept = c.clone();
+                        *kept_at = *seen;
+                    }
+                }
+                None => {
+                    folded.insert(key, (c.clone(), *seen, 1));
+                }
+            }
+        }
+        // A proxied or tunnelled flow exists twice in the OS table: the app's
+        // own socket and the one we dialled on its behalf. Keep the app's.
+        let seen_remotes: std::collections::HashSet<std::net::SocketAddr> = folded
             .values()
-            .map(|(c, seen)| {
-                let mut v = conn_json(c);
-                v["age"] = json!(now.duration_since(*seen).as_secs());
+            .filter(|(c, _, _)| {
+                !c.process
+                    .as_deref()
+                    .map(|p| p.to_ascii_lowercase().ends_with("smartvpn.exe"))
+                    .unwrap_or(false)
+            })
+            .filter_map(|(c, _, _)| c.remote)
+            .collect();
+        let mut rows: Vec<(sv_netinfo::Conn, Instant, u32)> = folded
+            .into_values()
+            .filter(|(c, _, _)| {
+                let ours = c.process
+                    .as_deref()
+                    .map(|p| p.to_ascii_lowercase().ends_with("smartvpn.exe"))
+                    .unwrap_or(false);
+                !(ours && c.remote.is_some_and(|r| seen_remotes.contains(&r)))
+            })
+            .collect();
+        rows.sort_by_key(|(_, seen, _)| std::cmp::Reverse(*seen));
+        rows.truncate(200);
+        let rows = rows
+            .into_iter()
+            .map(|(c, seen, conns)| {
+                let mut v = conn_json(&c);
+                v["age"] = json!(now.duration_since(seen).as_secs());
+                v["conns"] = json!(conns);
                 self.enrich(&mut v);
                 v
             })
             .collect();
-        // Fold one row per (process, destination IP): a busy app opens dozens of
-        // ports to the same host, and a LAN peer can leave thousands of
-        // TimeWait rows. The panel wants "who talked to what", not a socket
-        // dump, and this keeps the payload near 200 rows instead of 17k.
-        let mut folded: std::collections::HashMap<String, (Value, u32)> =
-            std::collections::HashMap::new();
-        for row in rows {
-            let proc = row["process"].as_str().unwrap_or("").to_string();
-            let remote = row["remote"].as_str().unwrap_or("").to_string();
-            let ip = remote
-                .rsplit_once(':')
-                .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
-                .unwrap_or_else(|| remote.clone());
-            let key = format!("{proc}|{ip}");
-            match folded.get_mut(&key) {
-                Some((kept, conns)) => {
-                    *conns += 1;
-                    let newer = row["age"].as_u64().unwrap_or(0)
-                        < kept["age"].as_u64().unwrap_or(u64::MAX);
-                    if newer {
-                        *kept = row;
-                    }
-                }
-                None => {
-                    folded.insert(key, (row, 1));
-                }
-            }
-        }
-        let mut rows: Vec<Value> = folded
-            .into_values()
-            .map(|(mut row, conns)| {
-                row["conns"] = json!(conns);
-                row
-            })
-            .collect();
-        // A proxied or tunnelled flow exists twice in the OS table: the app's
-        // own socket and the one we dialled on its behalf. Keep the app's.
-        let seen: std::collections::HashSet<String> = rows
-            .iter()
-            .filter(|r| {
-                !r["process"]
-                    .as_str()
-                    .map(|p| p.to_ascii_lowercase().ends_with("smartvpn.exe"))
-                    .unwrap_or(false)
-            })
-            .filter_map(|r| r["remote"].as_str().map(|s| s.to_string()))
-            .collect();
-        rows.retain(|r| {
-            let ours = r["process"]
-                .as_str()
-                .map(|p| p.to_ascii_lowercase().ends_with("smartvpn.exe"))
-                .unwrap_or(false);
-            !(ours && r["remote"].as_str().map(|s| seen.contains(s)).unwrap_or(false))
-        });
-        rows.sort_by_key(|v| v["age"].as_u64().unwrap_or(0));
-        rows.truncate(200);
         Value::Array(rows)
-    }
-
-    fn request_quit(&self) -> Value {
-        request_quit();
-        json!({ "ok": true })
-    }
-
-    fn request_refresh_json(&self) -> Value {
-        let url = sv_sub::cache::dir()
-            .and_then(|dir| std::fs::read_to_string(dir.join("subscription.url")).ok())
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
-        if url.is_none() {
-            return json!({ "ok": false, "error": "还没有订阅地址：先填地址再获取" });
-        }
-        self.refresh_req
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        json!({ "ok": true })
     }
 
     fn subscription_json(&self) -> Value {
