@@ -35,6 +35,8 @@ pub mod route_journal;
 /// `TCP_CONNECTION_INFO` on macOS.
 #[cfg(any(windows, target_os = "macos"))]
 pub mod tcpinfo;
+/// The fixed Rust heap arena.
+pub mod alloc;
 /// The shared flow registry, reset gate, reaper and guarded copy. Platforms
 /// without a TCP sampler expose the prober's truthful empty-registry answers.
 pub mod watchdog;
@@ -196,8 +198,8 @@ pub fn set_runtime(rt: Arc<sv_rules::runtime::Runtime>) {
 
 /// Resident TCP sockets in the netstack, including half-open and draining
 /// sockets. The admission gate counts 4-tuples, not sockets; this is the gauge
-/// that catches a socket-lifecycle leak.
-#[cfg(windows)]
+/// that catches a socket-lifecycle leak. Both data paths run netstack-smoltcp.
+#[cfg(any(windows, target_os = "macos"))]
 pub fn resident_sockets() -> usize {
     netstack_smoltcp::resident_sockets()
 }
@@ -825,6 +827,12 @@ pub fn set_pinned_names(pins: &[hosts_file::WrittenPin]) {
     *fed = current;
 }
 
+/// Sockets the netstack may hold at once. Four buffers per socket, so this is
+/// also the socket-memory ceiling for both data paths. The 4-tuple flow gate
+/// runs this many live flows; the extra 32 covers FIN/TIME_WAIT sockets that
+/// outlive their gate entry.
+pub(crate) const MAX_RESIDENT_SOCKETS: usize = crate::decision::MAX_CONCURRENT_FLOWS + 32;
+
 #[cfg(windows)]
 pub mod relay;
 
@@ -883,7 +891,7 @@ pub fn refresh_node_exempts(_nodes: &[sv_model::Node]) -> usize {
     0
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn resident_sockets() -> usize {
     0
 }

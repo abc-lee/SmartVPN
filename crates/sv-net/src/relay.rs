@@ -73,6 +73,7 @@ pub fn rx_dropped() -> u64 {
 /// past the cap never reaches the stack at all. The accept-side
 /// `MAX_CONCURRENT_FLOWS` semaphore stays as the second line of defence.
 pub(crate) const FLOW_GATE_CAP: usize = MAX_CONCURRENT_FLOWS;
+use crate::MAX_RESIDENT_SOCKETS;
 
 /// How long a gate entry lives without another SYN for it. Far past any honest
 /// retransmission burst, short enough that a flow which ended quietly (no FIN or
@@ -105,6 +106,10 @@ pub(crate) struct FlowGate {
     active: std::collections::BTreeMap<String, Instant>,
     /// Rate gate for the refusal line: one per second, carrying the total.
     last_log: Option<Instant>,
+    /// The process-wide resident gauge when this stack started. A stopped stack
+    /// leaves its count behind, so the gate compares against this baseline
+    /// instead of the absolute value (otherwise a restart refuses every SYN).
+    resident_base: usize,
 }
 
 impl FlowGate {
@@ -141,6 +146,43 @@ impl FlowGate {
             return true;
         }
         self.prune(now);
+        // Refuse before the netstack has to drop the SYN silently: a queued
+        // socket can outlive its gate entry through FIN/TIME_WAIT.
+        if crate::resident_sockets().saturating_sub(self.resident_base) >= MAX_RESIDENT_SOCKETS {
+            let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            let stale = self
+                .last_log
+                .map_or(true, |at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+            if stale {
+                self.last_log = Some(now);
+                log(&format!(
+                    "relay: {MAX_RESIDENT_SOCKETS} sockets already resident; SYN for [{dst}]:{dport}|{sport} refused ({total} refused in total)",
+                    dst = c.dst,
+                    dport = c.dport,
+                    sport = c.sport
+                ));
+            }
+            return false;
+        }
+        // Keep the fixed Rust arena above its reserve plus one admitted burst
+        // (a SYN's four buffers are allocated later, by the netstack task).
+        if !crate::alloc::can_admit() {
+            crate::alloc::REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            let stale = self
+                .last_log
+                .map_or(true, |at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+            if stale {
+                self.last_log = Some(now);
+                log(&format!(
+                    "relay: memory reserve low; SYN for [{dst}]:{dport}|{sport} refused ({total} refused in total)",
+                    dst = c.dst,
+                    dport = c.dport,
+                    sport = c.sport
+                ));
+            }
+            return false;
+        }
         if self.active.len() >= FLOW_GATE_CAP {
             let total = dropped.fetch_add(1, Ordering::Relaxed) + 1;
             let stale = match self.last_log {
@@ -1881,15 +1923,19 @@ mod imp {
                 .stack_buffer_size(1024)
                 // The real memory ceiling of the forwarder. These per-socket
                 // TCP buffers are allocated when netstack answers the SYN —
-                // before the flow is ever accepted — and the crate default is
-                // ~327 KiB per direction, so a handful of half-open flows is
-                // already gigabytes. The bounded Wintun queue cannot hold that
-                // down: it caps the packet path, not the socket path. 64 KiB per
-                // direction is an ordinary broadband BDP; it costs a little
-                // throughput on a fat pipe and never the machine.
+                // before the flow is ever accepted. The vendored netstack
+                // allocates FOUR buffers of this size per socket (smoltcp's
+                // recv/send pair plus the control ring pair). 16 KiB is a
+                // mitigation, not a fix: the local TUN leg has ~zero RTT, so it
+                // needs no broadband-scale BDP, and the node leg gets its BDP
+                // from the OS socket. It cuts per-flow bytes 4x, but each flow
+                // still allocates and frees; pooling is the real fix.
                 .tcp_buffer_size(1024)
-                .tcp_recv_buffer_size(64 * 1024)
-                .tcp_send_buffer_size(64 * 1024)
+                .tcp_recv_buffer_size(16 * 1024)
+                .tcp_send_buffer_size(16 * 1024)
+                // Four buffers per resident socket; without this the vendor
+                // default is 1024 sockets = 64 MiB before every other cost.
+                .max_resident_sockets(super::MAX_RESIDENT_SOCKETS)
                 .build()
             {
                 Ok(v) => v,
@@ -1940,7 +1986,10 @@ mod imp {
                 // The entry gate in front of netstack. Thread-local on purpose:
                 // this thread is the only one that sees the raw captured frames,
                 // so the flow set needs no lock and no shared mutable state.
-                let mut gate = super::FlowGate::default();
+                let mut gate = super::FlowGate {
+                    resident_base: crate::resident_sockets(),
+                    ..Default::default()
+                };
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) && !crate::stop_requested() {
                         match session.try_receive() {
@@ -2358,31 +2407,46 @@ mod imp {
                     // captured source is an IpAddr, not a string: `fd00::5:443`
                     // does not parse as a socket address, only `[fd00::5]:443`
                     // does (SocketAddr::new does the bracketing for us).
-                    let real_src = client_addrs
-                        .lock()
-                        .ok()
-                        .and_then(|m| {
-                            m.get(&super::flow_key(
-                                target.ip(),
-                                target.port(),
-                                client_src.port(),
-                            ))
-                            .copied()
-                        })
-                        .map(|ip| SocketAddr::new(ip, client_src.port()));
+                    let real_src = if wants_apps {
+                        client_addrs
+                            .lock()
+                            .ok()
+                            .and_then(|m| {
+                                m.get(&super::flow_key(
+                                    target.ip(),
+                                    target.port(),
+                                    client_src.port(),
+                                ))
+                                .copied()
+                            })
+                            .map(|ip| SocketAddr::new(ip, client_src.port()))
+                    } else {
+                        None
+                    };
                     // Prefer the socket whose source matches the captured
                     // packet, then any established one to that destination.
                     // pid 0/4 are kernel rows and carry no useful name.
-                    let mut candidates: Vec<_> = sv_netinfo::snapshot()
-                        .into_iter()
-                        .filter(|c| c.remote == Some(target) && c.pid > 4)
-                        .collect();
+                    // The full socket table (and OpenProcess per PID) is only
+                    // needed when a process rule can consume the name. Without
+                    // one this walk was pure per-flow allocation churn.
+                    let mut candidates: Vec<_> = if wants_apps {
+                        sv_netinfo::snapshot()
+                            .into_iter()
+                            .filter(|c| c.remote == Some(target) && c.pid > 4)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     candidates.sort_by_key(|c| c.state != sv_netinfo::TcpState::Established);
                     let by_src = real_src.and_then(|s| candidates.iter().find(|c| c.local == s));
-                    let app = by_src
-                        .or_else(|| candidates.first())
-                        .and_then(|c| c.process.as_ref().map(|p| p.to_string()))
-                        .unwrap_or_else(|| "unknown".into());
+                    let app = if wants_apps {
+                        by_src
+                            .or_else(|| candidates.first())
+                            .and_then(|c| c.process.as_ref().map(|p| p.to_string()))
+                            .unwrap_or_else(|| "unknown".into())
+                    } else {
+                        "unknown".into()
+                    };
                     // An Agent Tick is looked up first: it owns the flow before
                     // smart routing is consulted, so a tick and a smart row can
                     // never both claim it.

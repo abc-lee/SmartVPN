@@ -7,7 +7,7 @@
 /// buffers, so this is the second memory ceiling: the socket buffers are small,
 /// but "small × unbounded" is still unbounded. A refused flow costs the client a
 /// reconnect, not the machine.
-pub(crate) const MAX_CONCURRENT_FLOWS: usize = 512;
+pub(crate) const MAX_CONCURRENT_FLOWS: usize = 256;
 
 /// How many nodes of a group's dial order one flow may try. The selected node
 /// is always the first candidate; this only bounds the fallbacks after a dial

@@ -221,8 +221,8 @@ mod imp {
     }
 
     /// `in6_ifindex` (host-order u16 in `insi_v6`) is the local scope id. The
-    /// peer's scope is left at zero, like the Windows table's dwRemoteScopeId,
-    /// so a destination parsed from a dialled address still matches exactly.
+    /// peer's scope stays zero because this table does not report one, so a
+    /// destination parsed from a dialled address still matches exactly.
     fn local_scope(ini: &InSockinfo) -> u32 {
         if ini.vflag & INI_IPV6 != 0 {
             u16::from_ne_bytes([ini.v6[8], ini.v6[9]]) as u32
@@ -589,6 +589,108 @@ pub struct Conn {
     pub process: Option<Arc<str>>,
 }
 
+/// Fixed-width identity of one socket row. The address family is encoded by
+/// which bytes are non-zero; ports and PID stay fixed-width. This is the hash
+/// key and is never duplicated in the row value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConnKey {
+    pub proto: Proto,
+    pub local_ip: [u8; 16],
+    pub local_port: u16,
+    pub local_v6: bool,
+    pub local_scope: u32,
+    pub remote_ip: [u8; 16],
+    pub remote_port: u16,
+    pub remote_v6: bool,
+    pub remote_scope: u32,
+    pub has_remote: bool,
+    pub pid: u32,
+}
+
+fn ip_key(ip: std::net::IpAddr) -> [u8; 16] {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let mut a = [0u8; 16];
+            a[..4].copy_from_slice(&v4.octets());
+            a
+        }
+        std::net::IpAddr::V6(v6) => v6.octets(),
+    }
+}
+
+fn ip_from(bytes: [u8; 16], v6: bool) -> std::net::IpAddr {
+    if v6 {
+        std::net::IpAddr::V6(std::net::Ipv6Addr::from(bytes))
+    } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+    }
+}
+
+impl ConnKey {
+    pub fn from_conn(c: &Conn) -> Self {
+        Self {
+            proto: c.proto,
+            local_ip: ip_key(c.local.ip()),
+            local_port: c.local.port(),
+            local_v6: c.local.is_ipv6(),
+            local_scope: match c.local {
+                SocketAddr::V6(v6) => v6.scope_id(),
+                SocketAddr::V4(_) => 0,
+            },
+            remote_ip: c.remote.map(|r| ip_key(r.ip())).unwrap_or([0; 16]),
+            remote_port: c.remote.map(|r| r.port()).unwrap_or(0),
+            remote_v6: c.remote.is_some_and(|r| r.is_ipv6()),
+            remote_scope: c.remote.map_or(0, |r| match r {
+                SocketAddr::V6(v6) => v6.scope_id(),
+                SocketAddr::V4(_) => 0,
+            }),
+            has_remote: c.remote.is_some(),
+            pid: c.pid,
+        }
+    }
+}
+
+/// The mutable part of a connection row: state and the shared process name.
+/// The identity lives in [`ConnKey`], so a row does not repeat two `SocketAddr`s.
+#[derive(Debug, Clone)]
+pub struct CompactConn {
+    pub state: TcpState,
+    pub process: Option<Arc<str>>,
+}
+
+impl CompactConn {
+    pub fn from_conn(c: &Conn) -> Self {
+        Self { state: c.state, process: c.process.clone() }
+    }
+
+    pub fn to_conn(&self, key: &ConnKey) -> Conn {
+        let local = match ip_from(key.local_ip, key.local_v6) {
+            std::net::IpAddr::V6(addr) => SocketAddr::V6(std::net::SocketAddrV6::new(
+                addr, key.local_port, 0, key.local_scope,
+            )),
+            std::net::IpAddr::V4(addr) => SocketAddr::V4(std::net::SocketAddrV4::new(
+                addr, key.local_port,
+            )),
+        };
+        let remote = key.has_remote.then(|| match ip_from(key.remote_ip, key.remote_v6) {
+            std::net::IpAddr::V6(addr) => SocketAddr::V6(std::net::SocketAddrV6::new(
+                addr, key.remote_port, 0, key.remote_scope,
+            )),
+            std::net::IpAddr::V4(addr) => {
+                SocketAddr::V4(std::net::SocketAddrV4::new(addr, key.remote_port))
+            }
+        });
+        Conn {
+            proto: key.proto,
+            local,
+            remote,
+            state: self.state,
+            pid: key.pid,
+            process: self.process.clone(),
+        }
+    }
+}
+
 impl Conn {
     /// TCP connections that can carry application payload.
     pub fn is_traffic(&self) -> bool {
@@ -760,14 +862,14 @@ mod imp {
                     local: SocketAddr::V6(SocketAddrV6::new(
                         Ipv6Addr::from(row.ucLocalAddr),
                         port(row.dwLocalPort),
-                        row.dwLocalScopeId,
                         0,
+                        row.dwLocalScopeId,
                     )),
                     remote: Some(SocketAddr::V6(SocketAddrV6::new(
                         Ipv6Addr::from(row.ucRemoteAddr),
                         port(row.dwRemotePort),
-                        row.dwRemoteScopeId,
                         0,
+                        row.dwRemoteScopeId,
                     ))),
                     state: TcpState::from_windows(row.dwState),
                     pid: row.dwOwningPid,
@@ -777,11 +879,13 @@ mod imp {
             for row in udp6 {
                 out.push(Conn {
                     proto: Proto::Udp,
+                    // (ip, port, flowinfo, scope_id): the zone belongs in the
+                    // fourth argument, or every UDP6 row keys with scope 0.
                     local: SocketAddr::V6(SocketAddrV6::new(
                         Ipv6Addr::from(row.ucLocalAddr),
                         port(row.dwLocalPort),
-                        row.dwLocalScopeId,
                         0,
+                        row.dwLocalScopeId,
                     )),
                     remote: None,
                     state: TcpState::Unknown,
@@ -980,4 +1084,37 @@ mod tests {
         let b = p.snapshot();
         assert_eq!(a.len(), b.len());
     }
+    #[test]
+    fn compact_conn_roundtrip_preserves_family_and_fields() {
+        for (local, remote) in [
+            ("203.0.113.7:5000".parse().unwrap(), Some("198.51.100.9:443".parse().unwrap())),
+            ("[2001:db8::1]:5001".parse().unwrap(), Some("[2001:db8::2]:8443".parse().unwrap())),
+            (
+                SocketAddr::V6(std::net::SocketAddrV6::new(
+                    "fe80::1".parse().unwrap(), 5002, 0, 7,
+                )),
+                Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                    "fe80::2".parse().unwrap(), 443, 0, 11,
+                ))),
+            ),
+        ] {
+            let c = Conn {
+                proto: Proto::Tcp,
+                local,
+                remote,
+                state: TcpState::Established,
+                pid: 4242,
+                process: Some(Arc::from("example.exe")),
+            };
+            let key = ConnKey::from_conn(&c);
+            let row = CompactConn::from_conn(&c);
+            let back = row.to_conn(&key);
+            assert_eq!(back.local, c.local);
+            assert_eq!(back.remote, c.remote);
+            assert_eq!(back.state, c.state);
+            assert_eq!(back.pid, c.pid);
+            assert_eq!(back.process.as_deref(), c.process.as_deref());
+        }
+    }
+
 }

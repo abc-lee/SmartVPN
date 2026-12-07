@@ -16,6 +16,9 @@ mod skill;
 mod tray;
 mod update;
 
+#[global_allocator]
+static ARENA_ALLOC: sv_net::alloc::ArenaAlloc = sv_net::alloc::ArenaAlloc;
+
 /// The one-engine-per-machine lock. macOS only: Windows takes a named mutex.
 #[cfg(target_os = "macos")]
 mod engine_lock;
@@ -1026,6 +1029,10 @@ async fn main() -> Result<()> {
             } else {
                 (sub, node)
             };
+            // This entry drives the real relay without `serve()`; the fixed
+            // budget must apply here too, or the debug path measures a
+            // different allocator from the engine it stands in for.
+            sv_net::alloc::init();
             tokio::task::spawn_blocking(move || {
                 let path = report
                     .as_ref()
@@ -1571,17 +1578,18 @@ impl EngineState {
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         for c in self.poller.snapshot_shared().iter().filter(|c| c.is_visible()) {
             use std::collections::hash_map::Entry;
-            let key = (c.proto, c.local, c.remote, c.pid);
+            let key = sv_netinfo::ConnKey::from_conn(c);
+            let row = sv_netinfo::CompactConn::from_conn(c);
             match recent.entry(key) {
                 Entry::Occupied(mut slot) => {
                     let (kept, seen) = slot.get_mut();
                     *seen = now;
-                    if kept != c {
-                        *kept = c.clone();
+                    if kept.state != row.state || kept.process != row.process {
+                        *kept = row;
                     }
                 }
                 Entry::Vacant(slot) => {
-                    slot.insert((c.clone(), now));
+                    slot.insert((row, now));
                 }
             }
         }
@@ -1810,10 +1818,7 @@ struct EngineState {
     /// closes between two polls would otherwise never appear at all, which read
     /// as "only port 443 exists".
     recent: std::sync::Mutex<
-        std::collections::HashMap<
-            (sv_netinfo::Proto, std::net::SocketAddr, Option<std::net::SocketAddr>, u32),
-            (sv_netinfo::Conn, Instant),
-        >,
+        std::collections::HashMap<sv_netinfo::ConnKey, (sv_netinfo::CompactConn, Instant)>,
     >,
     /// Last time a page asked for connections. Sampling only runs while someone
     /// is looking: a 100ms poll forever would burn CPU for nothing.
@@ -1874,6 +1879,11 @@ use platform_mac::relay_counters;
 fn tun_state_json(tun_note: &str) -> Value {
     let (v6_up, v6_note) = sv_net::v6_status();
     let (rx_dropped, syn_dropped) = relay_counters();
+    let (arena_used, arena_free, arena_refused) = (
+        sv_net::alloc::used_bytes(),
+        sv_net::alloc::free_bytes(),
+        sv_net::alloc::REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+    );
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "tun": sv_net::takeover_up(),
@@ -1881,6 +1891,9 @@ fn tun_state_json(tun_note: &str) -> Value {
         "rx_dropped": rx_dropped,
         "syn_dropped": syn_dropped,
         "resident_sockets": sv_net::resident_sockets(),
+        "arena_used": arena_used,
+        "arena_free": arena_free,
+        "arena_refused": arena_refused,
         "ipv6": {"up": v6_up, "note": v6_note},
     })
 }
@@ -2194,7 +2207,8 @@ impl Dashboard for EngineState {
             (Option<std::sync::Arc<str>>, Option<std::net::IpAddr>),
             (sv_netinfo::Conn, Instant, u32),
         > = std::collections::HashMap::new();
-        for (c, seen) in recent.values() {
+        for (key, (row, seen)) in recent.iter() {
+            let c = row.to_conn(key);
             let key = (c.process.clone(), c.remote.map(|r| r.ip()));
             match folded.get_mut(&key) {
                 Some((kept, kept_at, conns)) => {
@@ -4873,6 +4887,10 @@ async fn serve(
     publish: Option<std::path::PathBuf>,
     watch_parent: Option<u32>,
 ) -> Result<()> {
+    // Every resident-engine start funnels here: `Serve`, `Boot`, the
+    // no-argument app launch and the updater's restart. One-shot CLI verbs
+    // never reach it, so the fixed budget is committed only for the engine.
+    sv_net::alloc::init();
     // A setuid engine may be started by any local user. The subscription source
     // and the publish location decide what this root process reads and writes,
     // so they come from the machine, never from the caller's arguments.
@@ -5308,6 +5326,7 @@ async fn serve(
         let sampler = engine.clone();
         tokio::spawn(async move {
             loop {
+                sv_net::flows::sweep();
                 let watching = sampler
                     .watching
                     .lock()

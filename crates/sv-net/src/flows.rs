@@ -57,7 +57,7 @@ static TABLE: OnceLock<RwLock<HashMap<String, FlowStat>>> = OnceLock::new();
 /// dropped its latency chips out from under a panel that was still showing the
 /// socket. Closed rows age out on the same clock, from their last byte.
 const IDLE_SECS: u64 = 300;
-const MAX_ROWS: usize = 500;
+const MAX_ROWS: usize = 1024;
 
 fn table() -> &'static RwLock<HashMap<String, FlowStat>> {
     TABLE.get_or_init(|| RwLock::new(HashMap::new()))
@@ -82,9 +82,37 @@ fn make_room(m: &mut HashMap<String, FlowStat>) {
 }
 
 /// `key` is "ip:port" of the destination the client dialled.
+pub fn len() -> usize {
+    table()
+        .read()
+        .map(|m| {
+            m.values()
+                .filter(|s| s.last_activity.elapsed().as_secs() < IDLE_SECS)
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Ages the table from a timer, not from the per-flow copy tick. `refresh`
+/// runs once per second per live flow; sweeping there evicted live rows at the
+/// cap. The engine's 1 s loop calls this instead.
+pub fn sweep() {
+    if let Ok(mut m) = table().write() {
+        // A timer sweep has nothing to insert, so it must not evict a live row
+        // to get under the cap; only the 300 s window belongs here.
+        let now = Instant::now();
+        m.retain(|_, s| now.duration_since(s.last_activity).as_secs() < IDLE_SECS);
+    }
+}
+
 pub fn note(key: String, stat: FlowStat) {
     if let Ok(mut m) = table().write() {
-        if m.len() >= MAX_ROWS {
+        // The TTL is not conditional on the cap: below 500 rows, closed flows
+        // used to stay forever because `make_room` only ran at the cap. The
+        // sweep is O(rows), and this runs once per flow start/end, not per tick.
+        // Only a new key can grow the table; updating one must not evict an
+        // unrelated live row at the cap.
+        if !m.contains_key(&key) {
             make_room(&mut m);
         }
         m.insert(key, stat);
@@ -118,24 +146,25 @@ pub fn refresh(
     now: Instant,
 ) {
     if let Ok(mut m) = table().write() {
+        // A flow that is still alive revives its own aged row; a new key makes
+        // room first. Aging of unrelated rows belongs to the timer `sweep()`,
+        // so a per-second copy tick does not walk the whole table.
         if let Some(s) = m.get_mut(key) {
             s.last_activity = now;
             s.rtt_ms = rtt_ms;
             s.retrans = retrans;
             s.in_flight = in_flight;
             s.state = state;
-            return;
-        }
-        if m.len() >= MAX_ROWS {
+        } else {
             make_room(&mut m);
+            m.insert(
+                key.to_string(),
+                FlowStat {
+                    dial_ms: None, via, ttfb_ms: None, outcome: "open", at: now,
+                    rtt_ms, retrans, in_flight, last_activity: now, state, reset_reason: None,
+                },
+            );
         }
-        m.insert(
-            key.to_string(),
-            FlowStat {
-                dial_ms: None, via, ttfb_ms: None, outcome: "open", at: now,
-                rtt_ms, retrans, in_flight, last_activity: now, state, reset_reason: None,
-            },
-        );
     }
 }
 
@@ -160,8 +189,16 @@ pub fn snapshot() -> Vec<(String, FlowStat)> {
 mod tests {
     use super::*;
 
+    /// The table is process-global; these tests mutate it. Serialize them so a
+    /// sweep in one test cannot age out a row another test is still asserting.
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn round_trip() {
+        let _guard = test_lock();
         let at = Instant::now();
         note(
             "1.1.1.1:443".into(),
@@ -185,6 +222,7 @@ mod tests {
     /// the record at 30 s made a long-lived connection look healthy but mute.
     #[test]
     fn the_window_measures_last_activity_not_the_write_time() {
+        let _guard = test_lock();
         use std::time::Duration;
         let now = Instant::now();
         let written = now - Duration::from_secs(40);
@@ -230,6 +268,7 @@ mod tests {
     /// and it must not rewrite what the dial path measured.
     #[test]
     fn a_refresh_brings_a_live_flow_back_inside_the_window() {
+        let _guard = test_lock();
         use std::time::Duration;
         let now = Instant::now();
         let key = "203.0.113.10:443";
@@ -270,6 +309,7 @@ mod tests {
     /// gone, which is what tells a closed flow from a live one.
     #[test]
     fn a_row_the_sampler_stopped_refreshing_stays_expired() {
+        let _guard = test_lock();
         use std::time::Duration;
         let now = Instant::now();
         let live = "203.0.113.11:443";
@@ -294,7 +334,39 @@ mod tests {
     /// must not collapse — a measured zero RTT is a measurement, absence means
     /// the leg cannot answer TCP_INFO.
     #[test]
+    fn a_note_sweeps_expired_rows_below_the_cap() {
+        let _guard = test_lock();
+        use std::time::Duration;
+        let now = Instant::now();
+        let old = "expired-below-cap.example:443".to_string();
+        note(
+            old.clone(),
+            FlowStat {
+                dial_ms: Some(1), via: "direct", ttfb_ms: None, outcome: "closed", at: now,
+                rtt_ms: None, retrans: None, in_flight: None,
+                last_activity: now - Duration::from_secs(IDLE_SECS + 1), state: "closed",
+                reset_reason: None,
+            },
+        );
+        assert!(get(&old).is_none(), "the stale row is invisible before the sweep");
+        note(
+            "fresh-below-cap.example:443".to_string(),
+            FlowStat {
+                dial_ms: Some(1), via: "direct", ttfb_ms: None, outcome: "open", at: now,
+                rtt_ms: None, retrans: None, in_flight: None,
+                last_activity: now, state: "open", reset_reason: None,
+            },
+        );
+        assert!(
+            !table().read().unwrap().contains_key(&old),
+            "a note must release an expired row below the cap"
+        );
+        assert!(get("fresh-below-cap.example:443").is_some(), "the fresh row remains");
+    }
+
+    #[test]
     fn a_refresh_for_an_unknown_key_inserts_a_minimal_row() {
+        let _guard = test_lock();
         let now = Instant::now();
         let key = "203.0.113.13:443";
         assert!(get(key).is_none());
@@ -317,6 +389,7 @@ mod tests {
     /// handshake, `None` reads as "we never dialled this".
     #[test]
     fn a_sampler_opened_row_has_no_dial_to_render() {
+        let _guard = test_lock();
         let now = Instant::now();
         let key = "203.0.113.16:443";
 
@@ -333,6 +406,7 @@ mod tests {
     /// a `0 ms` dial was. Absence has to survive the table and the tick.
     #[test]
     fn a_refresh_without_a_sample_reports_no_numbers() {
+        let _guard = test_lock();
         let now = Instant::now();
         let key = "203.0.113.17:443";
 

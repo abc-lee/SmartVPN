@@ -225,7 +225,7 @@ const TUNNEL_DIAL_BUDGET: Duration = Duration::from_secs(4);
 /// netstack's TCP window per direction. An ordinary broadband BDP: the crate
 /// default is ~320 KiB per direction *per socket*, and a socket is allocated
 /// when netstack answers a SYN, before any flow task exists.
-const TCP_WINDOW: u32 = 64 * 1024;
+const TCP_WINDOW: u32 = 16 * 1024;
 
 /// Distinct error lines the report keeps. The relay's own log is unbounded in
 /// time, not in memory: past the cap only the counter moves.
@@ -3017,6 +3017,9 @@ async fn core(
         .tcp_buffer_size(1024)
         .tcp_recv_buffer_size(TCP_WINDOW)
         .tcp_send_buffer_size(TCP_WINDOW)
+        // Same resident cap as the Windows stack: four buffers per socket, so
+        // an uncapped default would be 256 MiB of socket memory at 1000.
+        .max_resident_sockets(crate::MAX_RESIDENT_SOCKETS)
         .build()
         .map_err(|e| format!("netstack: {e}"))?;
     let Some(mut listener) = tcp_listener else {
@@ -4305,7 +4308,7 @@ mod tests {
     #[test]
     fn the_hand_off_bounds_match_the_windows_engine() {
         assert_eq!(RX_QUEUE_CAPACITY, 2048);
-        assert_eq!(crate::decision::MAX_CONCURRENT_FLOWS, 512);
+        assert_eq!(crate::decision::MAX_CONCURRENT_FLOWS, 256);
     }
 
     #[test]

@@ -397,7 +397,7 @@ macOS); a stale file is common. 403 → wrong `Host`/`Origin`.
 `GET /api/state` carries the running build in its `version` field, and the live
 netstack TCP socket count in `resident_sockets`, including half-open and draining
 sockets;
-it is not the accepted-flow count. The fork caps it at 1024 and reaps
+it is not the accepted-flow count. The fork caps it at 288 and reaps
 `LISTEN`/`SYN-RECEIVED` at 120 s. A count climbing toward that cap means repeated
 or half-open connection load, not that a restart is the first answer. Auto-update is staged only: the
 engine checks every 24 hours, verifies the signed manifest and zip, writes
@@ -588,8 +588,8 @@ themselves.
 | "Probe ran and nothing moved" | `/api/smart` row `receipt` + `round` | `running` (still measuring), `no-alternative` (finished, nothing usable — no pin, no hosts change, nothing closed, correct outcome), `inconclusive` (finished with nothing confirmable), or the row's `selection_rev` having moved past `round.base_rev` (another selection is live, so this answer changes nothing). See “Reading one selection round” before touching config |
 | "Old connections still on the retired address" | `/api/smart` root `diagnostics` | `superseded_pool.entries` / `oldest_silence_ms` plus `reaper.closed` / `deferred_by_cap`: a superseded direct flow carrying data is never closed, one silent for ≥ 20 s is closed by the next 1 s scan |
 | "Quota/expiry" | `/api/state` + `/api/subscription` | `rx_dropped` (frames the capture path dropped), then `traffic.left/total/reset_day/expires_in_days` |
-| "New connections hang, existing ones work" | `/api/state` | `syn_dropped` (new-flow SYNs refused at the 512-flow gate **before** netstack, one log line/second); `rx_dropped` non-zero instead means the stack could not keep up; `resident_sockets` near 1024 means the netstack socket cap, not the 512 flow gate |
-| "Memory keeps growing" | `/api/state` | `resident_sockets` first; it includes half-open/draining sockets and is capped at 1024. The API does not expose private bytes; enable `log.cfg` = `info` (`%ProgramData%\SmartVPN` on Windows, `/Library/Application Support/SmartVPN` on macOS) only for a bounded diagnostic run |
+| "New connections hang, existing ones work" | `/api/state` | `syn_dropped` (new-flow SYNs refused at the 256-flow gate **before** netstack, one log line/second); `rx_dropped` non-zero instead means the stack could not keep up; `resident_sockets` near 288 means the netstack socket cap, not the 256 flow gate |
+| "Memory keeps growing" | `/api/state` | `resident_sockets` first; it includes half-open/draining sockets and is capped at 288. The API does not expose private bytes; enable `log.cfg` = `info` (`%ProgramData%\SmartVPN` on Windows, `/Library/Application Support/SmartVPN` on macOS) only for a bounded diagnostic run |
 | "Network died after the app was closed" | `Get-NetRoute` (Windows) / `netstat -rn -f inet` (macOS) + `smartvpn repair` | half-default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) still on a SmartVPN adapter (Windows) or a `utun` default route (macOS); `repair` works with no engine running and creates no TUN, and on macOS a start also sweeps what its route journal still names |
 
 Reading `/api/connections`: `process` may be `null` for short-lived or kernel

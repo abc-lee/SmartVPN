@@ -28,6 +28,31 @@ fn bad_pins() -> &'static Mutex<HashMap<String, Vec<(IpAddr, u64)>>> {
     BAD_PINS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const BAD_PIN_CAP: usize = 4096;
+
+/// Drop expired addresses and then the oldest domains. `bad_pin_ips_at` only
+/// prunes the domain it reads, so without this a churning set of failed domains
+/// keeps every old entry forever.
+fn prune_bad_pins(map: &mut HashMap<String, Vec<(IpAddr, u64)>>, now: u64, new_key: &str) {
+    // Only the cap needs a global pass: per-domain expiry is pruned on read.
+    // A global retain on every mark would also wipe synthetic clocks in tests.
+    if map.len() < BAD_PIN_CAP {
+        return;
+    }
+    map.retain(|_, ips| {
+        ips.retain(|(_, at)| at.saturating_add(QUARANTINE_TTL_MS) > now);
+        !ips.is_empty()
+    });
+    while map.len() >= BAD_PIN_CAP && !map.contains_key(new_key) {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, ips)| ips.iter().map(|(_, at)| *at).max())
+            .map(|(k, _)| k.clone())
+        else { break };
+        map.remove(&oldest);
+    }
+}
+
 fn pin_key(profile: &str, domain: &str) -> String {
     format!(
         "{profile}\u{0}{}",
@@ -63,7 +88,9 @@ pub fn mark_pin_bad(profile: &str, domain: &str) -> bool {
     }
     let now = now_ms();
     let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = pins.entry(pin_key(profile, domain)).or_default();
+    let key = pin_key(profile, domain);
+    prune_bad_pins(&mut pins, now, &key);
+    let entry = pins.entry(key).or_default();
     for ip in ips {
         note_bad_address(entry, ip, now);
     }
@@ -91,7 +118,9 @@ pub fn mark_address_bad(profile: &str, domain: &str, addr: IpAddr) {
 
 fn mark_address_bad_at(profile: &str, domain: &str, addr: IpAddr, at_ms: u64) {
     let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = pins.entry(pin_key(profile, domain)).or_default();
+    let key = pin_key(profile, domain);
+    prune_bad_pins(&mut pins, at_ms, &key);
+    let entry = pins.entry(key).or_default();
     note_bad_address(entry, addr, at_ms);
 }
 
@@ -228,16 +257,39 @@ fn last_probes() -> &'static Mutex<std::collections::HashMap<String, LastProbe>>
     LAST_PROBES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// A domain-churning workload must not turn the committed-round cache into an
+/// unbounded map. The newest entries are what the planner can still use; an
+/// evicted entry falls back to the persisted pin.
+const LAST_PROBE_CAP: usize = 4096;
+
+fn prune_last_probes(map: &mut std::collections::HashMap<String, LastProbe>) {
+    while map.len() >= LAST_PROBE_CAP {
+        let Some(oldest) = map.iter().min_by_key(|(_, p)| p.at_ms).map(|(k, _)| k.clone()) else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+/// Probe caches are diagnostic state, not routing truth. Both maps must stay
+/// bounded even when the set of domains keeps moving.
+pub fn cache_lens() -> (usize, usize) {
+    let last = last_probes().lock().unwrap_or_else(|e| e.into_inner()).len();
+    let bad = bad_pins().lock().unwrap_or_else(|e| e.into_inner()).len();
+    (last, bad)
+}
+
 /// Stores the round whose commit just verified (design §4). Callers reach this
 /// only from a §7 receipt: a round that was dropped by an identity check, that
 /// changed nothing, or whose commit receipt failed records **nothing**, so the
 /// previously stored round — the one the live row still agrees with — stays
 /// available to the planner.
 pub fn record_last_probe(domain: &str, probe: LastProbe) {
-    last_probes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(domain.to_string(), probe);
+    let mut map = last_probes().lock().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(domain) {
+        prune_last_probes(&mut map);
+    }
+    map.insert(domain.to_string(), probe);
 }
 
 pub fn last_probe(domain: &str) -> Option<LastProbe> {
