@@ -4,14 +4,14 @@ mod shared {
 // (in-flight bytes frozen), and sustained RTT above the mode threshold.
 
 use crate::live::LiveBytes;
-use crate::tcpinfo::{established, tcp_established, TcpSample};
+use crate::tcpinfo::{established, TcpSample};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 #[cfg(windows)]
 use std::os::windows::io::RawSocket;
 #[cfg(target_os = "macos")]
 use std::os::fd::RawFd as RawSocket;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -243,11 +243,10 @@ pub struct FlowControl {
     /// the copy task owns and the registry never sees, so the reaper can only
     /// read them through here.
     payload_at: Mutex<Option<Instant>>,
-    /// The last readable TCP_INFO sample reported `TCPSTATE_ESTABLISHED` — state
-    /// only, no RTT term (§10.3, B1). It starts `true`: the copy loop only exists
-    /// once a socket is connected, so a leg that cannot answer TCP_INFO still
-    /// owes the client an answer and counts as live.
-    established: AtomicBool,
+    /// The raw TCP state the last readable TCP_INFO sample reported (§10.3, B1).
+    /// It starts at 4 (`ESTABLISHED`): the copy loop only exists once a socket
+    /// is connected, so a leg that cannot answer TCP_INFO still counts as live.
+    tcp_state: AtomicU32,
 }
 
 impl FlowControl {
@@ -332,18 +331,36 @@ impl FlowControl {
     }
 
     /// Is this still a live established connection, as the last readable
-    /// TCP_INFO sample reported? State only (§10.3, B1): the grace pool asks
-    /// whether there is still a socket, which carries no RTT requirement — the
-    /// incident's five sockets had `rtt_us == 0` precisely because the app never
-    /// put a request on the wire.
+    /// TCP_INFO sample reported? State only (§10.3, B1): state == 4
+    /// (`ESTABLISHED`) on both platforms.
     pub fn established(&self) -> bool {
-        self.established.load(Ordering::Relaxed)
+        self.tcp_state.load(Ordering::Relaxed) == 4
     }
 
-    /// The owning tick's write, from [`crate::tcpinfo::tcp_established`]. A
-    /// sample that could not be read leaves the previous answer alone.
+    /// The owning tick's write, from `TcpSample::state`. A sample that could
+    /// not be read leaves the previous state alone.
+    pub fn note_tcp_state(&self, state: u32) {
+        self.tcp_state.store(state, Ordering::Relaxed);
+    }
+
+    /// The raw state the last readable sample reported — for tests of the
+    /// mirror, not a decision input.
+    pub fn tcp_state(&self) -> u32 {
+        self.tcp_state.load(Ordering::Relaxed)
+    }
+
+    /// May the superseded-flow reaper close this socket? ESTABLISHED or
+    /// CLOSE_WAIT — [`crate::tcpinfo::tcp_reapable`]. The grace pool closes on
+    /// this so a peer-closed socket (CLOSE_WAIT) is not skipped forever.
+    pub fn reapable(&self) -> bool {
+        crate::tcpinfo::tcp_reapable(self.tcp_state.load(Ordering::Relaxed))
+    }
+
+    /// Kept for the existing tests; `on` writes ESTABLISHED, `!on` writes the
+    /// platform's FIN_WAIT_1 — a state the reaper leaves to the copy loop.
     pub fn note_established(&self, on: bool) {
-        self.established.store(on, Ordering::Relaxed);
+        let state = if on { 4 } else { crate::tcpinfo::TCPSTATE_FIN_WAIT_1 };
+        self.tcp_state.store(state, Ordering::Relaxed);
     }
 
     /// Has a cancel already been issued for this flow? §10.3's step 1 reads the
@@ -513,7 +530,7 @@ impl std::fmt::Debug for FlowControl {
             .field("route", &self.meta.route)
             .field("rev", &self.meta.identity.selection_rev)
             .field("healthy", &self.healthy.load(Ordering::Relaxed))
-            .field("established", &self.established.load(Ordering::Relaxed))
+            .field("tcp_state", &self.tcp_state.load(Ordering::Relaxed))
             .field("carried_payload", &self.payload_at().is_some())
             .field("latch", &g.latch.label())
             .field("supersede", &g.supersede_reason.map(|r| r.label()))
@@ -646,7 +663,7 @@ pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
             pending_dropped: false,
         }),
         payload_at: Mutex::new(None),
-        established: AtomicBool::new(true),
+        tcp_state: AtomicU32::new(4),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (FlowGuard(id), c)
@@ -1097,8 +1114,10 @@ pub fn reap_superseded(now: Instant, cap: usize) -> usize {
             continue;
         }
         // Step 3: silence since the later of the mark and the last payload, on a
-        // socket that is still ESTABLISHED — state only, no RTT term (B1).
-        if silence_ms(&entry, now) >= SUPERSEDED_GRACE_MS && entry.control.established() {
+        // socket still ESTABLISHED — or CLOSE_WAIT: the peer closed but this
+        // side has not, which is exactly the socket the client is still holding
+        // open on a dead route. Skipping it left the entry pooled forever.
+        if silence_ms(&entry, now) >= SUPERSEDED_GRACE_MS && entry.control.reapable() {
             due.push(entry);
         }
     }
@@ -1400,7 +1419,7 @@ where
                         // round trip is still a socket, which is exactly the shape
                         // of the five stale ones. `observe` keeps its own stricter
                         // test below, because that one is blaming a route.
-                        control.note_established(tcp_established(&sample));
+                        control.note_tcp_state(sample.state);
                         let t = watchdog.observe(&sample, now);
                         if b == Trigger::None {
                             trigger = t;
@@ -4061,6 +4080,67 @@ mod tests {
     }
 
     #[test]
+    fn a_pooled_flow_in_close_wait_closes_on_the_grace_clock() {
+        // The live defect: the upstream is CLOSE_WAIT, so `established()` is false
+        // and the old condition skipped the flow forever.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-closewait.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), 1);
+        c.note_tcp_state(crate::tcpinfo::TCPSTATE_CLOSE_WAIT);
+        assert!(!c.established() && c.reapable());
+        assert_eq!(reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS), RESET_CAP), 1);
+        assert!(c.cancel_issued());
+        assert!(pool_entry(c.meta.id).is_none());
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn a_pooled_flow_whose_socket_is_closed_is_left_alone() {
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-closed.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), 1);
+        c.note_tcp_state(0);
+        assert_eq!(reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS), RESET_CAP), 0);
+        assert!(!c.cancel_issued());
+        assert!(pool_entry(c.meta.id).is_some(), "a CLOSED socket keeps its entry until the registry forgets the flow");
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn payload_progress_defers_a_close_wait_flow() {
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let domain = "pool-closewait-payload.example";
+        let t0 = Instant::now();
+        let (g, c) = register_flow(pool_meta(domain, "direct", 7));
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), 1);
+        c.note_tcp_state(crate::tcpinfo::TCPSTATE_CLOSE_WAIT);
+        let spoke = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS / 2);
+        c.note_payload_at(Some(spoke));
+        assert_eq!(
+            reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS), RESET_CAP),
+            0,
+            "silence is measured from the newest payload, not from the mark",
+        );
+        assert!(!c.cancel_issued());
+        assert_eq!(
+            reap_superseded(spoke + Duration::from_millis(SUPERSEDED_GRACE_MS), RESET_CAP),
+            1,
+        );
+        assert!(c.cancel_issued());
+        drop(g);
+        drain_superseded_pool();
+    }
+
+    #[test]
     fn the_stamp_rule_reads_the_entry_rev_not_the_live_row() {
         // §10.2 (P2): a re-mark at the entry's own rev keeps the grace clock, a
         // newer rev refreshes it, and an older receipt never overwrites a newer
@@ -4192,20 +4272,23 @@ mod tests {
     #[test]
     fn the_liveness_test_is_the_tcp_state_and_not_the_rtt() {
         // §10.3 (B1) + design 68(d): ESTABLISHED with `rtt_us: 0` is the
-        // incident's own shape and is closable; a socket that is no longer
-        // ESTABLISHED is ended by its own copy loop, never by the reaper.
+        // incident's own shape and is closable; a FIN_WAIT socket (closed by
+        // this side) is ended by its own copy loop, never by the reaper.
+        // (CLOSE_WAIT is the reaper's: see the close-wait tests below.)
         let _serial = pool_serial();
         drain_superseded_pool();
         let t0 = Instant::now();
         let (g_idle, idle) = register_flow(pool_meta("pool-state4.example", "direct", 7));
-        let (g_closing, closing) = register_flow(pool_meta("pool-state5.example", "direct", 7));
+        let (g_closing, closing) = register_flow(pool_meta("pool-finwait.example", "direct", 7));
         let no_rtt = TcpSample {
             state: 4, rtt_us: 0, bytes_in_flight: 0,
             bytes_retrans: 0, timeout_episodes: Some(0), bytes_in: 0, bytes_out: 0,
         };
-        // `TcpSample::state` is a `TCPSTATE`: 4 = ESTABLISHED, 5 = FIN_WAIT_1.
-        // (`MIB_TCP_STATE`, which numbers ESTABLISHED as 5, is a different enum.)
-        let fin_wait = TcpSample { state: 5, rtt_us: 9_000, ..no_rtt };
+        // `TcpSample::state` is the platform's own enum: 4 = ESTABLISHED on
+        // both, FIN_WAIT_1 is 6 on Darwin and 5 on Windows — the constant
+        // carries the right one. (`MIB_TCP_STATE`, which numbers ESTABLISHED
+        // as 5, is a different enum and is not what this field holds.)
+        let fin_wait = TcpSample { state: crate::tcpinfo::TCPSTATE_FIN_WAIT_1, rtt_us: 9_000, ..no_rtt };
         idle.note_established(crate::tcpinfo::tcp_established(&no_rtt));
         closing.note_established(crate::tcpinfo::tcp_established(&fin_wait));
         assert!(
@@ -4215,7 +4298,7 @@ mod tests {
         assert!(idle.established() && !closing.established());
 
         pool_superseded("A", "pool-state4.example", 9, published_route(), SupersedeReason::Failure, t0);
-        pool_superseded("A", "pool-state5.example", 9, published_route(), SupersedeReason::Failure, t0);
+        pool_superseded("A", "pool-finwait.example", 9, published_route(), SupersedeReason::Failure, t0);
         let scan = t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1);
         assert_eq!(reap_superseded(scan, RESET_CAP), 1);
         assert!(
@@ -4561,7 +4644,23 @@ mod tests {
         }
         assert_eq!(control.payload_at(), Some(upstream_at), "the newest instant of either direction");
         assert!(!control.established(), "the tick that saw FIN_WAIT_1 cleared the liveness mirror");
+        assert_eq!(control.tcp_state(), 5, "the tick mirrored the raw state, not just the flag");
         control.cancel();
+    }
+
+    #[test]
+    fn reapable_is_established_or_close_wait_only() {
+        use crate::tcpinfo::{TCPSTATE_CLOSE_WAIT, TCPSTATE_FIN_WAIT_1};
+        let (_g, control) = register_flow(node_meta(9090, "hk"));
+        assert!(control.established() && control.reapable(), "starts live before any sample");
+        control.note_tcp_state(TCPSTATE_CLOSE_WAIT);
+        assert!(!control.established(), "CLOSE_WAIT is not ESTABLISHED");
+        assert!(control.reapable(), "CLOSE_WAIT is closable by the reaper");
+        control.note_tcp_state(TCPSTATE_FIN_WAIT_1);
+        assert!(!control.reapable(), "a FIN_WAIT socket is left to its copy loop");
+        control.note_tcp_state(0);
+        assert!(!control.reapable(), "CLOSED has no socket");
+        assert!(!control.established());
     }
 
     #[tokio::test]
