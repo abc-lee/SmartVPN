@@ -1452,7 +1452,7 @@ target\release\smartvpn.exe repair
   `tunnel`，没拿到预算就没起跑的那条腿记 `Inconclusive`，既不投隧道的票也不 park 没测过的节点。
   （`e2ac74e`、`a79af91`）
 - **被淘汰的直连连接**：只有拿到 §7 提交回执、且路由被这次提交换掉的 direct-origin 流进池；
-  1 秒一轮的 reaper 在「静默 ≥ `SUPERSEDED_GRACE_MS`（20s）且仍 ESTABLISHED」时关闭，有应用负载
+  1 秒一轮的 reaper 在「静默 ≥ `SUPERSEDED_GRACE_MS`（20s）且仍 ESTABLISHED / CLOSE_WAIT」时关闭，有应用负载
   进展就不关，`RESET_CAP` 放不下的下一拍再关；隧道 origin 的连接永不因直连恢复被关，池也不碰
   `ResetGate`。（`bb815b9`）
 - **pin / hosts**：没有赢家的轮保住上一次确认的地址与 hosts 记录（全族 `Absent` 算失败测量，

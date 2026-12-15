@@ -4615,7 +4615,11 @@ mod tests {
             state: 4, rtt_us: 0, bytes_in_flight: 0,
             bytes_retrans: 0, timeout_episodes: Some(0), bytes_in: 0, bytes_out: 0,
         };
-        let fin_wait = TcpSample { state: 5, rtt_us: 9_000, ..no_rtt };
+        let fin_wait = TcpSample {
+            state: crate::tcpinfo::TCPSTATE_FIN_WAIT_1,
+            rtt_us: 9_000,
+            ..no_rtt
+        };
         let source = SwitchSource { first: no_rtt, second: fin_wait, switched: AtomicBool::new(false) };
         let mut w = Watchdog::new(Mode::Node, 500, Instant::now());
         let client_at = Instant::now();
@@ -4644,7 +4648,11 @@ mod tests {
         }
         assert_eq!(control.payload_at(), Some(upstream_at), "the newest instant of either direction");
         assert!(!control.established(), "the tick that saw FIN_WAIT_1 cleared the liveness mirror");
-        assert_eq!(control.tcp_state(), 5, "the tick mirrored the raw state, not just the flag");
+        assert_eq!(
+            control.tcp_state(),
+            crate::tcpinfo::TCPSTATE_FIN_WAIT_1,
+            "the tick mirrored the raw state, not just the flag",
+        );
         control.cancel();
     }
 

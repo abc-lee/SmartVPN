@@ -94,7 +94,7 @@ Never hand-edit `crates/sv-control/ui-dist/policy.html`.
   or unvalidated leg is inconclusive and never moves the row.
 - Reaper: one loop, one scan per second. Only direct-origin flows whose route a
   verified commit replaced enter the pool; a pooled flow closes at ≥ 20 s of
-  silence while still ESTABLISHED, application progress defers it, the 32-flow
+  silence while still ESTABLISHED or CLOSE_WAIT, application progress defers it, the 32-flow
   cap defers the rest to the next scan, and tunnel-origin flows are never pooled.
 - Diagnostics: rows carry `selection_rev`/`receipt`/`round`; the smart card root
   carries `diagnostics` (pool and reaper counters). Both are live engine state —
