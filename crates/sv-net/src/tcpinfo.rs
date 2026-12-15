@@ -51,6 +51,35 @@ pub fn tcp_established(sample: &TcpSample) -> bool {
     sample.state == 4
 }
 
+/// `CLOSE_WAIT` in the enum `TcpSample::state` carries: the peer sent FIN and
+/// this side has not closed. Darwin `TCPS_CLOSE_WAIT` = 5, Windows
+/// `TCPSTATE_CLOSE_WAIT` = 7. The other non-ESTABLISHED states differ again and
+/// are never named here; the reaper only ever asks about this one.
+#[cfg(target_os = "macos")]
+pub const TCPSTATE_CLOSE_WAIT: u32 = 5;
+#[cfg(windows)]
+pub const TCPSTATE_CLOSE_WAIT: u32 = 7;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const TCPSTATE_CLOSE_WAIT: u32 = u32::MAX;
+
+/// `FIN_WAIT_1` in the same enum: Darwin `TCPS_FIN_WAIT_1` = 6, Windows
+/// `TCPSTATE_FIN_WAIT_1` = 5. Used as the "closed by this side" state the
+/// reaper leaves to the copy loop.
+#[cfg(target_os = "macos")]
+pub const TCPSTATE_FIN_WAIT_1: u32 = 6;
+#[cfg(windows)]
+pub const TCPSTATE_FIN_WAIT_1: u32 = 5;
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const TCPSTATE_FIN_WAIT_1: u32 = u32::MAX - 1;
+
+/// Whether the superseded-flow reaper may close a socket in `state`: still
+/// `ESTABLISHED` (4, the same number in both enums) or `CLOSE_WAIT` (peer
+/// closed, this side has not). Every other state belongs to the copy loop to
+/// finish on its own.
+pub fn tcp_reapable(state: u32) -> bool {
+    state == 4 || state == TCPSTATE_CLOSE_WAIT
+}
+
 #[cfg(windows)]
 impl TcpInfoSource for WindowsTcpInfo {
     fn sample(&self, socket: RawSocket) -> io::Result<TcpSample> {
@@ -363,5 +392,17 @@ mod tests {
         // carries, so the constant must not be "corrected" to match it.
         let closing = TcpSample { state: 5, rtt_us: 12_000, ..Default::default() };
         assert!(!tcp_established(&closing) && !established(&closing));
+    }
+
+    #[test]
+    fn reapable_is_established_or_close_wait() {
+        assert!(tcp_reapable(4), "ESTABLISHED is always reapable");
+        assert!(tcp_reapable(TCPSTATE_CLOSE_WAIT), "the peer-closed state is the defect's shape");
+        assert!(!tcp_reapable(0), "CLOSED has no socket to close");
+        assert!(
+            !tcp_reapable(TCPSTATE_FIN_WAIT_1),
+            "a half-closed-by-us socket is left to its own copy loop",
+        );
+        assert!(!tcp_reapable(1) && !tcp_reapable(10), "other states are not reapable");
     }
 }
