@@ -2568,8 +2568,8 @@ mod imp {
                                 }
                             }
                             // The selector owns the order: first candidate is
-                            // the selected node (or `next_to_try` when nothing
-                            // is verified yet). Parked nodes are never dialled.
+                            // the selected node (the first non-Parked row).
+                            // Parked nodes are never dialled.
                             let picks =
                                 crate::select::flow_order_from(group as usize, &nodes);
                             let max_ms = crate::select::group_max_ms(group as usize);

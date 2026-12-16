@@ -1907,9 +1907,9 @@ function renderOutlet(){
             <div class="ddfoot"><button class="sm" data-act="ccclear" data-ng="${ng.i}">清空（不限）</button></div>
           </div>
         </div></div>
-      <div class="fb">超过该值视为不可用：排到最后，不选中 —
+      <div class="fb">超过该值标记为 Slow：排在 Alive 之后，但仍按排序可被选为当前（只要它是第一个非 Parked） —
         <input class="maxms" type="number" min="50" step="50" data-act="maxms" data-ng="${ng.i}"
-               value="${esc(String(Math.max(50,ng.maxMs||500)))}" title="与不通同待遇：超过阈值的节点排在可用节点之后，不会被选为当前（最低 50）"> ms</div>
+               value="${esc(String(Math.max(50,ng.maxMs||500)))}" title="超过阈值标记为 Slow：排在 Alive 之后，但仍按排序可被选为当前（只要它是第一个非 Parked）（最低 50）"> ms</div>
       ${warns.length?`<div class="prio"><span class="mini" style="color:var(--di)">${esc(warns.join("；"))}</span></div>`:""}
       ${rows.map(r=>`<div class="nrow ${r.name===sg.selected?"eff":""}" data-n="${esc(r.name)}" data-state="${r.state}">
           <span class="nm"><i class="dot ${r.usable?"":"dead"}"></i><span>${esc(r.name)}</span>
@@ -2522,7 +2522,7 @@ document.addEventListener("change",ev=>{
     const ng=NGBY(+mm.dataset.ng);
     const v=Math.max(50,parseInt(mm.value,10)||500);
     mm.value=v; ng.maxMs=v; renderOutlet();
-    commitGroups(`「${ng.name}」阈值 = ${v} ms：超过即视为不可用`);
+    commitGroups(`「${ng.name}」阈值 = ${v} ms：超过即标记为 Slow`);
     return;
   }
   // A <select> fires change, not click — the click delegation below never saw

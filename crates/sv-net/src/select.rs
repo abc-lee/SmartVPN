@@ -132,7 +132,7 @@ fn reason_of(state: NodeState) -> Option<&'static str> {
         NodeState::Parked => Some("冷却中"),
         NodeState::Dead => Some("最近失败，待复测"),
         NodeState::Unverified => Some("本轮未探测"),
-        NodeState::Slow => Some("超过阈值，与不通同待遇"),
+        NodeState::Slow => Some("超过阈值（Slow）"),
         NodeState::Penalized => Some("惩罚：延时 4 秒"),
         NodeState::Alive => None,
     }
@@ -701,9 +701,9 @@ pub fn nodes_json() -> Value {
 }
 
 /// Parked nodes are skipped by routine rounds **and by group-scoped rounds**;
-/// only `force` (cooldown retry, one troubled node) may measure them. Without
-/// the flag a group probe would reset `parked_at` on every refresh and the
-/// cooldown would never elapse.
+/// only `force` (the 10-minute timer with every name, or an explicit named
+/// probe) may measure them. Without the flag a routine probe would reset
+/// `parked_at` before the next timer round decides whether the node is back.
 pub fn probe_targets(names: &[String], only: &[String], force: bool) -> Vec<Node> {
     let snap = snapshot();
     let mut seen = HashSet::new();
@@ -956,6 +956,70 @@ mod tests {
         assert_ne!(first, "p-ok", "Alive remains ahead of Slow/Dead by class");
         assert_eq!(r.selected.as_deref(), Some(first.as_str()), "first ranked row is selected regardless of colour");
         assert_eq!(r.next_to_try, None);
+    }
+
+    #[test]
+    fn dead_only_rows_still_select_the_first_row() {
+        let single = vec![node("dead-only", 0)];
+        let h = map([("dead-only", Health { fails: 1, ..Default::default() })]);
+        let one = rank(&cfg(&["cost"], None), &single, &h);
+        assert_eq!(one.rows[0].state, NodeState::Dead);
+        assert_eq!(one.selected.as_deref(), Some("dead-only"));
+        assert_eq!(one.next_to_try, None);
+
+        let nodes = vec![node("dead-a", 0), node("dead-b", 1), node("dead-c", 2)];
+        let h = map([
+            ("dead-a", Health { fails: 1, ..Default::default() }),
+            ("dead-b", Health { probe_ok: Some(false), ..Default::default() }),
+            ("dead-c", Health { fails: 2, ..Default::default() }),
+        ]);
+        let all = rank(&cfg(&["latency"], None), &nodes, &h);
+        assert!(all.rows.iter().all(|row| row.state == NodeState::Dead));
+        assert_eq!(all.selected.as_deref(), Some(all.rows[0].name.as_str()));
+        assert_eq!(all.selected.as_deref(), Some("dead-a"));
+        assert_eq!(all.next_to_try, None);
+    }
+
+    #[test]
+    fn unverified_only_rows_still_select_the_first_row() {
+        let nodes = vec![node("unv-a", 0), node("unv-b", 1)];
+        let r = rank(&cfg(&["cost"], None), &nodes, &HealthView::new());
+        assert!(r.rows.iter().all(|row| row.state == NodeState::Unverified));
+        assert_eq!(r.selected.as_deref(), Some(r.rows[0].name.as_str()));
+        assert_eq!(r.selected.as_deref(), Some("unv-a"));
+        assert_eq!(r.next_to_try, None);
+    }
+
+    #[test]
+    fn flow_order_keeps_penalized_at_the_end_and_skips_only_parked() {
+        let _g = guard();
+        let alive = node("fo-alive", 1);
+        let penalized = node("fo-pen", 2);
+        let parked = node("fo-parked", 3);
+        install_groups(vec![Cfg {
+            id: "fo-group".into(),
+            order: vec!["cost".into()],
+            ..Default::default()
+        }]);
+        crate::set_live_nodes(vec![alive.clone(), penalized.clone(), parked.clone()]);
+        let h_alive = health::endpoint_fp(&alive);
+        let h_pen = health::endpoint_fp(&penalized);
+        health::note_ok("fo-alive", h_alive, 80.0);
+        health::note_ok("fo-pen", h_pen, 50.0);
+        health::apply_penalty("fo-pen", h_pen, 4000);
+        health::park("fo-parked");
+
+        let snap = snapshot();
+        let row_names: Vec<String> =
+            snap.rankings[0].rows.iter().map(|r| r.name.clone()).collect();
+        assert_eq!(row_names, ["fo-alive", "fo-pen", "fo-parked"]);
+        assert_eq!(snap.rankings[0].rows[1].state, NodeState::Penalized);
+        let order: Vec<String> = flow_order(0).into_iter().map(|n| n.name).collect();
+        assert_eq!(
+            order,
+            ["fo-alive", "fo-pen"],
+            "flow_order keeps Penalized at the end and skips only Parked"
+        );
     }
 
     #[test]
@@ -1320,6 +1384,33 @@ mod tests {
             .map(|n| n.name)
             .collect();
         assert_eq!(only, ["sel-probe-B"], "the only filter still skips parked");
+    }
+
+    #[test]
+    fn timer_args_probe_includes_parked_only_with_force() {
+        let _g = guard();
+        let parked = node("sel-timer-parked", 1);
+        let live = node("sel-timer-live", 2);
+        crate::set_live_nodes(vec![parked.clone(), live.clone()]);
+        health::park("sel-timer-parked");
+        let names = vec![
+            "sel-timer-parked".to_string(),
+            "sel-timer-live".to_string(),
+        ];
+        let normal: Vec<String> = probe_targets(&names, &[], false)
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(normal, ["sel-timer-live"], "a normal named round excludes Parked");
+        let forced: Vec<String> = probe_targets(&names, &[], true)
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(
+            forced,
+            ["sel-timer-parked", "sel-timer-live"],
+            "the 10-minute timer's force+named args include Parked"
+        );
     }
 
     #[test]

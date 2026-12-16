@@ -1,7 +1,7 @@
 //! Evidence about nodes: the one table the selector reads.
 //!
 //! A node carries no "current" state here. `ewma_ms` is the measured latency,
-//! `fails`/`probe_ok` are failure evidence and `parked_at` is the cooldown.
+//! `fails`/`probe_ok` are failure evidence and `parked_at` is the unavailable-pool marker.
 //! Selection (`crate::select`) turns this evidence into an order; nothing in
 //! this module decides which node is used.
 //!
@@ -81,7 +81,7 @@ static HEALTH_REV: AtomicU64 = AtomicU64::new(0);
 
 const ALPHA: f64 = 0.3;
 /// Three failures in a row parks the node. Selection treats the first failure
-/// as `Dead` already; the counter only controls the cooldown.
+/// as `Dead` already; the counter only controls the park.
 const FAIL_LIMIT: u32 = 3;
 /// Artificial latency a penalised node carries in the ranking.
 pub const PENALTY_MS: u32 = 4000;
@@ -207,7 +207,7 @@ pub fn apply_probe_round(round: &[(String, u64, Option<f64>)]) {
     }
 }
 
-/// Park a node for the cooldown window.
+/// Park a node in the unavailable pool.
 pub fn park(node: &str) {
     if let Ok(mut m) = table().write() {
         m.entry(node.to_string()).or_default().park();
@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(h.fails, 0);
         assert_eq!(h.probe_ok, Some(true));
         assert_eq!(h.ewma_ms, Some(40.0));
-        assert!(h.parked_at.is_some(), "a successful flow does not end a cooldown");
+        assert!(h.parked_at.is_some(), "a successful flow does not end a park");
     }
 
     #[test]

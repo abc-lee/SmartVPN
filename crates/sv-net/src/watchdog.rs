@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::os::windows::io::RawSocket;
 #[cfg(target_os = "macos")]
 use std::os::fd::RawFd as RawSocket;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -401,9 +401,10 @@ pub struct FlowControl {
     /// It starts at 4 (`ESTABLISHED`): the copy loop only exists once a socket
     /// is connected, so a leg that cannot answer TCP_INFO still counts as live.
     tcp_state: AtomicU32,
-    /// One Node intent per breach episode for a `via == "node"` flow, reset by
-    /// the first tick that blames nothing.
-    node_intent_emitted: AtomicBool,
+    /// One Node intent per breach episode for a `via == "node"` flow, keyed by
+    /// trigger class (0 none, 1 Retrans, 2 Other, 3 NoResponse) and reset by the
+    /// first tick that blames nothing.
+    node_intent_class: AtomicU8,
 }
 
 impl FlowControl {
@@ -443,13 +444,29 @@ impl FlowControl {
         *self.current_trigger.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// `via == "node"` flows emit one Node intent per breach episode.
-    pub fn take_node_intent_slot(&self) -> bool {
-        !self.node_intent_emitted.swap(true, Ordering::Relaxed)
+    /// May this `via == "node"` flow emit `trigger` in the current breach
+    /// episode? Retrans/Other are allowed once per episode (only while nothing
+    /// has been emitted); NoResponse is allowed whenever NoResponse has not
+    /// already been emitted, so it can upgrade an earlier Retrans/Other without
+    /// a quiet tick in between. The slot is committed only after the intent is
+    /// actually queued ([`Self::commit_node_intent_slot`]).
+    pub fn node_slot_allows(&self, trigger: Trigger) -> bool {
+        let class = node_intent_class(trigger);
+        let stored = self.node_intent_class.load(Ordering::Relaxed);
+        if class == NODE_INTENT_CLASS_NO_RESPONSE {
+            stored != NODE_INTENT_CLASS_NO_RESPONSE
+        } else {
+            stored == NODE_INTENT_CLASS_NONE
+        }
+    }
+
+    /// Spends the episode's slot for the trigger that was just enqueued.
+    pub fn commit_node_intent_slot(&self, trigger: Trigger) {
+        self.node_intent_class.store(node_intent_class(trigger), Ordering::Relaxed);
     }
 
     pub fn reset_node_intent_slot(&self) {
-        self.node_intent_emitted.store(false, Ordering::Relaxed);
+        self.node_intent_class.store(NODE_INTENT_CLASS_NONE, Ordering::Relaxed);
     }
 
     /// One clone of the whole grace state, taken under the lock (§14.1): the
@@ -1021,7 +1038,7 @@ pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
         post_switch_until: Mutex::new(None),
         post_switch_quarantine: Mutex::new(None),
         tcp_state: AtomicU32::new(4),
-        node_intent_emitted: AtomicBool::new(false),
+        node_intent_class: AtomicU8::new(NODE_INTENT_CLASS_NONE),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (FlowGuard(id), c)
@@ -1763,6 +1780,19 @@ fn node_trigger(trigger: Trigger) -> NodeTrigger {
     }
 }
 
+const NODE_INTENT_CLASS_NONE: u8 = 0;
+const NODE_INTENT_CLASS_RETRANS: u8 = 1;
+const NODE_INTENT_CLASS_OTHER: u8 = 2;
+const NODE_INTENT_CLASS_NO_RESPONSE: u8 = 3;
+
+fn node_intent_class(trigger: Trigger) -> u8 {
+    match node_trigger(trigger) {
+        NodeTrigger::Retrans => NODE_INTENT_CLASS_RETRANS,
+        NodeTrigger::Other => NODE_INTENT_CLASS_OTHER,
+        NodeTrigger::NoResponse => NODE_INTENT_CLASS_NO_RESPONSE,
+    }
+}
+
 fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetIntent {
     // §13: the identity the flow was dialled under, stamped with the clock its
     // await orders on. The scope fields and the identity come from the same
@@ -2122,7 +2152,10 @@ where
                     // round that follows, and it keeps `ProbePending` with
                     // `pending_dropped` instead of retrying on a later tick
                     // (§14.6).
-                    let node_allowed = control.meta.via != "node" || control.take_node_intent_slot();
+                    // The slot is only peeked here: a failed arm or a refused
+                    // channel must not spend it, or a later publication re-arm
+                    // could never re-emit the node intent (§14.6).
+                    let node_allowed = control.meta.via != "node" || control.node_slot_allows(trigger);
                     if node_allowed && control.arm_probe(now) {
                         if trigger == Trigger::RetransDetected {
                             // §3.2 step 4: this tick is the round a probe was
@@ -2160,7 +2193,11 @@ where
                             ))
                             .is_ok()
                         });
-                        if !queued {
+                        if queued {
+                            if control.meta.via == "node" {
+                                control.commit_node_intent_slot(trigger);
+                            }
+                        } else {
                             control.note_dropped_intent();
                         }
                     }
@@ -3526,6 +3563,146 @@ mod tests {
             Ok(CopyOutcome::Stopped(Trigger::InFlightStall)) => {}
             Err(_) => panic!("cancel must reach a copy with a full intent channel"),
             Ok(other) => panic!("the stop must carry the breach, got {other:?}"),
+        }
+    }
+
+    /// Review P1: the node-intent slot is keyed to trigger class. A `Retrans`
+    /// intent emitted inside an episode does not suppress a later `NoResponse`
+    /// on the next tick, even with no quiet tick between them.
+    #[tokio::test]
+    async fn a_node_no_response_after_retrans_still_emits_its_intent() {
+        let t0 = Instant::now();
+        let upstream_old = t0 - Duration::from_secs(120);
+        let client_old = t0 - Duration::from_secs(61);
+        let stuck = TcpSample {
+            state: 4,
+            rtt_us: 1_000,
+            bytes_in_flight: 0,
+            bytes_retrans: 2_000,
+            timeout_episodes: Some(0),
+            bytes_in: 100,
+            bytes_out: 200,
+        };
+        let mut w = Watchdog::new(Mode::Node, 500, t0);
+        // RetransStall needs an old upstream payload; B then needs the client
+        // payload to be newer than it (so it is outstanding) and older than 60 s.
+        w.note_app_bytes(0, 1, None, Some(upstream_old));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(node_meta(9020, "hk-upgrade"));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let live = Arc::new(LiveBytes::default());
+        let source = FixedSource::new(stuck);
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            live.clone(), &mut w, control.clone(), Some(&tx),
+        );
+        tokio::pin!(copy);
+        let first = tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            m = tokio::time::timeout(Duration::from_millis(1500), rx.recv()) => {
+                m.expect("the retrans stall must emit an intent").expect("channel open")
+            }
+        };
+        match first {
+            ResetIntent::Node(_, NodeTrigger::Retrans, _) => {}
+            other => panic!("first breach must be Retrans, got {other:?}"),
+        }
+        // The reset pass releases the waiting flow after handling the retrans
+        // intent; the breach episode itself is still open (no quiet tick).
+        assert_eq!(
+            note_scope_outcome(&node_scope(9020, "hk-upgrade"), FlowLatch::Normal, Instant::now()),
+            1
+        );
+        live.note_app_from_client(10, client_old);
+
+        let second = tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            m = tokio::time::timeout(Duration::from_millis(2500), rx.recv()) => {
+                m.expect("a NoResponse in the same episode must emit an intent").expect("channel open")
+            }
+        };
+        match second {
+            ResetIntent::Node(_, NodeTrigger::NoResponse, _) => {}
+            other => panic!("second breach must be NoResponse, got {other:?}"),
+        }
+        assert_eq!(control.grace().latch, FlowLatch::ProbePending);
+
+        control.cancel();
+        match tokio::time::timeout(Duration::from_millis(500), &mut copy).await {
+            Ok(CopyOutcome::Stopped(Trigger::NoResponse)) => {}
+            Ok(other) => panic!("the stop must carry the breach, got {other:?}"),
+            Err(_) => panic!("cancel must stop the copy"),
+        }
+    }
+
+    /// Review P2: a dropped node intent does not spend the episode's slot, so
+    /// after the publication wake re-arms the flow the next breach tick emits
+    /// the node intent again.
+    #[tokio::test]
+    async fn a_dropped_node_intent_is_reemitted_after_the_publication_rearm() {
+        let t0 = Instant::now();
+        let stuck = sample(10_000, 8192, 100, 200);
+        let mut w = Watchdog::new(Mode::Node, 500, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(120));
+        w.observe(&stuck, t0 - Duration::from_secs(60));
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let mut meta = node_meta(9021, "hk-drop");
+        meta.domain = Some("node-drop.example".into());
+        meta.identity.domain = "node-drop.example".into();
+        let (_guard, control) = register_flow(meta);
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(1);
+        let foreign = ResetIntent::Target(
+            ResetScope::Target("198.51.100.9:443".parse().unwrap()),
+            ProbeIdentity::unmanaged("A", "198.51.100.9:443".parse().unwrap(), None, 0),
+        );
+        tx.try_send(foreign.clone()).expect("the channel starts empty");
+        let source = FixedSource::new(stuck);
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("a full channel must not end the copy: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+        }
+        let dropped = control.grace();
+        assert_eq!(dropped.latch, FlowLatch::ProbePending);
+        assert!(dropped.pending_dropped, "the full channel refused the node intent");
+        assert!(
+            control.node_slot_allows(Trigger::InFlightStall),
+            "a refused channel must not spend the episode's slot"
+        );
+
+        assert_eq!(rx.try_recv(), Ok(foreign));
+        let slot = round_slot(7, &[], Some(none()));
+        assert_eq!(publication_wake("A", "node-drop.example", &slot, Instant::now()), 1);
+        let armed = control.grace();
+        assert_eq!(armed.latch, FlowLatch::Normal, "the publication re-arms the dropped flow");
+        assert!(!armed.pending_dropped);
+
+        let got = tokio::select! {
+            r = &mut copy => panic!("the copy must stay open: {r:?}"),
+            m = tokio::time::timeout(Duration::from_millis(2500), rx.recv()) => {
+                m.expect("the re-armed flow must re-emit its node intent").expect("channel open")
+            }
+        };
+        match got {
+            ResetIntent::Node(_, NodeTrigger::Other, _) => {}
+            other => panic!("expected the node intent re-emitted, got {other:?}"),
+        }
+
+        control.cancel();
+        match tokio::time::timeout(Duration::from_millis(500), &mut copy).await {
+            Ok(CopyOutcome::Stopped(Trigger::InFlightStall)) => {}
+            Ok(other) => panic!("the stop must carry the breach, got {other:?}"),
+            Err(_) => panic!("cancel must stop the copy"),
         }
     }
 

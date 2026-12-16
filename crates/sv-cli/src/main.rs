@@ -1981,7 +1981,8 @@ impl Dashboard for EngineState {
         let index = snap.group_index(group)?;
         let mut names = snap.resolved_members(index)?;
         // A routine group probe skips parked nodes, exactly like a full
-        // round: only the cooldown loop may reset a park, by naming it.
+        // round: only a forced named probe (the 10-minute timer or an explicit
+        // request) may measure a park.
         names.retain(|name| {
             snap.nodes
                 .iter()
@@ -2157,8 +2158,8 @@ impl Dashboard for EngineState {
         PROBE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Routine rounds skip parked nodes; only an explicit `names` request
         // with force=true (the 10-minute timer, a manual named probe) may
-        // measure them. This is the one filter: a full round can never
-        // shorten another node's cooldown.
+        // measure them. This is the one filter: a full round can never reset
+        // another node's `parked_at`.
         let nodes = sv_net::select::probe_targets(names, only, force);
         self.measure(nodes)
     }
@@ -8840,7 +8841,7 @@ mod tests {
         assert!(!stderr_should_redirect(true, &None));
     }
 
-    // ---- Task 13: §15's failure pass, §17's node pass, §18's target arm ----
+    // ---- Task 13: §15's failure pass, §17's node intent handling, §18's target arm ----
 
     /// A stalled flow on one scope, plus a healthy neighbour and a stalled flow
     /// on another route, so a pass that closes has to close exactly the one.
