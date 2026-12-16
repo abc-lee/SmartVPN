@@ -4586,18 +4586,14 @@ mod tests {
         }
     }
 
-    /// The routing snapshot is one process-wide slot, so every cell that reads the
-    /// row behind the §3.2 step 3 address check owns one lock and installs its own
+    /// The routing snapshot is one process-wide slot, so every cell that installs
+    /// or reads the row behind the §3.2 step 3 address check takes the crate-wide
+    /// [`crate::TEST_STATE_LOCK`] first (the rule in `lib.rs`) and installs its own
     /// model: a second install landing mid-tick would answer the copy loop with
-    /// another cell's row.
-    fn routing_serial() -> std::sync::MutexGuard<'static, ()> {
-        static L: OnceLock<Mutex<()>> = OnceLock::new();
-        L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Publishes a live profile whose one row for `domain` selects `ips` (no pin
-    /// at all when `ips` is empty), so the copy loop's address check reads a row
-    /// the test chose.
+    /// another cell's row, and the smart/prompt state the install writes is shared
+    /// with every other module's tests too.
+    ///
+    /// Call `install_row` only while holding that lock.
     fn install_row(profile: &str, domain: &str, state: sv_smart::State, ips: &[&str]) {
         let mut row = sv_smart::Domain::new(domain);
         row.state = state;
@@ -4631,7 +4627,7 @@ mod tests {
         // §3.2 step 3: growth on a flow the row no longer publishes is the flow's
         // own end, not a probe. The row selected `104.21.45.58`; this flow is
         // dialled at `172.67.210.105`.
-        let _serial = routing_serial();
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         install_row("A", "retrans-unselected.example", sv_smart::State::Free, &["104.21.45.58"]);
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
@@ -4684,7 +4680,7 @@ mod tests {
     async fn retrans_selected_ip_requests_probe() {
         // §3.2 steps 1-2: growth on a flow the row **does** publish is a probe
         // request — one per round, with the detection tick's counter beside it.
-        let _serial = routing_serial();
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         install_row(
             "A",
             "retrans-selected.example",
@@ -4754,7 +4750,7 @@ mod tests {
         // sits on a node, and its row publishes an address it is not on at all —
         // an address check that ignored `via` would have closed it on the tick
         // that saw the counter grow.
-        let _serial = routing_serial();
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         install_row("A", "retrans-node.example", sv_smart::State::Free, &["10.0.0.1"]);
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::Node, 500, t0);
@@ -4854,7 +4850,7 @@ mod tests {
         // the handoff was picked up. The probe round's own retransmits grew the
         // counter from 100 to 150 before the commit; the new route is judged
         // against 100, so the first window sample of 150 closes the flow.
-        let _serial = routing_serial();
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         install_row("A", "retrans-baseline.example", sv_smart::State::Free, &["1.1.1.1"]);
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
@@ -4900,7 +4896,7 @@ mod tests {
         // on the next tick the sample is readable again and the counter grew.
         // The fallback must not be computed from the *previous* tick's
         // readability and then swallow this tick's retrans verdict.
-        let _serial = routing_serial();
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         install_row("A", "retrans-stale-b.example", sv_smart::State::Free, &["1.1.1.1"]);
         let t0 = Instant::now();
         let asked = t0 - Duration::from_secs(61);
@@ -5032,7 +5028,7 @@ mod tests {
         // of the flow's life. The next commit then armed its window against a
         // count from a round that reset nothing, and the first post-switch sample
         // read as growth and closed a flow the new route was serving fine.
-        let _serial = routing_serial();
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         install_row("A", "retrans-round-dead.example", sv_smart::State::Free, &["1.1.1.1"]);
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
