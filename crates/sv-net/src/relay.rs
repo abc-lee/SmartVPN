@@ -2666,12 +2666,6 @@ mod imp {
                                         let dial_ms = t_dial.elapsed().as_millis() as u32;
                                         let token = crate::health::endpoint_fp(chosen);
                                         crate::health::note_ok(&chosen.name, token, dial_ms as f64);
-                                        crate::health::note_flow_latency(
-                                            &chosen.name,
-                                            token,
-                                            dial_ms,
-                                            max_ms,
-                                        );
                                         // Publish the dial cost now: a long-lived
                                         // flow must show its latency while it is
                                         // still open, not only after it closes.
@@ -2786,9 +2780,8 @@ mod imp {
                                         // a broken pipe, and parking a healthy node
                                         // costs far more than missing one bad flow.
                                         // Turning a watchdog stop into a node
-                                        // verdict is the coordinator's job (Task 6)
-                                        // and it confirms with a probe first; the
-                                        // relay only reports what it saw.
+                                        // verdict is the coordinator's job (Task 6);
+                                        // the relay only reports what it saw.
                                         if let crate::watchdog::CopyOutcome::Done(Err(e)) = &outcome
                                         {
                                             trace.steps.push(format!(
@@ -2802,7 +2795,6 @@ mod imp {
                                             // and then failed. A copy error or a
                                             // watchdog stop never reaches here.
                                             crate::health::note_fail(&chosen.name, token);
-                                            crate::health::bump_trouble_for(&chosen.name);
                                         }
                                         // The copy kept the last TCP_INFO it was
                                         // shown: this is the only moment the panel
@@ -2852,7 +2844,6 @@ mod imp {
                                             &chosen.name,
                                             crate::health::endpoint_fp(chosen),
                                         );
-                                        crate::health::bump_trouble_for(&chosen.name);
                                         continue;
                                     }
                                 }

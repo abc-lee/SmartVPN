@@ -1770,6 +1770,18 @@ fn push_nodes(engine: &EngineState, sub: &Subscription) {
     }
 }
 
+/// The only automatic node probe round runs every ten minutes.
+const NODE_PROBE_INTERVAL_S: u64 = 600;
+
+fn node_probe_interval() -> Duration {
+    Duration::from_secs(
+        std::env::var("SMARTVPN_NODE_PROBE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(NODE_PROBE_INTERVAL_S),
+    )
+}
+
 /// Puts the probe tally where the panel already reads subscription state, so
 /// "启动/刷新后探测" is visible without opening the probe window.
 fn record_probe(engine: &EngineState, response: &serde_json::Value, when: &str) {
@@ -2144,8 +2156,9 @@ impl Dashboard for EngineState {
     fn probe_filtered(&self, names: &[String], only: &[String], force: bool) -> Value {
         PROBE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Routine rounds skip parked nodes; only an explicit `names` request
-        // (cooldown retry, one troubled node) may measure them. This is the
-        // one filter: a full round can never shorten another node's cooldown.
+        // with force=true (the 10-minute timer, a manual named probe) may
+        // measure them. This is the one filter: a full round can never
+        // shorten another node's cooldown.
         let nodes = sv_net::select::probe_targets(names, only, force);
         self.measure(nodes)
     }
@@ -5261,84 +5274,28 @@ async fn serve(
         sv_net::select::install_groups(fresh);
     }
 
-    // Passive evidence -> active probe. Every failed tunnel flow bumps a
-    // counter; this loop turns that into a probe round (rate-limited), which
-    // is what actually re-ranks the nodes.
-    {
-        let engine = engine.clone();
-        tokio::spawn(async move {
-            let mut seen = sv_net::health::trouble_count();
-            let mut last = std::time::Instant::now() - Duration::from_secs(60);
-            loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let now = sv_net::health::trouble_count();
-                if now == seen {
-                    continue;
-                }
-                seen = now;
-                if last.elapsed() < Duration::from_secs(15) {
-                    continue;
-                }
-                last = std::time::Instant::now();
-                // Ask for one real probe of the node that just failed. The
-                // selector derives the switch from the evidence; there is no
-                // second "current node" to write here.
-                if let Some(suspect) = sv_net::health::trouble_node() {
-                    let dash = engine.clone();
-                    let names = vec![suspect.clone()];
-                    let _ = tokio::task::spawn_blocking(move || {
-                        dash.probe_filtered(&names, &[], true)
-                    })
-                    .await;
-                    tracing::info!("trouble: probed {suspect}");
-                }
-            }
-        });
-    }
-
-    // Cooldown retry: forwarding quality cannot be probed, so a parked node is
-    // only re-admitted when its own connectivity answers again after 10 min.
+    // The only automatic node probe: every 10 minutes, every node, including
+    // parked/penalised, force=true so probe_targets cannot skip Parked.
     {
         let engine = engine.clone();
         tokio::spawn(async move {
             loop {
-                // Tick often enough that a short cooldown (tests) is honoured;
-                // the cooldown itself still defaults to 10 minutes.
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let cooldown = std::env::var("SMARTVPN_PARK_SECS")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(600);
-                let due = sv_net::health::parked_due(Duration::from_secs(cooldown));
-                if due.is_empty() {
+                tokio::time::sleep(node_probe_interval()).await;
+                let names: Vec<String> = sv_net::live_nodes()
+                    .into_iter()
+                    .map(|n| n.name)
+                    .collect();
+                if names.is_empty() {
                     continue;
                 }
-                // A bare TCP connect is answered by middleboxes and proves
-                // nothing; the cooldown retry is the same real 204 probe.
                 let dash = engine.clone();
-                let names = due.clone();
                 let response = tokio::task::spawn_blocking(move || {
                     dash.probe_filtered(&names, &[], true)
                 })
-                .await;
-                let Ok(response) = response else { continue };
-                if response.get("stale").and_then(|v| v.as_bool()) == Some(true) {
-                    continue;
-                }
-                for row in response
-                    .get("rows")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default()
-                {
-                    let Some(name) = row["node"].as_str() else { continue };
-                    if row["ok"].as_bool() == Some(true) && due.iter().any(|d| d == name) {
-                        // The successful probe wrote the evidence; ending the
-                        // park is still an explicit decision of this loop.
-                        sv_net::health::unpark(name);
-                        tracing::info!("cooldown: {name} passed a real probe, back in rotation");
-                    }
-                }
+                .await
+                .unwrap_or(serde_json::Value::Null);
+                record_probe(&engine, &response, "节点定时");
+                tracing::info!("probe: 10-minute node timer round");
             }
         });
     }
@@ -6463,6 +6420,15 @@ fn render_table(sub: &Subscription) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_timer_defaults_to_ten_minutes() {
+        std::env::remove_var("SMARTVPN_NODE_PROBE_SECS");
+        assert_eq!(node_probe_interval(), Duration::from_secs(600));
+        std::env::set_var("SMARTVPN_NODE_PROBE_SECS", "1");
+        assert_eq!(node_probe_interval(), Duration::from_secs(1));
+        std::env::remove_var("SMARTVPN_NODE_PROBE_SECS");
+    }
 
     #[cfg(not(target_os = "macos"))]
     #[test]

@@ -1313,7 +1313,7 @@ mod tests {
             .into_iter()
             .map(|n| n.name)
             .collect();
-        assert_eq!(forced, ["sel-probe-A"], "only the cooldown/trouble path forces a parked node");
+        assert_eq!(forced, ["sel-probe-A"], "a forced round is the only path that measures a parked node");
 
         let only: Vec<String> = probe_targets(&[], &["sel-probe".into()], false)
             .into_iter()
@@ -1338,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn parked_node_never_becomes_selectable_without_unpark_after_real_probe() {
+    fn parked_node_never_becomes_selectable_without_probe_success() {
         let _g = guard();
         let a = node("sel-unpark-A", 1);
         crate::set_live_nodes(vec![a.clone()]);
@@ -1347,11 +1347,15 @@ mod tests {
         health::note_ok("sel-unpark-A", health::endpoint_fp(&a), 40.0);
         assert!(
             health::is_parked("sel-unpark-A"),
-            "a successful handshake alone does not end the cooldown"
+            "a successful handshake alone does not end the park"
         );
         let snap = snapshot();
         assert_eq!(snap.nodes[0].state, NodeState::Parked);
-        health::unpark("sel-unpark-A");
+        health::apply_probe_round(&[(
+            "sel-unpark-A".to_string(),
+            health::endpoint_fp(&a),
+            Some(40.0),
+        )]);
         let after = snapshot();
         assert_eq!(after.nodes[0].state, NodeState::Alive);
     }

@@ -19,8 +19,8 @@ pub struct Health {
     pub ewma_ms: Option<f64>,
     pub fails: u32,
     pub oks: u32,
-    /// When the node was parked for being unusable. Only the cooldown loop's
-    /// real probe success (plus an explicit `unpark`) ends it.
+    /// When the node was parked for being unusable. Only a successful probe
+    /// result (`apply_probe_round`) ends it.
     pub parked_at: Option<std::time::Instant>,
     /// Latest explicit probe. `Some(true)` is written only together with a
     /// measured latency, so a bare success flag cannot fake availability.
@@ -52,7 +52,7 @@ impl Health {
         self.fails = 0;
         self.probe_ok = Some(true);
         // Deliberately does not clear `parked_at`: a successful dial is not
-        // allowed to end a cooldown. The cooldown loop unparks explicitly.
+        // allowed to end a park; only a probe result does.
     }
 
     pub fn fail(&mut self) {
@@ -78,15 +78,6 @@ impl Health {
 
 static TABLE: OnceLock<RwLock<HashMap<String, Health>>> = OnceLock::new();
 static HEALTH_REV: AtomicU64 = AtomicU64::new(0);
-/// Bumped whenever a real flow through a node fails. The engine watches this
-/// and answers with a probe round, so passive evidence drives the measurement
-/// instead of polling blindly.
-static TROUBLE: AtomicU64 = AtomicU64::new(0);
-/// Which node the last signal was about, so the engine can confirm that one
-/// before spending probes on anyone else.
-static TROUBLE_NODE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
-/// Consecutive flows above the threshold, per node.
-static SLOW_STREAK: OnceLock<RwLock<HashMap<String, u32>>> = OnceLock::new();
 
 const ALPHA: f64 = 0.3;
 /// Three failures in a row parks the node. Selection treats the first failure
@@ -107,10 +98,6 @@ fn table() -> &'static RwLock<HashMap<String, Health>> {
     TABLE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn streaks() -> &'static RwLock<HashMap<String, u32>> {
-    SLOW_STREAK.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
 /// Endpoint identity of a node: server, port, password, SNI and certificate
 /// policy. A rotation on any of them is a different endpoint and must not
 /// inherit the previous measurements.
@@ -123,62 +110,6 @@ pub fn endpoint_fp(n: &Node) -> u64 {
     n.sni.hash(&mut h);
     n.skip_cert_verify.hash(&mut h);
     h.finish()
-}
-
-pub fn bump_trouble_for(node: &str) {
-    let cell = TROUBLE_NODE.get_or_init(|| RwLock::new(None));
-    if let Ok(mut w) = cell.write() {
-        *w = Some(node.to_string());
-    }
-    TROUBLE.fetch_add(1, Ordering::Relaxed);
-}
-
-pub fn trouble_node() -> Option<String> {
-    TROUBLE_NODE
-        .get()
-        .and_then(|c| c.read().ok().and_then(|r| r.clone()))
-}
-
-pub fn bump_trouble() {
-    TROUBLE.fetch_add(1, Ordering::Relaxed);
-}
-
-pub fn trouble_count() -> u64 {
-    TROUBLE.load(Ordering::Relaxed)
-}
-
-/// Records a flow's dial latency against the group threshold. Three in a row
-/// above it asks the engine for a real probe; slowness is NEVER a reason to
-/// park, because a user whose only node is slow still needs it to work.
-pub fn note_flow_latency(node: &str, token: u64, ms: u32, threshold_ms: u32) {
-    if let Some(h) = get(node) {
-        if h.endpoint != 0 && h.endpoint != token {
-            return;
-        }
-    } else {
-        return;
-    }
-    let limit = if threshold_ms == 0 {
-        500
-    } else {
-        threshold_ms.max(50)
-    };
-    let mut trigger = false;
-    if let Ok(mut streak) = streaks().write() {
-        let e = streak.entry(node.to_string()).or_insert(0);
-        if ms > limit {
-            *e += 1;
-            if *e >= 3 {
-                *e = 0;
-                trigger = true;
-            }
-        } else {
-            *e = 0;
-        }
-    }
-    if trigger {
-        bump_trouble_for(node);
-    }
 }
 
 /// A real tunnel flow succeeded. The only writer of `probe_ok = Some(true)`.
@@ -202,7 +133,6 @@ pub fn note_ok(node: &str, token: u64, ms: f64) {
 /// `fails > 0` is `Dead` in the selector.
 pub fn note_fail(node: &str, token: u64) {
     let mut applied = false;
-    let mut parked = false;
     if let Ok(mut m) = table().write() {
         let e = m.entry(node.to_string()).or_default();
         if e.endpoint != 0 && e.endpoint != token {
@@ -212,15 +142,11 @@ pub fn note_fail(node: &str, token: u64) {
         e.fail();
         if e.fails >= FAIL_LIMIT {
             e.parked_at = Some(std::time::Instant::now());
-            parked = true;
         }
         applied = true;
     }
     if applied {
         bump_rev();
-    }
-    if parked {
-        clear_streak(node);
     }
 }
 
@@ -230,7 +156,6 @@ pub fn note_probe_failed(node: &str) {
     if let Ok(mut m) = table().write() {
         m.entry(node.to_string()).or_default().probe_failed();
     }
-    clear_streak(node);
     bump_rev();
 }
 
@@ -287,7 +212,6 @@ pub fn park(node: &str) {
     if let Ok(mut m) = table().write() {
         m.entry(node.to_string()).or_default().park();
     }
-    clear_streak(node);
     bump_rev();
 }
 
@@ -297,35 +221,6 @@ pub fn is_parked(node: &str) -> bool {
         .ok()
         .and_then(|m| m.get(node).and_then(|h| h.parked_at))
         .is_some()
-}
-
-/// Parked long enough to be retried. Sorted so a round's order is stable.
-pub fn parked_due(cooldown: std::time::Duration) -> Vec<String> {
-    let Ok(m) = table().read() else {
-        return Vec::new();
-    };
-    let mut due: Vec<String> = m
-        .iter()
-        .filter(|(_, h)| h.parked_at.map(|t| t.elapsed() >= cooldown).unwrap_or(false))
-        .map(|(n, _)| n.clone())
-        .collect();
-    due.sort();
-    due
-}
-
-/// Only the cooldown loop calls this, after a real probe succeeded.
-pub fn unpark(node: &str) {
-    let mut changed = false;
-    if let Ok(mut m) = table().write() {
-        if let Some(e) = m.get_mut(node) {
-            if e.parked_at.take().is_some() {
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        bump_rev();
-    }
 }
 
 /// Clears every piece of evidence for a name, keeping its endpoint binding so
@@ -346,21 +241,7 @@ pub fn reset(node: &str) {
             }
         }
     }
-    clear_streak(node);
-    if let Some(cell) = TROUBLE_NODE.get() {
-        if let Ok(mut w) = cell.write() {
-            if w.as_deref() == Some(node) {
-                *w = None;
-            }
-        }
-    }
     bump_rev();
-}
-
-fn clear_streak(node: &str) {
-    if let Ok(mut s) = streaks().write() {
-        s.remove(node);
-    }
 }
 
 /// Reconciles the health table with a freshly installed subscription:
@@ -424,9 +305,6 @@ pub fn reconcile_subscription(nodes: &[Node]) -> bool {
             changed = true;
         }
         *m = next;
-        if let Ok(mut s) = streaks().write() {
-            s.retain(|name, _| incoming.contains(name.as_str()));
-        }
     }
     if changed {
         bump_rev();
@@ -571,19 +449,6 @@ mod tests {
         crate::set_live_nodes(vec![rotated]);
         note_ok("h-token", endpoint_fp(&n), 10.0);
         assert_eq!(get("h-token").unwrap().ewma_ms, None, "old endpoint result dropped");
-    }
-
-    #[test]
-    fn slow_flows_never_park() {
-        let _g = guard();
-        let n = node("h-slow", "12.12.12.12");
-        crate::set_live_nodes(vec![n.clone()]);
-        let before = trouble_count();
-        for _ in 0..3 {
-            note_flow_latency("h-slow", endpoint_fp(&n), 900, 500);
-        }
-        assert!(!is_parked("h-slow"), "slow is a label, not a failure");
-        assert!(trouble_count() > before, "it asks for a probe instead");
     }
 
     #[test]

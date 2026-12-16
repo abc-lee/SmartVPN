@@ -1945,12 +1945,6 @@ pub const NODE_DIAL_BUDGET_MS: u64 = 4_000;
 pub const TUNNEL_SETUP_BUDGET_MS: u64 = 5_000;
 /// §16: the ceiling on one tunnel measurement, the caller's outer deadline.
 pub const TUNNEL_PROBE_CAP_MS: u64 = 13_000;
-/// §17: the node pass spends this on at most `MAX_NODE_CANDIDATES` candidates,
-/// each inside [`TUNNEL_PROBE_CAP_MS`].
-pub const NODE_PROBE_TOTAL_BUDGET_MS: u64 = 20_000;
-/// §17: candidates behind the blamed node. More than two and the pass outlives
-/// the request that asked for it.
-pub const MAX_NODE_CANDIDATES: usize = 2;
 
 /// What one tunnel measurement made of the exit (§16). The detail lives here,
 /// where the dial happened, so §15's pass and §17's node pass can name the node
@@ -3837,26 +3831,6 @@ mod imp {
         }
     }
 
-    /// §17: the node pass's candidates — the group's own dial order with the
-    /// blamed node taken out, in order, capped by [`MAX_NODE_CANDIDATES`]. The
-    /// coordinator is a serial consumer, so the pass is bounded rather than
-    /// opportunistic: at most two candidates, each inside
-    /// [`TUNNEL_PROBE_CAP_MS`], `NODE_PROBE_TOTAL_BUDGET_MS` over all of them.
-    /// Parked nodes are already absent from the order, so a node the pass parked
-    /// on an earlier pass cannot come back as its own replacement.
-    pub(crate) fn node_candidates_from(
-        group: usize,
-        nodes: &[sv_model::Node],
-        blamed: &str,
-    ) -> Vec<String> {
-        crate::select::flow_order_from(group, nodes)
-            .into_iter()
-            .map(|n| n.name)
-            .filter(|name| name != blamed)
-            .take(MAX_NODE_CANDIDATES)
-            .collect()
-    }
-
     /// §17's stale-order rule, against a node list the caller holds. After the
     /// park and the `note_ok`, the fix has to be **observable**: the blamed node
     /// must be gone from the order entirely (not merely not first) and the
@@ -3874,45 +3848,9 @@ mod imp {
             && order.first().map(|n| n.name.as_str()) == Some(validated)
     }
 
-    /// The live-list pair of [`node_candidates_from`]: the group as the flow's
-    /// identity names it, the nodes as the relay has them.
-    pub fn node_candidates(group: u32, blamed: &str) -> Vec<String> {
-        node_candidates_from(group as usize, &crate::live_nodes(), blamed)
-    }
-
     /// The live-list pair of [`node_order_fixed_from`], re-read **after** the park.
     pub fn node_order_fixed(group: u32, validated: &str, blamed: &str) -> bool {
         node_order_fixed_from(group as usize, &crate::live_nodes(), validated, blamed)
-    }
-
-    /// §17: one candidate's measurement, named. The pass validates its own path,
-    /// so this is the only forced-node entry point in the codebase — the
-    /// scheduled round always measures the head (§16). A name that is not a live
-    /// node has nothing to measure.
-    ///
-    /// Both arguments are owned so the returned future owns its own inputs: the
-    /// coordinator holds one identity and hands candidate after candidate to this,
-    /// and a borrow of either would not outlive the call.
-    pub async fn node_probe(identity: ProbeIdentity, node: String) -> TunnelVerdict {
-        match crate::live_nodes().into_iter().find(|n| n.name == node) {
-            // The cap belongs to the measurement, not to the scheduled round that
-            // used to be its only caller: a forced probe whose legs overran (a
-            // blocking address check on a saturated runtime, say) has to answer
-            // `Inconclusive` by `TUNNEL_PROBE_CAP_MS`, or §17's pass would inherit a
-            // hung socket and spend its own total budget on one candidate.
-            Some(candidate) => {
-                within_cap(
-                    Duration::from_millis(TUNNEL_PROBE_CAP_MS),
-                    &format!("node {node}"),
-                    tunnel_probe(&identity, Some(&candidate)),
-                )
-                .await
-            }
-            None => {
-                tracing::debug!("smart probe: node {node} is no longer a live node; no measurement");
-                TunnelVerdict::Unavailable
-            }
-        }
     }
 
     /// §14.2 with §15.2: what this round answers the flows waiting on it, and the
@@ -6136,11 +6074,9 @@ mod imp {
 
 pub use imp::spawn;
 
-/// §17: the node pass's probe side. The coordinator owns the pass because it is
-/// the only place that holds the flow's identity; these are the three calls that
-/// need the node list, the selector's order and the dial.
+/// §17: the order check the coordinator applies to a validated tunnel verdict.
 #[cfg(any(windows, target_os = "macos"))]
-pub use imp::{node_candidates, node_order_fixed, node_probe};
+pub use imp::node_order_fixed;
 
 #[cfg(all(test, windows))]
 pub(crate) use imp::evaluate_sync_round;
@@ -10241,42 +10177,6 @@ mod tests {
 
         crate::set_live_nodes(prev_nodes);
         crate::select::install_groups(prev_groups);
-    }
-
-    /// §17 (test 52): the node pass's candidates are the group's own dial order
-    /// with the blamed node removed, capped at two. The blamed node is never its
-    /// own replacement, and a serial coordinator never walks past the cap — the
-    /// budget arithmetic (§25) is only honest because the list is bounded.
-    #[cfg(windows)]
-    #[test]
-    fn the_node_pass_candidates_are_the_order_behind_the_blamed_node() {
-        let nodes = [
-            ("np-blamed", 1),
-            ("np-second", 2),
-            ("np-third", 3),
-            ("np-fourth", 4),
-        ]
-        .iter()
-        .map(|(name, cost)| {
-            let mut n = node_named(name, "198.51.100.9", 443);
-            n.cost_multiplier = *cost;
-            n
-        })
-        .collect::<Vec<_>>();
-
-        let picked = super::imp::node_candidates_from(0, &nodes, "np-blamed");
-        assert_eq!(picked, ["np-second", "np-third"], "in dial order, behind the blamed node");
-        assert_eq!(picked.len(), super::MAX_NODE_CANDIDATES, "and no further");
-
-        // A parked node is already out of the order, so a node this pass parked
-        // earlier cannot come back as a candidate.
-        let _reset = HealthReset(&["np-blamed"]);
-        crate::health::park("np-blamed");
-        assert_eq!(
-            super::imp::node_candidates_from(0, &nodes, "np-blamed"),
-            ["np-second", "np-third"],
-            "parking changes nothing about the cap or the order"
-        );
     }
 
     /// A node's health is process-wide; a test that parks or credits one has to

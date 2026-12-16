@@ -3907,7 +3907,6 @@ async fn tunnel_attempt(
     node: &sv_model::Node,
     target: SocketAddr,
     capture: Capture,
-    max_ms: u32,
     t_dial: std::time::Instant,
     name: Option<&str>,
     shared: &Shared,
@@ -3921,7 +3920,6 @@ async fn tunnel_attempt(
             let dial_ms = crate::decision::elapsed_ms(t_dial);
             let token = crate::health::endpoint_fp(node);
             crate::health::note_ok(&node.name, token, dial_ms as f64);
-            crate::health::note_flow_latency(&node.name, token, dial_ms, max_ms);
             // The name, when there is one, is what the node was asked for: it
             // is the difference between a flow that works and one that dials a
             // poisoned address.
@@ -3937,9 +3935,8 @@ async fn tunnel_attempt(
         Err(e) => {
             shared.tunnel_failed.fetch_add(1, Ordering::Relaxed);
             // A dial that did not complete is evidence about this endpoint's
-            // fingerprint, and the trouble count is the shared one.
+            // fingerprint.
             crate::health::note_fail(&node.name, crate::health::endpoint_fp(node));
-            crate::health::bump_trouble_for(&node.name);
             shared.note_error(format!("tunnel via {} to {target} failed: {e}", node.name));
             tracing::info!(
                 "relay-mac: tunnel_failed node={} target={target}: {e}",
@@ -4003,8 +4000,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let picks = crate::select::flow_order_from(group as usize, nodes);
-    // The node's own latency budget is the group's slowest verified dial: the
-    // same number the Windows leg hands to `health::note_flow_latency`.
+    // The node's own latency budget is the group's slowest verified dial.
     let max_ms = crate::select::group_max_ms(group as usize);
     let mut last_dial_ms = 0u32;
     for node in picks
@@ -4012,7 +4008,7 @@ where
         .take(crate::decision::MAX_FLOW_NODE_ATTEMPTS)
     {
         let t_dial = std::time::Instant::now();
-        let dialed = tunnel_attempt(node, target, capture, max_ms, t_dial, target_name, &shared).await;
+        let dialed = tunnel_attempt(node, target, capture, t_dial, target_name, &shared).await;
         let dial_ms = crate::decision::elapsed_ms(t_dial);
         let mut upstream = match dialed {
             Ok(upstream) => upstream,
@@ -4108,7 +4104,6 @@ where
         }
         if crate::decision::node_blames_endpoint(&copy_outcome, from_client, to_client) {
             crate::health::note_fail(&node.name, crate::health::endpoint_fp(node));
-            crate::health::bump_trouble_for(&node.name);
         }
         let sample = watchdog.last_sample();
         let at = std::time::Instant::now();
@@ -4725,10 +4720,8 @@ mod tests {
         // The flow's original destination, never a substituted dial target: the
         // node is what has to reach 203.0.113.5.
         let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        // `0` is the group's latency budget: these dial tests install no group,
-        // and the health note only needs the number it judges against.
         let dial_started = std::time::Instant::now();
-        let mut upstream = tunnel_attempt(&node, target, capture, 0, dial_started, None, &shared)
+        let mut upstream = tunnel_attempt(&node, target, capture, dial_started, None, &shared)
             .await
             .expect("TLS plus the trojan header must reach the fake node");
         let mut body = Vec::new();
@@ -4784,7 +4777,7 @@ mod tests {
         let shared = Shared::default();
         // The dial writes the header before the node judges it, so a successful
         // dial is allowed here; a response is not.
-        if let Ok(mut upstream) = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), None, &shared).await {
+        if let Ok(mut upstream) = tunnel_attempt(&node, target, capture, std::time::Instant::now(), None, &shared).await {
             let mut body = Vec::new();
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), upstream.read_to_end(&mut body)).await;
@@ -4821,7 +4814,7 @@ mod tests {
         let shared = Shared::default();
         let capture = Capture::Prefix(scoped_prefix("203.0.113.0/24").unwrap());
         let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), None, &shared)
+        tunnel_attempt(&node, target, capture, std::time::Instant::now(), None, &shared)
             .await
             .expect_err("a closed port cannot answer");
         let report = shared.report();
@@ -4855,7 +4848,7 @@ mod tests {
         let shared = Shared::default();
         let capture = Capture::Prefix(scope);
         let target: SocketAddr = "203.0.113.5:80".parse().unwrap();
-        let err = tunnel_attempt(&node, target, capture, 0, std::time::Instant::now(), None, &shared)
+        let err = tunnel_attempt(&node, target, capture, std::time::Instant::now(), None, &shared)
             .await
             .expect_err("an address inside the capture must not be dialled");
         assert!(err.to_string().contains("captured"), "{err}");
@@ -7876,7 +7869,6 @@ default            192.0.2.1        UGScg                 en0       \n\
             &node,
             target,
             capture,
-            0,
             Instant::now(),
             domain.as_deref(),
             &shared,
