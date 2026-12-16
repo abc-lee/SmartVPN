@@ -2037,10 +2037,19 @@ where
                 let window_observed_expired =
                     (had_window || handoff_installed) && !watchdog.after_switch_open();
                 let stale_handoff = consumed_handoff && !had_window && !handoff_installed;
-                if (window_observed_expired || stale_handoff) && trigger != Trigger::RetransDetected {
-                    // §8: no growth above the baseline — the verified route is
-                    // healthy, so withdraw the episode's per-IP quarantine.
-                    control.clear_post_switch_window();
+                if window_observed_expired || stale_handoff {
+                    // The window is over: always clear the armed flag so the
+                    // flow is never permanently excluded from the pool/reaper/
+                    // sweep/off-selected check. The quarantine withdrawal is
+                    // the only part suppressed on a growth tick — growth keeps
+                    // (and refreshes) the episode's quarantine.
+                    if trigger == Trigger::RetransDetected {
+                        control.clear_post_switch_window_keep_quarantine();
+                    } else {
+                        // §8: no growth above the baseline — the verified route
+                        // is healthy, so withdraw the episode's per-IP quarantine.
+                        control.clear_post_switch_window();
+                    }
                 }
                 if watchdog.mode() == Mode::SmartDirect
                     && control.meta.via == "direct"
@@ -5468,10 +5477,10 @@ mod tests {
 
     /// §8 gap: a handoff taken after its 20 s already elapsed (`arm_after_switch_at`
     /// drops the watchdog window) must not clear the quarantine on the same tick
-    /// that observes RetransDetected. Old code cleared the window + quarantine,
-    /// then the off-selected check cancelled the flow.
+    /// that observes RetransDetected, but must still clear the armed flag so the
+    /// flow is not permanently excluded from the normal closers.
     #[tokio::test]
-    async fn a_stale_handoff_growth_tick_keeps_the_quarantine_and_the_flow() {
+    async fn a_stale_handoff_growth_tick_clears_the_armed_window_and_keeps_the_quarantine() {
         let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let domain = "retrans-stale-handoff.example";
         let ip = "203.0.113.82".parse::<std::net::IpAddr>().unwrap();
@@ -5482,22 +5491,26 @@ mod tests {
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
         let (mut client, _client_peer) = tokio::io::duplex(64);
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
-        let (_guard, control) = register_flow(smart_meta_at(domain, "203.0.113.82:443"));
+        let (guard, control) = register_flow(smart_meta_at(domain, "203.0.113.82:443"));
         let published = RouteId { state: sv_smart::State::Free, pin_fp: 13 };
         let stale_commit = Instant::now() - Duration::from_secs(30);
         assert_eq!(arm_after_switch("A", domain, 8, published, stale_commit), 1);
+        assert!(control.is_post_switch_armed());
         let source = StepsSource { steps: &[50, 50], calls: AtomicU64::new(0) };
         let copy = copy_with_watchdog(
             &mut client, &mut upstream, 0 as RawSocket, &source,
             Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
         );
-        let outcome = tokio::time::timeout(Duration::from_millis(1_800), copy).await;
+        let outcome = tokio::time::timeout(Duration::from_millis(1_800), copy)
+            .await
+            .expect("the off-selected check cancels the flow still on the old pin");
+        assert!(matches!(outcome, CopyOutcome::Stopped(Trigger::RetransDetected)));
         assert!(
-            outcome.is_err(),
-            "the stale-handoff growth tick must not cancel the flow: {:?}",
-            outcome.ok(),
+            !control.is_post_switch_armed(),
+            "the stale handoff clears the armed flag instead of leaving it stuck forever",
         );
-        assert!(!control.cancel_issued());
+        assert!(control.cancel_issued(), "the normal off-selected check runs again");
+        drop(guard);
         assert!(
             crate::probe::is_quarantined("A", domain, ip),
             "growth on a stale handoff keeps the quarantine",
