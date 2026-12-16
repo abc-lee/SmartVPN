@@ -24,6 +24,10 @@ pub const IP_ONLY_RTT_MS: u32 = 300;
 /// Cumulative retransmitted bytes that must accumulate while no upstream
 /// application data arrives before the flow is considered half-dead.
 pub const RETRANS_STALL_BYTES: u64 = 1024;
+/// How long a flow is watched after a verified route change (§3.2 steps 4-5):
+/// the cumulative retransmit counter is re-read for this long against the value
+/// it carried when the probe round started, and growth closes the flow at once.
+pub const RETRANS_WINDOW: Duration = Duration::from_secs(20);
 
 /// One reset pass never closes more than this many flows: a stall that is
 /// really the peer's fault must not take the whole tunnel down at once. The same
@@ -52,7 +56,15 @@ pub const LATCHED_FLOW_MAX_MS: u64 = 300_000;
 pub enum Mode { Node, SmartDirect, IpDirect }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trigger { None, NoResponse, InFlightStall, RttSustained, RetransStall, ResetRequested }
+pub enum Trigger {
+    None, NoResponse, InFlightStall, RttSustained, RetransStall, ResetRequested,
+    /// §3.2 step 1: a monitored domain's direct flow carries more retransmitted
+    /// bytes than the previous readable sample reported.
+    RetransDetected,
+    /// §3.2 step 5: it carried more again inside the window a verified switch
+    /// opened, measured against the value from before the probe round.
+    RetransAfterSwitch,
+}
 
 impl Trigger {
     /// Stable name for the flow record: `FlowStat::reset_reason` is a
@@ -64,6 +76,7 @@ impl Trigger {
             Trigger::InFlightStall => "in-flight-stall",
             Trigger::RttSustained => "rtt-sustained",
             Trigger::RetransStall => "retrans-stall",
+            Trigger::RetransDetected | Trigger::RetransAfterSwitch => "retrans-loss",
             Trigger::ResetRequested => "reset-requested",
         }
     }
@@ -71,8 +84,8 @@ impl Trigger {
 
 #[derive(Debug, Clone)]
 pub struct Watchdog {
-    // Read by the reset path (Task 3) to pick the recovery action per mode.
-    #[allow(dead_code)]
+    /// Which criteria set this watchdog applies: §3.2 gives `SmartDirect` its
+    /// own, and the copy loop reads the mode back for the recovery action.
     mode: Mode,
     threshold_ms: u32,
     /// The instant the client's newest application payload left, and the instant
@@ -90,6 +103,26 @@ pub struct Watchdog {
     /// the whole transfer, so this is how the caller still gets RTT, retransmits
     /// and in-flight bytes back when the flow closes.
     last_sample: Option<TcpSample>,
+    /// §3.2 step 1: the cumulative retransmit count of the previous readable
+    /// sample. `bytes_retrans` never resets, so the rule compares against this
+    /// rather than reading an absolute threshold. `None` until the first sample.
+    prev_retrans: Option<u64>,
+    /// §3.2 steps 4-5: the post-switch window a verified commit opened for this
+    /// flow, `None` while none is open.
+    after_switch: Option<AfterSwitch>,
+    /// Did the newest tick actually read TCP_INFO? The retrans rule needs the
+    /// counter, so B's 60 s fallback is what a smart direct flow is judged on
+    /// while it cannot be read.
+    last_sample_ok: bool,
+}
+
+/// One post-switch observation window: when the verified commit happened, and the
+/// cumulative retransmit count the flow carried when the probe round started
+/// (`None` until the first readable sample after the arm supplied one).
+#[derive(Debug, Clone, Copy)]
+struct AfterSwitch {
+    anchor: Instant,
+    baseline: Option<u64>,
 }
 
 impl Watchdog {
@@ -99,6 +132,7 @@ impl Watchdog {
             last_client_at: None, last_upstream_at: None,
             last_in_flight: 0, last_bytes_in: 0, last_bytes_out: 0,
             progress_at: now, rtt_since: None, last_sample: None,
+            prev_retrans: None, after_switch: None, last_sample_ok: true,
         }
     }
 
@@ -107,6 +141,24 @@ impl Watchdog {
     /// reports nothing rather than zeroes.
     pub fn last_sample(&self) -> Option<TcpSample> {
         self.last_sample
+    }
+
+    /// §3.2 step 4: a verified commit moved this flow's route, so the counter is
+    /// watched for [`RETRANS_WINDOW`] from `at` against `baseline`. `now` is the
+    /// tick that picked the handoff up: a window that has already elapsed is not
+    /// restarted from this tick.
+    pub fn arm_after_switch_at(&mut self, at: Instant, now: Instant, baseline: Option<u64>) {
+        if now.saturating_duration_since(at) >= RETRANS_WINDOW {
+            self.after_switch = None;
+            return;
+        }
+        self.after_switch = Some(AfterSwitch { anchor: at, baseline });
+    }
+
+    /// Is the post-switch window still being watched? The copy loop clears the
+    /// flow's armed state as soon as this goes false.
+    pub fn after_switch_open(&self) -> bool {
+        self.after_switch.is_some()
     }
 
     /// B's feed: each direction's **application payload** total and the instant
@@ -157,10 +209,60 @@ impl Watchdog {
         Trigger::None
     }
 
+    /// B as this mode applies it: every mode keeps it, except a monitored
+    /// domain's direct flow, which keeps it only while its retransmit counter
+    /// cannot be read (§3.2 step 7). The copy loop asks this, not
+    /// [`Self::check_no_response`], because the retrans rule is that flow's
+    /// slow-path criterion instead of B.
+    pub fn no_response_for(&self, now: Instant) -> Trigger {
+        if self.mode == Mode::SmartDirect && self.last_sample_ok {
+            return Trigger::None;
+        }
+        self.check_no_response(now)
+    }
+
     pub fn observe(&mut self, sample: &TcpSample, now: Instant) -> Trigger {
         // Recorded first: the caller reads these numbers back when the flow
         // closes, and a breach is exactly when they matter.
         self.last_sample = Some(*sample);
+        self.last_sample_ok = true;
+        // §3.2: for a monitored domain's direct flow the retransmit delta **is**
+        // the slow-path verdict. B, C, `RetransStall` and `RttSustained` no
+        // longer decide a route change for it, and B survives only as the
+        // fallback for a leg whose TCP_INFO cannot be read, which belongs to
+        // [`Self::observe_unreadable`] rather than to a sample that was read.
+        if self.mode == Mode::SmartDirect {
+            if let Some(mut window) = self.after_switch {
+                if window.baseline.is_some_and(|b| sample.bytes_retrans > b) {
+                    self.after_switch = None;
+                    return Trigger::RetransAfterSwitch;
+                }
+                // The commit left no counter behind: the first readable sample
+                // of the window is what later samples are compared against.
+                if window.baseline.is_none() {
+                    window.baseline = Some(sample.bytes_retrans);
+                }
+                // Inside the window a flat — or lower — sample says nothing, and
+                // must not fall back to the delta rule: the counter is still
+                // carrying the pre-switch value.
+                self.prev_retrans = Some(sample.bytes_retrans);
+                self.after_switch = if now.saturating_duration_since(window.anchor) >= RETRANS_WINDOW {
+                    None
+                } else {
+                    Some(window)
+                };
+                return Trigger::None;
+            }
+            let grew = match self.prev_retrans {
+                None => sample.bytes_retrans > 0,
+                Some(prev) => sample.bytes_retrans > prev,
+            };
+            self.prev_retrans = Some(sample.bytes_retrans);
+            if grew {
+                return Trigger::RetransDetected;
+            }
+            return Trigger::None;
+        }
         // B first: an unanswered request outranks a sample the OS may not have.
         let b = self.check_no_response(now);
         if b != Trigger::None {
@@ -207,6 +309,25 @@ impl Watchdog {
         }
         Trigger::None
     }
+
+    /// The tick could not read TCP_INFO at all, so no counter was available.
+    /// A smart direct flow loses the retrans rule for that tick and is judged on
+    /// B's byte-only evidence instead (§3.2 step 7); every other mode blames
+    /// nothing, exactly as before.
+    pub fn observe_unreadable(&mut self, now: Instant) -> Trigger {
+        self.last_sample_ok = false;
+        if self.mode != Mode::SmartDirect {
+            return Trigger::None;
+        }
+        // A window whose samples cannot be read still ends on its own clock:
+        // nothing was seen to grow, so the flow is left alone.
+        if let Some(window) = self.after_switch {
+            if now.saturating_duration_since(window.anchor) >= RETRANS_WINDOW {
+                self.after_switch = None;
+            }
+        }
+        self.check_no_response(now)
+    }
 }
 
 // ---- Flow registry, reset scope, reset gate, guarded copy ----
@@ -243,6 +364,14 @@ pub struct FlowControl {
     /// the copy task owns and the registry never sees, so the reaper can only
     /// read them through here.
     payload_at: Mutex<Option<Instant>>,
+    /// §3.2 step 4: the instant the verified commit opened this flow's
+    /// post-switch window, waiting for the flow's own copy loop to pick it up.
+    /// One writer (the commit point), one reader (the copy loop).
+    post_switch_handoff: Mutex<Option<Instant>>,
+    /// The end of that window. Its presence is what keeps the flow out of the
+    /// superseded pool, the reaper and the residency sweep: for as long as it is
+    /// set, the 20 s retrans verdict is the only thing allowed to close the flow.
+    post_switch_until: Mutex<Option<Instant>>,
     /// The raw TCP state the last readable TCP_INFO sample reported (§10.3, B1).
     /// It starts at 4 (`ESTABLISHED`): the copy loop only exists once a socket
     /// is connected, so a leg that cannot answer TCP_INFO still counts as live.
@@ -328,6 +457,55 @@ impl FlowControl {
     /// writer per flow — the reaper and the sweep only ever read it.
     pub fn note_payload_at(&self, at: Option<Instant>) {
         *self.payload_at.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
+    /// §3.2 step 4: the commit point opens this flow's post-switch window. `now`
+    /// is the commit instant; the window runs for [`RETRANS_WINDOW`] from it, and
+    /// the copy loop picks the handoff up on its next tick. Arming a flow whose
+    /// window is already open neither restarts nor extends it.
+    pub fn arm_post_switch(&self, now: Instant) {
+        let mut until = self.post_switch_until.lock().unwrap_or_else(|e| e.into_inner());
+        if until.is_none() {
+            *until = Some(now + RETRANS_WINDOW);
+        }
+        drop(until);
+        let mut handoff = self.post_switch_handoff.lock().unwrap_or_else(|e| e.into_inner());
+        if handoff.is_none() {
+            *handoff = Some(now);
+        }
+    }
+
+    /// The copy loop's read of the handoff: the instant the window was armed, so
+    /// the watchdog anchors its own window on the commit rather than on this
+    /// tick. It consumes the handoff and leaves the window armed.
+    pub fn take_post_switch(&self) -> Option<Instant> {
+        self.post_switch_handoff.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Is a post-switch window open on this flow? The pool, the reaper and the
+    /// residency sweep all step aside while it is.
+    pub fn is_post_switch_armed(&self) -> bool {
+        self.post_switch_until.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// The copy loop's report that the window is over: the flow goes back under
+    /// the ordinary closers, the pool's silence clock included.
+    pub fn clear_post_switch_window(&self) {
+        *self.post_switch_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The arming's other half: the supersession mark and label the previous
+    /// commit stamped are the pool's claim on this flow, and the 20 s verdict
+    /// replaces it, so the whole grace snapshot goes back to `Normal` with no
+    /// marks. Like every other label here, this writes; it never closes.
+    pub fn clear_supersede_for_armed(&self) {
+        *self.grace.lock().unwrap_or_else(|e| e.into_inner()) = GraceState {
+            latch: FlowLatch::Normal,
+            latched_at: None,
+            superseded_at: None,
+            supersede_reason: None,
+            pending_dropped: false,
+        };
     }
 
     /// Is this still a live established connection, as the last readable
@@ -563,6 +741,13 @@ pub enum ResetIntent {
     /// Probe-first like B, but carries the actual peer so a v4 pin cannot hide a
     /// bad IPv6 connection (or vice versa).
     NoResponsePeer(ResetScope, Option<SocketAddr>, ProbeIdentity),
+    /// §3.2: the retrans verdict of a monitored domain's direct flow — growth
+    /// before any switch (`RetransDetected`), or growth inside a switch's window
+    /// (`RetransAfterSwitch`). It names the same smart scope as [`Self::Smart`]
+    /// and carries the peer the flow actually dialled, which is what lets the
+    /// pass tell "this flow is off the selected address" from "the selected
+    /// address is what retransmitted".
+    SmartRetrans(ResetScope, Option<SocketAddr>, ProbeIdentity),
     Target(ResetScope, ProbeIdentity),
 }
 
@@ -663,6 +848,8 @@ pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
             pending_dropped: false,
         }),
         payload_at: Mutex::new(None),
+        post_switch_handoff: Mutex::new(None),
+        post_switch_until: Mutex::new(None),
         tcp_state: AtomicU32::new(4),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
@@ -1030,6 +1217,9 @@ fn pool_superseded_bounded(
                 // recorded).
                 && (c.meta.identity.route != Some(published)
                     || c.meta.identity.selection_rev != rev_new)
+                // A flow under a post-switch window is judged by that window's
+                // retrans verdict, never by the pool's silence clock (§3.2).
+                && !c.is_post_switch_armed()
         })
         .cloned()
         .collect();
@@ -1081,6 +1271,56 @@ fn pool_superseded_bounded(
     pooled
 }
 
+/// §3.2 step 4: the commit point's alternative to [`pool_superseded`] for a
+/// round that moved a monitored domain's direct route. Every direct flow the move
+/// left behind gets a post-switch window instead of a silence deadline: its own
+/// copy loop re-reads the cumulative retransmit counter for [`RETRANS_WINDOW`]
+/// against the value it carried when the round started, and closes the flow only
+/// if that value grew.
+///
+/// `rev_new` and `published` are the commit's own facts, exactly as in §10.2's
+/// marking filter: the flows to arm are the ones dialled under a route or rev this
+/// commit retired, direct-origin only. A flow already on its way out is left
+/// alone, and one whose window is already open is not handed a second one.
+///
+/// Arming replaces the pool's claim on the flow, so an entry from the earlier
+/// mark is removed and the mark itself is cleared. Like marking, this closes
+/// nothing. Returns how many flows were armed.
+pub fn arm_after_switch(
+    profile: &str,
+    domain: &str,
+    rev_new: u64,
+    published: crate::smart::RouteId,
+    now: Instant,
+) -> usize {
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| {
+            c.meta.profile == profile
+                && c.meta.domain.as_deref() == Some(domain)
+                && c.meta.via == "direct"
+                && (c.meta.identity.route != Some(published)
+                    || c.meta.identity.selection_rev != rev_new)
+                && !c.cancel_issued()
+                && !c.is_post_switch_armed()
+        })
+        .cloned()
+        .collect();
+
+    let mut armed = 0;
+    for c in hits {
+        c.clear_supersede_for_armed();
+        c.arm_post_switch(now);
+        pool().lock().unwrap_or_else(|e| e.into_inner()).remove(&c.meta.id);
+        armed += 1;
+    }
+    if armed > 0 {
+        tracing::info!("watchdog: post-switch retrans window armed for {armed} direct flow(s) of {domain}");
+    }
+    armed
+}
+
 /// One reaper pass: closes at most `cap` superseded flows and reports how many.
 ///
 /// The decision order is §10.3's, and it reads exactly three facts about the
@@ -1104,6 +1344,12 @@ pub fn reap_superseded(now: Instant, cap: usize) -> usize {
         // decided — the pool keeps no handle for a dead flow.
         if !alive.contains(&entry.id) || entry.control.cancel_issued() {
             gone.push(entry.id);
+            continue;
+        }
+        // §3.2: a flow under a post-switch window is left in the pool, clocks
+        // intact: the 20 s verdict decides its close, and a window that ends
+        // without growth puts it back on this clock on the next scan.
+        if entry.control.is_post_switch_armed() {
             continue;
         }
         // Step 2: application payload in either direction restarts the silence
@@ -1188,6 +1434,12 @@ pub fn sweep_latched(now: Instant, cap: usize) -> usize {
     let mut victims: Vec<Arc<FlowControl>> = Vec::new();
     for c in flows {
         if pooled.contains(&c.meta.id) {
+            continue;
+        }
+        // §3.2: the post-switch window owns this flow's close, so the residency
+        // bound never takes it — including a flow that is resting because a
+        // probe found no new path.
+        if c.is_post_switch_armed() {
             continue;
         }
         let g = c.grace();
@@ -1300,6 +1552,7 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetInten
     if matches!(
         trigger,
         Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall
+            | Trigger::RetransDetected | Trigger::RetransAfterSwitch
     ) && meta.via == "node"
     {
         return ResetIntent::Node(ResetScope::Node {
@@ -1326,6 +1579,13 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetInten
         // pin and ask for an alternative.
         Trigger::NoResponse => ResetIntent::NoResponse(scope, identity),
         Trigger::RetransStall => ResetIntent::NoResponsePeer(scope, meta.peer, identity),
+        // §3.2: the retrans rule asks for its own pass — the pre-switch address
+        // check and the 20 s verdict — rather than this trio's quarantine-and-
+        // close. Only a direct-origin flow reaches here: a flow sitting on a
+        // node was answered for above.
+        Trigger::RetransDetected | Trigger::RetransAfterSwitch => {
+            ResetIntent::SmartRetrans(scope, meta.peer, identity)
+        }
         _ if matches!(scope, ResetScope::Smart { .. }) => ResetIntent::Smart(scope, identity),
         _ => ResetIntent::Target(scope, identity),
     }
@@ -1407,10 +1667,18 @@ where
                 // sweep can reach a flow's payload instants through this mirror
                 // and nothing else.
                 control.note_payload_at(client_at.max(upstream_at));
+                // §3.2 step 4: a verified commit may have handed this flow a
+                // post-switch window since the last tick. The handoff carries the
+                // commit instant, and the baseline is the counter the flow was
+                // carrying when the round started — what the last readable sample
+                // reported.
+                if let Some(at) = control.take_post_switch() {
+                    watchdog.arm_after_switch_at(at, now, watchdog.last_sample().map(|s| s.bytes_retrans));
+                }
                 // B is payload-only, not sample-based: it is checked every tick,
                 // whatever the sample says. A socket whose TCP_INFO cannot be read
                 // (or whose RttUs is 0) still owes the client an answer.
-                let b = watchdog.check_no_response(now);
+                let b = watchdog.no_response_for(now);
                 let mut trigger = b;
                 match source.sample(socket) {
                     Ok(sample) => {
@@ -1429,7 +1697,28 @@ where
                     // answer, and that answer starts `true`: this loop only exists
                     // once a socket is connected, so an unreadable leg still owes
                     // the client an answer and stays closable.
-                    Err(_) => {}
+                    Err(_) => {
+                        let t = watchdog.observe_unreadable(now);
+                        if b == Trigger::None {
+                            trigger = t;
+                        }
+                    }
+                }
+                // The window's clock is the watchdog's: it ends on the sample
+                // that passes 20 s, and the flow's armed state goes with it, so
+                // the pool and the sweeps own the flow again.
+                if !watchdog.after_switch_open() {
+                    control.clear_post_switch_window();
+                }
+                if trigger == Trigger::RetransAfterSwitch {
+                    // §3.2 step 5: the counter grew inside the window a verified
+                    // switch opened, so this flow is closed on the tick that saw
+                    // it. There is no round to ask for: the route already moved,
+                    // and this is the flow that did not survive the move. The
+                    // window's armed state was cleared with the window above.
+                    control.mark_breach(Trigger::RetransAfterSwitch);
+                    control.cancel();
+                    return CopyOutcome::Stopped(Trigger::RetransAfterSwitch);
                 }
                 if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall) {
                     // A breached flow stops counting as healthy straight away,
@@ -1773,7 +2062,9 @@ mod tests {
     #[test]
     fn retransmission_without_upstream_progress_is_a_stall() {
         let t0 = Instant::now();
-        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        // §3.2 step 7: this half-dead criterion is a non-smart criterion now —
+        // a monitored domain's direct flow is judged on the retrans delta.
+        let mut w = Watchdog::new(Mode::IpDirect, 500, t0);
         w.note_app_bytes(10, 10, Some(t0), Some(t0));
         let first = TcpSample {
             state: 4,
@@ -2825,7 +3116,9 @@ mod tests {
         // back, and B has to believe the application counters.
         let t0 = Instant::now();
         let asked = t0 - Duration::from_secs(61);
-        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        // B with a readable sample is the criterion of a flow the retrans rule
+        // does not cover (§3.2 step 7), so this leg is watched as IP-only.
+        let mut w = Watchdog::new(Mode::IpDirect, 500, t0);
 
         let (client, _client_peer) = tokio::io::duplex(4096);
         let (mut upstream, mut upstream_peer) = tokio::io::duplex(4096);
@@ -2889,7 +3182,9 @@ mod tests {
         // through the counter blames nothing.
         let t0 = Instant::now();
         let asked = t0 - Duration::from_secs(61);
-        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        // Same reason as the handshake cell: B against a readable sample is the
+        // IP-only criterion (§3.2 step 7).
+        let mut w = Watchdog::new(Mode::IpDirect, 500, t0);
 
         let (client, _client_peer) = tokio::io::duplex(4096);
         let (mut upstream, mut upstream_peer) = tokio::io::duplex(4096);
@@ -3911,7 +4206,9 @@ mod tests {
         // the same flow is silence (§14.5's second row).
         let t0 = Instant::now();
         let stuck = sample(10_000, 8192, 100, 200);
-        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0 - Duration::from_secs(120));
+        // C is the old criterion this cell exercises, so the flow is watched as
+        // an IP-only direct flow: a smart direct flow no longer stalls on C (§3.2).
+        let mut w = Watchdog::new(Mode::IpDirect, 500, t0 - Duration::from_secs(120));
         w.observe(&stuck, t0 - Duration::from_secs(120));
         w.observe(&stuck, t0 - Duration::from_secs(60));
 
@@ -3954,6 +4251,237 @@ mod tests {
         assert_eq!(w.observe(&stuck, t0 + Duration::from_secs(60)), Trigger::NoResponse);
         let s = w.last_sample().expect("the sample is kept for the caller");
         assert_eq!((s.rtt_us, s.bytes_in_flight, s.bytes_retrans), (12_345, 8192, 77));
+    }
+
+    // ---- §3.2: the 20 s retrans rule for a monitored domain's direct flows ----
+
+    /// A readable sample carrying `bytes_retrans == r`.
+    fn rs(r: u64) -> TcpSample {
+        TcpSample { state: 4, rtt_us: 1_000, bytes_in_flight: 0, bytes_retrans: r,
+            timeout_episodes: Some(0), bytes_in: 100, bytes_out: 100 }
+    }
+
+    #[test]
+    fn retrans_detected_only_on_delta() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        assert_eq!(w.observe(&rs(100), t0), Trigger::RetransDetected); // first sample > 0 triggers once
+        assert_eq!(w.observe(&rs(100), t0 + Duration::from_secs(1)), Trigger::None); // flat: no trigger
+        assert_eq!(w.observe(&rs(200), t0 + Duration::from_secs(2)), Trigger::RetransDetected);
+        assert_eq!(w.observe(&rs(200), t0 + Duration::from_secs(3)), Trigger::None);
+    }
+
+    #[test]
+    fn retrans_detected_zero_first_sample_then_growth() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        assert_eq!(w.observe(&rs(0), t0), Trigger::None);
+        assert_eq!(w.observe(&rs(1), t0 + Duration::from_secs(1)), Trigger::RetransDetected);
+    }
+
+    #[test]
+    fn smart_direct_no_old_criteria() {
+        // §3.2 step 7: none of B/C/`RetransStall`/`RttSustained` is a slow-path
+        // verdict for a smart direct flow any more — the 20 s retrans rule is.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        w.note_app_bytes(10, 0, Some(t0), None);
+        let stuck = TcpSample { state: 4, rtt_us: 600_000, bytes_in_flight: 8192,
+            bytes_retrans: 0, timeout_episodes: Some(0), bytes_in: 100, bytes_out: 200 };
+        for s in [t0, t0 + Duration::from_secs(60), t0 + Duration::from_secs(120)] {
+            assert_eq!(w.observe(&stuck, s), Trigger::None);
+        }
+    }
+
+    #[test]
+    fn after_switch_growth_closes_immediately_and_no_growth_clears() {
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        w.observe(&rs(100), t0);
+        w.arm_after_switch_at(t0, t0, Some(100));
+        assert_eq!(w.observe(&rs(101), t0 + Duration::from_secs(3)), Trigger::RetransAfterSwitch);
+        let mut w2 = Watchdog::new(Mode::SmartDirect, 500, t0);
+        w2.observe(&rs(100), t0);
+        w2.arm_after_switch_at(t0, t0, Some(100));
+        assert_eq!(w2.observe(&rs(100), t0 + Duration::from_secs(25)), Trigger::None);
+        assert!(!w2.after_switch_open());
+    }
+
+    #[test]
+    fn a_flat_sample_inside_the_window_never_falls_back_to_retrans_detected() {
+        // The counter is cumulative, so the pre-switch value is still sitting in
+        // it: a sample inside the window is judged **only** against the baseline.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        w.observe(&rs(100), t0);
+        w.arm_after_switch_at(t0, t0, Some(100));
+        for s in [1, 5, 10, 15] {
+            assert_eq!(w.observe(&rs(100), t0 + Duration::from_secs(s)), Trigger::None, "second {s}");
+            assert!(w.after_switch_open(), "the window is still open at second {s}");
+        }
+        assert_eq!(w.observe(&rs(0), t0 + Duration::from_secs(19)), Trigger::None, "a reset counter is not growth");
+        assert_eq!(w.observe(&rs(100), t0 + Duration::from_secs(20)), Trigger::None, "the window ends at 20 s");
+        assert!(!w.after_switch_open());
+        // Out of the window the delta rule is back on its own terms.
+        assert_eq!(w.observe(&rs(140), t0 + Duration::from_secs(21)), Trigger::RetransDetected);
+    }
+
+    #[test]
+    fn retrans_growth_asks_the_retrans_arm_and_a_node_flow_never_does() {
+        let meta = smart_meta("retrans-intent.example");
+        assert_eq!(
+            reset_intent(&meta, Trigger::RetransDetected, 2_000),
+            ResetIntent::SmartRetrans(
+                ResetScope::Smart {
+                    domain: "retrans-intent.example".into(),
+                    profile: "A".into(),
+                    route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 },
+                },
+                None,
+                ProbeIdentity { intent_at: 2_000, ..meta.identity.clone() },
+            ),
+        );
+        let node = node_meta(9041, "hk");
+        for trigger in [Trigger::RetransDetected, Trigger::RetransAfterSwitch] {
+            assert!(
+                matches!(reset_intent(&node, trigger, 1), ResetIntent::Node(..)),
+                "a flow sitting on a node keeps the node arm for {trigger:?}",
+            );
+        }
+    }
+
+    /// A source whose cumulative retransmit counter steps up from call `after`.
+    struct SteppingSource {
+        base: TcpSample,
+        after: u64,
+        calls: AtomicU64,
+    }
+
+    impl TcpInfoSource for SteppingSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut s = self.base;
+            if n >= self.after {
+                s.bytes_retrans = self.base.bytes_retrans + 50;
+            }
+            Ok(s)
+        }
+    }
+
+    #[tokio::test]
+    async fn post_switch_growth_stops_the_copy_at_once() {
+        // §3.2 step 5: the handoff the commit left behind becomes the watchdog's
+        // window on the next tick, and growth over the baseline closes the flow
+        // on the very tick that sees it — no probe, no gate, no pool.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta("retrans-after-switch.example"));
+        control.arm_post_switch(t0);
+        let source = SteppingSource {
+            base: sample(10_000, 0, 100, 100),
+            after: 2,
+            calls: AtomicU64::new(0),
+        };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        let outcome = tokio::time::timeout(Duration::from_millis(4_000), copy)
+            .await
+            .expect("the post-switch growth must stop the copy at once");
+        match outcome {
+            CopyOutcome::Stopped(Trigger::RetransAfterSwitch) => {}
+            other => panic!("the stop must carry the post-switch verdict, got {other:?}"),
+        }
+        assert!(control.cancel_issued(), "the verdict closes the flow itself");
+        assert_eq!(control.last_trigger(), Some(Trigger::RetransAfterSwitch));
+        assert!(!control.is_post_switch_armed(), "a closed flow leaves no window behind");
+    }
+
+    #[test]
+    fn armed_flow_skipped_by_pool_and_sweep() {
+        // §2.7 + §3.2: the pool, the reaper and the residency sweep all step aside
+        // while a post-switch window owns the flow's close.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        // One clock reading for the whole cell: a sweeping instant later than this
+        // would reach across the registry into flows other cells are holding open.
+        let t0 = Instant::now();
+        let domain = "retrans-armed.example";
+        let (g_hold, hold) = register_flow(pool_meta(domain, "direct", 7));
+        assert_eq!(
+            pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0),
+            1,
+            "before a window exists, the stale direct flow is pooled",
+        );
+
+        hold.arm_post_switch(t0);
+        assert!(hold.is_post_switch_armed());
+        assert_eq!(hold.take_post_switch(), Some(t0), "the handoff carries the commit instant");
+        assert!(hold.is_post_switch_armed(), "taking the handoff does not end the window");
+        assert_eq!(hold.take_post_switch(), None, "the handoff is consumed once");
+        assert_eq!(
+            pool_superseded("A", domain, 11, published_route(), SupersedeReason::Failure, t0),
+            0,
+            "an armed flow is never pooled again",
+        );
+        assert_eq!(
+            reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1_000), RESET_CAP),
+            0,
+            "the silence reaper leaves the armed flow alone inside its window",
+        );
+        assert!(!hold.cancel_issued());
+
+        // The same old mark on an armed flow and on an unarmed one: the residency
+        // bound has run out for both, and only the unarmed one is taken.
+        let mark301 = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        hold.mark_superseded(SupersedeReason::Failure, mark301);
+        let (g_due, due) = register_flow(pool_meta("retrans-armed-due.example", "direct", 7));
+        due.mark_superseded(SupersedeReason::Failure, mark301);
+        assert!(sweep_latched(t0, RESET_CAP) >= 1, "a 301 s mark is due for the sweep");
+        assert!(due.cancel_issued(), "the unarmed flow is swept");
+        assert!(!hold.cancel_issued(), "the armed flow is skipped by the residency sweep");
+
+        hold.clear_post_switch_window();
+        assert!(!hold.is_post_switch_armed(), "the copy loop clears the window when it ends");
+        assert_eq!(
+            reap_superseded(t0 + Duration::from_millis(SUPERSEDED_GRACE_MS + 1_000), RESET_CAP),
+            1,
+            "the same entry is a reaper candidate again once the window is over",
+        );
+        assert!(hold.cancel_issued());
+        drop((g_hold, g_due));
+
+        // The commit point's own entry point: arm the flows the move left behind,
+        // take them out of the pool, and clear the mark the pool stamped.
+        let (g_stale, stale) = register_flow(pool_meta(domain, "direct", 7));
+        let (g_current, current) = register_flow(pool_meta(domain, "direct", 9));
+        let (g_node, _node) = register_flow(pool_meta(domain, "node", 7));
+        let (g_other, other) = register_flow(pool_meta("retrans-armed-other.example", "direct", 7));
+        assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), 1);
+        assert!(pool_entry(stale.meta.id).is_some());
+        assert_eq!(
+            arm_after_switch("A", domain, 9, published_route(), t0),
+            1,
+            "only this domain's stale direct flows of the published commit",
+        );
+        assert!(stale.is_post_switch_armed());
+        for c in [&current, &other] {
+            assert!(
+                !c.is_post_switch_armed(),
+                "via={} rev={} domain={:?} is outside the arming rule",
+                c.meta.via, c.meta.identity.selection_rev, c.meta.domain,
+            );
+        }
+        assert_eq!(stale.take_post_switch(), Some(t0));
+        assert!(!stale.grace().marked(), "the 20 s verdict owns the flow, not the old mark");
+        assert!(pool_entry(stale.meta.id).is_none(), "arming takes the flow out of the pool");
+        assert_eq!(arm_after_switch("A", domain, 9, published_route(), t0), 0, "a second commit does not re-arm it twice");
+        assert_eq!(stale.take_post_switch(), None, "one handoff per window");
+        drain_superseded_pool();
+        drop((g_stale, g_current, g_node, g_other));
     }
 
     // ---- Task 12: the superseded pool and the 1 s reaper (§10.3) ----
@@ -4738,6 +5266,18 @@ mod no_registry {
         _rev_new: u64,
         _published: RouteId,
         _reason: SupersedeReason,
+        _now: Instant,
+    ) -> usize {
+        0
+    }
+
+    /// A commit on this platform retires no flows, so there is none to watch
+    /// after a switch either.
+    pub fn arm_after_switch(
+        _profile: &str,
+        _domain: &str,
+        _rev_new: u64,
+        _published: RouteId,
         _now: Instant,
     ) -> usize {
         0

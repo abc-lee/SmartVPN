@@ -4560,6 +4560,15 @@ async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watc
             }
             run_no_response_pass(gate, &scope, peer, &identity).await;
         }
+        // §3.2: the retrans verdict of a monitored domain's direct flow carries
+        // the same evidence as a no-response peer breach — its own scope plus the
+        // peer it actually dialled — so it is served by the same probe-first pass.
+        sv_net::watchdog::ResetIntent::SmartRetrans(scope, peer, identity) => {
+            if abandon_if_identity_moved(&identity) {
+                return;
+            }
+            run_no_response_pass(gate, &scope, peer, &identity).await;
+        }
         sv_net::watchdog::ResetIntent::Target(scope, identity) => {
             target_stall(&scope, &identity);
         }
@@ -4575,6 +4584,7 @@ fn intent_label(intent: &sv_net::watchdog::ResetIntent) -> String {
         sv_net::watchdog::ResetIntent::Smart(scope, _) => ("smart", scope),
         sv_net::watchdog::ResetIntent::NoResponse(scope, _) => ("no-response", scope),
         sv_net::watchdog::ResetIntent::NoResponsePeer(scope, _, _) => ("no-response", scope),
+        sv_net::watchdog::ResetIntent::SmartRetrans(scope, _, _) => ("retrans", scope),
         sv_net::watchdog::ResetIntent::Target(scope, _) => ("target", scope),
     };
     match scope_domain(scope) {
