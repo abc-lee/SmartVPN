@@ -1857,7 +1857,6 @@ const fmtLat=n=>n==null?"—":Math.round(n)+"ms";
 function outletStateText(sg){
   if(!sg)return "等待引擎快照…";
   if(sg.selected)return "生效（新连接） "+shortName(sg.selected);
-  if(sg.next_to_try)return "无可用节点 · 将先试 "+shortName(sg.next_to_try)+"（未生效）";
   return "无可用节点";
 }
 function ccTags(){
@@ -1872,6 +1871,7 @@ function stateTag(r){
   if(r.state==="slow")return " · 超阈值";
   if(r.state==="unverified")return " · 未测";
   if(r.state==="parked")return " · 冷却";
+  if(r.state==="penalized")return " · 惩罚";
   if(r.state==="dead")return " · 失败";
   return "";
 }
@@ -1911,7 +1911,7 @@ function renderOutlet(){
         <input class="maxms" type="number" min="50" step="50" data-act="maxms" data-ng="${ng.i}"
                value="${esc(String(Math.max(50,ng.maxMs||500)))}" title="与不通同待遇：超过阈值的节点排在可用节点之后，不会被选为当前（最低 50）"> ms</div>
       ${warns.length?`<div class="prio"><span class="mini" style="color:var(--di)">${esc(warns.join("；"))}</span></div>`:""}
-      ${rows.map(r=>`<div class="nrow ${r.name===sg.selected?"eff":""}${r.name===sg.next_to_try&&!sg.selected?" start":""}" data-n="${esc(r.name)}" data-state="${r.state}">
+      ${rows.map(r=>`<div class="nrow ${r.name===sg.selected?"eff":""}" data-n="${esc(r.name)}" data-state="${r.state}">
           <span class="nm"><i class="dot ${r.usable?"":"dead"}"></i><span>${esc(r.name)}</span>
             <span class="bl">${r.multiplier}x${stateTag(r)}</span></span>
           <span class="lat"><span data-lat="${esc(r.name)}">${fmtLat(r.latency_ms)}</span></span></div>`).join("")
