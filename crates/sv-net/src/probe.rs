@@ -1265,6 +1265,140 @@ fn requeue_prompt(domain: String) {
         .insert(domain);
 }
 
+/// Failure requests coalesce here, keyed `profile\0domain`. They are kept apart
+/// from [`PENDING`] and [`PROMPT`]: a flow's failure is neither a passive streak
+/// nor a user config change, and it is the only thing allowed to ask for a
+/// throttled round. `profile` belongs in the key because the same domain name can
+/// exist in two groups with different intervals and different states.
+static FAILURE_REQ: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// When the failure channel last accepted a request for one row. The row's own
+/// minimum gap is measured from this, so repeated failures on a dead route merge
+/// into one round.
+static FAILURE_LAST_MS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// When a round last started for one domain, whichever channel started it. Both
+/// `request_failure` and the drain measure against this, so a prompt or timed
+/// round already under way answers a failure instead of a second round racing it.
+static LAST_ROUND_MS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// Both failure maps are bounded: they only ever need the rows the live profiles
+/// manage, and a churning set of profiles must not grow them forever.
+const FAILURE_MAP_CAP: usize = 4096;
+
+/// A failure request names one row of one profile. The separator is `\u{0}`, which
+/// appears in neither a profile name nor a domain, so the split is unambiguous.
+fn failure_key(profile: &str, domain: &str) -> String {
+    format!("{profile}\u{0}{domain}")
+}
+
+fn failure_requests() -> &'static Mutex<HashSet<String>> {
+    FAILURE_REQ.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn failure_last_ms() -> &'static Mutex<HashMap<String, u64>> {
+    FAILURE_LAST_MS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_round_ms() -> &'static Mutex<HashMap<String, u64>> {
+    LAST_ROUND_MS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_failures() -> Vec<String> {
+    let mut set = failure_requests().lock().unwrap_or_else(|e| e.into_inner());
+    set.drain().collect()
+}
+
+fn requeue_failure(key: &str) {
+    failure_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string());
+}
+
+/// The instant a round last started for `domain`; `0` when none has. Written by
+/// [`note_round_start`], so it is the shared floor every channel measures against.
+fn last_round_at(domain: &str) -> u64 {
+    last_round_ms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(domain)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Books one round start: the clock that says when this domain was last measured,
+/// and the queued failure request that start answers. Every channel calls it, so a
+/// failure can never queue a second round behind one the prompt, passive or timed
+/// path already started for the same domain.
+fn note_round_start(profile: &str, domain: &str, now: u64) {
+    {
+        let mut rounds = last_round_ms().lock().unwrap_or_else(|e| e.into_inner());
+        if rounds.len() >= FAILURE_MAP_CAP {
+            rounds.clear();
+        }
+        rounds.insert(domain.to_string(), now);
+    }
+    failure_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&failure_key(profile, domain));
+}
+
+/// Drains failure requests for this tick. A domain already in flight is **dropped**,
+/// not requeued: the running round is that failure's answer, and queueing another
+/// one behind it is exactly the loop that turned every failed dial into a new
+/// round. A tick with no free slot keeps the request, because that failure still
+/// has no answer.
+///
+/// The row is revalidated here — a reload or a profile switch can move it between
+/// the request and the drain — and its gap is re-checked, since a round another
+/// channel started in the meantime answers it too.
+///
+/// Every round handed back is marked [`RoundOrigin::Retrans`]: that is the only
+/// origin whose verified commit may arm the post-switch retrans check (spec §3.2
+/// steps 4-5), so the origin is decided here, where the channel is known, and rides
+/// with the round.
+fn drain_failures(
+    profile: &str,
+    snapshot: &Smart,
+    in_flight: &HashSet<String>,
+    slots: &mut usize,
+    now: u64,
+) -> Vec<(String, RoundOrigin)> {
+    let mut ready = Vec::new();
+    for key in take_failures() {
+        let Some((req_profile, domain)) = key.split_once('\u{0}') else {
+            continue;
+        };
+        if req_profile != profile {
+            // The engine owns another group now: the flows that failed went away
+            // with the old profile, so their request names nothing to probe.
+            continue;
+        }
+        if in_flight.contains(domain) {
+            tracing::debug!("smart probe: failure on {domain} answered by the running round");
+            continue;
+        }
+        if *slots == 0 {
+            tracing::debug!("smart probe: failure request for {domain} waits for a slot");
+            requeue_failure(&key);
+            continue;
+        }
+        let Some(entry) = snapshot.domains.iter().find(|entry| entry.domain == domain) else {
+            continue;
+        };
+        if entry.state == sv_smart::State::Tunnel || !probing_enabled(entry) {
+            continue;
+        }
+        if now.saturating_sub(last_round_at(domain)) < min_gap_ms(entry.retry_interval_s()) {
+            tracing::debug!("smart probe: failure request for {domain} inside the probe gap");
+            continue;
+        }
+        *slots -= 1;
+        tracing::info!("smart probe: failure -> probing {domain}");
+        ready.push((domain.to_string(), RoundOrigin::Retrans));
+    }
+    ready
+}
+
 /// Drains prompt requests for this tick. A domain already in flight (or one
 /// with no free slot) is put back for the next tick rather than dropped. The
 /// prompt path never consults [`TriggerGate`]: a user change is not a passive
@@ -1385,6 +1519,76 @@ pub fn request_prompt(domain: &str) {
     imp::wake();
 }
 
+/// Asks the scheduler for one probe of `domain` because the route a live flow was
+/// using just failed (spec §3.2 step 2). This is the **failure channel**, and the
+/// only one the failure paths may use — [`crate::decision::note_direct_dial_failure`]
+/// and the reset pass's reprobe both go through it.
+///
+/// It exists because the failure paths used to call [`request_prompt`], which
+/// deliberately bypasses every rate limit; with a dead route every new dial and
+/// every reset pass asked for another round, and the domain was measured over and
+/// over. What this channel does instead:
+///
+/// - it refuses a row the live snapshot does not have under `profile` (a row of
+///   another group is not this engine's to probe), a row in
+///   [`sv_smart::State::Tunnel`] — once the row is on the tunnel this rule stops, and
+///   its 60 s direct re-measurement stays the timed schedule's job — and a row that
+///   selected no address family ([`probing_enabled`], nothing to measure);
+/// - it refuses a request inside the row's own [`min_gap_ms`] window, measured both
+///   from the last accepted failure request for that row and from the last round
+///   that started for that domain, whichever is later;
+/// - it only records and wakes, like the other two channels: it never resolves,
+///   dials or waits, and it opens no round slot.
+///
+/// Returns whether the request was queued, so a caller can log the difference
+/// between a failure that asked for a new measurement and one the window already
+/// covers.
+pub fn request_failure(profile: &str, domain: &str) -> bool {
+    if profile.is_empty() || domain.is_empty() {
+        return false;
+    }
+    let routing = crate::routing_snapshot();
+    if routing.profile != profile {
+        return false;
+    }
+    let Some(row) = routing
+        .smart
+        .domains
+        .iter()
+        .find(|entry| entry.domain.as_str() == domain)
+    else {
+        return false;
+    };
+    if row.state == sv_smart::State::Tunnel || !probing_enabled(row) {
+        return false;
+    }
+    let gap = min_gap_ms(row.retry_interval_s());
+    let now = now_ms();
+    // The shared round clock is read before this channel's own stamp is taken:
+    // a round that started after the last failure request is what usually refuses
+    // the next one.
+    if now.saturating_sub(last_round_at(domain)) < gap {
+        return false;
+    }
+    let key = failure_key(profile, domain);
+    {
+        let mut last_failure = failure_last_ms().lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_sub(*last_failure.get(&key).unwrap_or(&0)) < gap {
+            return false;
+        }
+        if last_failure.len() >= FAILURE_MAP_CAP {
+            last_failure.clear();
+        }
+        last_failure.insert(key.clone(), now);
+    }
+    failure_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+    imp::wake();
+    true
+}
+
 // ---- The round outcome, one slot per domain (design §14.2) ----
 
 /// How long a published round outcome stays a usable answer. The same 90 s as
@@ -1478,6 +1682,20 @@ impl TunnelVerdict {
     }
 }
 
+/// Why one round was started. Fixed at the round's opening and never rewritten:
+/// the commit point in `evaluate` decides what a verified commit may do to the
+/// flows on the old route from this alone (spec §3.2), so a round that only a
+/// failure asked for can never be confused with a scheduled or user-prompted one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundOrigin {
+    /// A timed, passive or user-prompted round: nothing about it says the route in
+    /// use just failed.
+    Normal,
+    /// A round asked for by [`request_failure`] — the route a live flow just failed
+    /// on. Only this origin licenses the post-switch retrans check.
+    Retrans,
+}
+
 /// What a round decided about one domain (§14.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -1505,6 +1723,10 @@ pub struct RoundOutcome {
     /// owns it, and a publication can say whether it comes from that round or
     /// from one a newer round has already replaced.
     pub round_gen: u64,
+    /// Why the round that owns this slot was started, stamped by [`begin_round`]
+    /// and never rewritten: [`join_round`] joins the running round without
+    /// restamping it. See [`RoundOrigin`].
+    pub origin: RoundOrigin,
     /// The §7 receipt rev; `0` while nothing committed.
     pub validated_rev: u64,
     /// The flow ids that emitted an intent for this round: §14.3's coverage.
@@ -1518,9 +1740,10 @@ pub struct RoundOutcome {
 }
 
 /// What a round carries with it so a later publication can be recognised as
-/// that round's (§14.2). The pair is the round's identity: the owner token
-/// decides *who* may write the slot, the opening rev is the stamp the slot gets
-/// if the entry was reclaimed while the round was running.
+/// that round's (§14.2). The generation and rev are the round's identity; the
+/// origin is the reason the round exists, fixed when it opened. The opening rev
+/// is the stamp the slot gets if the entry was reclaimed while the round was
+/// running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoundToken {
     /// The generation [`begin_round`] issued for `(profile, domain)`. Nothing
@@ -1529,6 +1752,11 @@ pub struct RoundToken {
     pub gen: u64,
     /// The `selection_rev` that round opened against.
     pub base_rev: u64,
+    /// Why that round was opened, copied from the slot it came from. It rides
+    /// with the token so the round itself — not whatever channel happens to be
+    /// draining when the verdict lands — says what it was for: this is what
+    /// `evaluate` reads at the commit point, and what a recreated slot gets back.
+    pub origin: RoundOrigin,
 }
 
 impl RoundOutcome {
@@ -1543,7 +1771,7 @@ impl RoundOutcome {
     /// The token of the round this slot belongs to — what the scheduler carries
     /// from [`begin_round`] to [`publish_round_outcome`].
     pub fn token(&self) -> RoundToken {
-        RoundToken { gen: self.round_gen, base_rev: self.base_rev }
+        RoundToken { gen: self.round_gen, base_rev: self.base_rev, origin: self.origin }
     }
 }
 
@@ -1696,12 +1924,14 @@ pub fn round_outcome(profile: &str, domain: &str) -> Option<RoundOutcome> {
 }
 
 /// §14.2: a round is starting for this domain. The slot is opened, or rewritten
-/// **in place** — `base_rev`, `round_gen`, `validated_rev`, `outcome` and `at_ms`
-/// all move, the join set stays, because an id whose recorded route no longer
-/// matches the new `base_rev` is uncovered by §14.3's rule rather than by being
-/// forgotten. This is the **only** entry point that advances the owner token
-/// ([`RoundOutcome::round_gen`]), and the token it issues is what the scheduler
-/// carries to [`publish_round_outcome`] as this round's identity.
+/// **in place** — `base_rev`, `round_gen`, `origin`, `validated_rev`, `outcome`
+/// and `at_ms` all move, the join set stays, because an id whose recorded route
+/// no longer matches the new `base_rev` is uncovered by §14.3's rule rather than
+/// by being forgotten. This is the **only** entry point that advances the owner
+/// token ([`RoundOutcome::round_gen`]) and the only one that decides
+/// [`RoundOrigin`]: the channel that starts the round names it here, and every
+/// later entry point keeps whatever it stamped. The token it issues is what the
+/// scheduler carries to [`publish_round_outcome`] as this round's identity.
 ///
 /// That preservation is conditional on the slot still being there: the reclaim pass
 /// runs first and exempts nothing, this key included, so a slot it may take — a
@@ -1717,7 +1947,7 @@ pub fn round_outcome(profile: &str, domain: &str) -> Option<RoundOutcome> {
 /// `base_rev` from the live row, so it cannot run inside
 /// [`crate::routing::update_smart`]'s write region. Task 13's round start calls
 /// it from the scheduler, outside that region.
-pub fn begin_round(profile: &str, domain: &str) -> Option<RoundOutcome> {
+pub fn begin_round(profile: &str, domain: &str, origin: RoundOrigin) -> Option<RoundOutcome> {
     if domain.is_empty() {
         return None;
     }
@@ -1739,6 +1969,7 @@ pub fn begin_round(profile: &str, domain: &str) -> Option<RoundOutcome> {
         .or_insert_with(|| RoundOutcome {
             base_rev,
             round_gen: gen,
+            origin,
             validated_rev: 0,
             join_set: std::collections::HashSet::new(),
             outcome: None,
@@ -1746,6 +1977,7 @@ pub fn begin_round(profile: &str, domain: &str) -> Option<RoundOutcome> {
         });
     slot.base_rev = base_rev;
     slot.round_gen = gen;
+    slot.origin = origin;
     slot.validated_rev = 0;
     slot.outcome = None;
     slot.at_ms = now;
@@ -1792,6 +2024,10 @@ pub fn join_round(profile: &str, domain: &str, flow_id: u64) -> Option<RoundOutc
         .or_insert_with(|| RoundOutcome {
             base_rev,
             round_gen: gen,
+            // A slot a join reopens has no channel of its own to name: only
+            // [`begin_round`] decides an origin, so an inherited-open slot stays
+            // `Normal` until the round that owns it says otherwise.
+            origin: RoundOrigin::Normal,
             validated_rev: 0,
             join_set: std::collections::HashSet::new(),
             outcome: None,
@@ -1884,6 +2120,10 @@ pub fn publish_round_outcome(
             .or_insert_with(|| RoundOutcome {
                 base_rev: token.base_rev,
                 round_gen: token.gen,
+                // The recreate is this round's slot, so it carries this round's
+                // reason too: the verdict a late `Retrans` round publishes must
+                // still be recognisable as a failure's answer.
+                origin: token.origin,
                 validated_rev: 0,
                 join_set: std::collections::HashSet::new(),
                 outcome: None,
@@ -2074,6 +2314,51 @@ pub(crate) fn clear_prompt(domain: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(domain);
+}
+
+#[cfg(test)]
+pub(crate) fn failure_count(profile: &str, domain: &str) -> usize {
+    usize::from(
+        failure_requests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&failure_key(profile, domain)),
+    )
+}
+
+/// Takes a queued failure request and both stamps it is measured against for one
+/// row, so a test starts from a clean slate rather than from whatever the previous
+/// one left inside the gap.
+#[cfg(test)]
+pub(crate) fn clear_failure(profile: &str, domain: &str) {
+    let key = failure_key(profile, domain);
+    failure_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    failure_last_ms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    last_round_ms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(domain);
+}
+
+/// Moves both clocks a failure request is measured against to `at_ms`: the fake
+/// instant of a round and a failure request far enough back that the row's own
+/// gap has passed. Real time never waits for a test.
+#[cfg(test)]
+pub(crate) fn seed_failure_clocks(profile: &str, domain: &str, at_ms: u64) {
+    failure_last_ms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(failure_key(profile, domain), at_ms);
+    last_round_ms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(domain.to_string(), at_ms);
 }
 
 /// Prompt-channel tests (including the ones in `smart`) share the process-wide
@@ -2410,6 +2695,33 @@ mod imp {
                     &path,
                     round,
                     now,
+                    RoundOrigin::Normal,
+                    &mut jobs,
+                    &mut in_flight,
+                );
+            }
+
+            // Failure requests next, and only they start `Retrans` rounds: a flow
+            // just failed on this row, so this is the round whose verified commit
+            // may arm the post-switch retrans check. Unlike a prompt, an in-flight
+            // domain means the request is answered, not requeued — that merge is
+            // what stops a dead route from probing in a loop.
+            for (domain, origin) in
+                drain_failures(&routing.profile, snapshot, &in_flight, &mut slots, now)
+            {
+                let Some(entry) = snapshot.domains.iter().find(|entry| entry.domain == domain)
+                else {
+                    continue;
+                };
+                round = round.wrapping_add(1);
+                schedule(
+                    entry,
+                    snapshot,
+                    &routing,
+                    &path,
+                    round,
+                    now,
+                    origin,
                     &mut jobs,
                     &mut in_flight,
                 );
@@ -2454,6 +2766,7 @@ mod imp {
                     &path,
                     round,
                     now,
+                    RoundOrigin::Normal,
                     &mut jobs,
                     &mut in_flight,
                 );
@@ -2461,9 +2774,9 @@ mod imp {
             }
 
             // The timed round last, and only its own gates apply to it: the
-            // prompt and passive paths above never consult the timed scheduler's
-            // due/flow gates, and `schedule` stays gate-free so a forced round
-            // still runs.
+            // failure, prompt and passive paths above never consult the timed
+            // scheduler's due/flow gates, and `schedule` stays gate-free so a
+            // forced round still runs.
             for entry in due_domains(snapshot, now, &in_flight, &last_probe, &mut slots) {
                 round = round.wrapping_add(1);
                 schedule(
@@ -2473,6 +2786,7 @@ mod imp {
                     &path,
                     round,
                     now,
+                    RoundOrigin::Normal,
                     &mut jobs,
                     &mut in_flight,
                 );
@@ -2500,9 +2814,31 @@ mod imp {
         path: &Path,
         round: u64,
         now: u64,
+        origin: RoundOrigin,
         jobs: &mut JoinSet<(String, u64, bool, bool)>,
         in_flight: &mut HashSet<String>,
     ) {
+        let (spec, jitter, token) = start_round(entry, snapshot, routing, round, now, origin);
+        // The row's own exit set: whether there is a tunnel for the round's tunnel
+        // leg to measure at all (§16).
+        let tunnel = entry.exit_set().tunnel;
+        in_flight.insert(entry.domain.clone());
+        jobs.spawn(evaluate(path.to_path_buf(), spec, jitter, token, tunnel));
+    }
+
+    /// Everything about opening one round except spawning the task: the spec it
+    /// measures with, its jitter, and the token it carries — including the
+    /// [`RoundOrigin`] this channel named, which is what `evaluate` reads at the
+    /// commit point. Split out from [`schedule`] so the round a drain starts can be
+    /// opened and inspected without launching a real probe.
+    pub(crate) fn start_round(
+        entry: &Domain,
+        snapshot: &Smart,
+        routing: &RoutingSnapshot,
+        round: u64,
+        now: u64,
+        origin: RoundOrigin,
+    ) -> (ProbeSpec, i32, Option<RoundToken>) {
         let seed = entry
             .domain
             .bytes()
@@ -2517,12 +2853,11 @@ mod imp {
         // inside `evaluate` so the slot exists — stamped at the live row's rev —
         // before a flow can try to join it; and outside the routing write region,
         // because `begin_round` reads the published snapshot to do its stamping.
-        let round = begin_round(&spec.profile, &spec.domain).map(|slot| slot.token());
-        // The row's own exit set: whether there is a tunnel for the round's tunnel
-        // leg to measure at all (§16).
-        let tunnel = entry.exit_set().tunnel;
-        in_flight.insert(entry.domain.clone());
-        jobs.spawn(evaluate(path.to_path_buf(), spec, jitter, round, tunnel));
+        let round = begin_round(&spec.profile, &spec.domain, origin).map(|slot| slot.token());
+        // Whichever channel asked, this is the instant the domain was last measured
+        // from, and the queued failure request this round answers.
+        note_round_start(&spec.profile, &spec.domain, now);
+        (spec, jitter, round)
     }
 
     fn finish(
@@ -2581,6 +2916,10 @@ mod imp {
         round: Option<RoundToken>,
         tunnel: bool,
     ) -> (String, u64, bool, bool) {
+        // Why this round exists, fixed when the scheduler opened it and carried in
+        // its token. A round with no slot (`None`) measured a row that is already
+        // gone, so nothing it found can be one flow's answer.
+        let origin = round.map_or(RoundOrigin::Normal, |token| token.origin);
         let scope = probe_scope(&spec.families);
         let (v4, v6) = tokio::join!(
             async {
@@ -2752,6 +3091,7 @@ mod imp {
                 receipt.as_ref(),
                 &spec.profile,
                 &spec.domain,
+                origin,
                 &ev,
                 updated,
                 &(v4_probe, v6_probe),
@@ -3840,12 +4180,19 @@ mod imp {
     /// flows stay open to the application's own timeout, which is the
     /// explicitly-not-built state of design test 41.
     ///
+    /// `origin` is the committing round's reason, and it is what says which kind of
+    /// commit decision this is: only a [`RoundOrigin::Retrans`] round was asked for
+    /// because a live flow failed on the old route, so only its commit goes on to
+    /// the post-switch retrans check instead of deciding by silence alone (spec
+    /// §3.2 steps 4-5).
+    ///
     /// It performs no `ResetGate` operation at any entry count (§10.3 step 0).
     /// Returns the number of flows this commit pooled.
     pub(crate) fn pool_after_commit(
         receipt: Option<&CommitReceipt>,
         profile: &str,
         domain: &str,
+        origin: RoundOrigin,
         ev: &RetiredEvidence,
         updated: &Domain,
         probes: &(ProbeFamily, ProbeFamily),
@@ -3858,7 +4205,7 @@ mod imp {
         let n = crate::watchdog::pool_superseded(profile, domain, receipt.rev(), published, reason, now);
         if n > 0 {
             tracing::info!(
-                "smart probe: superseded {n} direct flow(s) on {domain} reason={} rev={}",
+                "smart probe: superseded {n} direct flow(s) on {domain} reason={} rev={} origin={origin:?}",
                 reason.label(),
                 receipt.rev(),
             );
@@ -5606,6 +5953,230 @@ mod tests {
             "the prompt drain never consults TriggerGate"
         );
         assert!(!gate.allow(name, 120_000), "the passive gate is untouched");
+    }
+
+    // ---- Task 3: the failure-only channel (spec §3.2 step 2) ----
+    //
+    // The prompt channel stays immediate because a user config change is not a
+    // failure. Every failure path moves to `request_failure`, which is bounded by
+    // the row's own [`min_gap_ms`] and merges a repeated failure into the round
+    // that is already running.
+
+    /// One failure asks for one probe: a second failure inside the row's minimum
+    /// gap is refused, and the gap is the row's (`retry_interval_s` → `min_gap_ms`),
+    /// not a constant.
+    #[test]
+    fn request_failure_is_throttled_by_min_gap() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = "fail-gap";
+        let fast = "fail-gap-60.example";
+        let slow = "fail-gap-600.example";
+        let mut model = Smart::default();
+        let mut fast_row = Domain::new(fast);
+        fast_row.interval_s = 60;
+        model.domains.push(fast_row);
+        model.domains.push(Domain::new(slow));
+        install(model, profile);
+        clear_failure(profile, fast);
+        clear_failure(profile, slow);
+
+        assert!(request_failure(profile, fast), "the first failure asks for a probe");
+        assert_eq!(failure_count(profile, fast), 1, "the request is queued");
+        assert!(
+            !request_failure(profile, fast),
+            "a second failure inside the row's 60 s gap is refused"
+        );
+        assert_eq!(failure_count(profile, fast), 1, "one round per failure window");
+
+        // The row's own interval sets its gap: 90% of 600 s, so the 60 s floor
+        // that lets the other row through does not let this one.
+        seed_failure_clocks(profile, slow, now_ms().saturating_sub(60_000));
+        assert!(
+            !request_failure(profile, slow),
+            "60 s is inside a 600 s row's gap"
+        );
+        seed_failure_clocks(profile, slow, now_ms().saturating_sub(min_gap_ms(600)));
+        assert!(request_failure(profile, slow), "at its own gap the row is accepted");
+
+        clear_failure(profile, fast);
+        clear_failure(profile, slow);
+    }
+
+    /// A row already on the tunnel is outside the retrans rule: its direct
+    /// re-measurement is the 60 s [`sv_smart::TUNNEL_RETRY_S`] schedule's job, so
+    /// the failure channel refuses it. So does a row this profile does not have.
+    #[test]
+    fn request_failure_refused_for_tunnel_row() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = "fail-tunnel";
+        let tunneled = "fail-tunnel.example";
+        let no_family = "fail-noexit.example";
+        let mut model = Smart::default();
+        let mut row = Domain::new(tunneled);
+        row.state = sv_smart::State::Tunnel;
+        row.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
+        model.domains.push(row);
+        let mut bare = Domain::new(no_family);
+        bare.exits = Some(sv_smart::Exits::new(vec![], false));
+        model.domains.push(bare);
+        install(model, profile);
+        clear_failure(profile, tunneled);
+
+        assert!(
+            !request_failure(profile, tunneled),
+            "a tunnel row gets no failure probe, even with a direct family selected"
+        );
+        assert_eq!(failure_count(profile, tunneled), 0, "and nothing is queued for it");
+        assert!(
+            !request_failure(profile, no_family),
+            "a row with no measured family has nothing to probe"
+        );
+        assert!(
+            !request_failure(profile, "fail-missing.example"),
+            "no live row, no request"
+        );
+        assert!(
+            !request_failure("fail-tunnel-other", tunneled),
+            "a row of another group is not this profile's"
+        );
+    }
+
+    /// A failure during a running round is answered by that round: the request is
+    /// dropped rather than requeued, so a churning bad route cannot queue a second
+    /// round behind the first. With no free slot the request is kept for the next
+    /// tick, like a prompt.
+    #[test]
+    fn request_failure_dropped_while_in_flight_not_requeued() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = "fail-inflight";
+        let name = "fail-inflight.example";
+        let mut model = Smart::default();
+        model.domains.push(Domain::new(name));
+        install(model, profile);
+        clear_failure(profile, name);
+        assert!(request_failure(profile, name));
+        assert_eq!(failure_count(profile, name), 1);
+
+        let in_flight: HashSet<String> = [name.to_string()].into_iter().collect();
+        let mut slots = CONCURRENCY;
+        assert!(
+            drain_failures(profile, &crate::routing_snapshot().smart, &in_flight, &mut slots, now_ms())
+                .is_empty(),
+            "the running round is this failure's answer"
+        );
+        assert_eq!(failure_count(profile, name), 0, "dropped, not queued again");
+        assert_eq!(slots, CONCURRENCY, "no slot was spent");
+
+        // No free slot is a different case: the failure still has no answer, so
+        // the request waits for the next tick.
+        requeue_failure(&failure_key(profile, name));
+        let mut no_slots = 0usize;
+        assert!(
+            drain_failures(profile, &crate::routing_snapshot().smart, &HashSet::new(), &mut no_slots, now_ms())
+                .is_empty()
+        );
+        assert_eq!(failure_count(profile, name), 1, "a full tick keeps it");
+
+        let mut slots = CONCURRENCY;
+        assert_eq!(
+            drain_failures(profile, &crate::routing_snapshot().smart, &HashSet::new(), &mut slots, now_ms()),
+            vec![(name.to_string(), RoundOrigin::Retrans)],
+            "the next free tick takes it"
+        );
+        assert_eq!(slots, CONCURRENCY - 1, "and pays for the slot");
+        assert_eq!(failure_count(profile, name), 0);
+    }
+
+    /// The origin is decided by the channel that started the round and carried with
+    /// it: the failure drain names `Retrans`, and the token the round hands
+    /// `evaluate` is what the commit point reads.
+    #[test]
+    fn failure_drain_passes_retrans_origin() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = "fail-origin";
+        let name = "fail-origin.example";
+        let mut model = Smart::default();
+        model.domains.push(Domain::new(name));
+        install(model, profile);
+        clear_failure(profile, name);
+        assert!(request_failure(profile, name));
+
+        let routing = crate::routing_snapshot();
+        let mut slots = CONCURRENCY;
+        let drained = drain_failures(profile, &routing.smart, &HashSet::new(), &mut slots, now_ms());
+        assert_eq!(
+            drained,
+            vec![(name.to_string(), RoundOrigin::Retrans)],
+            "the failure drain says what its rounds are for"
+        );
+
+        let entry = routing
+            .smart
+            .domains
+            .iter()
+            .find(|entry| entry.domain == name)
+            .expect("the installed row");
+        let now = now_ms();
+        let (_spec, _jitter, token) =
+            imp::start_round(entry, &routing.smart, &routing, 1, now, RoundOrigin::Retrans);
+        let token = token.expect("the live row opens a round");
+        assert_eq!(token.origin, RoundOrigin::Retrans, "evaluate receives that origin");
+        assert_eq!(
+            round_outcome(profile, name).expect("the round owns its slot").origin,
+            RoundOrigin::Retrans,
+            "and the slot names the same round"
+        );
+
+        // The control: the prompt, passive and timed channels carry Normal. A round
+        // any channel starts is also the answer to a failure that was waiting, so
+        // its queued request goes with it — one failure can never queue a second
+        // round behind a round that is already running.
+        requeue_failure(&failure_key(profile, name));
+        assert_eq!(failure_count(profile, name), 1, "a fresh failure waits for a round");
+        let (_spec, _jitter, normal) =
+            imp::start_round(entry, &routing.smart, &routing, 2, now, RoundOrigin::Normal);
+        assert_eq!(normal.expect("reopened round").origin, RoundOrigin::Normal);
+        assert_eq!(failure_count(profile, name), 0, "a round start clears the queued failure");
+
+        round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(profile.to_string(), name.to_string()));
+    }
+
+    /// A join joins the round that is already running: it never restamps why that
+    /// round started, and the origin only changes when a new round does.
+    #[test]
+    fn join_round_does_not_change_origin() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = "join-origin";
+        let name = "join-origin.example";
+        let mut model = Smart::default();
+        model.domains.push(Domain::new(name));
+        install(model, profile);
+        let key = (profile.to_string(), name.to_string());
+
+        let opened = begin_round(profile, name, RoundOrigin::Retrans).expect("the live row opens a slot");
+        assert_eq!(opened.origin, RoundOrigin::Retrans, "a failure round is marked as one");
+
+        let joined = join_round(profile, name, 77).expect("the running slot takes the joiner");
+        assert!(joined.join_set.contains(&77), "the join itself lands");
+        assert_eq!(joined.origin, RoundOrigin::Retrans, "a join never restamps the origin");
+        let again = join_round(profile, name, 78).expect("the second joiner joins the same round");
+        assert_eq!(again.origin, RoundOrigin::Retrans);
+
+        let reopened = begin_round(profile, name, RoundOrigin::Normal).expect("a new round takes the slot over");
+        assert_eq!(reopened.origin, RoundOrigin::Normal, "only a new round moves the origin");
+
+        round_outcomes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 
     #[test]
@@ -7661,6 +8232,7 @@ mod tests {
         let slot = |at_ms: u64| RoundOutcome {
             base_rev: 1,
             round_gen: 1,
+            origin: RoundOrigin::Normal,
             validated_rev: 1,
             join_set: HashSet::new(),
             outcome: Some(Outcome::NoAlternative),
@@ -7703,6 +8275,7 @@ mod tests {
         let running = || RoundOutcome {
             base_rev: 1,
             round_gen: 1,
+            origin: RoundOrigin::Normal,
             validated_rev: 0,
             join_set: HashSet::from([7u64]),
             outcome: None,
@@ -7711,6 +8284,7 @@ mod tests {
         let published = |at_ms: u64| RoundOutcome {
             base_rev: 1,
             round_gen: 1,
+            origin: RoundOrigin::Normal,
             validated_rev: 1,
             join_set: HashSet::new(),
             outcome: Some(Outcome::NoAlternative),
@@ -7766,6 +8340,7 @@ mod tests {
         let open = |at_ms: u64| RoundOutcome {
             base_rev: 1,
             round_gen: 1,
+            origin: RoundOrigin::Normal,
             validated_rev: 0,
             join_set: HashSet::new(),
             outcome: None,
@@ -7774,6 +8349,7 @@ mod tests {
         let waited = |at_ms: u64| RoundOutcome {
             base_rev: 1,
             round_gen: 1,
+            origin: RoundOrigin::Normal,
             validated_rev: 0,
             join_set: HashSet::from([7u64]),
             outcome: None,
@@ -7790,6 +8366,7 @@ mod tests {
             RoundOutcome {
                 base_rev: 1,
                 round_gen: 1,
+                origin: RoundOrigin::Normal,
                 validated_rev: 1,
                 join_set: HashSet::new(),
                 outcome: Some(Outcome::NoAlternative),
@@ -7854,6 +8431,7 @@ mod tests {
                 RoundOutcome {
                     base_rev: 3,
                     round_gen: 3,
+                    origin: RoundOrigin::Normal,
                     validated_rev: 0,
                     join_set: HashSet::new(),
                     outcome: None,
@@ -7868,7 +8446,7 @@ mod tests {
             "late-other.example",
             Outcome::NoAlternative,
             8,
-            RoundToken { gen: 8, base_rev: 8 },
+            RoundToken { gen: 8, base_rev: 8, origin: RoundOrigin::Normal },
         )
         .expect("published");
         assert!(
@@ -7882,7 +8460,7 @@ mod tests {
             name,
             Outcome::NoAlternative,
             5,
-            RoundToken { gen: 3, base_rev: 3 },
+            RoundToken { gen: 3, base_rev: 3, origin: RoundOrigin::Normal },
         )
         .expect("published");
         assert_eq!(published.base_rev, 3, "a late verdict keeps the rev its round started at");
@@ -7893,7 +8471,7 @@ mod tests {
                 name,
                 Outcome::NoAlternative,
                 5,
-                RoundToken { gen: 2, base_rev: 3 },
+                RoundToken { gen: 2, base_rev: 3, origin: RoundOrigin::Normal },
             )
             .is_none(),
             "a round behind that owner cannot write the slot it just reclaimed"
@@ -7961,6 +8539,7 @@ mod tests {
                 RoundOutcome {
                     base_rev: 5,
                     round_gen: 9,
+                    origin: RoundOrigin::Normal,
                     validated_rev: 0,
                     join_set: HashSet::new(),
                     outcome: Some(Outcome::NoAlternative),
@@ -7999,6 +8578,7 @@ mod tests {
                 RoundOutcome {
                     base_rev: 4,
                     round_gen: 6,
+                    origin: RoundOrigin::Normal,
                     validated_rev: 0,
                     join_set: HashSet::from([41u64, 42u64]),
                     outcome: None,
@@ -8074,7 +8654,7 @@ mod tests {
             streak_fired: false,
         };
         let probes = (round_leg(Sample::Failed, Some("203.0.113.9")), quiet_v6());
-        let n = super::imp::pool_after_commit(None, "A", name, &ev, &updated_domain(), &probes, true, std::time::Instant::now());
+        let n = super::imp::pool_after_commit(None, "A", name, RoundOrigin::Normal, &ev, &updated_domain(), &probes, true, std::time::Instant::now());
         assert_eq!(n, 0, "no receipt, no pool");
         assert!(!c.grace().marked(), "and no marking either");
         assert_eq!(crate::watchdog::superseded_pool_stats(std::time::Instant::now()).entries, 0);
@@ -8113,7 +8693,7 @@ mod tests {
         };
         let probes = (round_leg(Sample::Fast, Some("203.0.113.10")), quiet_v6());
         let receipt = direct_receipt(12, "203.0.113.10");
-        let n = super::imp::pool_after_commit(Some(&receipt), "A", name, &ev, &row, &probes, false, now);
+        let n = super::imp::pool_after_commit(Some(&receipt), "A", name, RoundOrigin::Normal, &ev, &row, &probes, false, now);
         assert_eq!(n, 1, "the flow on the retired rev, and not the one dialled at it");
         assert_eq!(
             stale.grace().supersede_reason,
@@ -8210,7 +8790,7 @@ mod tests {
         };
         let probes = (round_leg(Sample::Fast, Some("203.0.113.9")), quiet_v6());
         let now = std::time::Instant::now();
-        let n = super::imp::pool_after_commit(Some(&tunnel_receipt(12)), "A", name, &ev, &row, &probes, false, now);
+        let n = super::imp::pool_after_commit(Some(&tunnel_receipt(12)), "A", name, RoundOrigin::Normal, &ev, &row, &probes, false, now);
         assert_eq!(n, 1, "the direct-origin flow only");
         assert!(direct.grace().marked());
         assert!(!tunneled.grace().marked(), "a tunnel-origin flow is never marked by a commit on the other family");

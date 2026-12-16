@@ -4600,9 +4600,11 @@ fn spawn_reset_coordinator() {}
 /// §15.2's probe-side half, for whatever the scope can name: quarantine the address
 /// this flow failed on — the pin its row published, or the peer it actually dialled,
 /// which is the address an app reconnect would otherwise reuse — and ask the scheduler
-/// to choose again, on the prompt channel: a route change is not a passive trigger and
-/// must not wait out the backoff, and `request_now` is documented as not moving a
-/// route. A scope with no name of its own (a bare target, or a node) has neither a pin
+/// to choose again on the **failure** channel. A flow's failure is not a config
+/// change, so it does not get the prompt channel's immunity to the rate limit:
+/// `request_failure` bounds the request by the row's own minimum gap and merges it
+/// with the round already running, which is what keeps a dead route from probing in a
+/// loop. A scope with no name of its own (a bare target, or a node) has neither a pin
 /// to quarantine nor a route to move; §17 penalises a node endpoint through
 /// `health::park`, on its own measurement.
 #[cfg(any(windows, target_os = "macos"))]
@@ -4616,7 +4618,7 @@ fn reprobe_scope(scope: &sv_net::watchdog::ResetScope, peer: Option<std::net::So
             sv_net::probe::mark_pin_bad_for_route(profile, domain, route.pin_fp);
         }
     }
-    sv_net::probe::request_prompt(domain);
+    sv_net::probe::request_failure(profile, domain);
 }
 
 /// The name a scope can name, for a log line. A bare target has none: it was never a
@@ -7015,7 +7017,7 @@ mod tests {
         // Nothing ever opened a slot for this name: no round, no receipt.
         assert!(round_json("rcp", "receipt.example").is_none());
         assert_eq!(round_receipt("rcp", "receipt.example"), "none");
-        let slot = sv_net::probe::begin_round("rcp", "receipt.example")
+        let slot = sv_net::probe::begin_round("rcp", "receipt.example", sv_net::probe::RoundOrigin::Normal)
             .expect("the live row opens a slot");
         // A round still measuring: running, opened against the live rev, with
         // an age on the probe clock.
@@ -7045,7 +7047,7 @@ mod tests {
             "a measured `nothing better` is an answer with no receipt"
         );
 
-        let slot = sv_net::probe::begin_round("rcp", "receipt.example").unwrap();
+        let slot = sv_net::probe::begin_round("rcp", "receipt.example", sv_net::probe::RoundOrigin::Normal).unwrap();
         let route = sv_net::route_id("receipt.example").expect("the installed row has a route");
         sv_net::probe::publish_round_outcome(
             "rcp",
@@ -7071,7 +7073,7 @@ mod tests {
             "the join set is visible"
         );
 
-        let slot = sv_net::probe::begin_round("rcp", "receipt.example").unwrap();
+        let slot = sv_net::probe::begin_round("rcp", "receipt.example", sv_net::probe::RoundOrigin::Normal).unwrap();
         sv_net::probe::publish_round_outcome(
             "rcp",
             "receipt.example",
@@ -8857,6 +8859,7 @@ mod tests {
         sv_net::probe::RoundOutcome {
             base_rev,
             round_gen: 1,
+            origin: sv_net::probe::RoundOrigin::Normal,
             validated_rev,
             join_set: joined.iter().copied().collect(),
             outcome: Some(outcome),

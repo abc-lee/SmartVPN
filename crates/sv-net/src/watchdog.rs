@@ -3456,6 +3456,7 @@ mod tests {
         crate::probe::RoundOutcome {
             base_rev,
             round_gen: 1,
+            origin: crate::probe::RoundOrigin::Normal,
             validated_rev: 0,
             join_set: joined.iter().copied().collect(),
             outcome,

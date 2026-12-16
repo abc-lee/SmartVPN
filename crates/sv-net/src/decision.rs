@@ -426,11 +426,13 @@ pub(crate) fn note_passive(
 }
 
 /// A live direct dial failed before any socket existed. This is stronger than a
-/// passive sample: the address the flow actually used is bad now. Quarantine
-/// that exact peer and request a prompt round, bypassing the passive trigger
-/// backoff so the next selection does not wait up to ten minutes. The prompt
-/// still has to verify a replacement before it commits, so a transient failure
-/// cannot silently move a row.
+/// passive sample: the address the flow actually used is bad now. Quarantine that
+/// exact peer and ask for another round on the **failure** channel, so a burst of
+/// failed dials to a dead route cannot each start a probe: the request obeys the
+/// row's own minimum gap and merges with the round already running. The prompt
+/// channel stays reserved for a user config change, which has to be measured
+/// immediately. The failure round still has to verify a replacement before it
+/// commits, so a transient failure cannot silently move a row.
 pub(crate) fn note_direct_dial_failure(
     passive_domain: Option<&str>,
     profile: &str,
@@ -440,7 +442,7 @@ pub(crate) fn note_direct_dial_failure(
         return;
     };
     crate::probe::mark_address_bad(profile, domain, target.ip());
-    crate::probe::request_prompt(domain);
+    crate::probe::request_failure(profile, domain);
 }
 
 pub(crate) fn elapsed_ms(start: std::time::Instant) -> u32 {
@@ -1470,6 +1472,65 @@ mod direct_threshold_tests {
             "a name the snapshot does not list falls back to the model default"
         );
 
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile: "A",
+            smart: Arc::new(Smart::default()),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use sv_smart::{Domain, Smart};
+
+    /// A dead direct dial is a failure, so it asks for a probe through the
+    /// throttled failure channel and never through the prompt channel: the prompt
+    /// channel exists for a user config change and must stay immediate. Two dials
+    /// to the same row inside its minimum gap still start only one round.
+    #[test]
+    fn dial_failure_uses_failure_channel_not_prompt() {
+        // The routing snapshot is process-wide and both probe channels are read
+        // through it, so this takes the global state lock first, then the probe
+        // channel lock — the one lock order every state-touching test keeps.
+        let _state = crate::TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _probe = crate::probe::PROMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let profile = "dial-fail";
+        let name = "dial-fail.example";
+        let mut model = Smart::default();
+        model.domains.push(Domain::new(name));
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile,
+            smart: Arc::new(model),
+        });
+        crate::probe::clear_prompt(name);
+        crate::probe::clear_failure(profile, name);
+
+        super::note_direct_dial_failure(Some(name), profile, "203.0.113.7:443".parse().unwrap());
+        assert_eq!(
+            crate::probe::prompt_count(name),
+            0,
+            "a dial failure no longer borrows the prompt channel"
+        );
+        assert_eq!(
+            crate::probe::failure_count(profile, name),
+            1,
+            "the failure channel got the request"
+        );
+
+        super::note_direct_dial_failure(Some(name), profile, "203.0.113.8:443".parse().unwrap());
+        assert_eq!(
+            crate::probe::failure_count(profile, name),
+            1,
+            "the second dial inside the row's gap is refused, so one failure still means one round"
+        );
+        assert_eq!(crate::probe::prompt_count(name), 0);
+
+        crate::probe::clear_failure(profile, name);
         crate::install_routing(crate::RoutingUpdate::Smart {
             profile: "A",
             smart: Arc::new(Smart::default()),

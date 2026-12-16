@@ -69,7 +69,7 @@ fn the_first_join_opens_the_slot_at_the_live_row_rev() {
 
     // No live row, no slot and nothing to await (§18's target-only flow).
     assert!(sv_net::probe::join_round(profile, "round-open-none.example", 14).is_none());
-    assert!(sv_net::probe::begin_round(profile, "round-open-none.example").is_none());
+    assert!(sv_net::probe::begin_round(profile, "round-open-none.example", sv_net::probe::RoundOrigin::Normal).is_none());
     assert!(sv_net::probe::round_outcome(profile, "round-open-none.example").is_none());
     // Another profile never sees this slot: the name alone is not a key.
     assert!(sv_net::probe::round_outcome("round-open-other", name).is_none());
@@ -98,14 +98,14 @@ fn a_reclaimed_slot_is_reopened_at_the_live_rev_by_its_first_joiner() {
     names.extend(fillers.iter().map(String::as_str));
     install_round_row(profile, &names, 3);
 
-    let opened = sv_net::probe::begin_round(profile, stale).expect("the round opens at rev 3");
+    let opened = sv_net::probe::begin_round(profile, stale, sv_net::probe::RoundOrigin::Normal).expect("the round opens at rev 3");
     assert_eq!(opened.base_rev, 3, "scheduled, and nobody has joined it yet");
     assert!(opened.join_set.is_empty());
     // Strictly the oldest `at_ms` in the map: the eviction picks the oldest
     // reclaimable slot, and this clock measures milliseconds.
     std::thread::sleep(std::time::Duration::from_millis(5));
     for name in &fillers {
-        sv_net::probe::begin_round(profile, name).expect("a live row opens the filler");
+        sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("a live row opens the filler");
     }
 
     // The row moved on while that round was in flight.
@@ -151,7 +151,7 @@ fn only_begin_round_advances_the_round_token() {
     let _guard = guard();
     let (profile, name) = ("round-token", "token.example");
     install_round_row(profile, &[name], 5);
-    let opened = sv_net::probe::begin_round(profile, name).expect("a live row opens the round");
+    let opened = sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("a live row opens the round");
     assert!(opened.round_gen > 0, "a started round carries a token");
 
     let joined = sv_net::probe::join_round(profile, name, 41).expect("the round is there to join");
@@ -164,7 +164,7 @@ fn only_begin_round_advances_the_round_token() {
     // The row moves and a NEW round starts against it: that is the only thing that
     // moves ownership, and the older round's token is now behind it.
     install_round_row(profile, &[name], 7);
-    let next = sv_net::probe::begin_round(profile, name).expect("a live row opens the new round");
+    let next = sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("a live row opens the new round");
     assert_eq!(next.base_rev, 7, "a started round stamps the live rev");
     assert!(
         next.round_gen > opened.round_gen,
@@ -203,11 +203,11 @@ fn a_join_that_reopens_a_reclaimed_slot_leaves_its_round_the_owner() {
     names.extend(fillers.iter().map(String::as_str));
     install_round_row(profile, &names, 3);
 
-    let opened = sv_net::probe::begin_round(profile, name).expect("the round opens at rev 3");
+    let opened = sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("the round opens at rev 3");
     assert!(opened.join_set.is_empty(), "an unclaimed round can be reclaimed");
     std::thread::sleep(std::time::Duration::from_millis(5));
     for filler in &fillers {
-        sv_net::probe::begin_round(profile, filler).expect("a live row opens the filler");
+        sv_net::probe::begin_round(profile, filler, sv_net::probe::RoundOrigin::Normal).expect("a live row opens the filler");
     }
 
     // The row moved, and the slot is gone: the flow that finally asks reopens it
@@ -256,10 +256,10 @@ fn a_lost_slot_is_recreated_at_the_token_and_rev_the_round_carried() {
     names.extend(fillers.iter().map(String::as_str));
     install_round_row(profile, &names, 4);
 
-    let opened = sv_net::probe::begin_round(profile, name).expect("the round opens at rev 4");
+    let opened = sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("the round opens at rev 4");
     std::thread::sleep(std::time::Duration::from_millis(5));
     for filler in &fillers {
-        sv_net::probe::begin_round(profile, filler).expect("a live row opens the filler");
+        sv_net::probe::begin_round(profile, filler, sv_net::probe::RoundOrigin::Normal).expect("a live row opens the filler");
     }
     assert!(
         sv_net::probe::round_outcome(profile, name).is_none(),
@@ -296,7 +296,7 @@ fn a_lost_slot_is_recreated_at_the_token_and_rev_the_round_carried() {
             name,
             sv_net::probe::Outcome::NoAlternative,
             0,
-            sv_net::probe::RoundToken { gen: opened.round_gen - 1, base_rev: 4 },
+            sv_net::probe::RoundToken { gen: opened.round_gen - 1, base_rev: 4, origin: sv_net::probe::RoundOrigin::Normal },
         )
         .is_none(),
         "a round that fell behind the slot's owner cannot write it"
@@ -363,7 +363,7 @@ fn a_new_round_rewrites_the_slot_and_keeps_the_join_set() {
     // Nothing was owed to those ids: the §3.1 wake settled the flows that joined the
     // published round when its verdict landed.
     install_round_row(profile, &[name], 6);
-    sv_net::probe::begin_round(profile, name).expect("a live row");
+    sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("a live row");
     let slot = sv_net::probe::round_outcome(profile, name).unwrap();
     assert!(slot.running(), "a new round has no outcome yet");
     assert_eq!(slot.validated_rev, 0);
@@ -402,7 +402,7 @@ async fn a_superseded_round_cannot_publish_into_a_newer_rounds_slot() {
 
     // The row moves, a newer round opens against it, and a second flow joins that one.
     install_round_row(profile, &[name], 9);
-    sv_net::probe::begin_round(profile, name).expect("a live row opens the newer round");
+    sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("a live row opens the newer round");
     let opened = sv_net::probe::join_round(profile, name, 92).expect("a live row opens a slot");
     assert_eq!(opened.base_rev, 9, "the slot now belongs to the newer round");
 
@@ -622,7 +622,7 @@ async fn a_scheduled_round_publishes_the_rev_it_started_at() {
     // **this** round, and §14.3's coverage and §15.2's `base_rev >= from_rev` are
     // both decided by `base_rev` — so it has to be the rev the round started at,
     // not the rev the pass happened to validate and not the row as it is now.
-    let opened = sv_net::probe::begin_round(profile, name).expect("a live row opens the round");
+    let opened = sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("a live row opens the round");
     assert_eq!(opened.base_rev, 6, "the round starts against the live row");
     let published = sv_net::probe::publish_round_outcome(
         profile,
@@ -695,7 +695,7 @@ fn published(
     validated_rev: u64,
     outcome: sv_net::probe::Outcome,
 ) -> sv_net::probe::RoundOutcome {
-    let opened = sv_net::probe::begin_round(profile, name).expect("a live row opens the round");
+    let opened = sv_net::probe::begin_round(profile, name, sv_net::probe::RoundOrigin::Normal).expect("a live row opens the round");
     sv_net::probe::publish_round_outcome(profile, name, outcome, validated_rev, opened.token())
         .expect("the round's own publication")
 }
