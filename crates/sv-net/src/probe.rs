@@ -15,22 +15,39 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::IpAddr;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use sv_smart::{Domain, Method, Sample, Smart, TunnelSample};
 
 /// Addresses the live flow already proved bad, by configured domain. A probe
-/// must not re-test the address the application just failed on; it may only
-/// clear this set after an alternative address passes.
+/// must not re-test an address the application failed on until its quarantine
+/// expires or the FIFO rule evicts it.
 static BAD_PINS: OnceLock<Mutex<HashMap<String, Vec<(IpAddr, u64)>>>> = OnceLock::new();
 
 fn bad_pins() -> &'static Mutex<HashMap<String, Vec<(IpAddr, u64)>>> {
     BAD_PINS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The smart store the probe writes, installed by [`imp::spawn`] (and by tests
+/// that exercise quarantine persistence). Without a path the engine owns no
+/// store to persist a pin withdrawal to, so the withdrawal stays in memory.
+static SMART_STORE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn smart_store() -> &'static Mutex<Option<PathBuf>> {
+    SMART_STORE.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn set_store_path(path: Option<PathBuf>) {
+    *smart_store().lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+fn smart_store_path() -> Option<PathBuf> {
+    smart_store().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 const BAD_PIN_CAP: usize = 4096;
 
-/// Drop expired addresses and then the oldest domains. `bad_pin_ips_at` only
+/// Drop expired addresses and then the oldest domains. `bad_pin_entries_at` only
 /// prunes the domain it reads, so without this a churning set of failed domains
 /// keeps every old entry forever.
 fn prune_bad_pins(map: &mut HashMap<String, Vec<(IpAddr, u64)>>, now: u64, new_key: &str) {
@@ -71,6 +88,26 @@ fn note_bad_address(entry: &mut Vec<(IpAddr, u64)>, addr: IpAddr, at_ms: u64) {
     }
 }
 
+fn note_bad_address_at(profile: &str, domain: &str, addr: IpAddr, at_ms: u64) {
+    let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
+    let key = pin_key(profile, domain);
+    prune_bad_pins(&mut pins, at_ms, &key);
+    let entry = pins.entry(key).or_default();
+    note_bad_address(entry, addr, at_ms);
+}
+
+/// Refreshes a quarantined address's stamp without withdrawing a pin: used by
+/// the FIFO re-test when its one candidate fails, to move it to the back of the
+/// queue. The address was already quarantined before this round, so any pin
+/// carrying it was already withdrawn.
+fn refresh_bad_address_at(profile: &str, domain: &str, addr: IpAddr, at_ms: u64) {
+    let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
+    let key = pin_key(profile, domain);
+    prune_bad_pins(&mut pins, at_ms, &key);
+    let entry = pins.entry(key).or_default();
+    note_bad_address(entry, addr, at_ms);
+}
+
 /// Marks the current pin's addresses as unusable after a real flow failed.
 pub fn mark_pin_bad(profile: &str, domain: &str) -> bool {
     let Some(snapshot) = crate::smart_snapshot() else {
@@ -87,13 +124,16 @@ pub fn mark_pin_bad(profile: &str, domain: &str) -> bool {
         return false;
     }
     let now = now_ms();
-    let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
-    let key = pin_key(profile, domain);
-    prune_bad_pins(&mut pins, now, &key);
-    let entry = pins.entry(key).or_default();
-    for ip in ips {
-        note_bad_address(entry, ip, now);
+    {
+        let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
+        let key = pin_key(profile, domain);
+        prune_bad_pins(&mut pins, now, &key);
+        let entry = pins.entry(key).or_default();
+        for ip in &ips {
+            note_bad_address(entry, *ip, now);
+        }
     }
+    clear_quarantined_pin(profile, domain, &ips);
     true
 }
 
@@ -113,15 +153,74 @@ pub fn mark_pin_bad_for_route(profile: &str, domain: &str, pin_fp: u64) -> bool 
 }
 
 pub fn mark_address_bad(profile: &str, domain: &str, addr: IpAddr) {
-    mark_address_bad_at(profile, domain, addr, now_ms());
+    let now = now_ms();
+    note_bad_address_at(profile, domain, addr, now);
+    // Withdraw every pin that now hits any active quarantine entry for the row,
+    // not only the address passed to this call.
+    let active = bad_pin_ips(profile, domain);
+    clear_quarantined_pin(profile, domain, &active);
 }
 
 fn mark_address_bad_at(profile: &str, domain: &str, addr: IpAddr, at_ms: u64) {
-    let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
-    let key = pin_key(profile, domain);
-    prune_bad_pins(&mut pins, at_ms, &key);
-    let entry = pins.entry(key).or_default();
-    note_bad_address(entry, addr, at_ms);
+    note_bad_address_at(profile, domain, addr, at_ms);
+    clear_quarantined_pin(profile, domain, &[addr]);
+}
+
+/// Withdraws the row's pin when any of its addresses is inside the quarantine:
+/// a quarantined address can never stay published, so the row loses its pin
+/// (and its hosts record) immediately, as a real move (`selection_rev += 1`),
+/// persisted and synced.
+fn clear_quarantined_pin(profile: &str, domain: &str, bad: &[IpAddr]) {
+    if bad.is_empty() {
+        return;
+    }
+    let store = smart_store_path();
+    for _ in 0..4 {
+        let current = crate::routing::routing_snapshot();
+        if current.profile != profile || profile.trim().is_empty() {
+            return;
+        }
+        let snapshot = Arc::clone(&current.smart);
+        let mut cleared: Option<Domain> = None;
+        let applied = crate::routing::update_smart(&snapshot, |next| {
+            let Some(entry) = next
+                .domains
+                .iter_mut()
+                .find(|entry| same_name(&entry.domain, domain))
+            else {
+                return;
+            };
+            let Some(pin) = entry.pin.as_ref() else {
+                return;
+            };
+            let hits = pin
+                .ips
+                .iter()
+                .filter_map(|ip| ip.trim().parse::<IpAddr>().ok())
+                .any(|ip| bad.contains(&ip));
+            if !hits {
+                return;
+            }
+            entry.pin = None;
+            entry.selection_rev = entry.selection_rev.saturating_add(1);
+            cleared = Some(entry.clone());
+        });
+        if !applied {
+            continue;
+        }
+        if let Some(row) = cleared {
+            if let Some(path) = store.as_deref() {
+                persist_transition_at(path, &row.domain, &row, profile, current.epoch);
+                let _ = crate::hosts_sync::sync_now();
+            }
+            tracing::info!(
+                "smart probe: {} pin withdrawn by quarantine (rev {})",
+                domain,
+                row.selection_rev
+            );
+        }
+        return;
+    }
 }
 
 pub fn clear_bad_pin(profile: &str, domain: &str) {
@@ -129,15 +228,14 @@ pub fn clear_bad_pin(profile: &str, domain: &str) {
 }
 
 /// How long one real-flow verdict keeps an address out of the candidate set.
-/// A quarantine is a statement about a bad moment, not a permanent ban: with
-/// no TTL (and no fallback) the last quarantined address could never be
-/// measured again, and the row would stay published-free forever.
-pub(crate) const QUARANTINE_TTL_MS: u64 = 10 * 60 * 1000;
+/// 15 minutes: longer than the default 10-minute probe interval, so a
+/// quarantined address is not reconsidered by the next timed round.
+pub(crate) const QUARANTINE_TTL_MS: u64 = 15 * 60 * 1000;
 
-/// The addresses still inside their quarantine at `at_ms`. An address whose
-/// TTL has passed is dropped from the map here, so a later write carrying the
-/// old stamp cannot bring the dead verdict back.
-fn bad_pin_ips_at(profile: &str, domain: &str, at_ms: u64) -> Vec<IpAddr> {
+/// The addresses still inside their quarantine at `at_ms`, with their stamps.
+/// An address whose TTL has passed is dropped from the map here, so a later
+/// write carrying the old stamp cannot bring the dead verdict back.
+fn bad_pin_entries_at(profile: &str, domain: &str, at_ms: u64) -> Vec<(IpAddr, u64)> {
     let mut pins = bad_pins().lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = pins.get_mut(&pin_key(profile, domain)) else {
         return Vec::new();
@@ -145,14 +243,30 @@ fn bad_pin_ips_at(profile: &str, domain: &str, at_ms: u64) -> Vec<IpAddr> {
     entry.retain(|(_, marked_at)| {
         marked_at.saturating_add(QUARANTINE_TTL_MS) > at_ms
     });
-    entry.iter().map(|(addr, _)| *addr).collect()
+    entry.clone()
 }
 
-fn bad_pin_ips(profile: &str, domain: &str) -> Vec<IpAddr> {
+fn bad_pin_entries(profile: &str, domain: &str) -> Vec<(IpAddr, u64)> {
+    bad_pin_entries_at(profile, domain, now_ms())
+}
+
+fn bad_pin_ips_at(profile: &str, domain: &str, at_ms: u64) -> Vec<IpAddr> {
+    bad_pin_entries_at(profile, domain, at_ms)
+        .into_iter()
+        .map(|(addr, _)| addr)
+        .collect()
+}
+
+pub(crate) fn bad_pin_ips(profile: &str, domain: &str) -> Vec<IpAddr> {
     bad_pin_ips_at(profile, domain, now_ms())
 }
 
-/// One quarantined address just passed a fallback re-test, so the real-flow
+/// Whether one address is inside its quarantine at the current clock.
+pub fn is_quarantined(profile: &str, domain: &str, addr: IpAddr) -> bool {
+    bad_pin_entries(profile, domain).iter().any(|(ip, _)| *ip == addr)
+}
+
+/// One quarantined address just passed a FIFO re-test, so the real-flow
 /// verdict about it is over. The rest of the row's quarantine stays.
 fn clear_bad_address(profile: &str, domain: &str, addr: IpAddr) {
     let key = pin_key(profile, domain);
@@ -2371,6 +2485,7 @@ mod imp {
     /// Starts the scheduler once. `SMARTVPN_PROBE=off` exists for tests and
     /// live debugging; there are no other knobs.
     pub fn spawn(path: PathBuf) {
+        super::set_store_path(Some(path.clone()));
         let disabled = std::env::var("SMARTVPN_PROBE")
             .map(|value| {
                 matches!(
@@ -2519,6 +2634,10 @@ mod imp {
         /// The exit set the row selected when this round was scheduled.
         /// `evaluate` measures exactly these families; nothing else.
         pub(crate) families: Vec<sv_smart::Family>,
+        /// Whether the row may use the tunnel. When every resolved address is
+        /// quarantined, a tunnel row must not dial any of them: both families
+        /// return `Failed` so the tunnel vote runs.
+        pub(crate) tunnel: bool,
     }
 
     impl ProbeSpec {
@@ -2535,6 +2654,7 @@ mod imp {
                 profile: routing.profile.clone(),
                 epoch: routing.epoch,
                 families: domain.exit_set().families,
+                tunnel: domain.exit_set().tunnel,
             }
         }
     }
@@ -2715,11 +2835,8 @@ mod imp {
         in_flight: &mut HashSet<String>,
     ) {
         let (spec, jitter, token) = start_round(entry, snapshot, routing, round, now, origin);
-        // The row's own exit set: whether there is a tunnel for the round's tunnel
-        // leg to measure at all (§16).
-        let tunnel = entry.exit_set().tunnel;
         in_flight.insert(entry.domain.clone());
-        jobs.spawn(evaluate(path.to_path_buf(), spec, jitter, token, tunnel));
+        jobs.spawn(evaluate(path.to_path_buf(), spec, jitter, token));
     }
 
     /// Everything about opening one round except spawning the task: the spec it
@@ -2807,29 +2924,13 @@ mod imp {
         spec: ProbeSpec,
         jitter: i32,
         round: Option<RoundToken>,
-        tunnel: bool,
     ) -> (String, u64, bool, bool) {
         // Why this round exists, fixed when the scheduler opened it and carried in
         // its token. A round with no slot (`None`) measured a row that is already
         // gone, so nothing it found can be one flow's answer.
         let origin = round.map_or(RoundOrigin::Normal, |token| token.origin);
         let scope = probe_scope(&spec.families);
-        let (v4, v6) = tokio::join!(
-            async {
-                if scope.v4 {
-                    probe_family(&spec, Family::V4).await
-                } else {
-                    FamilyOutcome::not_measured()
-                }
-            },
-            async {
-                if scope.v6 {
-                    probe_family(&spec, Family::V6).await
-                } else {
-                    FamilyOutcome::not_measured()
-                }
-            }
-        );
+        let (v4, v6) = probe_row(&spec, scope).await;
         let (v4_sample, v6_sample) = (v4.sample, v6.sample);
         let now = now_ms();
         let v4_probe = ProbeFamily {
@@ -2867,7 +2968,7 @@ mod imp {
         // budget on a socket. `tunnel_route` inside the probe then asks the
         // pipeline the same question the relay would, so a row that no longer has
         // a diallable stage-three route costs nothing here.
-        let exits = sv_smart::Exits::new(spec.families.clone(), tunnel);
+        let exits = sv_smart::Exits::new(spec.families.clone(), spec.tunnel);
         let verdict = if sv_smart::direct_failure_vote(&exits, v4_sample, v6_sample) {
             match crate::watchdog::ProbeIdentity::live(&spec.domain) {
                 Some(identity) => {
@@ -3053,8 +3154,9 @@ mod imp {
             profile: routing.profile.clone(),
             epoch: routing.epoch,
             families: Vec::new(),
+            tunnel: false,
         };
-        evaluate(PathBuf::from("unused-smart.json"), spec, 0, None, false).await
+        evaluate(PathBuf::from("unused-smart.json"), spec, 0, None).await
     }
 
     // ---- The tunnel leg of a round (design §16) ----
@@ -3715,6 +3817,18 @@ mod imp {
                 // its own.
                 let mut installed = false;
                 let mut adopted = false;
+                let pin_is_bad = |pin: &sv_smart::Pin| {
+                    pin.ips
+                        .iter()
+                        .filter_map(|ip| ip.trim().parse::<IpAddr>().ok())
+                        .any(|ip| bad.contains(&ip))
+                };
+                // A quarantined address can never stay published. A previous
+                // pin is kept on an ordinary failed round only when it is not
+                // quarantined itself.
+                let previous = published_pin.clone().filter(|pin| {
+                    entry.exit_set().family_enabled(pin.family) && !pin_is_bad(pin)
+                });
                 if let Some(mut pin) =
                     chosen_pin(entry.state, &entry.exit_set().families, &probes.0, &probes.1, now_ms)
                 {
@@ -3722,43 +3836,43 @@ mod imp {
                     // this round resolved, so a later row (or a restart) can
                     // tell whose address it actually is.
                     pin.target = resolve_name(&spec.domain, &spec.target);
-                    if !bad.iter().any(|ip| pin.ips.iter().any(|p| p == &ip.to_string())) {
+                    if !pin_is_bad(&pin) {
+                        let chosen_addr = pin
+                            .ips
+                            .first()
+                            .and_then(|ip| ip.trim().parse::<IpAddr>().ok());
                         entry.pin = Some(pin);
                         installed = true;
-                        if !bad.is_empty() {
-                            clear_bad_pin(&spec.profile, &spec.domain);
+                        // Success clears only the address that passed, never the
+                        // row's whole quarantine: another quarantined address
+                        // stays out until its TTL or FIFO turn.
+                        if let Some(addr) = chosen_addr {
+                            clear_bad_address(&spec.profile, &spec.domain, addr);
                         }
                     } else {
-                        // §4: a winner the quarantine already covers is a
-                        // contradiction — the fallback round that re-tested it
-                        // cleared it — not a reason to unpublish. Keep the pin
-                        // that is actually serving the name.
+                        // §4: a winner the quarantine covers may never become
+                        // (or keep) a pin. Treated as no available address.
                         tracing::warn!(
-                            "smart probe: {} chose the quarantined {}; keeping the published pin",
+                            "smart probe: {} chose the quarantined {}; leaving no pin",
                             spec.domain,
                             pin.ips.join(",")
                         );
-                        entry.pin = published_pin
-                            .filter(|pin| entry.exit_set().family_enabled(pin.family));
+                        entry.pin = None;
                     }
                 } else if entry.state == sv_smart::State::Tunnel {
                     entry.pin = None;
                 } else {
-                    // §4: a quarantine with no alternative keeps pin and hosts.
-                    // Withdrawing the record here would hand the name back to
-                    // the poisoned system resolver on one failed round.
-                    if !bad.is_empty() {
+                    if bad.iter().any(|ip| {
+                        published_pin.as_ref().is_some_and(|pin| {
+                            pin.ips.iter().any(|p| p == &ip.to_string())
+                        })
+                    }) {
                         tracing::warn!(
-                            "smart probe: {} has {} quarantined address(es) and no alternative; keeping the published pin",
-                            spec.domain,
-                            bad.len()
+                            "smart probe: {} has quarantined address(es); withdrawing the published pin",
+                            spec.domain
                         );
                     }
-                    if entry.pin.is_none() {
-                        let restored = published_pin
-                            .filter(|pin| entry.exit_set().family_enabled(pin.family));
-                        entry.pin = restored;
-                    }
+                    entry.pin = previous;
                 }
                 let changed = pin_changed(pin_before.as_ref(), entry.pin.as_ref());
                 if transitioned {
@@ -4180,23 +4294,10 @@ mod imp {
             profile: routing.profile.clone(),
             epoch: routing.epoch,
             families: families.to_vec(),
+            tunnel: false,
         };
-        let (v4, v6) = tokio::join!(
-            async {
-                if families.contains(&sv_smart::Family::V4) {
-                    probe_family(&spec, Family::V4).await
-                } else {
-                    FamilyOutcome::not_measured()
-                }
-            },
-            async {
-                if families.contains(&sv_smart::Family::V6) {
-                    probe_family(&spec, Family::V6).await
-                } else {
-                    FamilyOutcome::not_measured()
-                }
-            }
-        );
+        let scope = probe_scope(families);
+        let (v4, v6) = probe_row(&spec, scope).await;
         TestReport {
             ok: true,
             domain: domain.to_string(),
@@ -4425,11 +4526,24 @@ mod imp {
         attempt().await.outcome
     }
 
-    async fn probe_family(spec: &ProbeSpec, family: Family) -> FamilyOutcome {
+    /// One round's row-level measurement: every selected family's addresses are
+    /// resolved before any probe runs, and the quarantine decision is made once
+    /// for the whole row.
+    ///
+    /// * Any selected family has a healthy address: dial only healthy addresses;
+    ///   quarantined ones are never re-tested this round.
+    /// * Every resolved address is quarantined and the row allows the tunnel:
+    ///   both families report `Failed` without dialling, which is the direct
+    ///   failure vote that runs the tunnel leg.
+    /// * Every resolved address is quarantined and the row has no tunnel: dial
+    ///   only the globally earliest quarantined address (min `at_ms`, FIFO); the
+    ///   other family reports `Failed`.
+    async fn probe_row(spec: &ProbeSpec, scope: Scope) -> (FamilyOutcome, FamilyOutcome) {
         let if_index = crate::egress_if();
         let takeover = crate::takeover_up();
         if let Some(sample) = precondition_sample(takeover, if_index) {
-            return FamilyOutcome {
+            let reason = precondition_reason(takeover, if_index).map(str::to_string);
+            let outcome = || FamilyOutcome {
                 sample,
                 dialed: None,
                 ok: false,
@@ -4437,48 +4551,251 @@ mod imp {
                 method_ms: None,
                 candidates: Vec::new(),
                 attempts: Vec::new(),
-                reason: precondition_reason(takeover, if_index).map(str::to_string),
+                reason: reason.clone(),
             };
+            return (
+                if scope.v4 { outcome() } else { FamilyOutcome::not_measured() },
+                if scope.v6 { outcome() } else { FamilyOutcome::not_measured() },
+            );
         }
         let name = resolve_name(&spec.domain, &spec.target);
-        attempt_with_two_strikes(
-            &name,
-            family,
-            spec.target.port,
-            || family_attempt(spec, family, if_index),
-            || crate::resolve::invalidate(&name, family),
-        )
-        .await
+        let v4_res = async {
+            if scope.v4 {
+                Some(resolve_family(spec, Family::V4, &name, if_index).await)
+            } else {
+                None
+            }
+        };
+        let v6_res = async {
+            if scope.v6 {
+                Some(resolve_family(spec, Family::V6, &name, if_index).await)
+            } else {
+                None
+            }
+        };
+        let (v4_res, v6_res) = tokio::join!(v4_res, v6_res);
+        let bad = bad_pin_entries(&spec.profile, &spec.domain);
+        let (v4_plan, v6_plan) = plan_row(v4_res.as_ref(), v6_res.as_ref(), &bad, spec.tunnel);
+        let v4_fut = async {
+            match (v4_res, v4_plan) {
+                (Some(res), Some(plan)) => probe_family_planned(spec, res, plan, if_index).await,
+                _ => FamilyOutcome::not_measured(),
+            }
+        };
+        let v6_fut = async {
+            match (v6_res, v6_plan) {
+                (Some(res), Some(plan)) => probe_family_planned(spec, res, plan, if_index).await,
+                _ => FamilyOutcome::not_measured(),
+            }
+        };
+        tokio::join!(v4_fut, v6_fut)
     }
 
-    async fn family_attempt(spec: &ProbeSpec, family: Family, if_index: u32) -> FamilyAttempt {
-        if let Kind::Invalid(why) = &spec.target.kind {
-            // A malformed URL must never be probed as "the default 443": that
-            // would report a green sample for a target the user never asked for.
-            return FamilyAttempt {
-                outcome: FamilyOutcome {
-                    sample: Sample::Inconclusive,
-                    dialed: None,
-                    ok: false,
-                    tcp_ms: None,
-                    method_ms: None,
-                    candidates: Vec::new(),
-                    attempts: Vec::new(),
-                    reason: Some(format!("URL 无效：{why}")),
-                },
-                dial_failed: false,
-                dial_ok: false,
+    /// One family's resolved answer, before the row-level quarantine decision.
+    struct ResolvedFamily {
+        name: String,
+        family: Family,
+        addrs: Vec<crate::resolve::ResolvedAddr>,
+        /// The static outcome when no candidate could be resolved (resolve
+        /// error, empty answer, malformed target).
+        empty: Option<(Sample, String)>,
+    }
+
+    #[derive(Clone)]
+    enum FamilyPlan {
+        /// Dial these indices into the resolved address list. `fifo` marks the
+        /// single quarantined candidate a FIFO re-test is allowed to dial.
+        Dial { indices: Vec<usize>, fifo: bool },
+        /// Do not dial; report this outcome.
+        Static { sample: Sample, reason: String },
+    }
+
+    fn static_family_outcome(sample: Sample, reason: Option<String>) -> FamilyOutcome {
+        FamilyOutcome {
+            sample,
+            dialed: None,
+            ok: false,
+            tcp_ms: None,
+            method_ms: None,
+            candidates: Vec::new(),
+            attempts: Vec::new(),
+            reason,
+        }
+    }
+
+    fn plan_from_empty(family: &ResolvedFamily) -> FamilyPlan {
+        let (sample, reason) = family
+            .empty
+            .clone()
+            .unwrap_or((Sample::Inconclusive, "没有候选地址".to_string()));
+        FamilyPlan::Static { sample, reason }
+    }
+
+    fn healthy_indices(
+        resolved: &[crate::resolve::ResolvedAddr],
+        bad: &[(IpAddr, u64)],
+    ) -> Vec<usize> {
+        resolved
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| !bad.iter().any(|(ip, _)| *ip == candidate.addr))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    fn plan_row(
+        v4: Option<&ResolvedFamily>,
+        v6: Option<&ResolvedFamily>,
+        bad: &[(IpAddr, u64)],
+        tunnel: bool,
+    ) -> (Option<FamilyPlan>, Option<FamilyPlan>) {
+        let any_resolved = [v4, v6]
+            .iter()
+            .flatten()
+            .any(|family| !family.addrs.is_empty());
+        if !any_resolved {
+            return (v4.map(plan_from_empty), v6.map(plan_from_empty));
+        }
+        let any_healthy = [v4, v6]
+            .iter()
+            .flatten()
+            .any(|family| !healthy_indices(&family.addrs, bad).is_empty());
+        if !any_healthy {
+            if tunnel {
+                let reason = "所有解析地址均在隔离期，不拨号（走隧道）".to_string();
+                let static_plan = |_: &ResolvedFamily| FamilyPlan::Static {
+                    sample: Sample::Failed,
+                    reason: reason.clone(),
+                };
+                return (v4.map(static_plan), v6.map(static_plan));
+            }
+            // FIFO across the whole row: the earliest quarantined address
+            // (min `at_ms`, then family/order) is the only candidate dialled.
+            let mut best: Option<(u64, u8, usize, Family)> = None;
+            for (family, side, order) in [(Family::V4, v4, 0u8), (Family::V6, v6, 1u8)] {
+                let Some(family_res) = side else { continue };
+                for (idx, candidate) in family_res.addrs.iter().enumerate() {
+                    let Some((_, at)) = bad.iter().find(|(ip, _)| *ip == candidate.addr) else {
+                        continue;
+                    };
+                    let better = match best {
+                        None => true,
+                        Some((best_at, best_order, best_idx, _)) => {
+                            (*at, order, idx) < (best_at, best_order, best_idx)
+                        }
+                    };
+                    if better {
+                        best = Some((*at, order, idx, family));
+                    }
+                }
+            }
+            let Some((_, _, chosen_idx, chosen_family)) = best else {
+                let reason = "所有解析地址均在隔离期".to_string();
+                let static_plan = |_: &ResolvedFamily| FamilyPlan::Static {
+                    sample: Sample::Failed,
+                    reason: reason.clone(),
+                };
+                return (v4.map(static_plan), v6.map(static_plan));
+            };
+            let plan_for = |family: Family| -> FamilyPlan {
+                if family == chosen_family {
+                    FamilyPlan::Dial {
+                        indices: vec![chosen_idx],
+                        fifo: true,
+                    }
+                } else {
+                    FamilyPlan::Static {
+                        sample: Sample::Failed,
+                        reason: "另一地址族正在按 FIFO 重测最早隔离地址".to_string(),
+                    }
+                }
+            };
+            return (
+                v4.as_ref().map(|_| plan_for(Family::V4)),
+                v6.as_ref().map(|_| plan_for(Family::V6)),
+            );
+        }
+        let plan_for = |family: &ResolvedFamily| -> FamilyPlan {
+            if family.addrs.is_empty() {
+                return plan_from_empty(family);
+            }
+            let healthy = healthy_indices(&family.addrs, bad);
+            if healthy.is_empty() {
+                FamilyPlan::Static {
+                    sample: Sample::Failed,
+                    reason: "所有解析地址均在隔离期".to_string(),
+                }
+            } else {
+                FamilyPlan::Dial {
+                    indices: healthy,
+                    fifo: false,
+                }
+            }
+        };
+        (v4.map(plan_for), v6.map(plan_for))
+    }
+
+    fn plan_family_single(
+        family: &ResolvedFamily,
+        bad: &[(IpAddr, u64)],
+        tunnel: bool,
+        allow_fifo: bool,
+    ) -> FamilyPlan {
+        if family.addrs.is_empty() {
+            return plan_from_empty(family);
+        }
+        let healthy = healthy_indices(&family.addrs, bad);
+        if !healthy.is_empty() {
+            return FamilyPlan::Dial {
+                indices: healthy,
+                fifo: false,
             };
         }
-        let name = resolve_name(&spec.domain, &spec.target);
-        let literal = literal_resolved(&name, family);
-        // Only used if ranking produces no report at all; computed before
-        // `literal` is moved into the resolve step below.
+        if tunnel {
+            return FamilyPlan::Static {
+                sample: Sample::Failed,
+                reason: "所有解析地址均在隔离期，不拨号（走隧道）".to_string(),
+            };
+        }
+        if !allow_fifo {
+            return FamilyPlan::Static {
+                sample: Sample::Failed,
+                reason: "所有解析地址均在隔离期".to_string(),
+            };
+        }
+        let (picked, fifo) = select_round_candidates(&family.addrs, bad);
+        if fifo && !picked.is_empty() {
+            FamilyPlan::Dial {
+                indices: picked,
+                fifo: true,
+            }
+        } else {
+            FamilyPlan::Static {
+                sample: Sample::Failed,
+                reason: "所有解析地址均在隔离期".to_string(),
+            }
+        }
+    }
+
+    async fn resolve_family(
+        spec: &ProbeSpec,
+        family: Family,
+        name: &str,
+        if_index: u32,
+    ) -> ResolvedFamily {
+        if let Kind::Invalid(why) = &spec.target.kind {
+            return ResolvedFamily {
+                name: name.to_string(),
+                family,
+                addrs: Vec::new(),
+                empty: Some((Sample::Inconclusive, format!("URL 无效：{why}"))),
+            };
+        }
+        let literal = literal_resolved(name, family);
         let empty_outcome = empty_report_outcome(literal.as_ref());
         let resolved = match literal {
             Some(resolved) => resolved,
-            None => match crate::resolve::resolve(&name, family, &spec.resolvers, if_index).await
-            {
+            None => match crate::resolve::resolve(name, family, &spec.resolvers, if_index).await {
                 Ok(resolved) => resolved,
                 Err(err) => {
                     let sample = resolve_error_sample(&err);
@@ -4487,47 +4804,121 @@ mod imp {
                         name,
                         family.as_str()
                     );
-                    return FamilyAttempt {
-                        outcome: FamilyOutcome {
-                            sample,
-                            dialed: None,
-                            ok: false,
-                            tcp_ms: None,
-                            method_ms: None,
-                            candidates: Vec::new(),
-                            attempts: Vec::new(),
-                            reason: Some(err.to_string()),
-                        },
-                        dial_failed: false,
-                        dial_ok: false,
+                    return ResolvedFamily {
+                        name: name.to_string(),
+                        family,
+                        addrs: Vec::new(),
+                        empty: Some((sample, err.to_string())),
                     };
                 }
             },
         };
-        let port = spec.target.port;
-        let resolved_candidates = resolved.addrs;
-        if resolved_candidates.is_empty() {
+        if resolved.addrs.is_empty() {
             let (sample, reason) = empty_outcome;
+            return ResolvedFamily {
+                name: name.to_string(),
+                family,
+                addrs: Vec::new(),
+                empty: Some((sample, reason.to_string())),
+            };
+        }
+        ResolvedFamily {
+            name: name.to_string(),
+            family,
+            addrs: resolved.addrs,
+            empty: None,
+        }
+    }
+
+    async fn probe_family_planned(
+        spec: &ProbeSpec,
+        resolved: ResolvedFamily,
+        plan: FamilyPlan,
+        if_index: u32,
+    ) -> FamilyOutcome {
+        let ResolvedFamily { name, family, addrs, .. } = resolved;
+        // A healthy round never falls back to dialing a quarantined address on
+        // its two-strike re-resolve; a FIFO re-test keeps its FIFO policy.
+        let retry_fifo = matches!(&plan, FamilyPlan::Dial { fifo: true, .. });
+        let mut first = Some((addrs, plan));
+        let invalidate_name = name.clone();
+        attempt_with_two_strikes(
+            &name,
+            family,
+            spec.target.port,
+            move || {
+                let slot = first.take();
+                async move {
+                    match slot {
+                        Some((addrs, plan)) => {
+                            family_attempt_prepared(spec, family, if_index, addrs, plan).await
+                        }
+                        None => {
+                            family_attempt_mode(spec, family, if_index, retry_fifo).await
+                        }
+                    }
+                }
+            },
+            move || crate::resolve::invalidate(&invalidate_name, family),
+        )
+        .await
+    }
+
+    async fn family_attempt(spec: &ProbeSpec, family: Family, if_index: u32) -> FamilyAttempt {
+        family_attempt_mode(spec, family, if_index, true).await
+    }
+
+    async fn family_attempt_mode(
+        spec: &ProbeSpec,
+        family: Family,
+        if_index: u32,
+        allow_fifo: bool,
+    ) -> FamilyAttempt {
+        let name = resolve_name(&spec.domain, &spec.target);
+        let resolved = resolve_family(spec, family, &name, if_index).await;
+        let bad = bad_pin_entries(&spec.profile, &spec.domain);
+        let plan = plan_family_single(&resolved, &bad, spec.tunnel, allow_fifo);
+        let addrs = resolved.addrs;
+        family_attempt_prepared(spec, family, if_index, addrs, plan).await
+    }
+
+    async fn family_attempt_prepared(
+        spec: &ProbeSpec,
+        family: Family,
+        if_index: u32,
+        resolved_candidates: Vec<crate::resolve::ResolvedAddr>,
+        plan: FamilyPlan,
+    ) -> FamilyAttempt {
+        let (indices, fifo) = match plan {
+            FamilyPlan::Static { sample, reason } => {
+                return FamilyAttempt {
+                    outcome: static_family_outcome(sample, Some(reason)),
+                    dial_failed: false,
+                    dial_ok: false,
+                };
+            }
+            FamilyPlan::Dial { indices, fifo } => (indices, fifo),
+        };
+        let candidates: Vec<_> = indices
+            .iter()
+            .filter_map(|idx| resolved_candidates.get(*idx).cloned())
+            .collect();
+        if candidates.is_empty() {
             return FamilyAttempt {
-                outcome: FamilyOutcome {
-                    sample,
-                    dialed: None,
-                    ok: false,
-                    tcp_ms: None,
-                    method_ms: None,
-                    candidates: Vec::new(),
-                    attempts: Vec::new(),
-                    reason: Some(reason.to_string()),
-                },
+                outcome: static_family_outcome(
+                    Sample::Failed,
+                    Some("没有可拨的候选地址".to_string()),
+                ),
                 dial_failed: false,
                 dial_ok: false,
             };
         }
-        let bad = bad_pin_ips(&spec.profile, &spec.domain);
-        // A resolved answer is never dialed empty: if the quarantine covers
-        // every address in it, this round re-tests the quarantined set.
-        let (round, fallback_used) = select_round_candidates(&resolved_candidates, &bad);
-        let candidates: Vec<_> = round.iter().map(|idx| resolved_candidates[*idx].clone()).collect();
+        let fifo_addr = if fifo {
+            candidates.first().map(|candidate| candidate.addr)
+        } else {
+            None
+        };
+        let port = spec.target.port;
 
         // No TCP pre-ranking. Every DNS candidate runs the configured method
         // concurrently, each under the one method budget; all of them finish
@@ -4602,7 +4993,8 @@ mod imp {
         // failed on it — except in a fallback round, which re-tested the
         // quarantined addresses precisely because nothing else was left.
         let bad_after = bad_pin_ips(&spec.profile, &spec.domain);
-        let (kept, retained) = retain_round_successes(&successes, &candidates, &bad_after, fallback_used);
+        let (kept, retained) =
+            retain_round_successes(&successes, &candidates, &bad_after, fifo_addr);
         successes = kept;
         if retained != 0 {
             tracing::debug!(
@@ -4667,6 +5059,11 @@ mod imp {
                 dial_failed: false,
                 dial_ok: true,
             };
+        }
+        // A FIFO re-test that failed moves its address to the back of the
+        // quarantine queue: the stamp is refreshed to now, and the TTL restarts.
+        if let Some(addr) = fifo_addr {
+            refresh_bad_address_at(&spec.profile, &spec.domain, addr, now_ms());
         }
         // Candidates existed and none of them completed the method inside the
         // budget: the failure vote. The address is reported when TCP answered,
@@ -4743,47 +5140,65 @@ mod imp {
         }
     }
 
-    /// Which resolved addresses this round dials. Quarantined ones stay out as
-    /// long as a healthy candidate remains; when the quarantine covers the
-    /// whole answer, the quarantined set is re-tested instead (otherwise the
-    /// row can never measure anything again and publishes no pin forever).
+    /// The quarantined address to re-test when the whole row is quarantined:
+    /// the earliest one in the FIFO queue (min `at_ms`, then candidate order).
+    pub(super) fn select_fifo_candidate(
+        resolved: &[crate::resolve::ResolvedAddr],
+        bad: &[(IpAddr, u64)],
+    ) -> Option<usize> {
+        resolved
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, candidate)| {
+                bad.iter()
+                    .find(|(ip, _)| *ip == candidate.addr)
+                    .map(|(_, at)| (idx, *at))
+            })
+            .min_by_key(|(idx, at)| (*at, *idx))
+            .map(|(idx, _)| idx)
+    }
+
+    /// Which resolved addresses this round dials. Quarantined addresses never
+    /// enter the candidate set; when the quarantine covers the whole answer,
+    /// only the single FIFO-earliest address is released for a re-test (the
+    /// boolean is true), never the whole quarantined set.
     pub(super) fn select_round_candidates(
         resolved: &[crate::resolve::ResolvedAddr],
-        bad: &[IpAddr],
+        bad: &[(IpAddr, u64)],
     ) -> (Vec<usize>, bool) {
         let healthy: Vec<usize> = resolved
             .iter()
             .enumerate()
-            .filter(|(_, candidate)| !bad.contains(&candidate.addr))
+            .filter(|(_, candidate)| !bad.iter().any(|(ip, _)| *ip == candidate.addr))
             .map(|(idx, _)| idx)
             .collect();
         if !healthy.is_empty() || resolved.is_empty() {
             return (healthy, false);
         }
-        (
-            resolved.iter().enumerate().map(|(idx, _)| idx).collect(),
-            true,
-        )
+        match select_fifo_candidate(resolved, bad) {
+            Some(idx) => (vec![idx], true),
+            None => (Vec::new(), false),
+        }
     }
 
     /// Drops successes on addresses the live flow proved bad while the round
-    /// was in flight. A fallback round bypasses the filter: it re-tested those
-    /// addresses on purpose, so keeping the retain here would delete its only
-    /// possible success and make the fallback dead code.
+    /// was in flight. The one designated FIFO candidate is the exception: it
+    /// was re-tested on purpose, so its success survives; every other
+    /// quarantined address's unexpected success is still filtered out.
     pub(super) fn retain_round_successes(
         successes: &[(usize, u64, u64)],
         candidates: &[crate::resolve::ResolvedAddr],
         bad_after: &[IpAddr],
-        fallback_used: bool,
+        fifo_candidate: Option<IpAddr>,
     ) -> (Vec<(usize, u64, u64)>, usize) {
-        if fallback_used {
-            return (successes.to_vec(), 0);
-        }
         let before = successes.len();
         let kept: Vec<(usize, u64, u64)> = successes
             .iter()
             .copied()
-            .filter(|(idx, _, _)| !bad_after.contains(&candidates[*idx].addr))
+            .filter(|(idx, _, _)| {
+                let addr = candidates[*idx].addr;
+                !bad_after.contains(&addr) || fifo_candidate == Some(addr)
+            })
             .collect();
         let retained = before - kept.len();
         (kept, retained)
@@ -5111,6 +5526,7 @@ mod imp {
                 profile: "A".to_string(),
                 epoch,
                 families: vec![sv_smart::Family::V4],
+                tunnel: false,
             }
         }
 
@@ -5220,6 +5636,11 @@ mod imp {
 
             let loopback = "127.0.0.1".parse::<std::net::IpAddr>().unwrap();
             super::super::mark_address_bad("A", name, loopback);
+            let before_stamp = super::super::bad_pin_entries("A", name)
+                .first()
+                .map(|(_, at)| *at)
+                .expect("the address starts quarantined");
+            std::thread::sleep(std::time::Duration::from_millis(5));
             let spec = spec_for(name, port, epoch);
 
             crate::mark_takeover(true);
@@ -5239,6 +5660,12 @@ mod imp {
                 vec![loopback],
                 "a failed retest must not clear the quarantine"
             );
+            let after = super::super::bad_pin_entries("A", name);
+            assert_eq!(after.len(), 1);
+            assert!(
+                after[0].1 > before_stamp,
+                "a failed FIFO re-test refreshes the timestamp to the back of the queue"
+            );
 
             let v4 = ProbeFamily { sample: Sample::Failed, addr: None, method_ms: None, tcp_ms: None, ok: false };
             let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
@@ -5249,6 +5676,91 @@ mod imp {
             );
             super::super::clear_bad_pin("A", name);
             install(sv_smart::Smart::default(), "A");
+        }
+
+        fn resolved(family: Family, addrs: &[&str]) -> ResolvedFamily {
+            ResolvedFamily {
+                name: "row-quarantine.example".into(),
+                family,
+                addrs: addrs
+                    .iter()
+                    .map(|addr| crate::resolve::ResolvedAddr {
+                        addr: addr.parse().unwrap(),
+                        source: "dns".into(),
+                    })
+                    .collect(),
+                empty: None,
+            }
+        }
+
+        #[test]
+        fn a_healthy_family_is_dialled_and_the_quarantined_family_is_not_retested() {
+            let v4 = resolved(Family::V4, &["203.0.113.31"]);
+            let v6 = resolved(Family::V6, &["2001:db8::31"]);
+            let bad = vec![(v4.addrs[0].addr, 10)];
+            let (p4, p6) = plan_row(Some(&v4), Some(&v6), &bad, false);
+            match p4.unwrap() {
+                FamilyPlan::Static { sample, .. } => {
+                    assert_eq!(sample, Sample::Failed, "quarantined V4 is never dialled");
+                }
+                _ => panic!("V4 must not be dialled while V6 is healthy"),
+            }
+            match p6.unwrap() {
+                FamilyPlan::Dial { indices, fifo } => {
+                    assert_eq!(indices, vec![0], "only the healthy V6 candidate is dialled");
+                    assert!(!fifo);
+                }
+                _ => panic!("the healthy V6 family must be dialled"),
+            }
+            // A healthy candidate beside a quarantined one in the same family is
+            // the only one dialled.
+            let mixed = resolved(Family::V4, &["203.0.113.32", "203.0.113.33"]);
+            let bad = vec![(mixed.addrs[0].addr, 5)];
+            let (p4, _) = plan_row(Some(&mixed), None, &bad, false);
+            match p4.unwrap() {
+                FamilyPlan::Dial { indices, fifo } => {
+                    assert_eq!(indices, vec![1], "the quarantined sibling stays out");
+                    assert!(!fifo);
+                }
+                _ => panic!("the healthy sibling is dialled"),
+            }
+        }
+
+        #[test]
+        fn all_quarantined_row_releases_one_fifo_candidate_or_goes_tunnel() {
+            let v4 = resolved(Family::V4, &["203.0.113.41"]);
+            let v6 = resolved(Family::V6, &["2001:db8::41"]);
+            let bad = vec![(v4.addrs[0].addr, 20), (v6.addrs[0].addr, 10)];
+
+            // No tunnel: only the globally earliest quarantined address is
+            // dialled; the other family reports Failed.
+            let (p4, p6) = plan_row(Some(&v4), Some(&v6), &bad, false);
+            match p4.unwrap() {
+                FamilyPlan::Static { sample, .. } => assert_eq!(sample, Sample::Failed),
+                _ => panic!("the later V4 address is not dialled"),
+            }
+            match p6.unwrap() {
+                FamilyPlan::Dial { indices, fifo } => {
+                    assert_eq!(indices, vec![0]);
+                    assert!(fifo, "the single FIFO candidate is a quarantined re-test");
+                }
+                _ => panic!("the earliest quarantined V6 address is the FIFO candidate"),
+            }
+
+            // Tunnel: neither family dials; both report Failed so the direct
+            // failure vote hands the row to the tunnel leg.
+            let (p4, p6) = plan_row(Some(&v4), Some(&v6), &bad, true);
+            for plan in [p4.unwrap(), p6.unwrap()] {
+                match plan {
+                    FamilyPlan::Static { sample, .. } => assert_eq!(sample, Sample::Failed),
+                    _ => panic!("a tunnel row never dials a quarantined address"),
+                }
+            }
+            let exits = sv_smart::Exits::new(
+                vec![sv_smart::Family::V4, sv_smart::Family::V6],
+                true,
+            );
+            assert!(sv_smart::direct_failure_vote(&exits, Sample::Failed, Sample::Failed));
         }
     }
 }
@@ -5351,9 +5863,13 @@ mod tests {
             super::bad_pin_ips("A", "bad-pin.example.com"),
             vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()]
         );
-        // The same pin failing again refreshes that address's verdict; it must
-        // not double-count it.
-        assert!(super::mark_pin_bad("A", "bad-pin.example.com"));
+        // §4: the quarantine action itself withdraws the pin that hit it.
+        let live = crate::routing_snapshot();
+        let row = live.smart.domains.iter().find(|e| e.domain == "bad-pin.example.com").unwrap();
+        assert!(row.pin.is_none(), "a quarantined pin is withdrawn immediately");
+        assert_eq!(row.selection_rev, 1, "withdrawing the pin is a real move");
+        // A second call finds no pin to blame; the address stays quarantined.
+        assert!(!super::mark_pin_bad("A", "bad-pin.example.com"));
         assert_eq!(
             super::bad_pin_ips("A", "bad-pin.example.com"),
             vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()]
@@ -5390,6 +5906,151 @@ mod tests {
         super::clear_bad_pin("A", "stale-pin.example.com");
     }
 
+    /// §4: quarantine withdraws the matching pin as a real commit: CAS clears
+    /// the pin, bumps `selection_rev`, persists the row, and runs hosts sync —
+    /// which must not publish the quarantined address.
+    #[test]
+    fn quarantined_pin_withdrawal_commits_persists_and_hosts_omits_it() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _hosts_serial = crate::hosts_sync::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let name = "quarantine-persist.example";
+        let ip = "203.0.113.45".parse::<std::net::IpAddr>().unwrap();
+        super::clear_bad_pin("A", name);
+        let path = temp_path("quarantine-pin");
+        std::fs::write(
+            &path,
+            r#"{
+  "version": 2,
+  "profiles": [
+    {
+      "group": "A",
+      "resolvers": [],
+      "domains": [
+        {
+          "domain": "quarantine-persist.example",
+          "method": "tls",
+          "state": "force_v4",
+          "exits": {"families": ["v4"], "tunnel": false},
+          "selection_rev": 4,
+          "pin": {"family": "v4", "ips": ["203.0.113.45"], "source": "probe", "at_ms": 1, "target": "", "rev_stamp": 4}
+        }
+      ]
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+        let mut row = Domain::new(name);
+        row.state = State::ForceV4;
+        row.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
+        row.selection_rev = 4;
+        row.pin = Some(Pin {
+            family: sv_smart::Family::V4,
+            ips: vec![ip.to_string()],
+            source: "probe".into(),
+            at_ms: 1,
+            target: String::new(),
+            rev_stamp: 4,
+        });
+        let mut model = Smart::default();
+        model.domains = vec![row];
+        install(model, "A");
+        super::set_store_path(Some(path.clone()));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_writer = std::sync::Arc::clone(&seen);
+        let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_writer = std::sync::Arc::clone(&sync_calls);
+        crate::hosts_sync::set_writer(move |requests| {
+            calls_writer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            seen_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(requests.iter().cloned());
+            crate::hosts_file::Outcome { applied: true, ..Default::default() }
+        });
+
+        super::mark_address_bad("A", name, ip);
+        assert!(
+            sync_calls.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the quarantine pin withdrawal runs a hosts sync"
+        );
+
+        let live = crate::routing_snapshot();
+        let row = live.smart.domains.iter().find(|e| e.domain == name).unwrap();
+        assert!(row.pin.is_none(), "quarantine clears the matching pin");
+        assert_eq!(row.selection_rev, 5, "the withdrawal bumps the selection rev");
+        let reloaded = profile_of(&path, "A");
+        assert!(reloaded.domains[0].pin.is_none(), "the withdrawal is persisted");
+        assert_eq!(reloaded.domains[0].selection_rev, 5);
+        let written = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            written.iter().all(|request| !request.ips.iter().any(|a| a == "203.0.113.45")),
+            "hosts sync must not publish the quarantined address: {written:?}"
+        );
+        assert!(
+            written.iter().all(|request| !request.names.iter().any(|n| n == name)),
+            "the row has no published address while its only pin is quarantined"
+        );
+
+        super::set_store_path(None);
+        crate::hosts_sync::set_writer(|_| crate::hosts_file::Outcome { applied: true, ..Default::default() });
+        super::clear_bad_pin("A", name);
+        install(sv_smart::Smart::default(), "");
+        cleanup(&path);
+    }
+
+    /// §4: a healthy address succeeding does not clear the rest of the row's
+    /// quarantine. A and B stay quarantined while C becomes the pin.
+    #[test]
+    fn a_success_clears_only_its_own_address_not_the_whole_quarantine() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "quarantine-others.example";
+        let a = "203.0.113.51".parse::<std::net::IpAddr>().unwrap();
+        let b = "203.0.113.52".parse::<std::net::IpAddr>().unwrap();
+        let c = "203.0.113.53".parse::<std::net::IpAddr>().unwrap();
+        super::clear_bad_pin("A", name);
+        let mut row = Domain::new(name);
+        row.state = State::Free;
+        row.exits = Some(Exits::new(vec![sv_smart::Family::V4], false));
+        let (spec, _epoch) = rev_setup(row, vec![sv_smart::Family::V4]);
+        super::mark_address_bad("A", name, a);
+        super::mark_address_bad("A", name, b);
+
+        let v4 = ProbeFamily {
+            sample: Sample::Fast,
+            addr: Some(c.to_string()),
+            method_ms: Some(10),
+            tcp_ms: Some(10),
+            ok: true,
+        };
+        let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
+        let updated = super::imp::update_live(
+            &spec,
+            Sample::Fast,
+            Sample::NotMeasured,
+            TunnelSample::NotMeasured,
+            (v4, v6),
+            1_000,
+            0,
+        )
+        .expect("a fresh pin is a change worth committing");
+        assert_eq!(
+            updated.pin.as_ref().and_then(|pin| pin.ips.first()).map(String::as_str),
+            Some("203.0.113.53")
+        );
+        assert_eq!(
+            super::bad_pin_ips("A", name),
+            vec![a, b],
+            "A and B remain quarantined after C succeeds"
+        );
+        super::clear_bad_pin("A", name);
+        install(sv_smart::Smart::default(), "");
+    }
+
     /// A quarantine is a verdict about one bad moment, not a permanent ban:
     /// once its TTL passes, the address re-enters the candidate set by itself,
     /// with no fallback involved.
@@ -5412,6 +6073,27 @@ mod tests {
         // verdict has to carry its own new stamp, and this write does.
         super::mark_address_bad_at("A", key, ip, super::QUARANTINE_TTL_MS * 2);
         assert_eq!(super::bad_pin_ips_at("A", key, super::QUARANTINE_TTL_MS * 2), vec![ip]);
+        super::clear_bad_pin("A", key);
+    }
+
+    /// After the TTL the address re-enters the candidate set as healthy, not
+    /// as a FIFO re-test.
+    #[test]
+    fn an_expired_quarantine_reenters_the_candidate_set() {
+        let key = "expired-recandidate.example";
+        let ip = "203.0.113.13".parse::<std::net::IpAddr>().unwrap();
+        let cands = [crate::resolve::ResolvedAddr { addr: ip, source: "dns".into() }];
+        super::mark_address_bad_at("A", key, ip, 100);
+        let bad = super::bad_pin_entries_at("A", key, 100 + super::QUARANTINE_TTL_MS - 1);
+        assert_eq!(bad, vec![(ip, 100)]);
+        let (round, fifo) = super::imp::select_round_candidates(&cands, &bad);
+        assert_eq!(round, vec![0]);
+        assert!(fifo, "still quarantined at TTL-1: only the FIFO candidate is released");
+        let bad = super::bad_pin_entries_at("A", key, 100 + super::QUARANTINE_TTL_MS);
+        assert!(bad.is_empty(), "expired at the TTL boundary");
+        let (round, fifo) = super::imp::select_round_candidates(&cands, &bad);
+        assert_eq!(round, vec![0]);
+        assert!(!fifo, "once expired, the address is an ordinary healthy candidate");
         super::clear_bad_pin("A", key);
     }
 
@@ -5446,8 +6128,9 @@ mod tests {
         super::clear_bad_pin("A", key);
     }
 
-    /// Normal rounds must keep filtering quarantined addresses; the fallback
-    /// only exists for the deadlock case where the filtered set is empty.
+    /// Quarantined addresses stay out of the candidate set while a healthy one
+    /// exists. When the whole answer is quarantined, only the single earliest
+    /// FIFO address is released for a re-test, never the whole quarantined set.
     #[test]
     fn quarantined_addresses_stay_filtered_while_a_healthy_candidate_exists() {
         let cands = [
@@ -5460,60 +6143,106 @@ mod tests {
                 source: "dns".into(),
             },
         ];
-        let no_bad: Vec<std::net::IpAddr> = Vec::new();
-        let (round, fallback) = super::imp::select_round_candidates(&cands, &no_bad);
+        let no_bad: Vec<(std::net::IpAddr, u64)> = Vec::new();
+        let (round, fifo) = super::imp::select_round_candidates(&cands, &no_bad);
         assert_eq!(round, vec![0, 1]);
-        assert!(!fallback, "nothing is quarantined, nothing to fall back to");
+        assert!(!fifo, "nothing is quarantined");
 
-        let bad = vec![cands[1].addr];
-        let (round, fallback) = super::imp::select_round_candidates(&cands, &bad);
+        let bad = vec![(cands[1].addr, 10)];
+        let (round, fifo) = super::imp::select_round_candidates(&cands, &bad);
         assert_eq!(round, vec![0], "the healthy candidate is still the round");
-        assert!(!fallback, "fallback is only for an empty filtered set");
+        assert!(!fifo, "a healthy address means no FIFO release");
 
-        let bad = vec![cands[0].addr, cands[1].addr];
-        let (round, fallback) = super::imp::select_round_candidates(&cands, &bad);
-        assert_eq!(round, vec![0, 1], "every candidate is quarantined, so re-test them");
-        assert!(fallback, "this round must be marked as the fallback");
+        let bad = vec![(cands[0].addr, 20), (cands[1].addr, 10)];
+        let (round, fifo) = super::imp::select_round_candidates(&cands, &bad);
+        assert_eq!(
+            round,
+            vec![1],
+            "every candidate is quarantined, so only the FIFO-earliest one is released"
+        );
+        assert!(fifo, "this round is the single-candidate FIFO re-test");
     }
 
-    /// The fallback invents nothing: with no resolved address at all there is
-    /// no candidate to re-test, and the round must still report the empty
-    /// answer instead of dialling nothing and calling it measured.
+    /// The FIFO selector invents nothing: with no resolved address at all there
+    /// is no candidate to re-test.
     #[test]
     fn an_empty_answer_still_produces_no_candidates() {
-        let no_bad: Vec<std::net::IpAddr> = Vec::new();
-        let (round, fallback) = super::imp::select_round_candidates(&[], &no_bad);
+        let no_bad: Vec<(std::net::IpAddr, u64)> = Vec::new();
+        let (round, fifo) = super::imp::select_round_candidates(&[], &no_bad);
         assert!(round.is_empty(), "no address resolved, nothing to dial");
-        assert!(!fallback, "there is no quarantined set to fall back to");
+        assert!(!fifo, "there is no quarantined set to fall back to");
 
         let quarantined = "203.0.113.3".parse::<std::net::IpAddr>().unwrap();
-        let (round, fallback) = super::imp::select_round_candidates(&[], &[quarantined]);
+        let (round, fifo) = super::imp::select_round_candidates(&[], &[(quarantined, 0)]);
         assert!(round.is_empty());
-        assert!(!fallback, "a quarantine cannot manufacture a candidate");
+        assert!(!fifo, "a quarantine cannot manufacture a candidate");
     }
 
-    /// The fallback is dead code unless the later `bad_after` retain lets the
-    /// retest survive: the address it re-tested is, by construction, still in
-    /// the quarantine when the round finishes.
+    /// The FIFO release is dead code unless the later `bad_after` retain lets
+    /// the designated candidate's success survive; a normal round (and any
+    /// other quarantined address) still has its success dropped.
     #[test]
-    fn a_fallback_round_keeps_its_quarantined_success_and_a_normal_round_does_not() {
-        let quarantined: Vec<std::net::IpAddr> =
-            vec!["203.0.113.9".parse::<std::net::IpAddr>().unwrap()];
-        let candidates = [crate::resolve::ResolvedAddr {
-            addr: quarantined[0],
-            source: "dns".into(),
-        }];
-        let successes = vec![(0usize, 10u64, 30u64)];
+    fn a_fifo_round_keeps_only_its_designated_success() {
+        let quarantined: Vec<std::net::IpAddr> = vec![
+            "203.0.113.9".parse::<std::net::IpAddr>().unwrap(),
+            "203.0.113.10".parse::<std::net::IpAddr>().unwrap(),
+        ];
+        let candidates = [
+            crate::resolve::ResolvedAddr { addr: quarantined[0], source: "dns".into() },
+            crate::resolve::ResolvedAddr { addr: quarantined[1], source: "dns".into() },
+        ];
+        let successes = vec![(0usize, 10u64, 30u64), (1usize, 15u64, 20u64)];
 
         let (kept, retained) =
-            super::imp::retain_round_successes(&successes, &candidates, &quarantined, false);
+            super::imp::retain_round_successes(&successes, &candidates, &quarantined, None);
         assert!(kept.is_empty(), "a quarantine that landed mid-round still wins normally");
-        assert_eq!(retained, 1);
+        assert_eq!(retained, 2);
 
-        let (kept, retained) =
-            super::imp::retain_round_successes(&successes, &candidates, &quarantined, true);
-        assert_eq!(kept, vec![(0usize, 10u64, 30u64)], "the fallback success must survive");
-        assert_eq!(retained, 0, "and it must not be silently deleted");
+        let (kept, retained) = super::imp::retain_round_successes(
+            &successes,
+            &candidates,
+            &quarantined,
+            Some(quarantined[0]),
+        );
+        assert_eq!(
+            kept,
+            vec![(0usize, 10u64, 30u64)],
+            "only the designated FIFO candidate's success survives"
+        );
+        assert_eq!(retained, 1, "the other quarantined success is filtered out");
+    }
+
+    /// FIFO order is the quarantine timestamp: the earliest address is
+    /// released first, and a refreshed failure moves it to the back.
+    #[test]
+    fn fifo_order_follows_quarantine_timestamps_and_refresh() {
+        let key = "fifo-order.example";
+        let a = "203.0.113.11".parse::<std::net::IpAddr>().unwrap();
+        let b = "203.0.113.12".parse::<std::net::IpAddr>().unwrap();
+        let cands = [
+            crate::resolve::ResolvedAddr { addr: a, source: "dns".into() },
+            crate::resolve::ResolvedAddr { addr: b, source: "dns".into() },
+        ];
+        super::mark_address_bad_at("A", key, a, 100);
+        super::mark_address_bad_at("A", key, b, 200);
+        let bad = super::bad_pin_entries_at("A", key, 1_000);
+        let (round, fifo) = super::imp::select_round_candidates(&cands, &bad);
+        assert_eq!(round, vec![0], "A entered quarantine first");
+        assert!(fifo);
+
+        // The FIFO re-test of A failed: its stamp refreshes to the back.
+        super::refresh_bad_address_at("A", key, a, 300);
+        let bad = super::bad_pin_entries_at("A", key, 1_000);
+        let (round, fifo) = super::imp::select_round_candidates(&cands, &bad);
+        assert_eq!(round, vec![1], "A's failure put B at the head of the FIFO");
+        assert!(fifo);
+        super::clear_bad_pin("A", key);
+    }
+
+    /// The quarantine period is 15 minutes, not the old 10.
+    #[test]
+    fn quarantine_ttl_is_fifteen_minutes() {
+        assert_eq!(super::QUARANTINE_TTL_MS, 15 * 60 * 1000);
     }
 
     #[test]
@@ -6771,6 +7500,7 @@ mod tests {
             profile: "A".to_string(),
             epoch,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
         let v4 = ProbeFamily {
             sample: Sample::Fast,
@@ -6946,6 +7676,7 @@ mod tests {
             profile: "A".to_string(),
             epoch,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
@@ -7122,6 +7853,7 @@ mod tests {
             profile: "A".to_string(),
             epoch: 0,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
         // The round the planner may still use, from the previous commit.
         record_last_probe(
@@ -7228,6 +7960,7 @@ mod tests {
             profile: "A".to_string(),
             epoch: 0,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
         let mut updated = Domain::new(name);
         updated.state = State::Tunnel;
@@ -7313,6 +8046,7 @@ mod tests {
             profile: "A".to_string(),
             epoch: 0,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
         let mut updated = Domain::new(name);
         updated.state = State::ForceV4;
@@ -7371,6 +8105,7 @@ mod tests {
                 profile: "A".to_string(),
                 epoch,
                 families,
+                tunnel: false,
             },
             epoch,
         )
@@ -7545,6 +8280,7 @@ mod tests {
             profile: "A".to_string(),
             epoch,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
@@ -7641,6 +8377,7 @@ mod tests {
             profile: "A".to_string(),
             epoch,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
 
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
@@ -7666,17 +8403,15 @@ mod tests {
         cleanup(&path);
     }
 
-    /// R5 site 1: the freshly chosen address is inside the quarantine, which a
-    /// fallback round has already cleared — a contradiction, not a reason to
-    /// unpublish. The previous pin stays, so the hosts record survives.
+    /// §4: a chosen address the quarantine already covers is not a reason to
+    /// keep the old pin. The row loses its pin (a real move) and never
+    /// publishes the quarantined address.
     #[cfg(windows)]
     #[test]
-    fn a_quarantined_winner_keeps_the_previous_pin() {
+    fn a_quarantined_winner_does_not_keep_the_previous_pin() {
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "quarantine-winner.example";
         let mut row = force_v4_row(name);
-        // The row has moved since this pin was installed: the stamp says the
-        // pin is a legacy decision, and keeping it must not launder that.
         row.selection_rev = 3;
         row.pin = Some(Pin {
             family: sv_smart::Family::V4,
@@ -7691,35 +8426,29 @@ mod tests {
 
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.10".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
-        super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched), 1_000, 0);
+        let updated = super::imp::update_live(&spec, Sample::Fast, Sample::NotMeasured, TunnelSample::NotMeasured, (v4, untouched), 1_000, 0);
 
         let live = crate::routing_snapshot();
         let row = &live.smart.domains[0];
-        assert_eq!(
-            row.pin.as_ref().and_then(|pin| pin.ips.first()).map(String::as_str),
-            Some("203.0.113.9"),
-            "a winner the quarantine already covers must not unpublish the record"
+        assert!(
+            row.pin.is_none(),
+            "a winner the quarantine already covers leaves no pin and no hosts record"
         );
-        assert_eq!(row.selection_rev, 3, "keeping the previous pin is not a move");
-        assert_eq!(
-            row.pin.as_ref().map(|pin| pin.rev_stamp),
-            Some(1),
-            "a pin left in place keeps its own stamp: it is a stale decision, and §8 refuses it"
-        );
+        assert_eq!(row.selection_rev, 4, "withdrawing the previous pin is a move");
+        assert!(updated.is_some(), "the withdrawal is worth committing");
+        assert!(updated.unwrap().pin.is_none());
 
         clear_bad_pin("A", name);
         install(sv_smart::Smart::default(), "A");
     }
 
-    /// R5 site 2: quarantining the pinned address with no alternative keeps the
-    /// pin and therefore the hosts record; only a tunnel state withdraws it.
+    /// §4: quarantining the pinned address withdraws the pin immediately and
+    /// keeps it withdrawn when the failed round finds no alternative.
     #[cfg(windows)]
     #[test]
-    fn a_quarantine_with_no_alternative_keeps_pin_and_hosts() {
+    fn a_quarantine_with_no_alternative_withdraws_pin_and_hosts() {
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let name = "quarantine-none.example";
-        // Free with v4 as its only exit: a failed round has no alternative to
-        // move to, so it must leave the row exactly as it was.
         let mut row = force_v4_row(name);
         row.state = State::Free;
         row.pin = Some(Pin {
@@ -7739,15 +8468,14 @@ mod tests {
 
         let live = crate::routing_snapshot();
         let row = &live.smart.domains[0];
-        assert_eq!(
-            row.pin.as_ref().and_then(|pin| pin.ips.first()).map(String::as_str),
-            Some("203.0.113.9"),
-            "a quarantine with no alternative keeps pin and hosts"
+        assert!(
+            row.pin.is_none(),
+            "a quarantined address is never kept as pin or hosts record"
         );
-        assert_eq!(row.selection_rev, 0, "and it is not a move");
+        assert_eq!(row.selection_rev, 1, "the quarantine withdrawal is a move");
         assert!(
             updated.is_none(),
-            "nothing moved, so nothing is rewritten and no receipt is owed"
+            "the failed round finds nothing new to write"
         );
 
         clear_bad_pin("A", name);
@@ -7782,6 +8510,7 @@ mod tests {
             profile: "A".to_string(),
             epoch,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
         let failed = ProbeFamily { sample: Sample::Failed, addr: None, method_ms: None, tcp_ms: None, ok: false };
         let untouched = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
@@ -7866,6 +8595,7 @@ mod tests {
             profile: "A".to_string(),
             epoch,
             families: vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            tunnel: false,
         };
         let v4 = ProbeFamily { sample: Sample::Fast, addr: Some("203.0.113.9".into()), method_ms: Some(9), tcp_ms: Some(9), ok: true };
         let v6 = ProbeFamily { sample: Sample::NotMeasured, addr: None, method_ms: None, tcp_ms: None, ok: false };
@@ -7920,6 +8650,7 @@ mod tests {
             profile: "A".to_string(),
             epoch: 0,
             families: vec![sv_smart::Family::V4, sv_smart::Family::V6],
+            tunnel: false,
         };
         // The v4 family stopped answering; the row moved to the v6 address it
         // already served, and that commit wrote the record.
@@ -9525,6 +10256,7 @@ mod tests {
             profile: "publish-cell-profile".to_string(),
             epoch,
             families: vec![Family::V4],
+            tunnel: false,
         };
         let row = |state: State| {
             let mut row = Domain::new("publish-cell.example");
@@ -9643,6 +10375,7 @@ mod tests {
             profile: profile.to_string(),
             epoch,
             families: vec![sv_smart::Family::V4],
+            tunnel: false,
         };
 
         // Same profile, same epoch, nothing committed: `update_live` returned

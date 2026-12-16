@@ -59,7 +59,7 @@ fn skip(plan: &mut Plan, domain: &str, reason: &str) {
 /// against another target. With both guards on, hosts and the persisted pin are
 /// the same decision by construction — there is no second ranking here that
 /// could disagree with the probe.
-fn committed_address(domain: &Domain, probe: &LastProbe) -> Option<String> {
+fn committed_address(domain: &Domain, probe: &LastProbe, quarantined: &[IpAddr]) -> Option<String> {
     let selected = probe.selected.as_ref()?;
     if probe.selection_rev != domain.selection_rev {
         tracing::debug!(
@@ -79,7 +79,17 @@ fn committed_address(domain: &Domain, probe: &LastProbe) -> Option<String> {
     if !family_ok {
         return None;
     }
-    Some(selected.addr.trim().to_string())
+    let addr = selected.addr.trim().to_string();
+    // §4: a quarantined address is never published, even when a stale round
+    // still carries the row's live rev.
+    if addr
+        .parse::<IpAddr>()
+        .ok()
+        .is_some_and(|ip| quarantined.contains(&ip))
+    {
+        return None;
+    }
+    Some(addr)
 }
 
 /// Builds the desired pin set.
@@ -97,7 +107,12 @@ fn committed_address(domain: &Domain, probe: &LastProbe) -> Option<String> {
 /// one hostname, read at write time so an expired tick is simply absent from the
 /// next plan. A tick outranks the row's own decision for that exact name — the
 /// row publishes nothing under it — and it never spreads to the row's aliases.
-pub(crate) fn plan<F>(smart: Option<&Smart>, probe: F, tick_pins: &[(String, IpAddr)]) -> Plan
+pub(crate) fn plan<F>(
+    profile: &str,
+    smart: Option<&Smart>,
+    probe: F,
+    tick_pins: &[(String, IpAddr)],
+) -> Plan
 where
     F: Fn(&str) -> Option<LastProbe>,
 {
@@ -137,13 +152,14 @@ where
         let last = probe(&domain.domain).filter(|round| {
             round.target.is_empty() || round.target.eq_ignore_ascii_case(&current)
         });
-        if last.is_none() && domain.pin.is_some() && persisted_pin(domain).is_none() {
+        let quarantined = crate::probe::bad_pin_ips(profile, &domain.domain);
+        if last.is_none() && domain.pin.is_some() && persisted_pin(domain, &quarantined).is_none() {
             // The file holds a pin this row refuses to publish: without a
             // prompt the name would sit unprobed (and unpinned) for a full
             // interval before the first fresh address arrives.
             plan.prompts.push(domain.domain.clone());
         }
-        let chosen = choose(domain, last, &mut plan);
+        let chosen = choose(domain, last, &mut plan, &quarantined);
         let Some(ip) = chosen else {
             skip(&mut plan, &domain.domain, NO_ADDRESS);
             continue;
@@ -256,7 +272,7 @@ where
 /// authority, and a forced-family state narrows it further: the dialer only
 /// uses that family, so a leftover address from the other stack must never be
 /// published under it.
-fn persisted_pin(domain: &Domain) -> Option<String> {
+fn persisted_pin(domain: &Domain, quarantined: &[IpAddr]) -> Option<String> {
     let pin = domain.pin.as_ref()?;
     let normalize = |value: &str| {
         value
@@ -288,12 +304,25 @@ fn persisted_pin(domain: &Domain) -> Option<String> {
     if !family_matches {
         return None;
     }
-    pin.ips.first().map(|ip| ip.trim().to_string())
+    let ip = pin.ips.first()?.trim().to_string();
+    if ip
+        .parse::<IpAddr>()
+        .ok()
+        .is_some_and(|parsed| quarantined.contains(&parsed))
+    {
+        return None;
+    }
+    Some(ip)
 }
 
 /// Keeps the previous address and records why this round is degraded.
-fn keep_previous(plan: &mut Plan, domain: &Domain, reason: &str) -> Option<String> {
-    let pin = persisted_pin(domain)?;
+fn keep_previous(
+    plan: &mut Plan,
+    domain: &Domain,
+    quarantined: &[IpAddr],
+    reason: &str,
+) -> Option<String> {
+    let pin = persisted_pin(domain, quarantined)?;
     plan.warnings.push(PinWarning {
         domain: domain.domain.clone(),
         reason: reason.to_string(),
@@ -301,16 +330,21 @@ fn keep_previous(plan: &mut Plan, domain: &Domain, reason: &str) -> Option<Strin
     Some(pin)
 }
 
-fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<String> {
+fn choose(
+    domain: &Domain,
+    probe: Option<LastProbe>,
+    plan: &mut Plan,
+    quarantined: &[IpAddr],
+) -> Option<String> {
     let Some(probe) = probe else {
         // Startup: rebuild from what the probe persisted last time. The pin
         // must still match a selected family; a mismatch is no address at all.
-        return persisted_pin(domain);
+        return persisted_pin(domain, quarantined);
     };
     let families = domain.exit_set().families;
 
     // §4: this round *is* the row's decision, so its address is the record.
-    if let Some(addr) = committed_address(domain, &probe) {
+    if let Some(addr) = committed_address(domain, &probe, quarantined) {
         return Some(addr);
     }
 
@@ -334,17 +368,17 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
             // rule keeps the previous pin and its record, and the round is
             // reported as degraded.
             if sides.iter().all(|side| side.sample == Sample::Absent) {
-                return keep_previous(plan, domain, MEASURE_FAILED);
+                return keep_previous(plan, domain, quarantined, MEASURE_FAILED);
             }
             // Nothing connected this round. The candidates are not the
             // persisted pin, so this is not proof the pin is dead: keep it.
             if sides.iter().any(|side| side.dial_failed()) {
-                return keep_previous(plan, domain, DIAL_FAILED);
+                return keep_previous(plan, domain, quarantined, DIAL_FAILED);
             }
             if sides.iter().any(|side| side.method_failed()) {
-                return keep_previous(plan, domain, MEASURE_FAILED);
+                return keep_previous(plan, domain, quarantined, MEASURE_FAILED);
             }
-            persisted_pin(domain)
+            persisted_pin(domain, quarantined)
         }
         State::ForceV4 | State::ForceV6 => {
             let family = if domain.state == State::ForceV4 {
@@ -366,18 +400,18 @@ fn choose(domain: &Domain, probe: Option<LastProbe>, plan: &mut Plan) -> Option<
                 // is a failure vote, not evidence the pinned address is dead,
                 // so the previous pin and its record stay and the round is
                 // reported as degraded.
-                Sample::Absent => keep_previous(plan, domain, MEASURE_FAILED),
+                Sample::Absent => keep_previous(plan, domain, quarantined, MEASURE_FAILED),
                 // Nothing completed a TCP connection: the round failed, but
                 // the persisted pin was not the address that failed. Keep it.
                 Sample::Failed if side.addr.is_none() => {
-                    keep_previous(plan, domain, DIAL_FAILED)
+                    keep_previous(plan, domain, quarantined, DIAL_FAILED)
                 }
                 // TCP answered but the method failed: keep the previous
                 // address, and mark the round degraded.
-                Sample::Failed => keep_previous(plan, domain, MEASURE_FAILED),
+                Sample::Failed => keep_previous(plan, domain, quarantined, MEASURE_FAILED),
                 // Untrustworthy or deliberately skipped: keep the last good
                 // address rather than dropping a working record.
-                _ => persisted_pin(domain),
+                _ => persisted_pin(domain, quarantined),
             }
         }
     }
@@ -532,10 +566,16 @@ fn write_plan(requests: &[PinRequest]) -> Outcome {
 }
 
 /// Applies the current plan. Must be called with the gate held.
-fn apply_locked(snapshot: Option<&Smart>) -> Outcome {
+fn apply_locked() -> Outcome {
     // Read the registry here, not earlier: a tick that expired since it was
     // installed must be absent from the block this round writes.
-    let plan = plan(snapshot, crate::probe::last_probe, &crate::tick::ip_pins());
+    let routing = crate::routing::routing_snapshot();
+    let plan = plan(
+        &routing.profile,
+        Some(routing.smart.as_ref()),
+        crate::probe::last_probe,
+        &crate::tick::ip_pins(),
+    );
     let mut outcome = write_plan(&plan.requests);
     if !plan.skipped.is_empty() {
         outcome.skipped.extend(plan.skipped);
@@ -668,8 +708,7 @@ pub fn sync_now() -> Outcome {
 fn sync_locked() -> Outcome {
     #[cfg(test)]
     SYNC_CALLS.fetch_add(1, Ordering::SeqCst);
-    let snapshot = crate::smart_snapshot();
-    let outcome = apply_locked(snapshot.as_deref());
+    let outcome = apply_locked();
     after(&outcome);
     store(outcome.clone());
     #[cfg(target_os = "macos")]
@@ -826,7 +865,7 @@ mod tests {
     fn windows_publishes_no_blackhole_record() {
         let mut entry = domain(State::Free, false, Some("203.0.113.9"));
         entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &[]);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &[]);
         let ips: Vec<&str> = plan
             .requests
             .iter()
@@ -843,7 +882,7 @@ mod tests {
     fn a_v4_only_row_publishes_a_blackhole_aaaa() {
         let mut entry = domain(State::Free, false, Some("203.0.113.9"));
         entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &[]);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &[]);
         let ips: Vec<&str> = plan
             .requests
             .iter()
@@ -860,7 +899,7 @@ mod tests {
     fn a_v4_only_row_that_allows_the_tunnel_still_publishes_a_blackhole() {
         let mut entry = domain(State::ForceV4, false, Some("203.0.113.9"));
         entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &[]);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &[]);
         let ips: Vec<&str> = plan
             .requests
             .iter()
@@ -875,7 +914,7 @@ mod tests {
         let mut entry = domain(State::Free, false, Some("2001:db8::9"));
         entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V6], false));
         entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &[]);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &[]);
         let ips: Vec<&str> = plan
             .requests
             .iter()
@@ -894,7 +933,7 @@ mod tests {
             vec![sv_smart::Family::V4, sv_smart::Family::V6],
             false,
         ));
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &[]);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &[]);
         let ips: Vec<&str> = plan
             .requests
             .iter()
@@ -908,15 +947,15 @@ mod tests {
     fn a_tunnel_or_unpinned_row_publishes_no_blackhole() {
         let mut tunnel = domain(State::Free, false, Some("203.0.113.9"));
         tunnel.exits = Some(sv_smart::Exits::new(vec![], true));
-        assert!(plan(Some(&snapshot(vec![tunnel])), |_| None, &[]).requests.is_empty());
+        assert!(plan("A", Some(&snapshot(vec![tunnel])), |_| None, &[]).requests.is_empty());
 
         let mut tunnelled = domain(State::Tunnel, false, Some("203.0.113.9"));
         tunnelled.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
-        assert!(plan(Some(&snapshot(vec![tunnelled])), |_| None, &[]).requests.is_empty());
+        assert!(plan("A", Some(&snapshot(vec![tunnelled])), |_| None, &[]).requests.is_empty());
 
         let mut unpinned = domain(State::Free, false, None);
         unpinned.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
-        assert!(plan(Some(&snapshot(vec![unpinned])), |_| None, &[]).requests.is_empty());
+        assert!(plan("A", Some(&snapshot(vec![unpinned])), |_| None, &[]).requests.is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -925,7 +964,7 @@ mod tests {
         let mut entry = domain(State::Free, false, Some("203.0.113.9"));
         entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], false));
         entry.aliases = vec!["alias.example.com".into()];
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &[]);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &[]);
         let hole = plan
             .requests
             .iter()
@@ -942,7 +981,7 @@ mod tests {
         // A legacy pin (empty `target`) was measured for the row's own name,
         // so it still matches and is published.
         let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| None, &[]);
+        let plan = plan("A", Some(&smart), |_| None, &[]);
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
         assert!(plan.prompts.is_empty(), "an accepted pin needs no prompt");
     }
@@ -958,7 +997,7 @@ mod tests {
         entry.request = "https://other.example.net/".into();
         entry.pin.as_mut().unwrap().target = "old.example.net".into();
         let smart = snapshot(vec![entry]);
-        let plan = plan(Some(&smart), |_| None, &[]);
+        let plan = plan("A", Some(&smart), |_| None, &[]);
         assert!(
             plan.requests.is_empty(),
             "the pin belongs to the old target's address"
@@ -992,7 +1031,7 @@ mod tests {
             tcp_ms: Some(9),
         });
         round.target = "old.example.net".into();
-        let stale = plan(Some(&smart), |_| Some(round.clone()), &[]);
+        let stale = plan("A", Some(&smart), |_| Some(round.clone()), &[]);
         assert!(
             stale.requests.is_empty(),
             "the round measured the old target's address"
@@ -1005,7 +1044,7 @@ mod tests {
 
         // The same round recorded for the name the row resolves today is used.
         round.target = "other.example.net".into();
-        let fresh = plan(Some(&smart), |_| Some(round.clone()), &[]);
+        let fresh = plan("A", Some(&smart), |_| Some(round.clone()), &[]);
         assert_eq!(fresh.requests[0].ips, vec!["203.0.113.9".to_string()]);
         assert!(fresh.prompts.is_empty());
     }
@@ -1016,7 +1055,7 @@ mod tests {
         entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
         entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
         let smart = snapshot(vec![entry]);
-        let plan = plan(Some(&smart), |_| None, &[]);
+        let plan = plan("A", Some(&smart), |_| None, &[]);
         assert!(plan.requests.is_empty(), "{plan:?}");
     }
 
@@ -1025,7 +1064,7 @@ mod tests {
         let mut entry = domain(State::Tunnel, true, Some("203.0.113.9"));
         entry.exits = Some(sv_smart::Exits::new(vec![], true));
         let smart = snapshot(vec![entry]);
-        let plan = plan(Some(&smart), |_| None, &[]);
+        let plan = plan("A", Some(&smart), |_| None, &[]);
         assert!(plan.requests.is_empty(), "{plan:?}");
     }
 
@@ -1045,7 +1084,7 @@ mod tests {
             entry.exits = Some(sv_smart::Exits::new(vec![family], false));
             let smart = snapshot(vec![entry.clone()]);
             let round = committed(family, addr, 20);
-            let plan = plan(Some(&smart), |_| Some(round.clone()), &[]);
+            let plan = plan("A", Some(&smart), |_| Some(round.clone()), &[]);
             assert_eq!(
                 plan.requests[0].ips,
                 vec![addr.to_string()],
@@ -1076,7 +1115,7 @@ mod tests {
         let smart = snapshot(vec![entry]);
         let mut round = committed(sv_smart::Family::V4, "203.0.113.70", 5);
         round.selection_rev = 3;
-        let stale = plan(Some(&smart), |_| Some(round.clone()), &[]);
+        let stale = plan("A", Some(&smart), |_| Some(round.clone()), &[]);
         assert_eq!(
             stale.requests[0].ips,
             vec!["203.0.113.9".to_string()],
@@ -1086,12 +1125,47 @@ mod tests {
         // The same round at the row's rev is the live decision, and then its
         // address is what gets published.
         round.selection_rev = 4;
-        let live = plan(Some(&smart), |_| Some(round.clone()), &[]);
+        let live = plan("A", Some(&smart), |_| Some(round.clone()), &[]);
         assert_eq!(
             live.requests[0].ips,
             vec!["203.0.113.70".to_string()],
             "a round carrying the live rev is the commit"
         );
+    }
+
+    /// §4: a quarantined address is refused even when a stored round still
+    /// carries the row's live rev, and even when the persisted pin names it.
+    #[test]
+    fn a_quarantined_address_never_reaches_hosts() {
+        let name = "quarantine-hosts.example";
+        let ip = "203.0.113.61";
+        crate::probe::clear_bad_pin("A", name);
+        let mut entry = domain(State::Free, false, Some(ip));
+        entry.domain = name.to_string();
+        entry.pin.as_mut().unwrap().target = String::new();
+        let smart = snapshot(vec![entry.clone()]);
+        let mut round = committed(sv_smart::Family::V4, ip, 9);
+        round.selection_rev = 0;
+        crate::probe::mark_address_bad("A", name, ip.parse::<IpAddr>().unwrap());
+
+        // Same-rev committed round and persisted pin both name the quarantined
+        // address; hosts publishes nothing for the row.
+        let with_round = plan("A", Some(&smart), |_| Some(round.clone()), &[]);
+        assert!(
+            with_round.requests.iter().all(|request| !request.ips.iter().any(|a| a == ip)),
+            "a same-rev round cannot publish a quarantined address: {with_round:?}"
+        );
+        assert!(
+            with_round.requests.is_empty(),
+            "the row has no publishable address: {with_round:?}"
+        );
+        let pin_only = plan("A", Some(&smart), |_| None, &[]);
+        assert!(
+            pin_only.requests.iter().all(|request| !request.ips.iter().any(|a| a == ip)),
+            "the persisted pin cannot publish a quarantined address: {pin_only:?}"
+        );
+        assert!(pin_only.requests.is_empty(), "{pin_only:?}");
+        crate::probe::clear_bad_pin("A", name);
     }
 
     /// Deleting `best_address_for` is the point: the planner no longer ranks
@@ -1117,7 +1191,7 @@ mod tests {
             method_ms: Some(90),
             tcp_ms: Some(90),
         });
-        let plan = plan(Some(&smart), |_| Some(round.clone()), &[]);
+        let plan = plan("A", Some(&smart), |_| Some(round.clone()), &[]);
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
     }
 
@@ -1133,7 +1207,7 @@ mod tests {
         let smart = snapshot(vec![entry]);
         let mut round = committed(sv_smart::Family::V6, "2001:db8::9", 5);
         round.selection_rev = 2;
-        let plan = plan(Some(&smart), |_| Some(round.clone()), &[]);
+        let plan = plan("A", Some(&smart), |_| Some(round.clone()), &[]);
         assert_eq!(
             plan.requests[0].ips,
             vec!["203.0.113.9".to_string()],
@@ -1146,7 +1220,7 @@ mod tests {
         let mut entry = domain(State::Free, false, None);
         entry.exits = Some(sv_smart::Exits::new(vec![sv_smart::Family::V4], true));
         let smart = snapshot(vec![entry]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe(
                 (Sample::Absent, None, None),
                 (Sample::Fast, Some("2001:db8::9"), Some(10)),
@@ -1161,7 +1235,7 @@ mod tests {
     #[test]
     fn an_all_absent_round_is_a_failure_vote_that_keeps_the_record() {
         let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Absent, None, None), (Sample::Absent, None, None)))
         }, &[]);
         assert_eq!(
@@ -1179,7 +1253,7 @@ mod tests {
     #[test]
     fn a_force_v4_absent_round_keeps_the_previous_pin() {
         let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Absent, None, None), (Sample::NotMeasured, None, None)))
         }, &[]);
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
@@ -1215,13 +1289,13 @@ mod tests {
             tcp_ms: None,
         });
         live.selection_rev = 4;
-        let kept = plan(Some(&smart), |_| Some(live.clone()), &[]);
+        let kept = plan("A", Some(&smart), |_| Some(live.clone()), &[]);
         assert_eq!(kept.requests[0].ips, vec!["203.0.113.9".to_string()], "{kept:?}");
 
         // The same round at a rev the row has moved past: hosts falls back to
         // the persisted pin. An all-absent round must not withdraw the entry.
         live.selection_rev = 3;
-        let stale = plan(Some(&smart), |_| Some(live.clone()), &[]);
+        let stale = plan("A", Some(&smart), |_| Some(live.clone()), &[]);
         assert_eq!(
             stale.requests[0].ips,
             vec!["203.0.113.9".to_string()],
@@ -1236,7 +1310,7 @@ mod tests {
         let mut entry = domain(State::ForceV4, true, Some("2001:db8::9"));
         entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
         let smart = snapshot(vec![entry]);
-        let plan = plan(Some(&smart), |_| None, &[]);
+        let plan = plan("A", Some(&smart), |_| None, &[]);
         assert!(plan.requests.is_empty(), "the wrong family is no address");
         assert_eq!(plan.skipped[0].reason, "无可用地址");
     }
@@ -1244,7 +1318,7 @@ mod tests {
     #[test]
     fn a_force_v6_startup_never_uses_a_v4_pin() {
         let smart = snapshot(vec![domain(State::ForceV6, true, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| None, &[]);
+        let plan = plan("A", Some(&smart), |_| None, &[]);
         assert!(plan.requests.is_empty(), "the pin is v4, the state forces v6");
         assert_eq!(plan.skipped[0].reason, "无可用地址");
     }
@@ -1254,7 +1328,7 @@ mod tests {
         let mut entry = domain(State::ForceV4, true, Some("2001:db8::9"));
         entry.pin.as_mut().unwrap().family = sv_smart::Family::V6;
         let smart = snapshot(vec![entry]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Inconclusive, None, None), (Sample::NotMeasured, None, None)))
         }, &[]);
         assert!(plan.requests.is_empty(), "the wrong family is no address");
@@ -1266,7 +1340,7 @@ mod tests {
         // No candidate connected, but that says nothing about the persisted
         // pin: a transient dial failure must not drop a working record.
         let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Failed, None, None), (Sample::NotMeasured, None, None)))
         }, &[]);
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
@@ -1281,7 +1355,7 @@ mod tests {
         // proof the address is dead, and the failed address must not replace
         // the working pin.
         let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.7"))]);
-        let plan = plan(Some(&smart), |_| Some(failed_method_probe("203.0.113.9")), &[]);
+        let plan = plan("A", Some(&smart), |_| Some(failed_method_probe("203.0.113.9")), &[]);
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.7".to_string()]);
         assert!(plan.skipped.is_empty(), "a method failure is not a skip");
         assert_eq!(plan.warnings.len(), 1);
@@ -1292,7 +1366,7 @@ mod tests {
     #[test]
     fn free_keeps_the_pin_when_a_family_could_not_connect() {
         let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Failed, None, None), (Sample::Inconclusive, None, None)))
         }, &[]);
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
@@ -1304,7 +1378,7 @@ mod tests {
     #[test]
     fn a_failed_round_without_a_previous_pin_has_no_address() {
         let smart = snapshot(vec![domain(State::Free, false, None)]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Failed, None, None), (Sample::Inconclusive, None, None)))
         }, &[]);
         assert!(plan.requests.is_empty());
@@ -1314,7 +1388,7 @@ mod tests {
     #[test]
     fn free_keeps_the_pin_when_one_family_is_absent_and_the_other_inconclusive() {
         let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Inconclusive, None, None), (Sample::Absent, None, None)))
         }, &[]);
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
@@ -1324,7 +1398,7 @@ mod tests {
     #[test]
     fn an_inconclusive_round_keeps_the_previous_address() {
         let smart = snapshot(vec![domain(State::ForceV4, true, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Inconclusive, None, None), (Sample::NotMeasured, None, None)))
         }, &[]);
         assert_eq!(plan.requests[0].ips, vec!["203.0.113.9".to_string()]);
@@ -1333,7 +1407,7 @@ mod tests {
     #[test]
     fn a_tunnel_domain_is_never_written() {
         let smart = snapshot(vec![domain(State::Tunnel, true, Some("203.0.113.9"))]);
-        let plan = plan(Some(&smart), |_| {
+        let plan = plan("A", Some(&smart), |_| {
             Some(probe((Sample::Fast, Some("203.0.113.9"), Some(1)), (Sample::Fast, None, None)))
         }, &[]);
         assert!(plan.requests.is_empty());
@@ -1344,7 +1418,7 @@ mod tests {
     fn a_tunnel_state_domain_has_no_hosts_record() {
         let mut entry = domain(State::Tunnel, false, Some("203.0.113.9"));
         entry.aliases = vec!["www.example.com".into()];
-        let plan = super::plan(Some(&snapshot(vec![entry])), |_| None, &[]);
+        let plan = super::plan("A", Some(&snapshot(vec![entry])), |_| None, &[]);
         assert!(plan.requests.is_empty());
     }
 
@@ -1352,7 +1426,7 @@ mod tests {
     fn aliases_are_published_with_the_canonical_name() {
         let mut entry = domain(State::Free, false, Some("203.0.113.9"));
         entry.aliases = vec!["www.example.com".into()];
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &[]);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &[]);
         assert_eq!(
             plan.requests[0].names,
             vec!["example.com".to_string(), "www.example.com".to_string()]
@@ -1365,7 +1439,7 @@ mod tests {
         first.aliases = vec!["other.example.com".into()];
         let mut second = domain(State::Free, false, Some("203.0.113.10"));
         second.domain = "other.example.com".into();
-        let plan = plan(Some(&snapshot(vec![first, second])), |_| None, &[]);
+        let plan = plan("A", Some(&snapshot(vec![first, second])), |_| None, &[]);
         assert_eq!(plan.requests.len(), 1, "{plan:?}");
         assert_eq!(plan.requests[0].names[1], "other.example.com");
         assert!(plan.warnings.iter().any(|w| w.domain == "other.example.com"));
@@ -1397,7 +1471,7 @@ mod tests {
     fn a_tick_ip_pin_overrides_the_smart_pin_and_adds_a_blackhole() {
         let pins = vec![("example.com".to_string(), "203.0.113.9".parse::<IpAddr>().unwrap())];
         let plan = plan(
-            Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
+            "A", Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
             |_| None,
             &pins,
         );
@@ -1411,7 +1485,7 @@ mod tests {
     fn a_tick_v6_pin_adds_a_v4_blackhole() {
         let pins = vec![("example.com".to_string(), "2001:db8::9".parse::<IpAddr>().unwrap())];
         let plan = plan(
-            Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
+            "A", Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
             |_| None,
             &pins,
         );
@@ -1425,7 +1499,7 @@ mod tests {
     fn a_tick_ip_pin_adds_no_blackhole_on_windows() {
         let v4_pins = vec![("example.com".to_string(), "203.0.113.9".parse::<IpAddr>().unwrap())];
         let v4 = plan(
-            Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
+            "A", Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
             |_| None,
             &v4_pins,
         );
@@ -1433,7 +1507,7 @@ mod tests {
 
         let v6_pins = vec![("example.com".to_string(), "2001:db8::9".parse::<IpAddr>().unwrap())];
         let v6 = plan(
-            Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
+            "A", Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
             |_| None,
             &v6_pins,
         );
@@ -1446,7 +1520,7 @@ mod tests {
     #[test]
     fn no_tick_pin_leaves_the_smart_plan_unchanged() {
         let plan = plan(
-            Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
+            "A", Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
             |_| None,
             &[],
         );
@@ -1464,7 +1538,7 @@ mod tests {
         let mut entry = domain(State::Free, false, Some("203.0.113.7"));
         entry.aliases = vec!["www.example.com".into()];
         let pins = vec![("example.com".to_string(), "203.0.113.9".parse::<IpAddr>().unwrap())];
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &pins);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &pins);
         assert!(
             plan.requests.iter().all(|request| request.names.len() == 1 && request.names[0] == "example.com"),
             "{plan:?}"
@@ -1480,7 +1554,7 @@ mod tests {
     fn a_tick_pin_for_an_unlisted_domain_is_still_written() {
         let pins = vec![("tick.example.net".to_string(), "203.0.113.9".parse::<IpAddr>().unwrap())];
         let plan = plan(
-            Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
+            "A", Some(&snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))])),
             |_| None,
             &pins,
         );
@@ -1505,7 +1579,7 @@ mod tests {
         let mut entry = domain(State::Free, false, Some("203.0.113.7"));
         entry.domain = "Example.COM.".into();
         let pins = vec![("example.com".to_string(), "203.0.113.9".parse::<IpAddr>().unwrap())];
-        let plan = plan(Some(&snapshot(vec![entry])), |_| None, &pins);
+        let plan = plan("A", Some(&snapshot(vec![entry])), |_| None, &pins);
         assert!(!published_ips(&plan).contains(&"203.0.113.7"), "{plan:?}");
         assert!(published_ips(&plan).contains(&"203.0.113.9"), "{plan:?}");
     }
@@ -1516,8 +1590,8 @@ mod tests {
     fn an_expired_tick_leaves_no_record_and_no_blackhole() {
         let smart = snapshot(vec![domain(State::Free, false, Some("203.0.113.7"))]);
         let pins = vec![("example.com".to_string(), "2001:db8::9".parse::<IpAddr>().unwrap())];
-        let with = plan(Some(&smart), |_| None, &pins);
-        let after = plan(Some(&smart), |_| None, &[]);
+        let with = plan("A", Some(&smart), |_| None, &pins);
+        let after = plan("A", Some(&smart), |_| None, &[]);
         assert_ne!(published_ips(&with), published_ips(&after), "the Tick changed the block");
         assert_eq!(published_ips(&after), ["203.0.113.7"], "{after:?}");
         assert!(
@@ -1549,7 +1623,7 @@ mod tests {
             1,
         )
         .expect("install the one-second tick");
-        let first = plan(None, |_| None, &crate::tick::ip_pins());
+        let first = plan("A", None, |_| None, &crate::tick::ip_pins());
         assert!(
             first
                 .requests
@@ -1561,7 +1635,7 @@ mod tests {
 
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert_eq!(crate::tick::expire_due(), vec!["example.com".to_string()]);
-        let second = plan(None, |_| None, &crate::tick::ip_pins());
+        let second = plan("A", None, |_| None, &crate::tick::ip_pins());
         assert!(
             second.requests.iter().all(|request| request.ips != ["8.8.8.8"]),
             "{second:?}"

@@ -325,6 +325,7 @@ mod tests {
             families: entry
                 .map(|entry| entry.exit_set().families)
                 .unwrap_or_else(|| vec![sv_smart::Family::V4, sv_smart::Family::V6]),
+            tunnel: false,
         }
     }
 

@@ -1753,16 +1753,23 @@ fn selected_route_covers(meta: &FlowMeta) -> bool {
     if row.state == sv_smart::State::Tunnel {
         return false;
     }
-    let Some(pin) = row.pin.as_ref() else {
-        return false;
-    };
     // The address this flow actually dialled: `peer` when the relay recorded one,
     // otherwise the destination the copy leg was opened at.
     let dialed = meta.peer.unwrap_or(meta.target).ip();
-    pin.ips
-        .iter()
-        .filter_map(|addr| addr.parse::<std::net::IpAddr>().ok())
-        .any(|addr| addr == dialed)
+    match row.pin.as_ref() {
+        Some(pin) => pin
+            .ips
+            .iter()
+            .filter_map(|addr| addr.parse::<std::net::IpAddr>().ok())
+            .any(|addr| addr == dialed),
+        // §4.8: quarantine withdraws the pin of the address it just isolated.
+        // The flow that triggered the round (or a neighbour on the same
+        // address) is not stale-IP: its peer is inside the quarantine episode,
+        // so it stays eligible for the probe that excludes quarantined
+        // addresses. A pin that moved to another address is `Some` above and
+        // rejects this peer; a row with no pin and no quarantine is stale.
+        None => crate::probe::is_quarantined(&meta.profile, domain, dialed),
+    }
 }
 
 /// §3.2 step 3 asked again where the pass runs. The copy loop checked the address
@@ -5049,6 +5056,70 @@ mod tests {
             0,
             "and the failure channel — the one a flow's retrans verdict uses — was asked nothing",
         );
+    }
+
+    /// §4.8: quarantine withdraws the pin of the address it isolates. A flow
+    /// whose peer is inside that quarantine episode is not stale-IP: it must
+    /// still ask for the probe (which excludes quarantined addresses). Only a
+    /// pin that moved to another non-quarantined address is stale.
+    #[tokio::test]
+    async fn retrans_quarantine_cleared_pin_is_not_stale_but_a_moved_pin_is() {
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "retrans-quarantine-pin.example";
+        let peer_ip = "172.67.210.105".parse::<std::net::IpAddr>().unwrap();
+        crate::probe::clear_bad_pin("A", name);
+
+        // Pin was cleared by quarantine (no pin), peer is the quarantined
+        // address: the flow asks for a probe instead of being cancelled.
+        crate::probe::mark_address_bad("A", name, peer_ip);
+        install_row("A", name, sv_smart::State::Free, &[]);
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta_at(name, "172.67.210.105:443"));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let source = StepsSource { steps: &[0, 50], calls: AtomicU64::new(0) };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+        );
+        tokio::pin!(copy);
+        let asked = tokio::select! {
+            r = &mut copy => panic!("a quarantined-peer flow must not be cancelled here: {r:?}"),
+            r = rx.recv() => r.expect("the flow asks for a retrans probe"),
+        };
+        assert!(
+            matches!(asked, ResetIntent::SmartRetrans(_, _, _)),
+            "the flow asks for the retrans pass, got {asked:?}"
+        );
+        assert!(!control.cancel_issued(), "the flow stays open");
+        control.cancel();
+        crate::probe::clear_bad_pin("A", name);
+
+        // A truly stale flow: the pin moved to another, non-quarantined address
+        // while the flow's peer is still the old one.
+        crate::probe::mark_address_bad("A", name, peer_ip);
+        install_row("A", name, sv_smart::State::Free, &["104.21.45.58"]);
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta_at(name, "172.67.210.105:443"));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let source = StepsSource { steps: &[0, 50], calls: AtomicU64::new(0) };
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(4_000),
+            copy_with_watchdog(
+                &mut client, &mut upstream, 0 as RawSocket, &source,
+                Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+            ),
+        )
+        .await
+        .expect("a flow off the moved pin ends on the growth tick");
+        assert!(matches!(outcome, CopyOutcome::Stopped(Trigger::RetransDetected)));
+        assert!(rx.try_recv().is_err(), "a stale flow asks for no probe");
+        crate::probe::clear_bad_pin("A", name);
     }
 
     #[tokio::test]

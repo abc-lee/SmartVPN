@@ -9883,20 +9883,29 @@ mod tests {
         install_retrans_row(domain, sv_smart::State::Free, &["203.0.113.90"]);
         let route = sv_net::route_id(domain).expect("the installed row has a route");
         let peer: std::net::SocketAddr = "203.0.113.90:443".parse().unwrap();
-        let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
+        // §4: quarantine withdraws the pin (rev 9 -> 10) before the round
+        // commits. The flow carries the old rev; the round starts at the live
+        // post-quarantine rev.
+        sv_net::probe::mark_address_bad("A", domain, peer.ip());
+        let committed_route = sv_net::route_id(domain).expect("the row still has a route");
+        // The flow's identity was stamped with the live rev the round opens at;
+        // the pre-quarantine rev is what selected_route_covers uses separately.
+        let mut meta = retrans_flow_meta(domain, route, peer);
+        meta.identity.selection_rev = 10;
+        let (_guard, flow) = register_flow(meta);
         assert!(flow.arm_probe(Instant::now()), "its intent opened the round");
         flow.note_pre_probe_retrans(100);
         // The round the flow joined: joined at the live rev, then committed.
         let opened = sv_net::probe::join_round("A", domain, flow.meta.id)
             .expect("the live row opens a round");
         let slot = sv_net::probe::publish_round_outcome(
-            "A", domain, Outcome::Alternative { route }, 9, opened.token(),
+            "A", domain, Outcome::Alternative { route: committed_route }, 10, opened.token(),
         )
         .expect("the verdict is this round's to publish");
         let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
         let started = Instant::now();
         let pass = run_retrans_pass(&scope, &flow.meta.identity, Some(peer)).await;
-        assert!(matches!(pass, RetransPass::Verified { rev_new: 9 }), "{pass:?}");
+        assert!(matches!(pass, RetransPass::Verified { rev_new: 10 }), "{pass:?}");
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "the published verdict answers the pass at once: {:?}",
@@ -9922,9 +9931,10 @@ mod tests {
         );
         assert_eq!(
             sv_net::probe::round_commit("A", domain, &slot),
-            Some(9),
+            Some(10),
             "the fixture really was a verified commit",
         );
+        sv_net::probe::clear_bad_pin("A", domain);
     }
 
     /// §3.2 step 2: a refused request is not something to wait 19 s for, and it is
@@ -10022,6 +10032,32 @@ mod tests {
             "and the pass does not wait for a round it never asked for: {:?}",
             started.elapsed(),
         );
+    }
+
+    /// §4.8: quarantine withdraws the pin, and that must not make the flow
+    /// whose peer is inside the quarantine episode look like stale-IP. The
+    /// pass proceeds (here the unprobeable row refuses the request instead of
+    /// cancelling the flow as off-selected-route).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retrans_pass_does_not_cancel_a_flow_whose_pin_quarantine_withdrew() {
+        use sv_net::watchdog::{register_flow, ResetScope};
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let domain = "retrans-pass-pin-withdrawn.example";
+        install_retrans_row_unprobeable(domain, &["203.0.113.95"]);
+        let route = sv_net::route_id(domain).expect("the installed row has a route");
+        let peer: std::net::SocketAddr = "203.0.113.95:443".parse().unwrap();
+        sv_net::probe::mark_address_bad("A", domain, peer.ip());
+        let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
+        assert!(flow.arm_probe(Instant::now()));
+        let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
+        let pass = run_retrans_pass(&scope, &flow.meta.identity, Some(peer)).await;
+        assert!(matches!(pass, RetransPass::Refused), "{pass:?}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), flow.cancelled()).await.is_err(),
+            "a quarantine-withdrawn pin is not stale-IP: the flow is not cancelled",
+        );
+        sv_net::probe::clear_bad_pin("A", domain);
     }
 
     /// §3.2 step 4's invariant at the pass: the window another flow's verified commit
@@ -10213,7 +10249,15 @@ mod tests {
         install_retrans_row(domain, sv_smart::State::Free, &["203.0.113.97"]);
         let route = sv_net::route_id(domain).expect("the installed row has a route");
         let peer: std::net::SocketAddr = "203.0.113.97:443".parse().unwrap();
-        let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
+        // §4: quarantine withdraws the pin (rev 9 -> 10) before the round
+        // commits; the round commits against the live post-quarantine rev.
+        sv_net::probe::mark_address_bad("A", domain, peer.ip());
+        let committed_route = sv_net::route_id(domain).expect("the row still has a route");
+        // Align the flow's route/rev with the post-quarantine live row so this
+        // cell exercises the close path without retiring a pooled selection.
+        let mut meta = retrans_flow_meta(domain, committed_route, peer);
+        meta.identity.selection_rev = 10;
+        let (_guard, flow) = register_flow(meta);
         flow.mark_breach(Trigger::NoResponse);
         assert!(flow.arm_probe(Instant::now()), "its intent opened the round");
         let opened = sv_net::probe::join_round("A", domain, flow.meta.id)
@@ -10221,12 +10265,16 @@ mod tests {
         let _slot = sv_net::probe::publish_round_outcome(
             "A",
             domain,
-            Outcome::Alternative { route },
-            9,
+            Outcome::Alternative { route: committed_route },
+            10,
             opened.token(),
         )
         .expect("the verdict is this round's to publish");
-        let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
+        let scope = ResetScope::Smart {
+            domain: domain.into(),
+            profile: "A".into(),
+            route: committed_route,
+        };
         let gate = ResetGate::default();
         run_no_response_pass(&gate, &scope, Some(peer), &flow.meta.identity).await;
         assert!(
@@ -10237,6 +10285,7 @@ mod tests {
             !gate.ready(&reset_gate_key(&scope), Instant::now()),
             "and the close charged one ladder rung, as any other smart-scope close does",
         );
+        sv_net::probe::clear_bad_pin("A", domain);
     }
 }
 
