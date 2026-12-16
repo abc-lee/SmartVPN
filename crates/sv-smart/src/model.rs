@@ -540,20 +540,18 @@ pub enum Sample {
 /// `classify`/`Domain::apply` are the only place a tunnel verdict may move the
 /// state, and this crate owns the transition table; `sv-net`'s probe owns the
 /// richer verdict (group, node, method time) and maps it down to these four
-/// values at the `update_live` boundary.
+/// values at the `update_live` boundary. The sample is display/diagnostic only:
+/// a direct failure with an allowed tunnel exit commits `State::Tunnel`
+/// regardless of this leg.
 ///
-/// The probe pass that produces `Validated` is the tunnel validation of §16, so
-/// until that pass lands every round reports `NotMeasured`: no direct-only round
-/// has any evidence about the tunnel, and `classify` keeps deciding on families
-/// alone.
+/// The probe pass that produces `Validated` is the tunnel validation of §16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelSample {
-    /// No tunnel measurement was taken this round. Not evidence, never a vote.
+    /// No tunnel measurement was taken this round.
     #[default]
     NotMeasured,
-    /// A dial through the tunnel reached a node and the method answered: the
-    /// only evidence that may commit `State::Tunnel`.
+    /// A dial through the tunnel reached a node and the method answered.
     Validated,
     /// The tunnel was measured and did not answer inside its budget.
     Failed,

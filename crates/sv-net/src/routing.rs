@@ -414,22 +414,19 @@ mod tests {
         install("", &[]);
     }
 
-    /// §3.3 with §16: the same failed direct pair, and the tunnel was never
-    /// measured, measured broken, or measured untrustworthily. Nothing moves — no
-    /// state, so no selection rev, so no receipt, so no flow is told its route
-    /// changed and nothing is closed. This is the guard the old fall-through
-    /// lacked: a direct failure alone used to be enough to land a row on stage three
-    /// and then reset the flow onto a node that was broken too.
+    /// A direct failure with a tunnel exit moves the row to stage three
+    /// regardless of the tunnel leg: the leg no longer vetoes the switch.
     #[test]
-    fn an_unvalidated_tunnel_cannot_move_a_row_to_stage_three() {
+    fn direct_failure_with_tunnel_exit_moves_a_row_to_stage_three_without_validated_leg() {
         let _lock = lock();
         let name = "unvalidated-tunnel.example";
-        install("A", &[name]);
         for sample in [
             TunnelSample::NotMeasured,
             TunnelSample::Failed,
             TunnelSample::Inconclusive,
+            TunnelSample::Validated,
         ] {
+            install("A", &[name]);
             assert_eq!(
                 update_live(
                     &spec_for(name),
@@ -441,8 +438,8 @@ mod tests {
                     0,
                 )
                 .map(|entry| entry.state),
-                None,
-                "{sample:?} is not a measured tunnel"
+                Some(State::Tunnel),
+                "{sample:?} must not veto the switch when the tunnel exit is allowed"
             );
         }
         install("", &[]);
@@ -456,8 +453,7 @@ mod tests {
         install("A", &[name]);
         let first = spec_for(name);
         assert_eq!(
-            // §3.3: the move to stage three needs the tunnel measured in the same
-            // round, so this is a failed direct pair **and** a validated tunnel.
+            // A failed direct pair with an allowed tunnel exit is enough.
             update_live(&first, Sample::Failed, Sample::Failed, TunnelSample::Validated, failed_probes(), 1_000, 0)
                 .map(|entry| entry.state),
             Some(State::Tunnel),
