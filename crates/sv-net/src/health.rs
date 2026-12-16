@@ -27,6 +27,9 @@ pub struct Health {
     pub probe_ok: Option<bool>,
     /// Subscription endpoint this evidence belongs to.
     pub endpoint: u64,
+    /// 4 s artificial latency penalty written by a node breach; stays until
+    /// the next probe result (success or failure) clears it.
+    pub penalty_ms: Option<u32>,
 }
 
 impl Health {
@@ -89,6 +92,8 @@ const ALPHA: f64 = 0.3;
 /// Three failures in a row parks the node. Selection treats the first failure
 /// as `Dead` already; the counter only controls the cooldown.
 const FAIL_LIMIT: u32 = 3;
+/// Artificial latency a penalised node carries in the ranking.
+pub const PENALTY_MS: u32 = 4000;
 
 pub fn health_rev() -> u64 {
     HEALTH_REV.load(Ordering::Relaxed)
@@ -229,6 +234,23 @@ pub fn note_probe_failed(node: &str) {
     bump_rev();
 }
 
+/// Write the 4 s ranking penalty, tagged with the endpoint it was observed on.
+pub fn apply_penalty(node: &str, token: u64, ms: u32) {
+    let mut applied = false;
+    if let Ok(mut m) = table().write() {
+        let e = m.entry(node.to_string()).or_default();
+        if e.endpoint != 0 && e.endpoint != token {
+            return;
+        }
+        e.endpoint = token;
+        e.penalty_ms = Some(ms);
+        applied = true;
+    }
+    if applied {
+        bump_rev();
+    }
+}
+
 /// Applies one probe round atomically. Tokens that no longer match the bound
 /// endpoint are dropped individually; the caller additionally discards the
 /// whole round when the subscription generation moved.
@@ -242,8 +264,15 @@ pub fn apply_probe_round(round: &[(String, u64, Option<f64>)]) {
             }
             e.endpoint = *token;
             match best {
-                Some(ms) => e.succeed(*ms),
-                None => e.probe_failed(),
+                Some(ms) => {
+                    e.succeed(*ms);
+                    e.penalty_ms = None;
+                    e.parked_at = None;
+                }
+                None => {
+                    e.probe_failed();
+                    e.penalty_ms = None;
+                }
             }
             changed = true;
         }
@@ -555,5 +584,43 @@ mod tests {
         }
         assert!(!is_parked("h-slow"), "slow is a label, not a failure");
         assert!(trouble_count() > before, "it asks for a probe instead");
+    }
+
+    #[test]
+    fn penalty_persists_through_traffic_success_and_clears_only_on_probe_result() {
+        let _g = guard();
+        crate::health::reset("h-pen");
+        crate::health::apply_penalty("h-pen", 0, crate::health::PENALTY_MS);
+        assert_eq!(crate::health::get("h-pen").unwrap().penalty_ms, Some(4000));
+
+        // A real dial success must not wash the penalty away.
+        crate::health::note_ok("h-pen", 0, 50.0);
+        assert_eq!(crate::health::get("h-pen").unwrap().penalty_ms, Some(4000));
+
+        // A probe result (success) clears it.
+        crate::health::apply_probe_round(&[("h-pen".to_string(), 0, Some(80.0))]);
+        let h = crate::health::get("h-pen").unwrap();
+        assert_eq!(h.penalty_ms, None);
+        assert_eq!(h.parked_at, None);
+
+        // A probe failure clears penalty and parks.
+        crate::health::apply_penalty("h-pen", 0, crate::health::PENALTY_MS);
+        crate::health::apply_probe_round(&[("h-pen".to_string(), 0, None)]);
+        let h = crate::health::get("h-pen").unwrap();
+        assert_eq!(h.penalty_ms, None);
+        assert!(h.parked_at.is_some(), "probe failure puts the node in the pool");
+    }
+
+    #[test]
+    fn apply_penalty_drops_stale_endpoint_token() {
+        let _g = guard();
+        crate::health::reset("h-pen-tok");
+        crate::health::note_ok("h-pen-tok", 5, 60.0);
+        crate::health::apply_penalty("h-pen-tok", 6, 4000);
+        assert_eq!(
+            crate::health::get("h-pen-tok").unwrap().penalty_ms,
+            None,
+            "old endpoint cannot penalise the new endpoint"
+        );
     }
 }
