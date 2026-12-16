@@ -4294,9 +4294,10 @@ async fn run_smart_pass(
     .await
 }
 
-/// §17: a node breach only writes a 4 s ranking penalty. Retrans/other triggers
-/// close nothing and probe nothing; `NoResponse` closes the unhealthy flows in
-/// the node's scope directly, with no candidate measurement. Either way the
+/// §17: `Retrans` and `NoResponse` write a 4 s ranking penalty; `Other`
+/// (`InFlightStall` / `RttSustained`) writes none, closes nothing and probes
+/// nothing. A `NoResponse` node breach also closes the unhealthy flows in the
+/// node's scope directly, with no candidate measurement. In every case the
 /// flows waiting on the scope are released so the 90 s residency sweep cannot
 /// cancel them for a pending intent that is now answered.
 #[cfg(any(windows, target_os = "macos"))]
@@ -4305,19 +4306,30 @@ fn handle_node_intent(
     trigger: sv_net::watchdog::NodeTrigger,
 ) -> usize {
     let sv_net::watchdog::ResetScope::Node { ref node, endpoint_fp, .. } = *scope else {
-        return 0;
+        unreachable!("only a node intent reaches the node handler");
     };
-    sv_net::health::apply_penalty(node, endpoint_fp, sv_net::health::PENALTY_MS);
-    let closed = if trigger == sv_net::watchdog::NodeTrigger::NoResponse {
-        sv_net::watchdog::cancel_unhealthy_scope(scope, sv_net::watchdog::RESET_CAP)
-    } else {
-        0
+    let closed = match trigger {
+        sv_net::watchdog::NodeTrigger::Retrans => {
+            sv_net::health::apply_penalty(node, endpoint_fp, sv_net::health::PENALTY_MS);
+            0
+        }
+        sv_net::watchdog::NodeTrigger::NoResponse => {
+            sv_net::health::apply_penalty(node, endpoint_fp, sv_net::health::PENALTY_MS);
+            sv_net::watchdog::cancel_unhealthy_scope(scope, sv_net::watchdog::RESET_CAP)
+        }
+        sv_net::watchdog::NodeTrigger::Other => 0,
     };
     sv_net::watchdog::note_scope_outcome(scope, sv_net::watchdog::FlowLatch::Normal, Instant::now());
-    tracing::info!(
-        "watchdog: node {node} {trigger:?}: penalised {} ms; closed {closed} flow(s); no probe",
-        sv_net::health::PENALTY_MS
-    );
+    if matches!(trigger, sv_net::watchdog::NodeTrigger::Other) {
+        tracing::info!(
+            "watchdog: node {node} {trigger:?}: no penalty, no close; released waiting flows; no probe"
+        );
+    } else {
+        tracing::info!(
+            "watchdog: node {node} {trigger:?}: penalised {} ms; closed {closed} flow(s); no probe",
+            sv_net::health::PENALTY_MS
+        );
+    }
     closed
 }
 
@@ -4427,9 +4439,9 @@ async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog:
 /// trio anywhere but at the single site inside the pass that owns it.
 ///
 /// Every pass starts with the §13 identity check ([`abandon_if_identity_moved`]),
-/// before any measurement: a §17 probe dials with the flow's own request, so an
-/// intent for a request the user has since edited abandons the pass, latches its flow
-/// `Abandoned` and spends nothing.
+/// before any measurement: a node intent's penalty or close applies to the request
+/// the flow was dialled under, so an intent for a request the user has since edited
+/// abandons the pass, latches its flow `Abandoned` and spends nothing.
 #[cfg(any(windows, target_os = "macos"))]
 async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watchdog::ResetIntent) {
     match intent {
@@ -4507,8 +4519,8 @@ fn spawn_reset_coordinator() {}
 /// which is the address an app reconnect would otherwise reuse — and ask the scheduler
 /// to choose again on the **failure** channel, which probes immediately with no time
 /// gate or throttle. A scope with no name of its own (a bare target, or a node) has
-/// neither a pin to quarantine nor a route to move; §17 penalises a node endpoint
-/// through `health::park`, on its own measurement.
+/// neither a pin to quarantine nor a route to move; §17's node breach writes its
+/// ranking penalty through `health::apply_penalty` without any probe.
 ///
 /// Returns whether the scheduler was asked. `false` says the row refused a new
 /// measurement — it is in the tunnel, has no live row, or has nothing to measure —
@@ -9438,8 +9450,8 @@ mod tests {
         assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "and it is the normal ladder");
     }
 
-    /// §17: a retrans/other node breach only writes the 4 s ranking penalty — it
-    /// does not park the node, probe a candidate, or close the stalled flow.
+    /// §17: a `Retrans` node breach only writes the 4 s ranking penalty — it does
+    /// not park the node, probe a candidate, or close the stalled flow.
     #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn node_retrans_intent_penalises_without_probing_or_closing() {
@@ -9451,27 +9463,79 @@ mod tests {
             domain: None,
             state: None,
         };
-        handle_node_intent(&scope, sv_net::watchdog::NodeTrigger::Retrans);
+        assert_eq!(handle_node_intent(&scope, sv_net::watchdog::NodeTrigger::Retrans), 0);
         let h = sv_net::health::get("np-retrans").expect("penalty written");
         assert_eq!(h.penalty_ms, Some(4000));
         assert!(h.parked_at.is_none());
     }
 
     /// §17: a `NoResponse` node breach writes the same penalty and closes the
-    /// unhealthy flows in the node's scope directly, with no probe.
+    /// unhealthy flows in the node's scope directly, with no probe, releasing the
+    /// waiting flow's latch to `Normal`.
     #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn node_no_response_penalises_and_closes_without_probe() {
+        use sv_net::watchdog::{register_flow, FlowLatch, FlowMeta, Trigger};
         sv_net::health::reset("np-noresp");
+        let peer: std::net::SocketAddr = "203.0.113.2:443".parse().unwrap();
         let scope = sv_net::watchdog::ResetScope::Node {
             node: "np-noresp".into(),
             endpoint_fp: 0,
-            peer: "203.0.113.2:443".parse().unwrap(),
+            peer,
             domain: None,
             state: None,
         };
-        handle_node_intent(&scope, sv_net::watchdog::NodeTrigger::NoResponse);
+        let (_guard, stalled) = register_flow(FlowMeta {
+            id: 0, key: "np-noresp".into(), domain: None, state: None,
+            profile: "A".into(), route: None,
+            node: Some("np-noresp".into()), endpoint_fp: 0, peer: Some(peer),
+            target: peer, via: "node",
+            identity: sv_net::watchdog::ProbeIdentity::unmanaged("A", peer, Some("np-noresp".into()), 0),
+        });
+        stalled.mark_breach(Trigger::NoResponse);
+        assert!(stalled.arm_probe(Instant::now()), "the flow reported the stall");
+        assert_eq!(handle_node_intent(&scope, sv_net::watchdog::NodeTrigger::NoResponse), 1);
         assert_eq!(sv_net::health::get("np-noresp").unwrap().penalty_ms, Some(4000));
+        assert_eq!(stalled.grace().latch, FlowLatch::Normal, "waiting flow released to Normal");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_ok(),
+            "the unhealthy flow is closed directly"
+        );
+    }
+
+    /// §17.3: `InFlightStall` / `RttSustained` (`Other`) write no penalty, close
+    /// nothing and park nothing; they only release the waiting flow's latch.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn node_other_intent_writes_no_penalty_and_closes_nothing() {
+        use sv_net::watchdog::{register_flow, FlowLatch, FlowMeta, Trigger};
+        sv_net::health::reset("np-other");
+        let peer: std::net::SocketAddr = "203.0.113.3:443".parse().unwrap();
+        let scope = sv_net::watchdog::ResetScope::Node {
+            node: "np-other".into(),
+            endpoint_fp: 0,
+            peer,
+            domain: None,
+            state: None,
+        };
+        let (_guard, stalled) = register_flow(FlowMeta {
+            id: 0, key: "np-other".into(), domain: None, state: None,
+            profile: "A".into(), route: None,
+            node: Some("np-other".into()), endpoint_fp: 0, peer: Some(peer),
+            target: peer, via: "node",
+            identity: sv_net::watchdog::ProbeIdentity::unmanaged("A", peer, Some("np-other".into()), 0),
+        });
+        stalled.mark_breach(Trigger::InFlightStall);
+        assert!(stalled.arm_probe(Instant::now()), "the flow reported the stall");
+        assert_eq!(handle_node_intent(&scope, sv_net::watchdog::NodeTrigger::Other), 0);
+        let h = sv_net::health::get("np-other").expect("health entry exists");
+        assert_eq!(h.penalty_ms, None, "Other must not write a penalty");
+        assert!(h.parked_at.is_none(), "Other must not park");
+        assert_eq!(stalled.grace().latch, FlowLatch::Normal, "waiting flow released to Normal");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_err(),
+            "Other closes nothing"
+        );
     }
 
     /// The target arm runs no probe and verifies nothing, so the cooldown is the only
