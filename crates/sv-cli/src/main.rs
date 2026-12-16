@@ -4263,6 +4263,25 @@ async fn smart_reset_pass(
     }
 }
 
+/// §17's order check for a `Tunnel` answer, keyed by the flow's origin: a
+/// direct-origin flow has no blamed node to witness, so any `Tunnel` answer is
+/// accepted; a node-origin flow must have the validated node at the head and
+/// the blamed node gone from the order.
+#[cfg(any(windows, target_os = "macos"))]
+fn tunnel_outcome_ok(
+    identity_node: Option<&str>,
+    outcome: Option<&sv_net::probe::Outcome>,
+) -> bool {
+    use sv_net::probe::Outcome;
+    match (outcome, identity_node) {
+        (Some(Outcome::Tunnel { .. }), None) => true,
+        (Some(Outcome::Tunnel { group, node, .. }), Some(blamed)) => {
+            sv_net::probe::node_order_fixed(*group, node, blamed)
+        }
+        _ => false,
+    }
+}
+
 /// The pass wired to the live process: the await for the round this intent joined,
 /// §15.4's verification against the installed model, and §17's order check against
 /// the live node list. The budget is the coordinator's, and it is the only owner of
@@ -4274,7 +4293,6 @@ async fn run_smart_pass(
     identity: &sv_net::watchdog::ProbeIdentity,
     reprobe: impl FnOnce() -> bool,
 ) -> SmartPass {
-    use sv_net::probe::Outcome;
     let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, .. } = *scope else {
         unreachable!("only a smart scope reaches the smart pass");
     };
@@ -4296,14 +4314,10 @@ async fn run_smart_pass(
         reprobe,
         outcome,
         |slot| sv_net::probe::round_commit(profile, domain, slot),
-        |slot| match (&slot.outcome, identity.node.as_deref()) {
-            // §15.4: a `Tunnel` answer closes a flow only through §17's order
-            // check, and only for a flow that is actually sitting on a node.
-            (Some(Outcome::Tunnel { group, node, .. }), Some(blamed)) => {
-                sv_net::probe::node_order_fixed(*group, node, blamed)
-            }
-            _ => false,
-        },
+        // §15.4: a `Tunnel` answer closes a node-origin flow only through §17's
+        // order check; a direct-origin flow has no node to witness and accepts
+        // the tunnel answer.
+        |slot| tunnel_outcome_ok(identity.node.as_deref(), slot.outcome.as_ref()),
     )
     .await
 }
@@ -9284,6 +9298,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_origin_flow_accepts_tunnel_outcome_without_node_order_check() {
+        use sv_net::probe::Outcome;
+        use sv_net::smart::RouteId;
+        let tunnel = RouteId { state: sv_smart::State::Tunnel, pin_fp: 0 };
+        let stage3_head = Outcome::Tunnel { group: 3, node: "hk".into(), route: tunnel };
+        let no_head = Outcome::Tunnel { group: 0, node: String::new(), route: tunnel };
+        assert!(
+            tunnel_outcome_ok(None, Some(&stage3_head)),
+            "a direct-origin flow has no blamed node to witness: any Tunnel answer is accepted"
+        );
+        assert!(
+            tunnel_outcome_ok(None, Some(&no_head)),
+            "including the (0, \"\") stage-three fallback when no node is named"
+        );
+        assert!(!tunnel_outcome_ok(None, Some(&Outcome::NoAlternative)));
+        assert!(!tunnel_outcome_ok(None, None), "no outcome is never a Tunnel answer");
+        assert!(!tunnel_outcome_ok(Some("blamed"), Some(&Outcome::Alternative { route: tunnel })));
+
+        // A node-origin flow still goes through §17's order check: the validated
+        // node must be the head and the blamed node gone from the order.
+        let prev = sv_net::live_nodes();
+        let head = sv_model::Node::new(
+            0,
+            "t3-order-head".into(),
+            "203.0.113.201".into(),
+            443,
+            "p".into(),
+            "s".into(),
+            true,
+        );
+        sv_net::set_live_nodes(vec![head]);
+        let fixed = Outcome::Tunnel { group: 0, node: "t3-order-head".into(), route: tunnel };
+        let not_head = Outcome::Tunnel { group: 0, node: "t3-order-other".into(), route: tunnel };
+        let order_fixed = tunnel_outcome_ok(Some("t3-order-blamed"), Some(&fixed));
+        let order_not_fixed = tunnel_outcome_ok(Some("t3-order-blamed"), Some(&not_head));
+        let blamed_still_head = tunnel_outcome_ok(Some("t3-order-head"), Some(&fixed));
+        sv_net::set_live_nodes(prev);
+        assert!(order_fixed, "the witness at the head accepts the Tunnel answer");
+        assert!(!order_not_fixed, "a node that is not the validated head fails the order check");
+        assert!(!blamed_still_head, "the blamed node must be gone from the order entirely");
     }
 
     #[cfg(windows)]
