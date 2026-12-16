@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, wants per-app/per-domain routing changes, or needs temporary access for one domain (开启临时访问权限（Agent Tick）), or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.28"
+  version: "0.6.29"
   draft: true
 ---
 
@@ -291,18 +291,21 @@ Facts that explain most user questions:
   does it pool the superseded direct flows and ask the ladder to close the flows
   the watchdog blamed; the gate backs off 60 s → 300 s per scope and one verified
   move charges at most one rung (`smart_reset_pass`, `crates/sv-cli/src/main.rs`).
-- **A move into the tunnel is measured, not assumed.** When every selected
-  direct family failed and the row allows the tunnel, the same round dials the
-  tunnel with **the row's own configured request** — TLS on top for an `https`
-  or plain-TLS row, plain for an `http` row (`tunnel_method`) — inside
-  `TUNNEL_PROBE_CAP_MS` = 13 s with the exempt-address check counted as a leg
-  (`NODE_ADDR_CHECK_MS` = 2.5 s). Only a validated answer may move the row to
-  `tunnel`; a leg the cap left no time to start is `Inconclusive`, which votes
-  for nothing.
-- **No verified answer, no close.** When every direct probe and the tunnel
-  validation fail, the running flow keeps its current path until the application
-  or TCP times it out, and the next new flow starts a fresh round; the covered
-  flows latch `no-alternative`, which is what stops that same flow re-asking.
+- **Direct failure with the tunnel exit moves the row to `tunnel`.** When every
+  selected direct family failed or is absent — including a DNS resolution
+  failure when the row allows the tunnel (`resolve_family_error_sample` promotes
+  the resolver's `Inconclusive` to `Failed` only when `tunnel:true`) — a row with
+  `tunnel:true` commits `tunnel` immediately; the tunnel leg is still measured
+  with **the row's own configured request** (`tunnel_method`, 13 s cap) for
+  display and diagnostics, but its verdict no longer gates the switch. A row
+  without `tunnel:true` keeps its previous behavior.
+- **Waiting flows follow the tunnel switch.** A finished round for a row in
+  `tunnel` state publishes `Outcome::Tunnel` with its receipt regardless of
+  whether the tunnel leg validated; a direct-origin flow that triggered the round
+  is closed through the normal committed path instead of latching `no-alternative`.
+  A node-origin flow still requires the node-order check. If the round produced
+  no commit at all, the running flow keeps its path until the application or TCP
+  times it out and the covered flows latch `no-alternative`.
   A round still running when the pass budget expires closes nothing, latches
   nothing and charges nothing — the flows waiting on it go back to their
   pre-emit latch. A new direct choice updates new connections while existing
@@ -500,7 +503,7 @@ Each smart entry:
 | `state` | one of `free`, `force_v4`, `force_v6`, `tunnel` (literal strings): the last committed probe verdict, and it is **consulted at decision time** — a `tunnel` state with `tunnel:true` routes to stage 3 until the next probe round replaces it; the write path reconciles it against `exits` |
 | `generation` | counts the row's committed transitions: a state change moves it, a pin refresh does not, so a moved value marks a real change under you |
 | `selection_rev` | the row's selection identity: bumped once per real move (a state transition or a pin family/address change), never by a timestamp-only refresh. A published answer and a live flow both carry the rev they started against, so this is how you tell the row's current choice from a stale round |
-| `receipt` | one word for the last **finished** round of that domain: `verified` (it published a route with a confirmed commit), `inconclusive` (it finished with nothing it could confirm — a move whose commit failed verification, a tunnel answer without a validated verdict, or a round that measured nothing), `none` (a round is still running, or this name never had one). It never claims a refusal it cannot see |
+| `receipt` | one word for the last **finished** round of that domain: `verified` (it published a route with a confirmed commit), `inconclusive` (it finished with nothing it could confirm — a move whose commit failed verification, or a round that measured nothing), `none` (a round is still running, or this name never had one). It never claims a refusal it cannot see |
 | `round` | the round that owns this name's slot; `null` when none ever opened. `{outcome ∈ running/alternative/tunnel/no-alternative/inconclusive, base_rev (the rev the round opened against), validated_rev (the rev it published a route under; 0 = none), joined (how many flows its answer covers), age_ms (how old the slot is on the probe clock)}` |
 | `next_check_at` | milliseconds on the model's clock when the next round is due; `0` means the row has not been scheduled yet |
 | `probe` | `{at_ms, target, v4:{sample, addr?, method_ms?, tcp_ms?, ok}, v6:{…}}`; `sample` ∈ `fast/slow/failed/absent/inconclusive/not_measured`. `method_ms` is the full TLS/HTTP request time of the address the round chose — the number it ranked by; `tcp_ms` is that address's TCP connect time, kept for the tie-break and for diagnosis. `addr` can be present with `ok:false`: TCP answered there and the method did not. The answer is the **last completed round for that domain**, served from a cache an exit-set change does not clear — it can predate the current exit set or profile, so check `at_ms`, `state` and `exits` before trusting it; a tunnel-only row is never re-probed, so its cache stays as it was |
@@ -533,7 +536,9 @@ state          = committed by probe rounds, consulted at decision time (the tunn
   with a success (`Fast` or `Slow`) → direct, `free` when both answered and
   `force_v4`/`force_v6` when only one did; every selected family `Failed` or
   `Absent`, with nothing `Inconclusive`/`NotMeasured`, → `tunnel` when
-  `tunnel:true` and `free` otherwise.
+  `tunnel:true`, otherwise `free`. When the row allows the tunnel, a DNS
+  resolution failure is recorded as `Failed` (not `Inconclusive`), so a name
+  that cannot be resolved still votes for the tunnel.
 - `state` is **consulted**, not just displayed: while `tunnel:true`, a
   `tunnel` state — kept by `reconcile_state` across an exit-set edit — sends
   flows to stage 3 until the next probe verdict replaces it. The edit itself
@@ -1100,12 +1105,13 @@ single polluted DNS at the same time.
   route is committed and the row's `selection_rev` equals `validated_rev`. Flows
   dialled after it use the new address; direct flows left on the old one are in
   the pool and the reaper closes them once they have been silent for 20 s.
-- `"tunnel"` with `receipt: "verified"` — the row moved to stage three on a
-  measurement of its own configured request, so no direct pin is written for it.
+- `"tunnel"` with `receipt: "verified"` — the row moved to stage three because
+  every selected direct family failed (including an unresolvable name), so no
+  direct pin is written for it; the tunnel leg is measured for diagnostics but its
+  verdict does not gate the switch.
 - `"inconclusive"` / `receipt: "inconclusive"` — the round finished with nothing
-  it could confirm, and that one word covers three different finishes (a move
-  whose commit failed verification, a tunnel answer that was never validated, a
-  round that measured nothing). Say which one the row's own samples support
+  it could confirm, and that one word covers two different finishes (a move whose
+  commit failed verification, a round that measured nothing). Say which one the row's own samples support
   before proposing a fix.
 - `base_rev` behind the row's `selection_rev` while `validated_rev` is `0` or a
   different rev — the row moved on while this round was measuring, so its answer
