@@ -146,6 +146,14 @@ impl Watchdog {
         self.last_sample
     }
 
+    /// Which criteria set this watchdog applies. §3.2's pre-probe address check is
+    /// the monitored domain's rule, so the copy loop reads the mode back before it
+    /// applies it: a node leg or an IP-only flow is never closed for sitting off a
+    /// pin its row publishes.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
     /// §3.2 step 4: a verified commit moved this flow's route, so the counter is
     /// watched for [`RETRANS_WINDOW`] from `at` against `baseline`. `baseline` is
     /// the counter as the detection tick recorded it — the round before the probe
@@ -1687,18 +1695,15 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetInten
         _ => ResetScope::Target(meta.target),
     };
     match trigger {
-        // §3.2 step 7: B survives for a monitored domain's direct flow only while
-        // its retransmit counter cannot be read, and what that verdict asks for is
-        // this rule's pass: quarantine the address the flow dialled, measure the
-        // route, close nothing. The no-response pass below closed on the byte clock
-        // alone, and §3.2 took that criterion away from exactly this flow. A flow
-        // with no row of its own has no route to measure, so it keeps that pass.
-        Trigger::NoResponse if matches!(scope, ResetScope::Smart { .. }) => {
-            ResetIntent::SmartRetrans(scope, meta.peer, identity)
-        }
         // The flow itself carried the evidence. Do not wait for a probe or a
         // route confirmation: close it and let the coordinator quarantine the
-        // pin and ask for an alternative.
+        // pin and ask for an alternative. This stays the pass a monitored
+        // domain's direct flow uses when B fires on a leg whose retransmit
+        // counter cannot be read (§3.2 step 7): the retrans pass below never
+        // closes, so a flow whose counter stayed unreadable would have no close
+        // path left once its window expired, while this one closes after a
+        // verified commit (`close_after_gate`) and asks on the same throttled
+        // failure channel.
         Trigger::NoResponse => ResetIntent::NoResponse(scope, identity),
         Trigger::RetransStall => ResetIntent::NoResponsePeer(scope, meta.peer, identity),
         // §3.2: the retrans rule asks for its own pass — the pre-switch address
@@ -1755,6 +1760,32 @@ fn selected_route_covers(meta: &FlowMeta) -> bool {
         .iter()
         .filter_map(|addr| addr.parse::<std::net::IpAddr>().ok())
         .any(|addr| addr == dialed)
+}
+
+/// §3.2 step 3 asked again where the pass runs. The copy loop checked the address
+/// on the tick that emitted the intent, but an intent can wait behind a busy
+/// coordinator, and the row can move in that time — a new pin, the tunnel, or no
+/// row under this profile at all. Quarantining and re-measuring such a row answers
+/// a question this flow's verdict never asked, and a refused request would leave
+/// the flow latched `GateRefused` — a label §19.3's residency sweep is exempt from
+/// — with nothing closed. So the pass re-asks the same question before it asks for
+/// anything: a direct flow the live row no longer publishes is ended here, exactly
+/// as the copy loop ends one it finds off the address on the detection tick. A flow
+/// that is not a direct copy leg (a node leg, whose row's pin says nothing about
+/// the node it sits on) is left alone, and so is a flow that already ended.
+///
+/// Returns whether the flow was found and cancelled.
+pub fn cancel_if_off_selected_route(id: u64) -> bool {
+    let found = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    let Some(c) = found else { return false };
+    if c.meta.via != "direct" || selected_route_covers(&c.meta) {
+        return false;
+    }
+    c.cancel();
+    true
 }
 
 #[derive(Debug)]
@@ -1902,19 +1933,25 @@ where
                     control.cancel();
                     return CopyOutcome::Stopped(Trigger::RetransAfterSwitch);
                 }
-                if trigger == Trigger::RetransDetected
+                if watchdog.mode() == Mode::SmartDirect
                     && control.meta.via == "direct"
+                    && matches!(trigger, Trigger::RetransDetected | Trigger::NoResponse)
                     && !selected_route_covers(&control.meta)
                 {
-                    // §3.2 step 3: the address check comes before the probe. This
-                    // flow is not on the address its row selected, so measuring
-                    // the row again cannot help it — the flow is closed here, on
-                    // the tick that found the growth, and nothing is asked of the
-                    // scheduler, the probe channel or the round. No breach is
-                    // recorded either: this is not a route being blamed, it is a
-                    // flow that no longer belongs to the route it is running on.
+                    // §3.2 step 3, asked of **both** slow-path verdicts a monitored
+                    // domain's direct flow can reach: the retrans delta, and B's byte
+                    // clock on a leg whose TCP_INFO cannot be read (§3.2 step 7). Both
+                    // ask for a fresh measurement of this row, and a measurement says
+                    // nothing for a flow the row no longer publishes — among them a row
+                    // that has since moved into the tunnel or vanished, whose failure
+                    // request would only be refused and leave the flow latched
+                    // `GateRefused`, which the residency sweep is exempt from. This flow
+                    // is closed here, on the tick that found it, and nothing is asked of
+                    // the scheduler, the probe channel or the round. No breach is
+                    // recorded either: this is not a route being blamed, it is a flow
+                    // that no longer belongs to the route it is running on.
                     control.cancel();
-                    return CopyOutcome::Stopped(Trigger::RetransDetected);
+                    return CopyOutcome::Stopped(trigger);
                 }
                 if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall | Trigger::RetransDetected) {
                     // A breached flow stops counting as healthy straight away,
@@ -2081,6 +2118,49 @@ pub fn rearm_waiting_flows(profile: &str, domain: &str, now: Instant) -> usize {
         c.note_outcome(FlowLatch::Normal, now);
         // The latch is unlocked from the round, so the join set is too — out of
         // the set before any later wake can read it as coverage.
+        crate::probe::leave_round(profile, domain, c.meta.id);
+    }
+    flows.len()
+}
+
+/// §3.2 step 2 / §15.4: the failure channel **refused** the request, so no round
+/// was asked for and none will ever answer the flows already resting on this row's
+/// round. [`rearm_waiting_flows`] is not enough here: it leaves a flow whose intent
+/// the intent channel dropped (`pending_dropped`) where it is, because a later
+/// publication is §14.6's one re-arm for such a flow — and a refused request means
+/// that publication never comes. The flow would sit `ProbePending` until §19.3's
+/// residency sweep closed it at 90 s, blamed for an intent no pass ever ran.
+///
+/// So this release takes every `ProbePending` flow of the row home — dropped
+/// intent included — back to its pre-emit latch, and out of the round's join set:
+/// a stale slot a dropped join opened stops being §14.3-coverable and can be
+/// reclaimed instead of sitting there owing an answer to nobody. Like the
+/// budget-expiry path, nothing terminal is written, nothing is closed and no gate
+/// token is spent. The flow that emitted this intent is released too, and the
+/// caller's `GateRefused` label lands on top of it. Returns how many flows went
+/// home.
+pub fn release_refused_joiners(profile: &str, domain: &str, now: Instant) -> usize {
+    // Same discipline as [`publication_wake`]: the registry guard is released
+    // before any latch is read or written.
+    let hits: Vec<Arc<FlowControl>> = registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|c| {
+            c.meta.identity.profile == profile
+                && c.meta.identity.domain == domain
+                && !domain.is_empty()
+        })
+        .cloned()
+        .collect();
+    let flows: Vec<Arc<FlowControl>> = hits
+        .into_iter()
+        .filter(|c| c.grace().latch == FlowLatch::ProbePending)
+        .collect();
+    for c in &flows {
+        c.note_outcome(FlowLatch::Normal, now);
+        // No round is running for this row any more, so nothing owes this id an
+        // answer: out of the join set before any later wake can read it as
+        // coverage.
         crate::probe::leave_round(profile, domain, c.meta.id);
     }
     flows.len()
@@ -2570,16 +2650,17 @@ mod tests {
         // B on a direct flow is evidence about this flow's own route or target: the
         // node leg is not involved, so the scope stays the route. §15 made the
         // **disposition** probe-first; what it did not change is which scope a
-        // direct stall names. §3.2 step 7 adds the arm: a monitored domain's direct
-        // flow reaches B only while its counter cannot be read, and the pass that
-        // answers is this rule's, which closes nothing.
+        // direct stall names. §3.2 step 7 leaves this verdict standing for a monitored
+        // domain's direct flow only while its counter cannot be read — and it keeps
+        // the pass that can close the flow after a verified commit, because the
+        // retrans pass closes nothing.
         assert_eq!(
             reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse, 1_000),
-            ResetIntent::SmartRetrans(ResetScope::Smart {
+            ResetIntent::NoResponse(ResetScope::Smart {
                 domain: "example.com".into(),
                 profile: "A".into(),
                 route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 },
-            }, None, ProbeIdentity { intent_at: 1_000, ..direct_meta(Some("example.com")).identity.clone() }),
+            }, ProbeIdentity { intent_at: 1_000, ..direct_meta(Some("example.com")).identity.clone() }),
         );
         assert_eq!(
             reset_intent(&direct_meta(None), Trigger::NoResponse, 1_000),
@@ -2673,13 +2754,14 @@ mod tests {
                 ResetIntent::Target(ResetScope::Target(_), _),
             ), "direct flow + {trigger:?} without domain/state");
         }
-        // B keeps the same scope, but which pass runs it depends on the flow: a
-        // monitored domain's direct flow is the retrans rule's (§3.2 step 7 — it
-        // only reaches B while the counter is unreadable), and a flow with no row of
-        // its own keeps the no-response pass, because it has no round to wait on.
+        // B keeps the same scope and the same pass on either flow: a monitored
+        // domain's direct flow reaches it only while its counter is unreadable
+        // (§3.2 step 7), and both shapes go to the pass that closes after a verified
+        // commit — the retrans pass closes nothing, and a flow with no row of its own
+        // has no round to wait on.
         assert!(matches!(
             reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse, 0),
-            ResetIntent::SmartRetrans(ResetScope::Smart { .. }, _, _),
+            ResetIntent::NoResponse(ResetScope::Smart { .. }, _),
         ));
         // RetransStall closes immediately and carries the actual peer so the
         // quarantine cannot name a pin the failed flow never used.
@@ -3275,6 +3357,11 @@ mod tests {
         // The tick runs the byte-only B check whether or not the sample works:
         // a flow that sent and got nothing back is unhealthy even when the OS
         // refuses to describe the socket.
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The flow sits on the address its row publishes, so §3.2 step 3's address
+        // check lets it through to B: this cell is about the byte clock, not about a
+        // flow that fell off its selection.
+        install_row("A", "b.example", sv_smart::State::Free, &["1.1.1.1"]);
         let t0 = Instant::now();
         let asked = t0 - Duration::from_secs(61);
         let mut w = Watchdog::new(Mode::SmartDirect, 500, asked);
@@ -3302,10 +3389,11 @@ mod tests {
             match rx.try_recv().expect("B must fire without TCP_INFO") {
                 // §3.2 step 7: for a monitored domain's direct flow the byte clock
                 // survives only while the retransmit counter cannot be read, and the
-                // pass it asks for is this rule's — quarantine, measure, close
-                // nothing — never the old no-response pass, which closed on the
-                // clock alone.
-                ResetIntent::SmartRetrans(ResetScope::Smart { domain, profile, route }, _, _) => {
+                // pass it asks for is the one that can still close it — quarantine,
+                // measure on the throttled failure channel, verify, then close after
+                // the gate. The retrans pass closes nothing, so a leg whose counter
+                // never became readable would have no close path at all.
+                ResetIntent::NoResponse(ResetScope::Smart { domain, profile, route }, _,) => {
                     assert_eq!(
                         (domain.as_str(), profile.as_str(), route),
                         (
@@ -3315,7 +3403,7 @@ mod tests {
                         ),
                     );
                 }
-                other => panic!("B on a smart-managed flow must ask its own pass, got {other:?}"),
+                other => panic!("B on a smart-managed flow must ask the close-capable pass, got {other:?}"),
             }
             assert!(!control.is_healthy(), "a triggered flow must stop suppressing probes");
 
@@ -3330,13 +3418,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn noresponse_when_unreadable_uses_retrans_pass() {
+    async fn noresponse_when_unreadable_keeps_the_close_capable_pass() {
         // §3.2 step 7: the 60 s no-upstream-data fallback is the one old criterion a
         // monitored domain's direct flow keeps, and only while its retransmit counter
-        // cannot be read. What it asks for is this rule's pass — quarantine the
-        // address the flow dialled, measure the route, close nothing. The old
-        // `NoResponse` pass closed on the byte clock alone, which is exactly the
-        // criterion §3.2 took away from this flow.
+        // cannot be read. What it asks for is the pass that can still close the flow:
+        // quarantine, ask on the throttled failure channel, verify the commit, then
+        // close after the gate. The retrans pass closes nothing on purpose, so a leg
+        // whose counter stayed unreadable would otherwise be left open with no close
+        // path at all once its 20 s window expired.
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_row("A", "b-retrans.example", sv_smart::State::Free, &["104.21.45.58"]);
         let t0 = Instant::now();
         let asked = t0 - Duration::from_secs(61);
         let mut w = Watchdog::new(Mode::SmartDirect, 500, asked);
@@ -3362,16 +3453,13 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_millis(1_200)) => {}
         }
         match rx.try_recv().expect("the fallback still asks for something") {
-            ResetIntent::SmartRetrans(ResetScope::Smart { domain, .. }, peer, identity) => {
+            ResetIntent::NoResponse(ResetScope::Smart { domain, .. }, identity) => {
                 assert_eq!(domain.as_str(), "b-retrans.example");
-                assert_eq!(
-                    peer.map(|p| p.ip().to_string()).as_deref(),
-                    Some("104.21.45.58"),
-                    "the quarantine names the address this flow dialled",
-                );
                 assert_eq!(identity.id, control.meta.id, "and the flow that reported it");
             }
-            other => panic!("an unreadable smart direct flow must ask the retrans pass, got {other:?}"),
+            other => panic!(
+                "an unreadable smart direct flow must ask the pass that can close it, got {other:?}",
+            ),
         }
         assert_eq!(
             control.last_trigger(),
@@ -3379,9 +3467,24 @@ mod tests {
             "what it blames is still the request that went unanswered",
         );
         assert!(!control.is_healthy(), "and the flow stops counting as healthy");
+        assert!(
+            !control.cancel_issued(),
+            "the flow's own tick never closes on the byte clock: the pass does, after a verified commit",
+        );
+
+        // A readable sample is the retrans rule's own evidence, so B is not asked at
+        // all for a monitored domain's direct flow (§3.2 step 7's other half).
+        let mut readable = Watchdog::new(Mode::SmartDirect, 500, t0);
+        readable.note_app_bytes(10, 0, Some(asked), None);
+        readable.observe(&rs(0), t0);
+        assert_eq!(
+            readable.no_response_for(t0 + Duration::from_secs(61)),
+            Trigger::None,
+            "the counter can be read, so the delta rule owns this flow, not B",
+        );
 
         // A flow with no row of its own has no route to measure, so its byte clock
-        // keeps the old intent: there is no round for it to be waiting on.
+        // keeps the same intent shape: there is no round for it to be waiting on.
         assert!(matches!(
             reset_intent(&direct_meta(None), Trigger::NoResponse, 0),
             ResetIntent::NoResponse(ResetScope::Target(_), _),
@@ -3393,6 +3496,61 @@ mod tests {
             CopyOutcome::Stopped(Trigger::NoResponse) => {}
             other => panic!("the stop must carry the breach, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn noresponse_off_selected_ip_cancels_without_probe() {
+        // §3.2 step 3 asked of the byte-clock fallback too: a monitored domain's
+        // direct flow whose counter cannot be read is closed on the spot when its row
+        // no longer publishes the address it dialled. Asking for a measurement of a
+        // row this flow is not running on answers nothing, and a row in the tunnel
+        // refuses even that — the flow would sit latched `GateRefused`, which §19.3's
+        // residency sweep is exempt from, with its socket left running.
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_row("A", "b-unselected.example", sv_smart::State::Free, &["104.21.45.58"]);
+        let t0 = Instant::now();
+        let asked = t0 - Duration::from_secs(61);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, asked);
+        w.note_app_bytes(10, 0, Some(asked), None);
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let mut meta = direct_meta(Some("b-unselected.example"));
+        meta.peer = Some("172.67.210.105:443".parse().unwrap());
+        let (_guard, control) = register_flow(meta);
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let live = Arc::new(LiveBytes::default());
+        live.note_app_from_client(10, asked);
+        let source = BrokenSource { calls: AtomicU64::new(0) };
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(4_000),
+            copy_with_watchdog(
+                &mut client, &mut upstream, 0 as RawSocket, &source,
+                live, &mut w, control.clone(), Some(&tx),
+            ),
+        )
+        .await
+        .expect("a byte-clock verdict off the selected address ends the copy");
+        match outcome {
+            CopyOutcome::Stopped(Trigger::NoResponse) => {}
+            other => panic!("the stop must carry the byte clock's verdict, got {other:?}"),
+        }
+        assert!(control.cancel_issued(), "the copy loop closes it itself");
+        assert!(
+            rx.try_recv().is_err(),
+            "no intent goes out: there is nothing a fresh round could tell this flow",
+        );
+        assert_eq!(
+            control.grace().latch,
+            FlowLatch::Normal,
+            "the probe gate never went down, so no round owes this flow an answer",
+        );
+        assert_eq!(
+            crate::probe::failure_count("A", "b-unselected.example"),
+            0,
+            "and the failure channel was asked nothing",
+        );
     }
 
     /// A TLS record: content type, version 0x0303, length, body.
@@ -4487,9 +4645,10 @@ mod tests {
         let before = crate::probe::now_ms();
         let intent = reset_intent(&control.meta, Trigger::NoResponse, before + 5);
         match intent {
-            // A monitored domain's direct flow is the retrans rule's (§3.2 step 7);
-            // what this cell pins is the identity that rides with it either way.
-            ResetIntent::SmartRetrans(scope, _, identity) => {
+            // A monitored domain's direct flow keeps the no-response pass for B
+            // (§3.2 step 7); what this cell pins is the identity that rides with the
+            // intent either way.
+            ResetIntent::NoResponse(scope, identity) => {
                 assert!(matches!(scope, ResetScope::Smart { .. }), "{scope:?}");
                 assert_eq!(identity.id, control.meta.id);
                 assert_eq!(identity.profile, "A");
@@ -5197,6 +5356,10 @@ mod tests {
         // that is already past 60 s is no verdict at all while TCP_INFO answers,
         // becomes `NoResponse` on the tick that cannot read it, and stops being
         // one as soon as the counter is readable again.
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The flow sits on the address its row publishes: the unreadable tick's B
+        // fallback is a verdict to be used, not §3.2 step 3's close.
+        install_row("A", "retrans-b-gate.example", sv_smart::State::Free, &["1.1.1.1"]);
         let t0 = Instant::now();
         let asked = t0 - Duration::from_secs(61);
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);

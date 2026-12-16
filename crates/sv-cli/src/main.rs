@@ -4097,7 +4097,11 @@ enum SmartPass {
     /// measured inside its own minimum gap (§3.2 step 2). Quarantine still happened;
     /// what did not happen is a measurement, so nothing was waited for, nothing
     /// closed and nothing charged. The flow that asked latches `GateRefused`, which
-    /// is what stops it asking again inside that same gap.
+    /// is what stops it asking again inside that same gap. Every other flow resting
+    /// on this row's round — including one whose intent the copy loop's channel
+    /// dropped — goes back to its pre-emit latch and out of the join set: no
+    /// publication is coming to re-arm it, and `ProbePending` with nobody left to
+    /// label it is the 90 s residency sweep's, not this row's.
     Refused,
     /// The published answer is no longer the live selection (§15.4's last row):
     /// the covered flows latch `StaleGeneration` and the pass spends nothing.
@@ -4164,7 +4168,13 @@ async fn smart_reset_pass(
         // §3.2 step 2: the failure channel refused, so there is no round to wait
         // for. Ending here is the whole point of returning the bool: awaiting
         // `outcome` would hold the serial coordinator for the full budget and then
-        // re-arm flows for an answer that was never asked for.
+        // re-arm flows for an answer that was never asked for. Ending here is also
+        // why the release is deeper than [`give_up_waiting`]: with no round asked
+        // there is no publication left to re-arm a flow whose intent the copy loop's
+        // channel dropped, so leaving it `ProbePending` hands a flow no pass ever
+        // ran to the 90 s residency sweep. The emitter is told last, so its
+        // `GateRefused` lands on top of the release.
+        sv_net::watchdog::release_refused_joiners(profile, domain, Instant::now());
         sv_net::watchdog::note_flow_outcome(emitter, FlowLatch::GateRefused, Instant::now());
         return SmartPass::Refused;
     }
@@ -4581,10 +4591,13 @@ async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watc
             }
             run_no_response_pass(gate, &scope, peer, &identity).await;
         }
-        // §3.2: the retrans verdict's own pass. The pre-probe address check already
-        // ran in the copy loop — only a flow on the address its row selected gets
-        // here — so what is left is the measurement: probe, verify, and close
-        // nothing. The post-switch window owns the close (Task 4's commit point).
+        // §3.2: the retrans verdict's own pass. The copy loop already ran the
+        // pre-probe address check on the detection tick, and the pass re-asks it
+        // before it asks for anything — an intent can wait behind a busy
+        // coordinator while its row publishes a new pin or moves into the tunnel —
+        // so what is left is the measurement: probe, verify, and close nothing on a
+        // route verdict. The post-switch window owns that close (Task 4's commit
+        // point).
         sv_net::watchdog::ResetIntent::SmartRetrans(scope, peer, identity) => {
             if abandon_if_identity_moved(&identity) {
                 return;
@@ -4740,6 +4753,13 @@ async fn run_no_response_pass(
 #[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug)]
 enum RetransPass {
+    /// §3.2 step 3 re-asked at the pass: the live row no longer publishes the
+    /// address this flow dialled — a new pin, the tunnel, or no row under this
+    /// profile. The flow is closed on the spot and no measurement is asked for:
+    /// re-measuring a row this flow is not running on says nothing it could act
+    /// on, and a refused request would only latch it `GateRefused`, which the
+    /// residency sweep is exempt from.
+    OffSelectedRoute,
     /// The failure channel refused the request (§3.2 step 2: row in the tunnel,
     /// no live row, nothing to measure, or inside its own minimum gap). No round
     /// was asked for, so none was waited for; the emitting flow latches
@@ -4761,7 +4781,7 @@ enum RetransPass {
 }
 
 /// §3.2 steps 2-6: the retrans verdict's own pass, and the only pass in this design
-/// that never closes a flow.
+/// that never closes a flow **on a route verdict**.
 ///
 /// The flow that grew its retransmit counter on the address its row still publishes
 /// is asking one thing: measure the route again. So this pass quarantines what the
@@ -4774,11 +4794,20 @@ enum RetransPass {
 /// and still open — and an unverified or empty answer labels them what the round
 /// really said.
 ///
+/// The one flow this pass does end is one the live row no longer publishes
+/// ([`sv_net::watchdog::cancel_if_off_selected_route`]), re-asked here because the
+/// intent may have waited behind a busy coordinator and the row may have moved since
+/// the copy loop checked it. That is not a route verdict: the flow is already sitting
+/// on a retired selection, and re-measuring the row answers nothing.
+///
 /// A refusal on the failure channel is not a verdict either: nothing was asked, so
 /// there is no round to wait for, and the pass ends on the spot rather than holding
 /// the serial coordinator for [`sv_net::probe::PROBE_PASS_BUDGET_MS`] over a
 /// measurement that will never come. The flow that asked is the one told, and the
-/// quarantine it paid for stands.
+/// quarantine it paid for stands. Every other flow resting on this row's round is
+/// released instead ([`sv_net::watchdog::release_refused_joiners`]): a round that
+/// was never asked for will never publish the wake that re-arms it, and leaving it
+/// `ProbePending` hands it to the 90 s residency sweep.
 #[cfg(any(windows, target_os = "macos"))]
 async fn run_retrans_pass(
     scope: &sv_net::watchdog::ResetScope,
@@ -4790,6 +4819,15 @@ async fn run_retrans_pass(
     let sv_net::watchdog::ResetScope::Smart { ref domain, ref profile, route } = *scope else {
         unreachable!("only a smart scope reaches the retrans pass");
     };
+    // §3.2 step 3, re-asked here: the intent may have waited behind a busy
+    // coordinator, and the row it was checked against may have published a new pin,
+    // moved into the tunnel, or gone with the old profile in that time. Quarantine
+    // and re-measurement would answer nothing this flow can act on, and a refusal
+    // would latch it `GateRefused` — the one label §19.3's sweep is exempt from —
+    // with nothing closed. A flow the live selection no longer owns is ended here.
+    if sv_net::watchdog::cancel_if_off_selected_route(identity.id) {
+        return RetransPass::OffSelectedRoute;
+    }
     match peer {
         Some(peer) => sv_net::probe::mark_address_bad(profile, domain, peer.ip()),
         None => {
@@ -4797,6 +4835,13 @@ async fn run_retrans_pass(
         }
     }
     if !sv_net::probe::request_failure(profile, domain) {
+        // §3.2 step 2: no round was asked for, so no publication will ever come to
+        // re-arm the flows already resting on this row's round — including one whose
+        // intent the copy loop's channel dropped. They go home now, out of the latch
+        // and out of the join set, or the residency sweep closes them at 90 s for an
+        // intent no pass ran. The emitting flow is told last, so its `GateRefused`
+        // lands on top of the release.
+        sv_net::watchdog::release_refused_joiners(profile, domain, Instant::now());
         sv_net::watchdog::note_flow_outcome(identity.id, FlowLatch::GateRefused, Instant::now());
         return RetransPass::Refused;
     }
@@ -4843,6 +4888,9 @@ async fn run_retrans_pass(
 fn log_retrans_pass(scope: &sv_net::watchdog::ResetScope, pass: RetransPass) {
     let domain = scope_domain(scope).unwrap_or("?");
     match pass {
+        RetransPass::OffSelectedRoute => tracing::info!(
+            "watchdog: retrans {domain}: its row no longer publishes the address this flow dialled; the flow is closed and no measurement asked"
+        ),
         RetransPass::Refused => tracing::info!(
             "watchdog: retrans {domain}: the failure channel refused a new measurement (tunnel row, no row, nothing to measure, or inside its own gap); no round asked and no wait"
         ),
@@ -9837,21 +9885,28 @@ mod tests {
         );
     }
 
-    /// §3.2 step 2 + §3.1's stop rule: a row already on the tunnel gets no failure
-    /// probe, and a refused request is not something to wait 19 s for. The flow
-    /// that asked is told, its round ends, and nothing closes.
+    /// §3.2 step 2: a refused request is not something to wait 19 s for. The flow
+    /// that asked is told, its round ends, and nothing closes. The refusal is the
+    /// row's own minimum gap here: the flow is still on the address the row publishes,
+    /// so §3.2 step 3 lets it through and it is the failure channel that says no.
     #[cfg(windows)]
     #[tokio::test]
     async fn retrans_pass_throttled_request_latches_gate_refused_without_waiting() {
         use sv_net::watchdog::{register_flow, FlowLatch, ResetScope};
         let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let domain = "retrans-pass-throttled.example";
-        install_retrans_row(domain, sv_smart::State::Tunnel, &[]);
-        let route = sv_net::route_id(domain).expect("the tunnel row still has a route");
+        install_retrans_row(domain, sv_smart::State::Free, &["203.0.113.91"]);
+        let route = sv_net::route_id(domain).expect("the installed row has a route");
         let peer: std::net::SocketAddr = "203.0.113.91:443".parse().unwrap();
         let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
         assert!(flow.arm_probe(Instant::now()));
         flow.note_pre_probe_retrans(100);
+        // The round this pass would ask for is the one the row's gap already covers:
+        // a failure was accepted a moment ago, so a second gets refused.
+        assert!(
+            sv_net::probe::request_failure("A", domain),
+            "the first failure is what opens the row's gap",
+        );
         let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
         let started = Instant::now();
         let pass = run_retrans_pass(&scope, &flow.meta.identity, Some(peer)).await;
@@ -9877,10 +9932,124 @@ mod tests {
         );
     }
 
+    /// §3.2 step 3, re-asked at the pass: an intent that waited behind a busy
+    /// coordinator can find its row publishing another address — or the tunnel, or
+    /// no row at all. Quarantine and a fresh round answer nothing for a flow that is
+    /// off the selection, so the pass ends the flow and asks for nothing, instead of
+    /// latching it `GateRefused` (which §19.3's sweep is exempt from) and leaving the
+    /// socket running.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retrans_pass_closes_a_flow_whose_row_moved_while_its_intent_waited() {
+        use sv_net::watchdog::{register_flow, FlowLatch, ResetScope};
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let domain = "retrans-pass-row-moved.example";
+        install_retrans_row(domain, sv_smart::State::Free, &["203.0.113.94"]);
+        let route = sv_net::route_id(domain).expect("the installed row has a route");
+        let peer: std::net::SocketAddr = "203.0.113.94:443".parse().unwrap();
+        let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
+        // The detection tick's own address check passed: the latch went down and the
+        // flow joined the round it asked for.
+        assert!(flow.arm_probe(Instant::now()), "its intent opened the round");
+        let opened = sv_net::probe::join_round("A", domain, flow.meta.id)
+            .expect("the live row opens a round");
+        assert!(opened.join_set.contains(&flow.meta.id), "the flow is a joiner");
+        flow.note_pre_probe_retrans(100);
+        // While the coordinator was busy, the selection moved to another address.
+        install_retrans_row(domain, sv_smart::State::Free, &["203.0.113.98"]);
+        let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
+        let started = Instant::now();
+        let pass = run_retrans_pass(&scope, &flow.meta.identity, Some(peer)).await;
+        assert!(matches!(pass, RetransPass::OffSelectedRoute), "{pass:?}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), flow.cancelled()).await.is_ok(),
+            "a flow off the selection is closed here, not left to its own timeout",
+        );
+        assert_eq!(
+            flow.grace().latch,
+            FlowLatch::ProbePending,
+            "and it is not latched `GateRefused` — the one label §19.3's sweep is exempt from",
+        );
+        let slot = sv_net::probe::round_outcome("A", domain).expect("the join opened the slot");
+        assert!(
+            slot.outcome.is_none(),
+            "no measurement was asked for a row this flow is not running on",
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "and the pass does not wait for a round it never asked for: {:?}",
+            started.elapsed(),
+        );
+    }
+
+    /// §3.2 step 2 with §14.6: a refusal releases every flow resting on this row's
+    /// round, not only the one that asked. The copy loop joins the round **before**
+    /// it sends, so a flow whose intent the full channel dropped is a joiner of a
+    /// round that was never asked for — and only a publication re-arms such a flow.
+    /// Left `ProbePending`, §19.3's residency sweep closes it at 90 s for an intent
+    /// no pass ever ran.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn refused_retrans_pass_releases_the_joiner_whose_intent_was_dropped() {
+        use sv_net::watchdog::{register_flow, FlowLatch, ResetScope};
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let domain = "retrans-pass-refused-release.example";
+        install_retrans_row(domain, sv_smart::State::Free, &["203.0.113.96"]);
+        let route = sv_net::route_id(domain).expect("the installed row has a route");
+        let peer: std::net::SocketAddr = "203.0.113.96:443".parse().unwrap();
+        let (_g_joiner, joiner) = register_flow(retrans_flow_meta(
+            domain,
+            route,
+            "203.0.113.96:8443".parse().unwrap(),
+        ));
+        let (_g_emitter, emitter) = register_flow(retrans_flow_meta(domain, route, peer));
+        // The joiner: latch down, joined the row's round, and its intent never
+        // reached the coordinator (§14.6).
+        assert!(joiner.arm_probe(Instant::now()));
+        joiner.note_dropped_intent();
+        let opened = sv_net::probe::join_round("A", domain, joiner.meta.id)
+            .expect("the live row opens a round");
+        assert!(opened.join_set.contains(&joiner.meta.id), "so it is a joiner");
+        // The emitter's intent did arrive — and the row's own gap refuses the
+        // request its pass makes.
+        assert!(emitter.arm_probe(Instant::now()));
+        assert!(
+            sv_net::probe::request_failure("A", domain),
+            "the first failure is what opens the row's gap",
+        );
+        let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
+        let pass = run_retrans_pass(&scope, &emitter.meta.identity, Some(peer)).await;
+        assert!(matches!(pass, RetransPass::Refused), "{pass:?}");
+        assert_eq!(
+            joiner.grace().latch,
+            FlowLatch::Normal,
+            "the dropped joiner is back on its pre-emit latch, not resting until the sweep takes it",
+        );
+        let slot = sv_net::probe::round_outcome("A", domain).expect("the join opened the slot");
+        assert!(
+            !slot.join_set.contains(&joiner.meta.id),
+            "and the round that was never asked for no longer owes it an answer",
+        );
+        assert_eq!(
+            emitter.grace().latch,
+            FlowLatch::GateRefused,
+            "the flow that asked is still told, on top of the release",
+        );
+        for ctl in [&joiner, &emitter] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), ctl.cancelled()).await.is_err(),
+                "a refusal closes nothing",
+            );
+        }
+    }
+
     /// §3.2 step 2: the same short-circuit on the existing smart/no-response path.
     /// `reprobe_scope` returns the failure channel's answer, and a pass whose
     /// request was refused ends on [`SmartPass::Refused`] instead of awaiting the
-    /// round budget for a measurement nobody asked for.
+    /// round budget for a measurement nobody asked for. It also releases the other
+    /// flows resting on the row's round: no round means no publication, and a
+    /// `ProbePending` flow with no arm left to label it is the sweep's, not this
+    /// row's.
     #[cfg(windows)]
     #[tokio::test]
     async fn reprobe_false_short_circuits_no_wait() {
@@ -9892,6 +10061,18 @@ mod tests {
         let peer: std::net::SocketAddr = "203.0.113.92:443".parse().unwrap();
         let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
         assert!(flow.arm_probe(Instant::now()));
+        // A second flow of the same row joined the round and had its intent dropped
+        // by the full channel (§14.6): only a publication would ever re-arm it.
+        let (_g_joiner, joiner) = register_flow(retrans_flow_meta(
+            domain,
+            route,
+            "203.0.113.92:8443".parse().unwrap(),
+        ));
+        assert!(joiner.arm_probe(Instant::now()));
+        joiner.note_dropped_intent();
+        let opened = sv_net::probe::join_round("A", domain, joiner.meta.id)
+            .expect("the live row opens a round");
+        assert!(opened.join_set.contains(&joiner.meta.id), "so it is a joiner");
         let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
         let gate = ResetGate::default();
         let started = Instant::now();
@@ -9906,6 +10087,16 @@ mod tests {
             started.elapsed(),
         );
         assert_eq!(flow.grace().latch, FlowLatch::GateRefused);
+        assert_eq!(
+            joiner.grace().latch,
+            FlowLatch::Normal,
+            "the dropped joiner goes home with the refusal instead of waiting for the sweep",
+        );
+        let slot = sv_net::probe::round_outcome("A", domain).expect("the join opened the slot");
+        assert!(
+            !slot.join_set.contains(&joiner.meta.id),
+            "and the round that was never asked for no longer owes it an answer",
+        );
         assert!(
             gate.ready(&reset_gate_key(&scope), Instant::now()),
             "a refusal spends no ladder step",
@@ -9913,6 +10104,48 @@ mod tests {
         assert!(
             tokio::time::timeout(Duration::from_millis(50), flow.cancelled()).await.is_err(),
             "a refusal closes nothing",
+        );
+    }
+
+    /// §3.2 step 7's other half: the `NoResponse` intent a monitored domain's direct
+    /// flow keeps — its retransmit counter cannot be read — is dispatched to
+    /// [`run_no_response_pass`], whose smart arm is the close-capable one. Quarantine,
+    /// ask on the throttled failure channel, verify the commit, then `close_after_gate`
+    /// ends the flow the byte clock blamed. The retrans pass closes nothing, so routing
+    /// this intent there would leave the flow open with no close path at all.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn no_response_on_a_monitored_row_closes_after_a_verified_commit() {
+        use sv_net::probe::Outcome;
+        use sv_net::watchdog::{register_flow, ResetGate, ResetScope, Trigger};
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let domain = "noresponse-smart-close.example";
+        install_retrans_row(domain, sv_smart::State::Free, &["203.0.113.97"]);
+        let route = sv_net::route_id(domain).expect("the installed row has a route");
+        let peer: std::net::SocketAddr = "203.0.113.97:443".parse().unwrap();
+        let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
+        flow.mark_breach(Trigger::NoResponse);
+        assert!(flow.arm_probe(Instant::now()), "its intent opened the round");
+        let opened = sv_net::probe::join_round("A", domain, flow.meta.id)
+            .expect("the live row opens a round");
+        let _slot = sv_net::probe::publish_round_outcome(
+            "A",
+            domain,
+            Outcome::Alternative { route },
+            9,
+            opened.token(),
+        )
+        .expect("the verdict is this round's to publish");
+        let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
+        let gate = ResetGate::default();
+        run_no_response_pass(&gate, &scope, Some(peer), &flow.meta.identity).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), flow.cancelled()).await.is_ok(),
+            "the verified commit closes the unhealthy flow this rule leaves to the no-response pass",
+        );
+        assert!(
+            !gate.ready(&reset_gate_key(&scope), Instant::now()),
+            "and the close charged one ladder rung, as any other smart-scope close does",
         );
     }
 }

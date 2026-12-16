@@ -1275,9 +1275,12 @@ static FAILURE_REQ: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// minimum gap is measured from this, so repeated failures on a dead route merge
 /// into one round.
 static FAILURE_LAST_MS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-/// When a round last started for one domain, whichever channel started it. Both
+/// When a round last started for one **row**, whichever channel started it. Both
 /// `request_failure` and the drain measure against this, so a prompt or timed
 /// round already under way answers a failure instead of a second round racing it.
+/// Keyed like the other two failure maps — profile and domain together: a round
+/// belongs to the profile that scheduled it, and the same domain name under a
+/// different profile is a different row with its own gap.
 static LAST_ROUND_MS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 /// Both failure maps are bounded: they only ever need the rows the live profiles
 /// manage, and a churning set of profiles must not grow them forever.
@@ -1313,13 +1316,16 @@ fn requeue_failure(key: &str) {
         .insert(key.to_string());
 }
 
-/// The instant a round last started for `domain`; `0` when none has. Written by
-/// [`note_round_start`], so it is the shared floor every channel measures against.
-fn last_round_at(domain: &str) -> u64 {
+/// The instant a round last started for the row `profile`/`domain`; `0` when none
+/// has. Written by [`note_round_start`], so it is the shared floor every channel
+/// of **that profile** measures against. It is not a floor across profiles: a
+/// switch from group A to group B leaves A's round clock where it is, and B's row
+/// has never been measured by B, so a flow that just failed there gets its round.
+fn last_round_at(profile: &str, domain: &str) -> u64 {
     last_round_ms()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(domain)
+        .get(&failure_key(profile, domain))
         .copied()
         .unwrap_or(0)
 }
@@ -1334,7 +1340,7 @@ fn note_round_start(profile: &str, domain: &str, now: u64) {
         if rounds.len() >= FAILURE_MAP_CAP {
             rounds.clear();
         }
-        rounds.insert(domain.to_string(), now);
+        rounds.insert(failure_key(profile, domain), now);
     }
     failure_requests()
         .lock()
@@ -1388,7 +1394,7 @@ fn drain_failures(
         if entry.state == sv_smart::State::Tunnel || !probing_enabled(entry) {
             continue;
         }
-        if now.saturating_sub(last_round_at(domain)) < min_gap_ms(entry.retry_interval_s()) {
+        if now.saturating_sub(last_round_at(req_profile, domain)) < min_gap_ms(entry.retry_interval_s()) {
             tracing::debug!("smart probe: failure request for {domain} inside the probe gap");
             continue;
         }
@@ -1567,7 +1573,7 @@ pub fn request_failure(profile: &str, domain: &str) -> bool {
     // The shared round clock is read before this channel's own stamp is taken:
     // a round that started after the last failure request is what usually refuses
     // the next one.
-    if now.saturating_sub(last_round_at(domain)) < gap {
+    if now.saturating_sub(last_round_at(profile, domain)) < gap {
         return false;
     }
     let key = failure_key(profile, domain);
@@ -2343,7 +2349,7 @@ pub(crate) fn clear_failure(profile: &str, domain: &str) {
     last_round_ms()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(domain);
+        .remove(&key);
 }
 
 /// Moves both clocks a failure request is measured against to `at_ms`: the fake
@@ -2358,7 +2364,7 @@ pub(crate) fn seed_failure_clocks(profile: &str, domain: &str, at_ms: u64) {
     last_round_ms()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(domain.to_string(), at_ms);
+        .insert(failure_key(profile, domain), at_ms);
 }
 
 /// Prompt-channel tests (including the ones in `smart`) share the process-wide
@@ -6049,6 +6055,52 @@ mod tests {
 
         clear_failure(profile, fast);
         clear_failure(profile, slow);
+    }
+
+    /// The shared round clock belongs to one row of one profile. A round the engine
+    /// started under the group it has left says nothing about the group it switched
+    /// to: that row was never measured there, and refusing the failure of a flow
+    /// that just died on it latches the flow `GateRefused` — a label §19.3's sweep
+    /// is exempt from — with no measurement ever asked for.
+    #[test]
+    fn a_round_under_another_profile_does_not_throttle_the_same_domain() {
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let domain = "fail-gap-switch.example";
+        let (left, joined) = ("fail-gap-left", "fail-gap-joined");
+        let row = |name: &str| {
+            let mut model = Smart::default();
+            let mut entry = Domain::new(name);
+            entry.interval_s = 60;
+            model.domains.push(entry);
+            model
+        };
+
+        // The group the engine is leaving: a failure, and the round that answers it.
+        install(row(domain), left);
+        clear_failure(left, domain);
+        clear_failure(joined, domain);
+        assert!(request_failure(left, domain), "the row asked under its own profile");
+        note_round_start(left, domain, now_ms());
+        assert!(
+            !request_failure(left, domain),
+            "the same profile really is inside that round's gap"
+        );
+
+        // The group the engine owns now: same domain name, never measured there.
+        install(row(domain), joined);
+        assert!(
+            request_failure(joined, domain),
+            "a round under the old profile does not silence this row's failure"
+        );
+        assert_eq!(failure_count(joined, domain), 1, "its request is queued");
+        assert!(
+            !request_failure(joined, domain),
+            "and its own gap still bounds the next one"
+        );
+
+        clear_failure(left, domain);
+        clear_failure(joined, domain);
     }
 
     /// A row already on the tunnel is outside the retrans rule: its direct
