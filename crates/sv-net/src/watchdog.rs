@@ -1541,6 +1541,21 @@ pub fn sweep_latched(now: Instant, cap: usize) -> usize {
             continue;
         }
         let g = c.grace();
+        // §3.2 steps 2 and 6, §3.3's last constraint: a monitored domain's direct
+        // flow resting on `NoAlternative` (its round measured nothing usable) or
+        // `GateRefused` (the throttled failure channel refused to measure again) was
+        // never answered with a new route, so there is no stale route to reap it for:
+        // it keeps running on the one it has until the application or TCP ends it,
+        // and it is not re-probed this round. Every other terminal latch says a pass
+        // did close, abandon or refuse-to-verify something, and its residency bound
+        // still owns the flow — as it owns these two labels on a flow this rule does
+        // not speak for (a node leg, or a target with no row).
+        if c.meta.via == "direct"
+            && c.meta.domain.is_some()
+            && matches!(g.latch, FlowLatch::NoAlternative | FlowLatch::GateRefused)
+        {
+            continue;
+        }
         let due = match g.latch {
             FlowLatch::Normal => false,
             FlowLatch::ProbePending => {
@@ -1672,6 +1687,15 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetInten
         _ => ResetScope::Target(meta.target),
     };
     match trigger {
+        // §3.2 step 7: B survives for a monitored domain's direct flow only while
+        // its retransmit counter cannot be read, and what that verdict asks for is
+        // this rule's pass: quarantine the address the flow dialled, measure the
+        // route, close nothing. The no-response pass below closed on the byte clock
+        // alone, and §3.2 took that criterion away from exactly this flow. A flow
+        // with no row of its own has no route to measure, so it keeps that pass.
+        Trigger::NoResponse if matches!(scope, ResetScope::Smart { .. }) => {
+            ResetIntent::SmartRetrans(scope, meta.peer, identity)
+        }
         // The flow itself carried the evidence. Do not wait for a probe or a
         // route confirmation: close it and let the coordinator quarantine the
         // pin and ask for an alternative.
@@ -2543,17 +2567,19 @@ mod tests {
 
     #[test]
     fn no_response_on_a_direct_flow_never_names_the_node() {
-        // B on a direct flow is evidence about this flow's own route or target:
-        // the node leg is not involved, so the scope stays the route. §15 made the
+        // B on a direct flow is evidence about this flow's own route or target: the
+        // node leg is not involved, so the scope stays the route. §15 made the
         // **disposition** probe-first; what it did not change is which scope a
-        // direct stall names.
+        // direct stall names. §3.2 step 7 adds the arm: a monitored domain's direct
+        // flow reaches B only while its counter cannot be read, and the pass that
+        // answers is this rule's, which closes nothing.
         assert_eq!(
             reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse, 1_000),
-            ResetIntent::NoResponse(ResetScope::Smart {
+            ResetIntent::SmartRetrans(ResetScope::Smart {
                 domain: "example.com".into(),
                 profile: "A".into(),
                 route: RouteId { state: sv_smart::State::Tunnel, pin_fp: 3 },
-            }, ProbeIdentity { intent_at: 1_000, ..direct_meta(Some("example.com")).identity.clone() }),
+            }, None, ProbeIdentity { intent_at: 1_000, ..direct_meta(Some("example.com")).identity.clone() }),
         );
         assert_eq!(
             reset_intent(&direct_meta(None), Trigger::NoResponse, 1_000),
@@ -2647,11 +2673,13 @@ mod tests {
                 ResetIntent::Target(ResetScope::Target(_), _),
             ), "direct flow + {trigger:?} without domain/state");
         }
-        // B keeps the same scope, but arrives as its own intent: the coordinator
-        // must not go looking for a route change to confirm it.
+        // B keeps the same scope, but which pass runs it depends on the flow: a
+        // monitored domain's direct flow is the retrans rule's (§3.2 step 7 — it
+        // only reaches B while the counter is unreadable), and a flow with no row of
+        // its own keeps the no-response pass, because it has no round to wait on.
         assert!(matches!(
             reset_intent(&direct_meta(Some("example.com")), Trigger::NoResponse, 0),
-            ResetIntent::NoResponse(ResetScope::Smart { .. }, _),
+            ResetIntent::SmartRetrans(ResetScope::Smart { .. }, _, _),
         ));
         // RetransStall closes immediately and carries the actual peer so the
         // quarantine cannot name a pin the failed flow never used.
@@ -3272,7 +3300,12 @@ mod tests {
             }
             assert!(source.calls() >= 1, "the tick must still try TCP_INFO, got {}", source.calls());
             match rx.try_recv().expect("B must fire without TCP_INFO") {
-                ResetIntent::NoResponse(ResetScope::Smart { domain, profile, route }, _) => {
+                // §3.2 step 7: for a monitored domain's direct flow the byte clock
+                // survives only while the retransmit counter cannot be read, and the
+                // pass it asks for is this rule's — quarantine, measure, close
+                // nothing — never the old no-response pass, which closed on the
+                // clock alone.
+                ResetIntent::SmartRetrans(ResetScope::Smart { domain, profile, route }, _, _) => {
                     assert_eq!(
                         (domain.as_str(), profile.as_str(), route),
                         (
@@ -3282,7 +3315,7 @@ mod tests {
                         ),
                     );
                 }
-                other => panic!("B on a smart-managed flow must emit a no-response smart intent, got {other:?}"),
+                other => panic!("B on a smart-managed flow must ask its own pass, got {other:?}"),
             }
             assert!(!control.is_healthy(), "a triggered flow must stop suppressing probes");
 
@@ -3294,6 +3327,72 @@ mod tests {
             other => panic!("the stop must carry the breach, got {other:?}"),
         }
         assert!(w.last_sample().is_none(), "a source that cannot sample records nothing");
+    }
+
+    #[tokio::test]
+    async fn noresponse_when_unreadable_uses_retrans_pass() {
+        // §3.2 step 7: the 60 s no-upstream-data fallback is the one old criterion a
+        // monitored domain's direct flow keeps, and only while its retransmit counter
+        // cannot be read. What it asks for is this rule's pass — quarantine the
+        // address the flow dialled, measure the route, close nothing. The old
+        // `NoResponse` pass closed on the byte clock alone, which is exactly the
+        // criterion §3.2 took away from this flow.
+        let t0 = Instant::now();
+        let asked = t0 - Duration::from_secs(61);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, asked);
+        w.note_app_bytes(10, 0, Some(asked), None);
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let mut meta = direct_meta(Some("b-retrans.example"));
+        meta.peer = Some("104.21.45.58:443".parse().unwrap());
+        let (_guard, control) = register_flow(meta);
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let live = Arc::new(LiveBytes::default());
+        live.note_app_from_client(10, asked);
+        let source = BrokenSource { calls: AtomicU64::new(0) };
+
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            live, &mut w, control.clone(), Some(&tx),
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("an unreadable sample must not end the copy: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1_200)) => {}
+        }
+        match rx.try_recv().expect("the fallback still asks for something") {
+            ResetIntent::SmartRetrans(ResetScope::Smart { domain, .. }, peer, identity) => {
+                assert_eq!(domain.as_str(), "b-retrans.example");
+                assert_eq!(
+                    peer.map(|p| p.ip().to_string()).as_deref(),
+                    Some("104.21.45.58"),
+                    "the quarantine names the address this flow dialled",
+                );
+                assert_eq!(identity.id, control.meta.id, "and the flow that reported it");
+            }
+            other => panic!("an unreadable smart direct flow must ask the retrans pass, got {other:?}"),
+        }
+        assert_eq!(
+            control.last_trigger(),
+            Some(Trigger::NoResponse),
+            "what it blames is still the request that went unanswered",
+        );
+        assert!(!control.is_healthy(), "and the flow stops counting as healthy");
+
+        // A flow with no row of its own has no route to measure, so its byte clock
+        // keeps the old intent: there is no round for it to be waiting on.
+        assert!(matches!(
+            reset_intent(&direct_meta(None), Trigger::NoResponse, 0),
+            ResetIntent::NoResponse(ResetScope::Target(_), _),
+        ));
+
+        control.cancel();
+        let outcome = copy.await;
+        match outcome {
+            CopyOutcome::Stopped(Trigger::NoResponse) => {}
+            other => panic!("the stop must carry the breach, got {other:?}"),
+        }
     }
 
     /// A TLS record: content type, version 0x0303, length, body.
@@ -3330,7 +3429,10 @@ mod tests {
             tls_record(21, &[0x01, 0x00]),
         ]
         .concat();
-        let (_guard, control) = register_flow(direct_meta(Some("r7-handshake.example")));
+        // A flow with no row of its own: the IP-only arm this cell watches, so B
+        // against a readable sample is its criterion and its pass stays the
+        // no-response one (§3.2 step 7 covers only a monitored domain's flow).
+        let (_guard, control) = register_flow(direct_meta(None));
         let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
         let mut counted = crate::live::Counted::new(client, live.clone());
         let source = FixedSource::new(sample(10_000, 0, 0, 0));
@@ -3349,8 +3451,12 @@ mod tests {
                 _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
             }
             match rx.try_recv() {
-                Ok(ResetIntent::NoResponse(ResetScope::Smart { domain, .. }, _)) => {
-                    assert_eq!(domain.as_str(), "r7-handshake.example");
+                Ok(ResetIntent::NoResponse(ResetScope::Target(target), _)) => {
+                    assert_eq!(
+                        target,
+                        "1.1.1.1:443".parse().unwrap(),
+                        "a flow with no row names its own endpoint",
+                    );
                 }
                 other => panic!("an unanswered request must still fire B, got {other:?}"),
             }
@@ -4381,7 +4487,9 @@ mod tests {
         let before = crate::probe::now_ms();
         let intent = reset_intent(&control.meta, Trigger::NoResponse, before + 5);
         match intent {
-            ResetIntent::NoResponse(scope, identity) => {
+            // A monitored domain's direct flow is the retrans rule's (§3.2 step 7);
+            // what this cell pins is the identity that rides with it either way.
+            ResetIntent::SmartRetrans(scope, _, identity) => {
                 assert!(matches!(scope, ResetScope::Smart { .. }), "{scope:?}");
                 assert_eq!(identity.id, control.meta.id);
                 assert_eq!(identity.profile, "A");
@@ -4393,7 +4501,7 @@ mod tests {
                 assert_eq!(identity.route, Some(RouteId { state: sv_smart::State::Free, pin_fp: 4 }));
                 assert_eq!(identity.intent_at, before + 5, "intent_at is the emit clock");
             }
-            other => panic!("expected a no-response smart intent, got {other:?}"),
+            other => panic!("expected the smart intent of this flow's rule, got {other:?}"),
         }
     }
 
@@ -5827,18 +5935,22 @@ mod tests {
         let pending_old = t0 - Duration::from_millis(PROBE_PENDING_MAX_MS + 1_000);
         let mut guards = Vec::new();
         let mut due = Vec::new();
-        for (i, latch) in [
-            FlowLatch::NoAlternative,
-            FlowLatch::Committed,
-            FlowLatch::GateRefused,
-            FlowLatch::HostsFailed,
-            FlowLatch::StaleGeneration,
-            FlowLatch::Abandoned,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (g, c) = register_flow(pool_meta(&format!("sweep-{i}.example"), "direct", 7));
+        // §3.3: for a monitored domain's direct flow `NoAlternative` and
+        // `GateRefused` are this rule's own resting verdicts, and such a flow is
+        // exempt from the residency bound (see
+        // `no_new_path_flow_not_closed_by_sweep_after_300s`). The two rows that
+        // prove those latches are still swept therefore sit on a node flow, which
+        // the rule never speaks for.
+        let rows: [(FlowLatch, &'static str); 6] = [
+            (FlowLatch::NoAlternative, "node"),
+            (FlowLatch::Committed, "direct"),
+            (FlowLatch::GateRefused, "node"),
+            (FlowLatch::HostsFailed, "direct"),
+            (FlowLatch::StaleGeneration, "direct"),
+            (FlowLatch::Abandoned, "direct"),
+        ];
+        for (i, (latch, via)) in rows.into_iter().enumerate() {
+            let (g, c) = register_flow(pool_meta(&format!("sweep-{i}.example"), via, 7));
             seed_grace(&c, GraceState {
                 latch,
                 latched_at: Some(resident),
@@ -5899,6 +6011,70 @@ mod tests {
         assert!(pool_entry(pooled.meta.id).is_some(), "the pool still owns it");
         drop(guards);
         drop((g_normal, g_young, g_pooled));
+        drain_superseded_pool();
+    }
+
+    #[test]
+    fn no_new_path_flow_not_closed_by_sweep_after_300s() {
+        // §3.2 step 6 + §3.3: a round that found no new path — and a failure
+        // request the throttled channel refused — leaves a monitored domain's direct
+        // flow running: nothing about its route changed, so the residency bound has
+        // no verdict to attribute and the flow stays open until the application or
+        // TCP ends it. A flow this rule does not speak for is swept on the same
+        // verdicts, which is what keeps the exemption a scope and not a loophole.
+        let _serial = pool_serial();
+        drain_superseded_pool();
+        let t0 = Instant::now();
+        let resting = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
+        let mut guards = Vec::new();
+        let mut exempt = Vec::new();
+        let mut swept = Vec::new();
+        for latch in [FlowLatch::NoAlternative, FlowLatch::GateRefused] {
+            let (g_open, open) = register_flow(pool_meta(
+                &format!("retrans-rest-{latch:?}.example"),
+                "direct",
+                7,
+            ));
+            seed_grace(&open, GraceState {
+                latch,
+                latched_at: Some(resting),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: false,
+            });
+            guards.push(g_open);
+            exempt.push((latch, open));
+            let (g_node, node) = register_flow(pool_meta(
+                &format!("retrans-rest-node-{latch:?}.example"),
+                "node",
+                7,
+            ));
+            seed_grace(&node, GraceState {
+                latch,
+                latched_at: Some(resting),
+                superseded_at: None,
+                supersede_reason: None,
+                pending_dropped: false,
+            });
+            guards.push(g_node);
+            swept.push((latch, node));
+        }
+
+        assert!(
+            sweep_latched(t0, RESET_CAP) >= swept.len(),
+            "the node rows are due on their own residency bound",
+        );
+        for (latch, c) in &swept {
+            assert!(c.cancel_issued(), "a {latch:?} verdict on a node flow is still swept at 300 s");
+        }
+        for (latch, c) in &exempt {
+            assert!(
+                !c.cancel_issued(),
+                "a {latch:?} rest is the retrans rule's no-new-path state: its flow keeps running",
+            );
+            assert!(!c.is_post_switch_armed(), "and it is spared by the verdict, not by an open window");
+        }
+        drop((guards, exempt, swept));
         drain_superseded_pool();
     }
 

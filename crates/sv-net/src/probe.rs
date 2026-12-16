@@ -4173,21 +4173,54 @@ mod imp {
         }
     }
 
-    /// The §7 receipt is what admits a pool insert: a verified commit marks this
-    /// domain's superseded direct flows and puts them in the pool, closing
+    /// Whether the selection this round just wrote is still the live one: the
+    /// receipt's rev, the live row's `selection_rev` and the route the live row
+    /// publishes, all three — the same check [`round_commit`] runs for a pass that
+    /// waited on the round, run here at the commit point itself.
+    ///
+    /// The normal path passes it by construction: `update_live_status`'s CAS wrote
+    /// the row this receipt describes. Only a newer round, or a reload, moving the
+    /// row between that CAS and here can break it — and then this commit's facts
+    /// are retired, and deciding anything about live flows from them would hand one
+    /// flow to two commits at once.
+    pub(crate) fn commit_is_live(
+        profile: &str,
+        domain: &str,
+        rev: u64,
+        published: crate::smart::RouteId,
+    ) -> bool {
+        let routing = crate::routing::routing_snapshot();
+        if routing.profile != profile {
+            return false;
+        }
+        routing.smart.domains.iter().any(|entry| {
+            same_name(&entry.domain, domain)
+                && entry.selection_rev == rev
+                && crate::smart::route_id_for(entry) == published
+        })
+    }
+
+    /// The §7 receipt is what admits any decision at all: a verified commit marks
+    /// this domain's superseded direct flows and puts them in the pool, closing
     /// nothing (§10.2, owner rule 1). `None` — a round that committed nothing, or
     /// a commit the hosts record does not confirm — marks nothing, and those
     /// flows stay open to the application's own timeout, which is the
     /// explicitly-not-built state of design test 41.
     ///
-    /// `origin` is the committing round's reason, and it is what says which kind of
-    /// commit decision this is: only a [`RoundOrigin::Retrans`] round was asked for
-    /// because a live flow failed on the old route, so only its commit goes on to
-    /// the post-switch retrans check instead of deciding by silence alone (spec
-    /// §3.2 steps 4-5).
+    /// `origin` says **which** decision a verified commit makes. Only a
+    /// [`RoundOrigin::Retrans`] round was asked for because a live flow retransmitted
+    /// on the old route, so only its commit opens the 20 s post-switch re-read (spec
+    /// §3.2 steps 4-5): the flows the move left behind are armed and taken out of the
+    /// pool, and their own copy loop decides the close. A [`RoundOrigin::Normal`]
+    /// commit — timed, passive or user-prompted — keeps §10.3's silence pool and opens
+    /// no window, because no flow is waiting on a verdict about a route nobody
+    /// complained about.
+    ///
+    /// Both decisions require the commit to still be the live selection
+    /// ([`commit_is_live`]); a stale one makes neither.
     ///
     /// It performs no `ResetGate` operation at any entry count (§10.3 step 0).
-    /// Returns the number of flows this commit pooled.
+    /// Returns the number of flows this commit pooled, or armed.
     pub(crate) fn pool_after_commit(
         receipt: Option<&CommitReceipt>,
         profile: &str,
@@ -4200,8 +4233,23 @@ mod imp {
         now: Instant,
     ) -> usize {
         let Some(receipt) = receipt else { return 0 };
-        let reason = supersede_reason(ev, probes, updated.state, failed);
         let published = crate::smart::route_id_for(updated);
+        if !commit_is_live(profile, domain, receipt.rev(), published) {
+            tracing::debug!(
+                "smart probe: {} rev {} is not the live selection any more; no flow marked or armed (origin {origin:?})",
+                domain,
+                receipt.rev(),
+            );
+            return 0;
+        }
+        if origin == RoundOrigin::Retrans {
+            // §3.2 step 4: the flows this move retired go under the window, not
+            // under the pool. `arm_after_switch` clears the mark an earlier commit
+            // stamped, removes any pool entry that held them, and hands each one the
+            // retransmit count its detection tick recorded.
+            return crate::watchdog::arm_after_switch(profile, domain, receipt.rev(), published, now);
+        }
+        let reason = supersede_reason(ev, probes, updated.state, failed);
         let n = crate::watchdog::pool_superseded(profile, domain, receipt.rev(), published, reason, now);
         if n > 0 {
             tracing::info!(
@@ -8637,6 +8685,44 @@ mod tests {
         super::imp::CommitReceipt::Tunnel { rev, hosts: hosts_ok() }
     }
 
+    /// The row one round's CAS wrote, under the name a cell uses: both the
+    /// `updated` value `pool_after_commit` is handed and — installed live — the
+    /// live selection the commit point verifies the receipt against. A `Tunnel`
+    /// commit publishes no address, so an empty `ips` means no pin.
+    #[cfg(windows)]
+    fn committed_row(name: &str, state: State, ips: &[&str], rev: u64) -> Domain {
+        let mut row = Domain::new(name);
+        row.state = state;
+        row.generation = 7;
+        row.selection_rev = rev;
+        row.state_since_ms = 1_700_000_000_000;
+        row.next_check_ms = 1_700_000_300_000;
+        row.pin = (!ips.is_empty()).then(|| Pin {
+            family: sv_smart::Family::V4,
+            ips: ips.iter().map(|ip| (*ip).to_string()).collect(),
+            source: "probe-direct".into(),
+            at_ms: 1_700_000_000_000,
+            target: String::new(),
+            rev_stamp: rev,
+        });
+        row.last = LastSamples { v4: Sample::Fast, v6: Sample::Absent };
+        row
+    }
+
+    /// Publishes `row` as the live selection of `profile`. The commit point reads
+    /// this back after its own CAS, so a cell that hands `pool_after_commit` a
+    /// commit has to install the same selection it committed; moving it is how a
+    /// cell makes that commit stale.
+    #[cfg(windows)]
+    fn install_live_row(profile: &str, row: &Domain) {
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![row.clone()];
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile,
+            smart: std::sync::Arc::new(model),
+        });
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_round_that_reached_no_receipt_pools_nothing() {
@@ -8665,11 +8751,17 @@ mod tests {
     fn a_verified_commit_marks_at_the_receipt_rev_and_closes_nothing() {
         // design 39/44: the entry's rev is the receipt's, the label is the
         // evidence's, and the commit site itself cancels nothing.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _pool = crate::watchdog::pool_test_lock();
         crate::watchdog::drain_superseded_pool();
         let name = "receipt-direct.example";
         // The row this round committed: rev 12, ForceV4, pinned to 203.0.113.9.
         let row = updated_domain();
+        // The same selection installed live, which is what the CAS left behind and
+        // what the commit point verifies the receipt against.
+        install_live_row("A", &committed_row(name, State::ForceV4, &["203.0.113.9"], 12));
+        clear_prompt(name);
         let published = crate::smart::route_id_for(&row);
         let (_g_stale, stale) = crate::watchdog::register_flow(live_flow_meta(name));
         // A flow dialled **at** this commit: its rev and its recorded route are
@@ -8773,6 +8865,8 @@ mod tests {
         // design 70 + §10.2's origin filter: the move to `Tunnel` retires the
         // direct address, so direct-origin flows become superseded; the
         // `via = "node"` flow on the other family is never marked at all.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _pool = crate::watchdog::pool_test_lock();
         crate::watchdog::drain_superseded_pool();
         let name = "receipt-tunnel.example";
@@ -8782,6 +8876,9 @@ mod tests {
         let mut row = updated_domain();
         row.state = State::Tunnel;
         row.pin = None;
+        // The tunnel is the live selection this commit published: rev 12, no pin.
+        install_live_row("A", &committed_row(name, State::Tunnel, &[], 12));
+        clear_prompt(name);
         let ev = super::imp::RetiredEvidence {
             prev_addr: Some("203.0.113.9".into()),
             prev_state: Some(State::Free),
@@ -8796,6 +8893,210 @@ mod tests {
         assert!(!tunneled.grace().marked(), "a tunnel-origin flow is never marked by a commit on the other family");
         assert_eq!(crate::watchdog::superseded_pool_stats(now).entries, 1);
         crate::watchdog::drain_superseded_pool();
+    }
+
+    // ---- Task 4 §3.2 steps 4-6: the commit point decides by the round's origin ----
+
+    /// The evidence half every cell below shares: the retired address was a working
+    /// one, so a silence pool would call this a `Preference` move.
+    #[cfg(windows)]
+    fn retired_preference() -> super::imp::RetiredEvidence {
+        super::imp::RetiredEvidence {
+            prev_addr: Some("203.0.113.9".into()),
+            prev_state: Some(State::ForceV4),
+            quarantined: false,
+            streak_fired: false,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retrans_origin_commit_arms_and_skips_pool() {
+        // §3.2 steps 4-5: the round a flow's own retrans verdict asked for decides
+        // that flow's close by re-reading the counter for 20 s, so its verified
+        // commit opens the window and the silence pool is left out entirely.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pool = crate::watchdog::pool_test_lock();
+        crate::watchdog::drain_superseded_pool();
+        let name = "commit-arm-retrans.example";
+        let row = committed_row(name, State::ForceV4, &["203.0.113.10"], 12);
+        install_live_row("A", &row);
+        clear_prompt(name);
+        let (_g_stale, stale) = crate::watchdog::register_flow(live_flow_meta(name));
+        // The count the detection tick recorded (§3.2 step 4): the window compares
+        // against this, not against whatever the probe round itself retransmitted.
+        stale.note_pre_probe_retrans(77);
+        let probes = (round_leg(Sample::Fast, Some("203.0.113.10")), quiet_v6());
+        let now = std::time::Instant::now();
+        let n = super::imp::pool_after_commit(
+            Some(&direct_receipt(12, "203.0.113.10")),
+            "A",
+            name,
+            RoundOrigin::Retrans,
+            &retired_preference(),
+            &row,
+            &probes,
+            false,
+            now,
+        );
+        assert_eq!(n, 1, "the flow the move left behind");
+        assert!(stale.is_post_switch_armed(), "the commit armed this flow's window");
+        assert_eq!(
+            stale.take_post_switch(),
+            Some((now, Some(77))),
+            "anchored at the commit, against the pre-probe count",
+        );
+        assert!(!stale.grace().marked(), "the pool's silence clock no longer owns it");
+        assert_eq!(
+            crate::watchdog::superseded_pool_stats(now).entries,
+            0,
+            "a retrans commit pools nothing at all",
+        );
+        assert!(!stale.cancel_issued(), "and the commit point closes nothing");
+        crate::watchdog::drain_superseded_pool();
+        drop(_g_stale);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normal_origin_commit_pools_no_arm() {
+        // §3.3: only a round asked for by a flow's failure goes on the 20 s re-read.
+        // A timed or user-prompted commit moves the route too, and its superseded
+        // flows stay on the silence pool, with no window opened for them.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pool = crate::watchdog::pool_test_lock();
+        crate::watchdog::drain_superseded_pool();
+        let name = "commit-pool-normal.example";
+        let row = committed_row(name, State::ForceV4, &["203.0.113.10"], 12);
+        install_live_row("A", &row);
+        clear_prompt(name);
+        let (_g_stale, stale) = crate::watchdog::register_flow(live_flow_meta(name));
+        stale.note_pre_probe_retrans(77);
+        let probes = (round_leg(Sample::Fast, Some("203.0.113.10")), quiet_v6());
+        let now = std::time::Instant::now();
+        let n = super::imp::pool_after_commit(
+            Some(&direct_receipt(12, "203.0.113.10")),
+            "A",
+            name,
+            RoundOrigin::Normal,
+            &retired_preference(),
+            &row,
+            &probes,
+            false,
+            now,
+        );
+        assert_eq!(n, 1, "the silence pool, as before");
+        assert!(stale.grace().marked(), "and its mark names the retired route");
+        assert!(
+            !stale.is_post_switch_armed(),
+            "a commit nobody was waiting on opens no window",
+        );
+        assert_eq!(stale.take_post_switch(), None, "and leaves no handoff behind");
+        crate::watchdog::drain_superseded_pool();
+        drop(_g_stale);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_commit_between_evaluate_and_coordinator_is_not_armed() {
+        // The commit point's own three-way check, the same one `round_commit` runs
+        // for a waiting pass: receipt rev, live row's `selection_rev` and live route
+        // together. A newer round moved the row between the CAS and this decision, so
+        // the round is nobody's answer any more — and it neither arms nor marks.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pool = crate::watchdog::pool_test_lock();
+        crate::watchdog::drain_superseded_pool();
+        let name = "commit-stale.example";
+        let row = committed_row(name, State::ForceV4, &["203.0.113.10"], 12);
+        let probes = (round_leg(Sample::Fast, Some("203.0.113.10")), quiet_v6());
+        let receipt = direct_receipt(12, "203.0.113.10");
+        // The live row has moved to rev 13 under a different address.
+        install_live_row("A", &committed_row(name, State::ForceV4, &["203.0.113.11"], 13));
+        clear_prompt(name);
+        let (_g_stale, stale) = crate::watchdog::register_flow(live_flow_meta(name));
+        stale.note_pre_probe_retrans(77);
+        let now = std::time::Instant::now();
+        let n = super::imp::pool_after_commit(
+            Some(&receipt), "A", name, RoundOrigin::Retrans, &retired_preference(), &row, &probes, false, now,
+        );
+        assert_eq!(n, 0, "a commit at a retired rev arms nothing");
+        assert!(!stale.is_post_switch_armed(), "and leaves no window behind");
+        let n = super::imp::pool_after_commit(
+            Some(&receipt), "A", name, RoundOrigin::Normal, &retired_preference(), &row, &probes, false, now,
+        );
+        assert_eq!(n, 0, "nor does it pool anything");
+        assert!(!stale.grace().marked(), "the newer round's own commit owns this flow");
+        // Same rev, different published route: still not the live selection.
+        install_live_row("A", &committed_row(name, State::Free, &["203.0.113.10"], 12));
+        let n = super::imp::pool_after_commit(
+            Some(&receipt), "A", name, RoundOrigin::Retrans, &retired_preference(), &row, &probes, false, now,
+        );
+        assert_eq!(n, 0, "a route the live row no longer publishes arms nothing");
+        assert!(!stale.is_post_switch_armed());
+        assert_eq!(crate::watchdog::superseded_pool_stats(now).entries, 0);
+        assert!(!stale.cancel_issued(), "and nothing was closed either");
+        crate::watchdog::drain_superseded_pool();
+        drop(_g_stale);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn armed_flow_survives_later_pool_attempt_and_reaper_inside_window() {
+        // A later commit for the same row tries to take the armed flow onto the
+        // silence pool, and the reaper scans while the window flag still stands
+        // (the copy loop is what clears it, §3.2 step 5). Both step aside: the
+        // neighbour the newer commit retired is pooled and reaped, the armed flow
+        // is neither marked nor closed.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _prompt = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pool = crate::watchdog::pool_test_lock();
+        crate::watchdog::drain_superseded_pool();
+        let name = "commit-armed-survive.example";
+        let row12 = committed_row(name, State::ForceV4, &["203.0.113.10"], 12);
+        install_live_row("A", &row12);
+        clear_prompt(name);
+        let (_g_armed, armed) = crate::watchdog::register_flow(live_flow_meta(name));
+        let probes = (round_leg(Sample::Fast, Some("203.0.113.10")), quiet_v6());
+        let armed_at = std::time::Instant::now();
+        assert_eq!(
+            super::imp::pool_after_commit(
+                Some(&direct_receipt(12, "203.0.113.10")), "A", name, RoundOrigin::Retrans,
+                &retired_preference(), &row12, &probes, false, armed_at,
+            ),
+            1,
+            "the retrans commit armed it",
+        );
+        assert!(armed.is_post_switch_armed());
+        // The next round for this row: a timed (Normal) one at a newer rev.
+        let row13 = committed_row(name, State::ForceV4, &["203.0.113.11"], 13);
+        install_live_row("A", &row13);
+        let (_g_late, late) = crate::watchdog::register_flow(live_flow_meta(name));
+        let later = armed_at + std::time::Duration::from_secs(9);
+        assert_eq!(
+            super::imp::pool_after_commit(
+                Some(&direct_receipt(13, "203.0.113.11")), "A", name, RoundOrigin::Normal,
+                &retired_preference(), &row13, &probes, false, later,
+            ),
+            1,
+            "the newer commit pools the flow it retired",
+        );
+        assert!(late.grace().marked());
+        assert_eq!(crate::watchdog::superseded_pool_stats(later).entries, 1, "the armed flow is not in it");
+        assert!(!armed.grace().marked(), "the pool filter skipped the armed flow");
+        assert!(armed.is_post_switch_armed(), "and left its window standing");
+        let scan = later + std::time::Duration::from_millis(crate::watchdog::SUPERSEDED_GRACE_MS + 1);
+        assert_eq!(
+            crate::watchdog::reap_superseded(scan, crate::watchdog::RESET_CAP),
+            1,
+            "the reaper closes the pooled neighbour",
+        );
+        assert!(late.cancel_issued());
+        assert!(!armed.cancel_issued(), "the 20 s verdict owns the armed flow's close");
+        crate::watchdog::drain_superseded_pool();
+        drop((_g_armed, _g_late));
     }
 
     // ---- Task 13 §16: the tunnel leg's route, and what a round may promise ----
