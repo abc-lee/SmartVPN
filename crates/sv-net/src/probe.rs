@@ -623,6 +623,23 @@ pub fn resolve_error_sample(err: &crate::resolve::ResolveError) -> Sample {
     }
 }
 
+/// [`resolve_error_sample`] for the direct-family probe: with a tunnel exit
+/// allowed, a resolver failure is a direct failure (`Failed`) so the all-failed
+/// arm can commit `State::Tunnel` without validating the tunnel leg first.
+/// "No record in this family" stays `Absent` in both modes, and a row without a
+/// tunnel keeps the old mapping unchanged.
+pub(crate) fn resolve_family_error_sample(
+    err: &crate::resolve::ResolveError,
+    tunnel: bool,
+) -> Sample {
+    let base = resolve_error_sample(err);
+    if tunnel && matches!(base, Sample::Inconclusive) {
+        Sample::Failed
+    } else {
+        base
+    }
+}
+
 /// The exit precondition from the spec: without a takeover and a pinned
 /// physical interface a probe would measure our own netstack (or the polluted
 /// default route), so the sample is inconclusive and nothing may migrate.
@@ -3861,10 +3878,12 @@ mod imp {
     /// - a §7 [`CommitReceipt`] is the entry ticket for `Alternative`/`Tunnel`, and
     ///   `validated_rev` is the receipt's rev — the number §15.4 re-checks against
     ///   the live row and against the round stored for the planner;
-    /// - `Tunnel` additionally needs the §16 verdict that named the group and the
-    ///   node. A row that reached stage three without a validated tunnel (a
-    ///   tunnel-only row, whose only exit is stage three) cannot be promised to
-    ///   flows that are already failing on it;
+    /// - a `Tunnel` row publishes `Outcome::Tunnel` on that receipt regardless of
+    ///   the §16 verdict: the model commits `State::Tunnel` on a direct failure
+    ///   with a tunnel exit without waiting for the tunnel leg. A validated
+    ///   verdict names the group and node; otherwise they are the stage-three
+    ///   route the relay would take now (the live pipeline and node list), or
+    ///   `(0, "")` when there is none;
     /// - no receipt and no move is `NoAlternative`: the round measured and found
     ///   nothing better, which is an answer, and a fact;
     /// - no receipt **with** a move, or a round that measured nothing trustworthy,
@@ -3910,17 +3929,28 @@ mod imp {
         Some(match (committed, receipt) {
             (Some(row), Some(receipt)) => {
                 if row.state == sv_smart::State::Tunnel {
-                    match verdict {
-                        Some(TunnelVerdict::Validated { group, node, .. }) => (
-                            Outcome::Tunnel {
-                                group: *group,
-                                node: node.clone(),
-                                route: crate::smart::route_id_for(row),
-                            },
-                            receipt.rev(),
-                        ),
-                        _ => (Outcome::Inconclusive, 0),
-                    }
+                    let (group, node) = match verdict {
+                        Some(TunnelVerdict::Validated { group, node, .. }) => (*group, node.clone()),
+                        _ => {
+                            let name = resolve_name(&spec.domain, &spec.target);
+                            tunnel_decision(
+                                &live.pipeline,
+                                &name,
+                                &crate::live_nodes(),
+                                &crate::select::installed_groups(),
+                            )
+                            .map(|(group, node)| (group as u32, node.name))
+                            .unwrap_or((0, String::new()))
+                        }
+                    };
+                    (
+                        Outcome::Tunnel {
+                            group,
+                            node,
+                            route: crate::smart::route_id_for(row),
+                        },
+                        receipt.rev(),
+                    )
                 } else {
                     (
                         Outcome::Alternative {
@@ -3975,10 +4005,11 @@ mod imp {
     ///
     /// `tunnel` is §3.3's fourth vote: the round's `TunnelVerdict` (§16) narrowed
     /// to a `TunnelSample` at this boundary, travelling with the two family
-    /// samples into `Domain::apply`. A row moves to stage three only on
-    /// `TunnelSample::Validated`; a round that did not measure the tunnel — no
-    /// tunnel exit, or the probe never ran because a direct family answered —
-    /// hands `NotMeasured`, which is not evidence and keeps the row where it was.
+    /// samples into `Domain::apply`. It no longer gates the switch: a direct
+    /// failure with a tunnel exit commits `State::Tunnel` regardless of this
+    /// sample, and a round that did not measure the tunnel — no tunnel exit, or
+    /// the probe never ran because a direct family answered — hands
+    /// `NotMeasured`.
     pub(crate) fn update_live_status(
         spec: &ProbeSpec,
         v4: Sample,
@@ -5008,7 +5039,7 @@ mod imp {
             None => match crate::resolve::resolve(name, family, &spec.resolvers, if_index).await {
                 Ok(resolved) => resolved,
                 Err(err) => {
-                    let sample = resolve_error_sample(&err);
+                    let sample = resolve_family_error_sample(&err, spec.tunnel);
                     tracing::debug!(
                         "smart probe: {} {} resolve failed: {err} -> {sample:?}",
                         name,
@@ -7358,6 +7389,21 @@ mod tests {
                 "{err} must not move a state"
             );
         }
+    }
+
+    /// With a tunnel exit allowed, a direct-family resolver failure is a direct
+    /// failure (`Failed`), so the all-failed arm commits `State::Tunnel` without
+    /// waiting on the tunnel leg. "No record in this family" stays `Absent` in
+    /// both modes, and a row without a tunnel is untouched.
+    #[test]
+    fn resolve_error_is_failed_when_tunnel_enabled_and_absent_stays_absent() {
+        use crate::resolve::ResolveError as E;
+        assert_eq!(super::resolve_family_error_sample(&E::Timeout, true), Sample::Failed);
+        assert_eq!(super::resolve_family_error_sample(&E::Timeout, false), Sample::Inconclusive);
+        assert_eq!(super::resolve_family_error_sample(&E::NoAddress, true), Sample::Absent);
+        assert_eq!(super::resolve_family_error_sample(&E::Rcode(3), true), Sample::Absent);
+        assert_eq!(super::resolve_family_error_sample(&E::InvalidName, true), Sample::Failed);
+        assert_eq!(super::resolve_family_error_sample(&E::NoResolver, false), Sample::Inconclusive);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -10619,11 +10665,24 @@ mod tests {
         );
 
         // A row that reached stage three without a measured tunnel (a tunnel-only
-        // row) is not a promise the failing flows can bank on.
-        assert_eq!(
-            super::imp::round_publication(&spec, Some(&row(State::Tunnel)), Some(&tunnel_receipt), None, true, false),
-            Some((Outcome::Inconclusive, 0)),
-            "no §16 verdict, no tunnel answer"
+        // row) still publishes the tunnel outcome the state committed to; the
+        // group and node fall back to the route the relay would take now.
+        let (outcome, rev) = super::imp::round_publication(
+            &spec,
+            Some(&row(State::Tunnel)),
+            Some(&tunnel_receipt),
+            None,
+            true,
+            false,
+        )
+        .expect("the round measured the live routing");
+        assert_eq!(rev, 8, "the tunnel receipt's rev, not the round's base rev");
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Tunnel { route, .. } if route == crate::smart::route_id_for(&row(State::Tunnel))
+            ),
+            "no §16 verdict is still the tunnel answer the state committed, got {outcome:?}"
         );
 
         // A move the receipt did not confirm is not an answer either.
@@ -10644,6 +10703,108 @@ mod tests {
             super::imp::round_publication(&spec, None, None, None, false, false),
             Some((Outcome::Inconclusive, 0)),
             "an empty round is not evidence that there is no alternative"
+        );
+    }
+
+    /// A row the model committed to `State::Tunnel` on a direct failure has not
+    /// validated the tunnel leg, yet the flows waiting on that round must still
+    /// get `Outcome::Tunnel` on the receipt. Only a `Validated` verdict names
+    /// the group and node; otherwise they fall back to the stage-three route the
+    /// relay would take now, or `(0, "")` when there is none.
+    #[cfg(windows)]
+    #[test]
+    fn tunnel_row_publishes_tunnel_outcome_even_when_tunnel_leg_unvalidated() {
+        use sv_smart::{Exits, Family, State};
+        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "tunnel-b.example";
+        let node = node_named("hk", "198.51.100.7", 443);
+        let prev_nodes = crate::live_nodes();
+        let prev_groups = crate::select::installed_groups();
+        crate::set_live_nodes(vec![node.clone()]);
+        crate::select::install_groups(vec![crate::groups::Cfg {
+            id: "A".into(),
+            members: vec![node.name.clone()],
+            ..Default::default()
+        }]);
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![Domain::new(name)];
+        let epoch = crate::install_routing(crate::RoutingUpdate::Activate {
+            profile: "tunnel-b-profile",
+            smart: std::sync::Arc::new(model),
+            pipeline: std::sync::Arc::new(stage3_pipeline()),
+        });
+        let spec = super::imp::ProbeSpec {
+            domain: name.to_string(),
+            method: Method::Tls,
+            request: String::new(),
+            auto_http: false,
+            target: target_of(name, "", Method::Tls),
+            resolvers: Vec::new(),
+            slow_ms: 800,
+            generation: 0,
+            profile: "tunnel-b-profile".to_string(),
+            epoch,
+            families: vec![Family::V4],
+            tunnel: true,
+        };
+        let mut row = Domain::new(name);
+        row.state = State::Tunnel;
+        row.exits = Some(Exits::new(vec![Family::V4], true));
+        row.selection_rev = 7;
+        let receipt = super::imp::CommitReceipt::Tunnel {
+            rev: 8,
+            hosts: crate::hosts_file::Outcome { applied: true, ..Default::default() },
+        };
+        let route = crate::smart::route_id_for(&row);
+        let mut published = Vec::new();
+        for verdict in [
+            None,
+            Some(TunnelVerdict::Failed { phase: "tunnel", reason: "refused".into() }),
+            Some(TunnelVerdict::Inconclusive),
+            Some(TunnelVerdict::Unavailable),
+        ] {
+            let (outcome, rev) = super::imp::round_publication(
+                &spec,
+                Some(&row),
+                Some(&receipt),
+                verdict.as_ref(),
+                true,
+                false,
+            )
+            .expect("the round measured the live routing");
+            assert_eq!(rev, receipt.rev(), "the receipt's rev, not the round's base rev");
+            published.push((verdict, outcome));
+        }
+        let validated = TunnelVerdict::Validated {
+            group: 3,
+            node: "sg".into(),
+            endpoint_fp: 9,
+            method_ms: 90,
+        };
+        let (validated_outcome, validated_rev) = super::imp::round_publication(
+            &spec,
+            Some(&row),
+            Some(&receipt),
+            Some(&validated),
+            true,
+            false,
+        )
+        .expect("the round measured the live routing");
+        crate::set_live_nodes(prev_nodes);
+        crate::select::install_groups(prev_groups);
+
+        for (verdict, outcome) in published {
+            assert_eq!(
+                outcome,
+                Outcome::Tunnel { group: 0, node: "hk".into(), route },
+                "verdict {verdict:?} still publishes the tunnel the route would take"
+            );
+        }
+        assert_eq!(validated_rev, receipt.rev());
+        assert_eq!(
+            validated_outcome,
+            Outcome::Tunnel { group: 3, node: "sg".into(), route },
+            "a validated verdict names the group and node it measured"
         );
     }
 
