@@ -1010,6 +1010,18 @@ pub fn normalize_request(request: &str) -> Vec<u8> {
         }
         out.push_str("\r\n");
     }
+    // A keep-alive server would hold an unframed response open until the
+    // method budget expires; ask it to close unless the template already
+    // chose its own Connection policy.
+    let has_connection = out[..out.len().saturating_sub(4)]
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, _)| name.trim().eq_ignore_ascii_case("connection"));
+    if !has_connection {
+        out.truncate(out.len() - 2);
+        out.push_str("Connection: close\r\n\r\n");
+    }
     out.into_bytes()
 }
 
@@ -1047,6 +1059,161 @@ fn content_length_zero(head: &[u8]) -> bool {
                 name.eq_ignore_ascii_case("content-length") && value.trim() == "0"
             })
     })
+}
+
+/// How a complete response head frames its body. `UntilEof` is the
+/// HTTP/1.1 default for a response with neither Content-Length nor chunked
+/// coding (a `Connection: close` answer, or a body-less status handled
+/// separately).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseFraming {
+    Length(u64),
+    Chunked,
+    UntilEof,
+}
+
+fn response_framing(head: &[u8]) -> io::Result<ResponseFraming> {
+    let mut content_length: Option<u64> = None;
+    let mut chunked = false;
+    let text = String::from_utf8_lossy(head);
+    for line in text.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            let last = value
+                .split(',')
+                .map(str::trim)
+                .filter(|coding| !coding.is_empty())
+                .last();
+            chunked = last.is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"));
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let raw = value.trim();
+            let parsed = raw.parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Content-Length: {raw}"),
+                )
+            })?;
+            match content_length {
+                Some(existing) if existing != parsed => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "conflicting Content-Length headers",
+                    ));
+                }
+                _ => content_length = Some(parsed),
+            }
+        }
+    }
+    Ok(if chunked {
+        ResponseFraming::Chunked
+    } else if let Some(length) = content_length {
+        ResponseFraming::Length(length)
+    } else {
+        ResponseFraming::UntilEof
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParseOutcome {
+    Complete,
+    Incomplete,
+}
+
+enum ChunkState {
+    SizeLine,
+    Data(usize),
+    DataCrlf,
+    Trailers,
+}
+
+/// Incremental parser for `Transfer-Encoding: chunked`. It consumes bytes from
+/// a growing body buffer exactly once; `Complete` is returned only after the
+/// zero-size chunk and its trailer section's terminating blank line arrived.
+struct ChunkedParser {
+    state: ChunkState,
+    pos: usize,
+}
+
+impl ChunkedParser {
+    fn new() -> Self {
+        Self {
+            state: ChunkState::SizeLine,
+            pos: 0,
+        }
+    }
+
+    fn advance(&mut self, body: &[u8]) -> io::Result<ParseOutcome> {
+        loop {
+            match self.state {
+                ChunkState::SizeLine => {
+                    let Some(relative) = find(&body[self.pos..], b"\r\n") else {
+                        return Ok(ParseOutcome::Incomplete);
+                    };
+                    let line_end = self.pos + relative;
+                    let size_part = body[self.pos..line_end]
+                        .split(|&byte| byte == b';')
+                        .next()
+                        .unwrap_or(&[]);
+                    let size_text = std::str::from_utf8(size_part)
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 chunk size")
+                        })?
+                        .trim();
+                    if size_text.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "empty chunk size",
+                        ));
+                    }
+                    let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid chunk size: {size_text}"),
+                        )
+                    })?;
+                    self.pos = line_end + 2;
+                    self.state = if size == 0 {
+                        ChunkState::Trailers
+                    } else {
+                        ChunkState::Data(size)
+                    };
+                }
+                ChunkState::Data(remaining) => {
+                    if body.len() - self.pos < remaining {
+                        return Ok(ParseOutcome::Incomplete);
+                    }
+                    self.pos += remaining;
+                    self.state = ChunkState::DataCrlf;
+                }
+                ChunkState::DataCrlf => {
+                    if body.len() - self.pos < 2 {
+                        return Ok(ParseOutcome::Incomplete);
+                    }
+                    if &body[self.pos..self.pos + 2] != b"\r\n" {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "chunk data not followed by CRLF",
+                        ));
+                    }
+                    self.pos += 2;
+                    self.state = ChunkState::SizeLine;
+                }
+                ChunkState::Trailers => {
+                    let Some(relative) = find(&body[self.pos..], b"\r\n") else {
+                        return Ok(ParseOutcome::Incomplete);
+                    };
+                    if relative == 0 {
+                        return Ok(ParseOutcome::Complete);
+                    }
+                    self.pos += relative + 2;
+                    // Trailer field lines continue until the blank line.
+                }
+            }
+        }
+    }
 }
 
 /// The packet test reads at most this many bytes per read: the first body read
@@ -5317,7 +5484,7 @@ mod imp {
     }
 
     /// One candidate under one deadline: the TCP connect, the TLS handshake and
-    /// the request/response head all share [`method_budget_ms`]. It answers
+    /// the request plus its complete response all share [`method_budget_ms`]. It answers
     /// whether the method completed, the TCP connect time (`None` when the
     /// connect itself failed, which is the "nothing is there" case), and the
     /// elapsed time of the whole attempt — the number the round ranks by.
@@ -5439,8 +5606,12 @@ mod imp {
         }
     }
 
-    /// Reads until a complete response head arrives. Shared by the TLS and the
-    /// plaintext path so the two cannot drift.
+    /// Reads the complete HTTP response for a method probe: the response head
+    /// and then the whole body according to its framing (Content-Length,
+    /// chunked, or EOF for a close-delimited body). Shared by the TLS and the
+    /// plaintext paths so the two cannot drift. A 5xx is the service failing,
+    /// not a working path. The caller's timing around this call is the full
+    /// request time.
     pub(super) async fn exchange<S>(stream: &mut S, request: &[u8]) -> io::Result<()>
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -5451,42 +5622,70 @@ mod imp {
 
         let mut buf = Vec::with_capacity(4096);
         let mut chunk = [0u8; 4096];
-        loop {
+        let head_end = loop {
             let read = stream.read(&mut chunk).await?;
             if read == 0 {
-                // A server may close right after the head (HEAD, 204, a
-                // zero-length page). A complete head is still an answer, but a
-                // 5xx is the service failing, not a working path.
-                return if let Some(head_end) = response_head_len(&buf) {
-                    let code = status_code(&buf[..head_end]).unwrap_or(0);
-                    if (500..600).contains(&code) {
-                        Err(io::Error::other(format!("HTTP {code}")))
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "connection closed before the response head",
-                    ))
-                };
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before the response head",
+                ));
             }
             buf.extend_from_slice(&chunk[..read]);
             if let Some(head_end) = response_head_len(&buf) {
-                let code = status_code(&buf[..head_end]).unwrap_or(0);
-                if (500..600).contains(&code) {
-                    return Err(io::Error::other(format!("HTTP {code}")));
-                }
-                // The probe stops at the first body byte: any other valid
-                // status, including 401/403/404, proves the path works.
-                if buf.len() > head_end {
-                    return Ok(());
-                }
-                if head_only || code == 204 || code == 304 || content_length_zero(&buf[..head_end])
-                {
-                    return Ok(());
-                }
+                break head_end;
             }
+        };
+
+        let code = status_code(&buf[..head_end]).unwrap_or(0);
+        if (500..600).contains(&code) {
+            return Err(io::Error::other(format!("HTTP {code}")));
+        }
+        // HEAD answers and body-less statuses are complete at the head. Any
+        // other valid status, including 401/403/404, proves the path only
+        // after its whole body has arrived.
+        if head_only || code == 204 || code == 304 {
+            return Ok(());
+        }
+        let framing = response_framing(&buf[..head_end])?;
+        let mut chunked = match framing {
+            ResponseFraming::Chunked => Some(ChunkedParser::new()),
+            _ => None,
+        };
+
+        loop {
+            let body = &buf[head_end..];
+            match framing {
+                ResponseFraming::Length(length) => {
+                    if body.len() as u64 >= length {
+                        return Ok(());
+                    }
+                }
+                ResponseFraming::Chunked => {
+                    let parser = chunked.as_mut().expect("chunked framing has a parser");
+                    if parser.advance(body)? == ParseOutcome::Complete {
+                        return Ok(());
+                    }
+                }
+                ResponseFraming::UntilEof => {}
+            }
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                return match framing {
+                    ResponseFraming::UntilEof => Ok(()),
+                    ResponseFraming::Length(length) => Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "connection closed after {} of {length} body bytes",
+                            buf.len() - head_end
+                        ),
+                    )),
+                    ResponseFraming::Chunked => Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed inside a chunked response body",
+                    )),
+                };
+            }
+            buf.extend_from_slice(&chunk[..read]);
         }
     }
 
@@ -7290,14 +7489,26 @@ mod tests {
     }
 
     #[test]
-    fn an_already_terminated_template_is_not_given_extra_blank_lines() {
+    fn an_already_terminated_template_gains_connection_close_without_extra_blank_lines() {
         let bytes = http_request(
             "example.com",
             "GET /x HTTP/1.1\r\nHost: {host}\r\n\r\n",
         );
         assert_eq!(
             String::from_utf8(bytes).expect("ascii"),
-            "GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n"
+            "GET /x HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn a_template_connection_policy_is_left_alone() {
+        let bytes = http_request(
+            "example.com",
+            "GET /x HTTP/1.1\nHost: {host}\nConnection: keep-alive\n",
+        );
+        assert_eq!(
+            String::from_utf8(bytes).expect("ascii"),
+            "GET /x HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"
         );
     }
 
@@ -10592,7 +10803,8 @@ mod tests {
 mod packet_tests {
     use super::*;
     use std::sync::atomic::Ordering;
-    use tokio::io::AsyncWriteExt;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: x.example\r\nConnection: close\r\n\r\n";
 
@@ -10759,10 +10971,10 @@ mod packet_tests {
         assert!(err.to_string().contains("503"), "{err}");
     }
     #[tokio::test]
-    async fn a_200_head_then_eof_is_a_success_not_a_hang() {
+    async fn a_content_length_body_cut_short_by_eof_is_an_error() {
         let (mut client, mut server) = tokio::io::duplex(4096);
         server
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na")
             .await
             .unwrap();
         server.shutdown().await.unwrap();
@@ -10772,7 +10984,182 @@ mod packet_tests {
         )
         .await
         .expect("EOF after a complete head must return");
+        assert_eq!(out.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn multi_kb_content_length_body_is_read_to_completion() {
+        let body = vec![b'x'; 64 * 1024];
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let (mut client, mut server) = tokio::io::duplex(8 * 1024);
+        let writer = tokio::spawn(async move {
+            server.write_all(head.as_bytes()).await.unwrap();
+            for piece in body.chunks(1000) {
+                server.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::imp::exchange(&mut client, GET),
+        )
+        .await
+        .expect("a finite body completes");
         assert!(out.is_ok(), "{out:?}");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn content_length_body_must_arrive_in_full_before_success() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            server
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\nabcd",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            server.write_all(b"efg").await.unwrap();
+            // Keep the connection open: success must come from Content-Length,
+            // not EOF.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let started = tokio::time::Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_millis(500),
+            super::imp::exchange(&mut client, GET),
+        )
+        .await
+        .expect("Content-Length completes without EOF");
+        assert!(out.is_ok(), "{out:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "exchange returned before the declared body was complete"
+        );
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn keep_alive_content_length_response_completes_without_waiting_for_eof() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nhello world",
+                )
+                .await
+                .unwrap();
+            // Hold the socket open: a probe that waited for EOF would hang.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let out = tokio::time::timeout(
+            Duration::from_millis(500),
+            super::imp::exchange(&mut client, GET),
+        )
+        .await
+        .expect("keep-alive Content-Length completes without EOF");
+        assert!(out.is_ok(), "{out:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_body_completes_at_the_terminating_chunk_without_eof() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            server
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server
+                .write_all(b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server.write_all(b"0\r\nX-Trace: ok\r\n\r\n").await.unwrap();
+            // Never close the connection: only the terminating chunk can
+            // complete the response.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let out = tokio::time::timeout(
+            Duration::from_millis(500),
+            super::imp::exchange(&mut client, GET),
+        )
+        .await
+        .expect("chunked completes at the terminating chunk");
+        assert!(out.is_ok(), "{out:?}");
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn close_delimited_body_without_content_length_reads_to_eof() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            server
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"models\":[\"a\",",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            server.write_all(b"\"b\"]}").await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+        let started = tokio::time::Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_millis(500),
+            super::imp::exchange(&mut client, GET),
+        )
+        .await
+        .expect("EOF completes the close-delimited body");
+        assert!(out.is_ok(), "{out:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "exchange returned before EOF"
+        );
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_trickle_body_exceeding_the_budget_fails() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            if server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\na")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if server.write_all(b"a").await.is_err() {
+                    return;
+                }
+            }
+        });
+        // Mirrors `probe_method`'s timeout around the exchange: a body that
+        // trickles past the method budget fails the candidate.
+        let out = tokio::time::timeout(
+            Duration::from_millis(100),
+            super::imp::exchange(&mut client, GET),
+        )
+        .await;
+        assert!(
+            out.is_err(),
+            "a body exceeding the method budget must not complete: {out:?}"
+        );
+        writer.abort();
     }
 
     #[tokio::test]
