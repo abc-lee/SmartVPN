@@ -1164,12 +1164,15 @@ pub fn cancel_scope(scope: &ResetScope, cap: usize) -> usize {
 /// blamed is not in the blast radius even when it matches the scope: it is
 /// carrying traffic fine, and closing it would be the outage this whole path
 /// exists to avoid. The cap still applies, so one stalled route cannot take the
-/// tunnel down at once.
+/// tunnel down at once. A flow with a post-switch window open is spared too, as
+/// it is by the pool, the reaper and the residency sweep: the commit that armed
+/// it may have been another flow's, and while that window runs the 20 s re-read
+/// is the only thing allowed to close the flow.
 pub fn cancel_unhealthy_scope(scope: &ResetScope, cap: usize) -> usize {
     let hits: Vec<Arc<FlowControl>> = registry()
         .lock().unwrap_or_else(|e| e.into_inner())
         .values()
-        .filter(|c| !c.is_healthy() && c.meta.matches(scope))
+        .filter(|c| !c.is_healthy() && c.meta.matches(scope) && !c.is_post_switch_armed())
         .cloned().collect();
     let n = hits.len().min(cap);
     for c in hits.into_iter().take(n) { c.cancel(); }
@@ -1772,7 +1775,11 @@ fn selected_route_covers(meta: &FlowMeta) -> bool {
 /// anything: a direct flow the live row no longer publishes is ended here, exactly
 /// as the copy loop ends one it finds off the address on the detection tick. A flow
 /// that is not a direct copy leg (a node leg, whose row's pin says nothing about
-/// the node it sits on) is left alone, and so is a flow that already ended.
+/// the node it sits on) is left alone, and so is a flow that already ended. A flow
+/// with a post-switch window open is left alone too: for as long as that window
+/// runs, the 20 s re-read is the only thing allowed to close it, and a flow whose
+/// window another flow's commit just opened is sitting on the retired route by
+/// definition — that is what the window was armed for.
 ///
 /// Returns whether the flow was found and cancelled.
 pub fn cancel_if_off_selected_route(id: u64) -> bool {
@@ -1781,11 +1788,22 @@ pub fn cancel_if_off_selected_route(id: u64) -> bool {
         .get(&id)
         .cloned();
     let Some(c) = found else { return false };
-    if c.meta.via != "direct" || selected_route_covers(&c.meta) {
+    if c.meta.via != "direct" || c.is_post_switch_armed() || selected_route_covers(&c.meta) {
         return false;
     }
     c.cancel();
     true
+}
+
+/// Is a post-switch window open on the flow this identity names? A pass that finds
+/// one steps aside entirely: the window's own re-read is the verdict that decides
+/// what the retired address was worth, so the pass neither quarantines, relabels
+/// nor closes.
+pub fn flow_is_post_switch_armed(id: u64) -> bool {
+    registry()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .is_some_and(|c| c.is_post_switch_armed())
 }
 
 #[derive(Debug)]
@@ -1935,6 +1953,7 @@ where
                 }
                 if watchdog.mode() == Mode::SmartDirect
                     && control.meta.via == "direct"
+                    && !control.is_post_switch_armed()
                     && matches!(trigger, Trigger::RetransDetected | Trigger::NoResponse)
                     && !selected_route_covers(&control.meta)
                 {
@@ -1949,7 +1968,10 @@ where
                     // is closed here, on the tick that found it, and nothing is asked of
                     // the scheduler, the probe channel or the round. No breach is
                     // recorded either: this is not a route being blamed, it is a flow
-                    // that no longer belongs to the route it is running on.
+                    // that no longer belongs to the route it is running on. The armed
+                    // test comes first because a flow inside a post-switch window is
+                    // **always** off the selection — that is the state the window was
+                    // armed on — and its 20 s re-read, not this check, decides it.
                     control.cancel();
                     return CopyOutcome::Stopped(trigger);
                 }
@@ -3496,6 +3518,92 @@ mod tests {
             CopyOutcome::Stopped(Trigger::NoResponse) => {}
             other => panic!("the stop must carry the breach, got {other:?}"),
         }
+    }
+
+    /// §3.2 step 4's invariant, asked of the copy loop's own address check: a flow
+    /// inside a post-switch window is **always** off the selection — the window was
+    /// armed because the route it dials is the retired one — so the check must not
+    /// read that as evidence to close it. Its 20 s re-read is the only verdict
+    /// allowed on this flow, and a byte-clock `NoResponse` on a leg whose TCP_INFO
+    /// cannot be read does not override it.
+    #[tokio::test]
+    async fn an_armed_flow_is_not_closed_by_the_off_address_check() {
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_row("A", "b-armed-off.example", sv_smart::State::Free, &["104.21.45.58"]);
+        let t0 = Instant::now();
+        let asked = t0 - Duration::from_secs(61);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, asked);
+        w.note_app_bytes(10, 0, Some(asked), None);
+
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let mut meta = direct_meta(Some("b-armed-off.example"));
+        meta.peer = Some("172.67.210.105:443".parse().unwrap());
+        let (_guard, control) = register_flow(meta);
+        // The verified commit this flow did not ask for: the handoff it leaves for
+        // the copy loop, and the armed state beside it.
+        control.arm_post_switch(t0, None);
+        let (tx, _rx) = mpsc::channel::<ResetIntent>(8);
+        let live = Arc::new(LiveBytes::default());
+        live.note_app_from_client(10, asked);
+        let source = BrokenSource { calls: AtomicU64::new(0) };
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(1_200),
+            copy_with_watchdog(
+                &mut client, &mut upstream, 0 as RawSocket, &source,
+                live, &mut w, control.clone(), Some(&tx),
+            ),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "the window owns this flow: nothing here may end the copy, got {outcome:?}",
+        );
+        assert!(!control.cancel_issued(), "and nothing here may close it");
+        assert!(
+            control.is_post_switch_armed(),
+            "the window the commit armed is still open over the flow",
+        );
+        assert_eq!(
+            control.last_trigger(),
+            Some(Trigger::NoResponse),
+            "the byte clock still blames the flow; only its close is deferred",
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_unhealthy_scope_spares_a_flow_under_a_post_switch_window() {
+        // The invariant is one sentence and every closer honours it: the superseded
+        // pool, the reaper and the residency sweep all step aside while a post-switch
+        // window is open, and so does the smart pass's ladder close — whose commit is
+        // exactly what armed the window, often on flows another flow's verdict never
+        // mentioned. Closing such a flow here would be the 20 s re-read's verdict
+        // taken away from it.
+        let (_g_healthy, healthy) = register_flow(node_meta(9021, "hk"));
+        let (_g_breached, breached) = register_flow(node_meta(9021, "hk"));
+        let (_g_armed, armed) = register_flow(node_meta(9021, "hk"));
+        for c in [&breached, &armed] {
+            c.mark_breach(Trigger::InFlightStall);
+        }
+        armed.arm_post_switch(Instant::now(), None);
+        assert_eq!(
+            cancel_unhealthy_scope(&node_scope(9021, "hk"), RESET_CAP),
+            1,
+            "only the breached flow with no window open is in the blast radius",
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), breached.cancelled()).await.is_ok(),
+            "the ordinary unhealthy flow still closes",
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), armed.cancelled()).await.is_err(),
+            "the armed flow's close belongs to its re-read, not to the ladder",
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), healthy.cancelled()).await.is_err(),
+            "and an unblamed flow was never a candidate",
+        );
     }
 
     #[tokio::test]
