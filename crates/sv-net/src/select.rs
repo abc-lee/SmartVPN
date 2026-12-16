@@ -7,10 +7,9 @@
 //! pure function (`rank`) over one snapshot.
 //!
 //! Invariants:
-//! * `selected` is always the first `usable` row of that same ranking, or
-//!   `None`. It is derived, never stored separately.
-//! * A node without measured evidence is never selected; it only exists as
-//!   `next_to_try` so a new flow can establish evidence.
+//! * `selected` is the first non-`Parked` row of that same ranking, or `None`
+//!   when every row is parked. It is derived, never stored separately.
+//! * `Parked` nodes are never selected; `next_to_try` is unused.
 //! * `revision` is a *material* counter: it changes only when the rendered
 //!   order, a state, usability, the selection or the phase changes.
 
@@ -44,13 +43,14 @@ pub enum NodeState {
     Alive,
     Slow,
     Dead,
+    Penalized,
     Parked,
 }
 
 impl NodeState {
-    /// Usable means "measured and under the group threshold". A node above
-    /// `max_ms` gets the same treatment as an unreachable one: it leaves the
-    /// usable segment and is never selected.
+    /// Usable only means "green": Alive and under the group threshold. It is a
+    /// display colour, not the selection rule; `selected` is the first
+    /// non-Parked row regardless of state.
     pub fn usable(self) -> bool {
         matches!(self, NodeState::Alive)
     }
@@ -61,6 +61,7 @@ impl NodeState {
             NodeState::Alive => "alive",
             NodeState::Slow => "slow",
             NodeState::Dead => "dead",
+            NodeState::Penalized => "penalized",
             NodeState::Parked => "parked",
         }
     }
@@ -71,7 +72,8 @@ impl NodeState {
             NodeState::Slow => 1,
             NodeState::Unverified => 2,
             NodeState::Dead => 3,
-            NodeState::Parked => 4,
+            NodeState::Penalized => 4,
+            NodeState::Parked => 5,
         }
     }
 }
@@ -131,6 +133,7 @@ fn reason_of(state: NodeState) -> Option<&'static str> {
         NodeState::Dead => Some("最近失败，待复测"),
         NodeState::Unverified => Some("本轮未探测"),
         NodeState::Slow => Some("超过阈值，与不通同待遇"),
+        NodeState::Penalized => Some("惩罚：延时 4 秒"),
         NodeState::Alive => None,
     }
 }
@@ -142,6 +145,9 @@ pub fn state_of(h: Option<&Health>, max_ms: u32) -> NodeState {
     };
     if h.parked_at.is_some() {
         return NodeState::Parked;
+    }
+    if h.penalty_ms.is_some() {
+        return NodeState::Penalized;
     }
     if h.probe_ok == Some(false) || h.fails > 0 {
         return NodeState::Dead;
@@ -161,6 +167,9 @@ pub fn evidence_state(h: Option<&Health>) -> NodeState {
     };
     if h.parked_at.is_some() {
         return NodeState::Parked;
+    }
+    if h.penalty_ms.is_some() {
+        return NodeState::Penalized;
     }
     if h.probe_ok == Some(false) || h.fails > 0 {
         return NodeState::Dead;
@@ -266,7 +275,10 @@ pub fn rank(group: &Cfg, nodes: &[Node], health: &HealthView) -> Ranking {
                 name: n.name.clone(),
                 state,
                 usable: state.usable(),
-                latency_ms: h.and_then(|h| h.ewma_ms),
+                latency_ms: h.and_then(|h| match h.penalty_ms {
+                    Some(pen) => Some(pen as f64),
+                    None => h.ewma_ms,
+                }),
                 multiplier: n.cost_multiplier,
                 config_index: pos,
                 reason: reason_of(state).map(str::to_string),
@@ -285,7 +297,7 @@ pub fn rank(group: &Cfg, nodes: &[Node], health: &HealthView) -> Ranking {
         if class != std::cmp::Ordering::Equal {
             return class;
         }
-        let inside = if a.usable {
+        let inside = if matches!(a.state, NodeState::Alive | NodeState::Penalized) {
             match mode {
                 Mode::Cost => a
                     .multiplier
@@ -305,14 +317,11 @@ pub fn rank(group: &Cfg, nodes: &[Node], health: &HealthView) -> Ranking {
             .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
     });
 
-    let selected = rows.iter().find(|r| r.usable).map(|r| r.name.clone());
-    let next_to_try = if selected.is_some() {
-        None
-    } else {
-        rows.iter()
-            .find(|r| r.state != NodeState::Parked)
-            .map(|r| r.name.clone())
-    };
+    let selected = rows
+        .iter()
+        .find(|r| r.state != NodeState::Parked)
+        .map(|r| r.name.clone());
+    let next_to_try = None;
     let evidence = rows
         .iter()
         .filter(|r| r.state != NodeState::Unverified)
@@ -333,8 +342,6 @@ pub fn rank(group: &Cfg, nodes: &[Node], health: &HealthView) -> Ranking {
     } else {
         None
     };
-    debug_assert!(selected.is_none() || rows.first().map(|r| r.usable).unwrap_or(false));
-
     Ranking {
         group_id: group.id.clone(),
         mode,
@@ -406,9 +413,9 @@ impl Snapshot {
             .map(|g| resolve_members(g, &self.node_names()))
     }
 
-    /// The deterministic order a relay flow should try. Parked nodes are never
-    /// dialled; everything else (unverified, dead for a recovery attempt, then
-    /// the selected node first) is included.
+    /// The deterministic order a relay flow should try. Only parked nodes are
+    /// never dialled; everything else (including penalized and unverified) is
+    /// included, with the selected node first.
     pub fn flow_order(&self, group: usize, nodes: &[Node]) -> Vec<Node> {
         let cfg = self.groups.get(group).cloned().unwrap_or_default();
         let ranking = rank(&cfg, nodes, &self.health);
@@ -885,15 +892,15 @@ mod tests {
     }
 
     #[test]
-    fn all_unverified_has_no_selected() {
+    fn all_unverified_selects_first_row() {
         let nodes = vec![node("c-0x", 0), node("a-1x", 1), node("b-1x", 1)];
         let h: HealthView = HashMap::new();
         let r = rank(&cfg(&["cost"], None), &nodes, &h);
-        assert_eq!(r.selected, None);
+        assert_eq!(r.selected.as_deref(), Some("c-0x"));
         assert_eq!(r.basis, Basis::NoEvidence);
         let names: Vec<&str> = r.rows.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, ["c-0x", "a-1x", "b-1x"], "config order, not cost order");
-        assert_eq!(r.next_to_try.as_deref(), Some("c-0x"));
+        assert_eq!(r.next_to_try, None);
     }
 
     #[test]
@@ -926,13 +933,46 @@ mod tests {
             "prefer does not rescue a node over the threshold"
         );
 
-        // Only slow nodes exist: there is no current node, not even a fallback.
-        let only_slow = vec![node("solo-600", 0)];
-        let h = map([("solo-600", Health::ok(600.0))]);
-        let solo = rank(&c, &only_slow, &h);
-        assert_eq!(solo.selected, None);
-        assert_eq!(solo.rows[0].state, NodeState::Slow);
-        assert_eq!(solo.next_to_try.as_deref(), Some("solo-600"));
+        // Only slow nodes exist: the first (and only) row is still selected.
+        let solo = vec![node("solo-600", 0)];
+        let only_slow = map([("solo-600", Health::ok(600.0))]);
+        let r = rank(&c, &solo, &only_slow);
+        assert_eq!(r.rows[0].state, NodeState::Slow);
+        assert_eq!(r.selected.as_deref(), Some("solo-600"));
+        assert_eq!(r.next_to_try, None);
+    }
+
+    #[test]
+    fn selected_is_first_non_parked_even_when_slow_or_dead_or_unverified() {
+        let nodes = vec![node("p-slow", 0), node("p-dead", 1), node("p-ok", 2)];
+        let mut c = cfg(&["cost"], None);
+        c.max_ms = 500;
+        let h = map([
+            ("p-slow", Health { ewma_ms: Some(900.0), probe_ok: Some(true), ..Default::default() }),
+            ("p-dead", Health { fails: 1, ..Default::default() }),
+        ]);
+        let r = rank(&c, &nodes, &h);
+        let first = r.rows[0].name.clone();
+        assert_ne!(first, "p-ok", "Alive remains ahead of Slow/Dead by class");
+        assert_eq!(r.selected.as_deref(), Some(first.as_str()), "first ranked row is selected regardless of colour");
+        assert_eq!(r.next_to_try, None);
+    }
+
+    #[test]
+    fn penalized_sits_after_normal_rows_before_parked() {
+        let nodes = vec![node("pen-a", 0), node("pen-b", 1), node("pen-p", 2)];
+        let c = cfg(&["cost"], None);
+        let h = map([
+            ("pen-a", Health { ewma_ms: Some(50.0), penalty_ms: Some(4000), probe_ok: Some(true), ..Default::default() }),
+            ("pen-b", Health { ewma_ms: Some(80.0), probe_ok: Some(true), ..Default::default() }),
+            ("pen-p", Health { parked_at: Some(std::time::Instant::now()), ..Default::default() }),
+        ]);
+        let r = rank(&c, &nodes, &h);
+        let names: Vec<&str> = r.rows.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["pen-b", "pen-a", "pen-p"]);
+        assert_eq!(r.rows[1].state, NodeState::Penalized);
+        assert!(!r.rows[1].usable, "penalised is not green");
+        assert_eq!(r.selected.as_deref(), Some("pen-b"));
     }
 
     #[test]
@@ -1029,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_equals_first_usable_row() {
+    fn selected_equals_first_non_parked_row() {
         let mut seed = 0x2545F4914F6CDD1Du64;
         for _ in 0..100 {
             let mut nodes = Vec::new();
@@ -1050,14 +1090,18 @@ mod tests {
             }
             let mode = [&[][..], &["cost"][..], &["latency"][..]][(seed % 3) as usize];
             let r = rank(&cfg(mode, None), &nodes, &health);
-            let first = r.rows.iter().find(|row| row.usable).map(|row| row.name.clone());
-            assert_eq!(r.selected, first);
-            if r.selected.is_none() {
-                assert!(r.rows.iter().all(|row| !row.usable));
+            let first_non_parked = r
+                .rows
+                .iter()
+                .find(|row| row.state != NodeState::Parked)
+                .map(|row| row.name.clone());
+            assert_eq!(r.selected, first_non_parked);
+            if let Some(name) = &r.selected {
+                assert_eq!(&r.rows[0].name, name, "selected is always the top row");
             } else {
-                assert_eq!(r.rows[0].name, r.selected.clone().unwrap());
+                assert!(r.rows.iter().all(|row| row.state == NodeState::Parked));
             }
-            assert!(r.next_to_try.is_some() == (r.selected.is_none() && r.rows.iter().any(|row| row.state != NodeState::Parked)));
+            assert_eq!(r.next_to_try, None);
         }
     }
 
@@ -1207,7 +1251,7 @@ mod tests {
             after.nodes.iter().all(|n| n.state != NodeState::Alive),
             "a stale endpoint result must not create evidence"
         );
-        assert_eq!(after.rankings[0].selected, None);
+        assert_eq!(after.rankings[0].selected.as_deref(), Some("sel-stale-A"));
         crate::set_live_nodes(vec![node("sel-stale-B", 1)]);
         assert!(token.is_stale(), "a new subscription generation invalidates the round");
 
