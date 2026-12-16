@@ -280,6 +280,14 @@ pub(crate) fn bad_pin_entry_at(profile: &str, domain: &str, addr: IpAddr) -> Opt
         .map(|(_, at)| at)
 }
 
+/// Refreshes the active quarantine stamp for one address (monotonic, so a
+/// later clear carrying an older stamp cannot remove it). Used when a
+/// post-switch window observed growth: the episode is failed and must stay
+/// quarantined against other flows' no-growth clears.
+pub(crate) fn refresh_quarantine(profile: &str, domain: &str, addr: IpAddr) {
+    refresh_bad_address_at(profile, domain, addr, now_ms());
+}
+
 /// Whether one address is inside its quarantine at the current clock.
 pub fn is_quarantined(profile: &str, domain: &str, addr: IpAddr) -> bool {
     bad_pin_entries(profile, domain).iter().any(|(ip, _)| *ip == addr)

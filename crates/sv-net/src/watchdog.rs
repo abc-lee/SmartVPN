@@ -591,12 +591,22 @@ impl FlowControl {
 
     /// The window ended with growth (the flow is being closed): clear the
     /// window state but keep the episode's quarantine entry in place (§8).
+    /// The stamp is refreshed so another flow armed for the same peer with the
+    /// older stamp cannot clear it from its own no-growth expiry.
     pub fn clear_post_switch_window_keep_quarantine(&self) {
         *self.post_switch_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self
+        let removed = self
             .post_switch_quarantine
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((ip, _at_ms)) = removed {
+            if let Some(domain) = self.meta.domain.as_deref() {
+                if !self.meta.profile.is_empty() && !domain.is_empty() {
+                    crate::probe::refresh_quarantine(&self.meta.profile, domain, ip);
+                }
+            }
+        }
     }
 
     /// The arming's other half: the supersession mark and label the previous
@@ -1008,8 +1018,15 @@ fn unregister_flow(id: u64) {
     // The registry guard is released before the join-set prune: the publication
     // wake walks the registry while the outcome map is already unlocked, and the
     // two locks must never nest in the opposite order (§10.3's discipline).
-    registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    let removed = registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     crate::probe::leave_rounds(id);
+    // §8: a flow that ended (EOF/error/unregister) before its post-switch
+    // window produced a growth verdict never failed the quarantine episode.
+    // Clearing an already-consumed episode is a no-op; a growth keep already
+    // refreshed its stamp and took the tracking snapshot.
+    if let Some(control) = removed {
+        control.clear_post_switch_window();
+    }
 }
 
 /// Where a flow's recovery intent currently stands (§14.1).
@@ -1918,7 +1935,12 @@ where
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            r = &mut copy => return CopyOutcome::Done(r),
+            r = &mut copy => {
+                // §8: the flow ended before its window finished with a growth
+                // verdict, so any still-tracked episode quarantine is cleared.
+                control.clear_post_switch_window();
+                return CopyOutcome::Done(r);
+            }
             // The reset path closes a flow because the watchdog blamed it, so
             // the stop carries that trigger, not a generic "reset requested":
             // the flow record's `reset_reason` is the user's only view of why
@@ -1952,9 +1974,11 @@ where
                 // before the sample can change them.
                 let had_window = watchdog.after_switch_open();
                 let mut consumed_handoff = false;
+                let mut handoff_installed = false;
                 if let Some((at, baseline)) = control.take_post_switch() {
                     consumed_handoff = true;
                     watchdog.arm_after_switch_at(at, now, baseline);
+                    handoff_installed = watchdog.after_switch_open();
                 }
                 // The counter the detection tick read travels beside the verdict
                 // instead of being written here: only a tick that really asks for
@@ -2006,11 +2030,14 @@ where
                 // The window's clock is the watchdog's: it ends on the sample
                 // that passes 20 s, and the flow's armed state goes with it, so
                 // the pool and the sweeps own the flow again. Only a tick that
-                // actually carried the window — open at the tick's start, or a
-                // handoff consumed on this tick — may clear it: a commit that
-                // armed one between this tick's take and this check must keep its
-                // whole 20 s.
-                if (had_window || consumed_handoff) && !watchdog.after_switch_open() {
+                // actually carried a window — open at the tick's start, or a
+                // handoff that installed one on this tick — may clear it, and a
+                // tick that found RetransDetected never clears the episode's
+                // quarantine: a stale handoff must not turn growth into a clear.
+                let window_observed_expired =
+                    (had_window || handoff_installed) && !watchdog.after_switch_open();
+                let stale_handoff = consumed_handoff && !had_window && !handoff_installed;
+                if (window_observed_expired || stale_handoff) && trigger != Trigger::RetransDetected {
                     // §8: no growth above the baseline — the verified route is
                     // healthy, so withdraw the episode's per-IP quarantine.
                     control.clear_post_switch_window();
@@ -5377,6 +5404,103 @@ mod tests {
         assert!(
             crate::probe::is_quarantined("A", domain, ip),
             "a growth close leaves the episode quarantine in place",
+        );
+        crate::probe::clear_bad_pin("A", domain);
+    }
+
+    /// §8 gap: two flows armed for the same episode share the quarantine IP;
+    /// one flow's growth close refreshes the stamp so the other flow's normal
+    /// no-growth expiry cannot clear it.
+    #[test]
+    fn a_growth_close_keeps_the_quarantine_against_another_flows_no_growth_clear() {
+        let domain = "retrans-window-shared-growth.example";
+        let ip = "203.0.113.79".parse::<std::net::IpAddr>().unwrap();
+        crate::probe::clear_bad_pin("A", domain);
+        crate::probe::mark_address_bad("A", domain, ip);
+        let t0 = Instant::now();
+        let (guard_a, flow_a) = register_flow(smart_meta_at(domain, "203.0.113.79:443"));
+        let (guard_b, flow_b) = register_flow(smart_meta_at(domain, "203.0.113.79:443"));
+        let published = RouteId { state: sv_smart::State::Free, pin_fp: 11 };
+        assert_eq!(arm_after_switch("A", domain, 8, published, t0), 2);
+        assert!(flow_a.is_post_switch_armed() && flow_b.is_post_switch_armed());
+
+        // A observed growth: its window keeps the episode quarantine and bumps
+        // the stamp. B's ordinary no-growth expiry carries the older stamp and
+        // must not clear the fresh one.
+        flow_a.clear_post_switch_window_keep_quarantine();
+        assert!(crate::probe::is_quarantined("A", domain, ip));
+        flow_b.clear_post_switch_window();
+        assert!(
+            crate::probe::is_quarantined("A", domain, ip),
+            "the growth-refreshed quarantine survives B's old-stamp clear",
+        );
+        drop((guard_a, guard_b));
+        assert!(
+            crate::probe::is_quarantined("A", domain, ip),
+            "neither flow's end clears the growth-failed episode",
+        );
+        crate::probe::clear_bad_pin("A", domain);
+    }
+
+    /// §8 gap: an armed flow that ends (unregisters) before its window expires
+    /// without a growth verdict clears its episode quarantine per-IP.
+    #[test]
+    fn a_flow_ending_before_the_window_expires_clears_the_episode_quarantine() {
+        let domain = "retrans-window-ended.example";
+        let ip = "203.0.113.80".parse::<std::net::IpAddr>().unwrap();
+        crate::probe::clear_bad_pin("A", domain);
+        crate::probe::mark_address_bad("A", domain, ip);
+        let t0 = Instant::now();
+        let (guard, flow) = register_flow(smart_meta_at(domain, "203.0.113.80:443"));
+        let published = RouteId { state: sv_smart::State::Free, pin_fp: 12 };
+        assert_eq!(arm_after_switch("A", domain, 8, published, t0), 1);
+        assert!(flow.is_post_switch_armed());
+        assert!(crate::probe::is_quarantined("A", domain, ip));
+
+        drop(guard);
+        assert!(!flow.is_post_switch_armed());
+        assert!(
+            !crate::probe::is_quarantined("A", domain, ip),
+            "a flow that ended before a growth verdict must not leave the address quarantined",
+        );
+        crate::probe::clear_bad_pin("A", domain);
+    }
+
+    /// §8 gap: a handoff taken after its 20 s already elapsed (`arm_after_switch_at`
+    /// drops the watchdog window) must not clear the quarantine on the same tick
+    /// that observes RetransDetected. Old code cleared the window + quarantine,
+    /// then the off-selected check cancelled the flow.
+    #[tokio::test]
+    async fn a_stale_handoff_growth_tick_keeps_the_quarantine_and_the_flow() {
+        let _serial = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let domain = "retrans-stale-handoff.example";
+        let ip = "203.0.113.82".parse::<std::net::IpAddr>().unwrap();
+        install_row("A", domain, sv_smart::State::Free, &["203.0.113.81"]);
+        crate::probe::clear_bad_pin("A", domain);
+        crate::probe::mark_address_bad("A", domain, ip);
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta_at(domain, "203.0.113.82:443"));
+        let published = RouteId { state: sv_smart::State::Free, pin_fp: 13 };
+        let stale_commit = Instant::now() - Duration::from_secs(30);
+        assert_eq!(arm_after_switch("A", domain, 8, published, stale_commit), 1);
+        let source = StepsSource { steps: &[50, 50], calls: AtomicU64::new(0) };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        let outcome = tokio::time::timeout(Duration::from_millis(1_800), copy).await;
+        assert!(
+            outcome.is_err(),
+            "the stale-handoff growth tick must not cancel the flow: {:?}",
+            outcome.ok(),
+        );
+        assert!(!control.cancel_issued());
+        assert!(
+            crate::probe::is_quarantined("A", domain, ip),
+            "growth on a stale handoff keeps the quarantine",
         );
         crate::probe::clear_bad_pin("A", domain);
     }
