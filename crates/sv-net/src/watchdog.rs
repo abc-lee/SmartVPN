@@ -673,7 +673,26 @@ impl FlowControl {
     /// Like every other label here, this writes; it never closes and never touches
     /// the gate.
     pub fn note_outcome(&self, latch: FlowLatch, now: Instant) -> GraceState {
-        if latch != FlowLatch::Committed {
+        self.note_outcome_for_round(latch, now, true)
+    }
+
+    /// The same label with the round's lifetime stated explicitly. `end_round`
+    /// says whether this verdict closes the detection round whose retransmit
+    /// baseline this flow carries.
+    ///
+    /// Everything that ends a round without a commit clears the snapshot (see
+    /// [`Self::clear_pre_probe_retrans`]); the one verdict that must not is the
+    /// verified commit's own pass latching its joiners `Normal` (§3.2 step 5):
+    /// the commit point is still on its way to [`Self::take_pre_probe_retrans`],
+    /// and a pass that waited for that commit may not take the baseline out from
+    /// under the arming it is waiting behind.
+    fn note_outcome_for_round(
+        &self,
+        latch: FlowLatch,
+        now: Instant,
+        end_round: bool,
+    ) -> GraceState {
+        if end_round && latch != FlowLatch::Committed {
             // §3.2 step 4: this verdict ends the round the flow joined without a
             // verified commit, so the retransmit baseline that round's detection
             // tick snapshotted has nothing left to travel in. `Committed` is the
@@ -1670,6 +1689,50 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetInten
     }
 }
 
+/// §3.2 step 3: the address question a retrans verdict has to answer **before**
+/// it asks for a probe. The rule only speaks for a flow the current selection
+/// still owns: a flow dialled at an address the live row no longer publishes is
+/// already sitting on a retired route, and a fresh measurement says nothing it
+/// could act on — the correct move is to end that flow now and let the app redial
+/// under the live route. Everything that says "this flow is not on the selected
+/// address" answers the same way here: no row under this profile in the live
+/// snapshot, a row that moved into the tunnel (its direct re-measurement is the
+/// 60 s timed round's job, §3.1's stop rule), a row that publishes no pin at all,
+/// and a pin whose addresses do not include the one this flow dialled.
+///
+/// Multi-address pins match on any one of them: the row publishes a whole address
+/// set for one selection, and the flow is on the selection if it is on any of them.
+fn selected_route_covers(meta: &FlowMeta) -> bool {
+    let Some(domain) = meta.domain.as_deref() else {
+        return false;
+    };
+    let routing = crate::routing::routing_snapshot();
+    if routing.profile != meta.profile {
+        return false;
+    }
+    let Some(row) = routing
+        .smart
+        .domains
+        .iter()
+        .find(|entry| entry.domain.as_str() == domain)
+    else {
+        return false;
+    };
+    if row.state == sv_smart::State::Tunnel {
+        return false;
+    }
+    let Some(pin) = row.pin.as_ref() else {
+        return false;
+    };
+    // The address this flow actually dialled: `peer` when the relay recorded one,
+    // otherwise the destination the copy leg was opened at.
+    let dialed = meta.peer.unwrap_or(meta.target).ip();
+    pin.ips
+        .iter()
+        .filter_map(|addr| addr.parse::<std::net::IpAddr>().ok())
+        .any(|addr| addr == dialed)
+}
+
 #[derive(Debug)]
 pub enum CopyOutcome {
     /// The copy finished on its own (EOF or error).
@@ -1759,6 +1822,12 @@ where
                     consumed_handoff = true;
                     watchdog.arm_after_switch_at(at, now, baseline);
                 }
+                // The counter the detection tick read travels beside the verdict
+                // instead of being written here: only a tick that really asks for
+                // a round owns a baseline (§3.2 step 4), and the branches below
+                // decide that — one refuses the flow outright, one is the probe
+                // gate's turn to say no.
+                let mut detected_retrans: Option<u64> = None;
                 let mut trigger = match source.sample(socket) {
                     Ok(sample) => {
                         // The liveness mirror asks the state question and nothing
@@ -1769,11 +1838,7 @@ where
                         control.note_tcp_state(sample.state);
                         let t = watchdog.observe(&sample, now);
                         if t == Trigger::RetransDetected {
-                            // §3.2 step 4: this is the round a probe may be asked
-                            // for, so the baseline a later window compares against
-                            // is snapshotted here, on the detection tick, and not
-                            // when a verified commit's handoff is picked up.
-                            control.note_pre_probe_retrans(sample.bytes_retrans);
+                            detected_retrans = Some(sample.bytes_retrans);
                         }
                         t
                     }
@@ -1813,7 +1878,21 @@ where
                     control.cancel();
                     return CopyOutcome::Stopped(Trigger::RetransAfterSwitch);
                 }
-                if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall) {
+                if trigger == Trigger::RetransDetected
+                    && control.meta.via == "direct"
+                    && !selected_route_covers(&control.meta)
+                {
+                    // §3.2 step 3: the address check comes before the probe. This
+                    // flow is not on the address its row selected, so measuring
+                    // the row again cannot help it — the flow is closed here, on
+                    // the tick that found the growth, and nothing is asked of the
+                    // scheduler, the probe channel or the round. No breach is
+                    // recorded either: this is not a route being blamed, it is a
+                    // flow that no longer belongs to the route it is running on.
+                    control.cancel();
+                    return CopyOutcome::Stopped(Trigger::RetransDetected);
+                }
+                if matches!(trigger, Trigger::NoResponse | Trigger::InFlightStall | Trigger::RttSustained | Trigger::RetransStall | Trigger::RetransDetected) {
                     // A breached flow stops counting as healthy straight away,
                     // even inside the intent window, and the trigger becomes the
                     // breach the flow is living under.
@@ -1827,6 +1906,17 @@ where
                     // `pending_dropped` instead of retrying on a later tick
                     // (§14.6).
                     if control.arm_probe(now) {
+                        if trigger == Trigger::RetransDetected {
+                            // §3.2 step 4: this tick is the round a probe was
+                            // actually asked for, so the baseline a later
+                            // post-switch window compares against is snapshotted
+                            // now — on the detection tick, and only for a flow
+                            // whose intent went out. A refused probe and a
+                            // refused flow leave no baseline standing.
+                            if let Some(count) = detected_retrans {
+                                control.note_pre_probe_retrans(count);
+                            }
+                        }
                         // Only a configured name has a round at all (§14.2/§18):
                         // a target-only or plain-node flow carries no row, so it
                         // joins nothing and can only end via §19.3's sweep or the
@@ -2044,8 +2134,21 @@ pub fn note_round_outcome(slot: &crate::probe::RoundOutcome, latch: FlowLatch, n
         .into_iter()
         .filter(|c| c.grace().latch != FlowLatch::Normal)
         .collect();
+    // §3.2 step 5: `Normal` over a route-named published outcome is the verified
+    // commit's own verdict — the pass that waited for the commit, latching the
+    // flows it waited on. That round is the commit's, so it is not over for them:
+    // the commit point still has the detection baseline to pick up, and this label
+    // must not end the round out from under it. Any other latch (or `Normal` after
+    // a round that named no route) is a round that produced nothing, and its
+    // snapshot goes with it.
+    let end_round = !(latch == FlowLatch::Normal
+        && matches!(
+            slot.outcome,
+            Some(crate::probe::Outcome::Alternative { .. })
+                | Some(crate::probe::Outcome::Tunnel { .. })
+        ));
     for c in &flows {
-        c.note_outcome(latch, now);
+        c.note_outcome_for_round(latch, now, end_round);
     }
     flows.len()
 }
@@ -4462,6 +4565,226 @@ mod tests {
         }
     }
 
+    /// A source that walks `steps` one cumulative counter value per call,
+    /// repeating its last value for every later tick.
+    struct StepsSource {
+        steps: &'static [u64],
+        calls: AtomicU64,
+    }
+
+    impl StepsSource {
+        fn calls(&self) -> u64 {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl TcpInfoSource for StepsSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed) as usize;
+            let last = *self.steps.last().unwrap_or(&0);
+            Ok(rs(*self.steps.get(n).unwrap_or(&last)))
+        }
+    }
+
+    /// The routing snapshot is one process-wide slot, so every cell that reads the
+    /// row behind the §3.2 step 3 address check owns one lock and installs its own
+    /// model: a second install landing mid-tick would answer the copy loop with
+    /// another cell's row.
+    fn routing_serial() -> std::sync::MutexGuard<'static, ()> {
+        static L: OnceLock<Mutex<()>> = OnceLock::new();
+        L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publishes a live profile whose one row for `domain` selects `ips` (no pin
+    /// at all when `ips` is empty), so the copy loop's address check reads a row
+    /// the test chose.
+    fn install_row(profile: &str, domain: &str, state: sv_smart::State, ips: &[&str]) {
+        let mut row = sv_smart::Domain::new(domain);
+        row.state = state;
+        row.selection_rev = 9;
+        if !ips.is_empty() {
+            row.pin = Some(sv_smart::Pin {
+                family: sv_smart::Family::V4,
+                ips: ips.iter().map(|ip| ip.to_string()).collect(),
+                rev_stamp: 9,
+                ..sv_smart::Pin::default()
+            });
+        }
+        let mut model = sv_smart::Smart::default();
+        model.domains = vec![row];
+        crate::install_routing(crate::RoutingUpdate::Smart {
+            profile,
+            smart: std::sync::Arc::new(model),
+        });
+    }
+
+    /// A [`smart_meta`] flow dialled at `peer` — the address the address check
+    /// compares against the row's published pin.
+    fn smart_meta_at(domain: &str, peer: &str) -> FlowMeta {
+        let mut meta = smart_meta(domain);
+        meta.peer = Some(peer.parse().unwrap());
+        meta
+    }
+
+    #[tokio::test]
+    async fn retrans_not_selected_ip_cancels_without_probe() {
+        // §3.2 step 3: growth on a flow the row no longer publishes is the flow's
+        // own end, not a probe. The row selected `104.21.45.58`; this flow is
+        // dialled at `172.67.210.105`.
+        let _serial = routing_serial();
+        install_row("A", "retrans-unselected.example", sv_smart::State::Free, &["104.21.45.58"]);
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta_at(
+            "retrans-unselected.example",
+            "172.67.210.105:443",
+        ));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        // Tick 0 reads a flat zero counter; tick 1 is the growth.
+        let source = StepsSource { steps: &[0, 50], calls: AtomicU64::new(0) };
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(4_000),
+            copy_with_watchdog(
+                &mut client, &mut upstream, 0 as RawSocket, &source,
+                Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+            ),
+        )
+        .await
+        .expect("a flow off its selected address ends on the growth tick");
+        match outcome {
+            CopyOutcome::Stopped(Trigger::RetransDetected) => {}
+            other => panic!("the stop must carry the retrans verdict, got {other:?}"),
+        }
+        assert!(control.cancel_issued(), "the copy loop closes it itself");
+        assert!(
+            rx.try_recv().is_err(),
+            "no intent goes out: there is nothing for a new measurement to tell this flow"
+        );
+        assert_eq!(
+            control.last_trigger(),
+            None,
+            "and no route is blamed: this flow is simply not on the one its row selected"
+        );
+        assert_eq!(
+            control.grace().latch,
+            FlowLatch::Normal,
+            "the probe gate never went down, so no round owes this flow an answer"
+        );
+        assert_eq!(control.take_pre_probe_retrans(), None, "no detection snapshot survives it");
+        assert_eq!(
+            crate::probe::failure_count("A", "retrans-unselected.example"),
+            0,
+            "and the failure channel — the one a flow's retrans verdict uses — was asked nothing",
+        );
+    }
+
+    #[tokio::test]
+    async fn retrans_selected_ip_requests_probe() {
+        // §3.2 steps 1-2: growth on a flow the row **does** publish is a probe
+        // request — one per round, with the detection tick's counter beside it.
+        let _serial = routing_serial();
+        install_row(
+            "A",
+            "retrans-selected.example",
+            sv_smart::State::Free,
+            &["104.21.45.58", "172.67.210.105"],
+        );
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta_at(
+            "retrans-selected.example",
+            "172.67.210.105:443",
+        ));
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        // Tick 0 flat; tick 1 grows to 50 and asks; tick 2 grows again and must not
+        // ask twice; tick 3 is flat and blames nothing.
+        let source = StepsSource { steps: &[0, 50, 100, 100], calls: AtomicU64::new(0) };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+        );
+        tokio::pin!(copy);
+        let asked = tokio::select! {
+            r = &mut copy => panic!("nothing here ends the copy: {r:?}"),
+            r = rx.recv() => r.expect("the selected flow asks once"),
+        };
+        match asked {
+            ResetIntent::SmartRetrans(
+                ResetScope::Smart { ref domain, ref profile, .. },
+                peer,
+                ref identity,
+            ) => {
+                assert_eq!((domain.as_str(), profile.as_str()), ("retrans-selected.example", "A"));
+                assert_eq!(
+                    peer.map(|p| p.ip().to_string()).as_deref(),
+                    Some("172.67.210.105"),
+                    "the intent names the address this flow dialled"
+                );
+                assert_eq!(identity.id, control.meta.id, "and the flow that asked");
+            }
+            other => panic!("a retrans verdict asks for its own pass, got {other:?}"),
+        }
+        assert_eq!(
+            control.take_pre_probe_retrans(),
+            Some(50),
+            "the baseline is the counter of the tick that asked — first detection wins",
+        );
+        // Let the loop run through the flat tick, then prove the latch held.
+        tokio::select! {
+            r = &mut copy => panic!("the probe request closes nothing here: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(3_000)) => {}
+        }
+        assert!(rx.try_recv().is_err(), "one round, one intent: the latch is the bound");
+        assert_eq!(
+            crate::probe::failure_count("A", "retrans-selected.example"),
+            0,
+            "the flow asks the coordinator, never the scheduler directly",
+        );
+        assert!(!control.cancel_issued(), "the flow stays open while its round runs");
+        control.cancel();
+    }
+
+    #[tokio::test]
+    async fn node_via_unaffected() {
+        // The rule speaks only for a monitored domain's **direct** flows. This one
+        // sits on a node, and its row publishes an address it is not on at all —
+        // an address check that ignored `via` would have closed it on the tick
+        // that saw the counter grow.
+        let _serial = routing_serial();
+        install_row("A", "retrans-node.example", sv_smart::State::Free, &["10.0.0.1"]);
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::Node, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let mut meta = node_meta(9043, "hk");
+        meta.domain = Some("retrans-node.example".into());
+        let (_guard, control) = register_flow(meta);
+        let (tx, mut rx) = mpsc::channel::<ResetIntent>(8);
+        let source = StepsSource { steps: &[0, 50, 100], calls: AtomicU64::new(0) };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), Some(&tx),
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("a node flow's growing counter is no verdict: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(3_200)) => {}
+        }
+        assert!(source.calls() >= 3, "the node flow was ticked, got {}", source.calls());
+        assert!(!control.cancel_issued(), "the address check never reaches it");
+        assert_eq!(control.last_trigger(), None, "and no retrans trigger reaches a node flow");
+        assert!(rx.try_recv().is_err(), "so no intent of any kind came out");
+        assert!(
+            control.grace().latch == FlowLatch::Normal && control.arm_probe(Instant::now()),
+            "its latch is untouched: the node arm still owns this flow",
+        );
+        control.cancel();
+    }
+
     #[tokio::test]
     async fn post_switch_growth_stops_the_copy_at_once() {
         // §3.2 step 5: the handoff the commit left behind becomes the watchdog's
@@ -4531,6 +4854,8 @@ mod tests {
         // the handoff was picked up. The probe round's own retransmits grew the
         // counter from 100 to 150 before the commit; the new route is judged
         // against 100, so the first window sample of 150 closes the flow.
+        let _serial = routing_serial();
+        install_row("A", "retrans-baseline.example", sv_smart::State::Free, &["1.1.1.1"]);
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
         let (mut client, _client_peer) = tokio::io::duplex(64);
@@ -4575,6 +4900,8 @@ mod tests {
         // on the next tick the sample is readable again and the counter grew.
         // The fallback must not be computed from the *previous* tick's
         // readability and then swallow this tick's retrans verdict.
+        let _serial = routing_serial();
+        install_row("A", "retrans-stale-b.example", sv_smart::State::Free, &["1.1.1.1"]);
         let t0 = Instant::now();
         let asked = t0 - Duration::from_secs(61);
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
@@ -4594,17 +4921,28 @@ mod tests {
             Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
         );
         tokio::pin!(copy);
-        tokio::select! {
-            r = &mut copy => panic!("neither tick may end the copy: {r:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(1_500)) => {}
+        macro_rules! step {
+            ($ms:expr) => {
+                tokio::select! {
+                    r = &mut copy => panic!("neither tick may end the copy: {r:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis($ms)) => {}
+                }
+            };
         }
-        // Between tick 1 (unreadable → `NoResponse`) and tick 2: tick 1 read a
-        // growing counter, and its `RetransDetected` ends the stale breach.
-        // The bug kept `NoResponse` — from a pre-sample check against the
-        // previous tick's `last_sample_ok` — current instead.
-        assert!(source.calls() >= 2, "expected the readable growth tick, got {}", source.calls());
+        // Tick 0 cannot read TCP_INFO: B's byte-only fallback is the verdict there.
+        step!(600);
         assert_eq!(control.last_trigger(), Some(Trigger::NoResponse), "the unreadable tick did blame B");
-        assert_eq!(control.current(), None, "a readable retrans tick is not a NoResponse breach");
+        assert_eq!(control.current(), Some(Trigger::NoResponse), "and it is the breach of that tick");
+        // Tick 1 read a growing counter, and its `RetransDetected` ends the stale
+        // breach. The bug kept `NoResponse` — from a pre-sample check against the
+        // previous tick's `last_sample_ok` — current instead.
+        step!(1_000);
+        assert!(source.calls() >= 2, "expected the readable growth tick, got {}", source.calls());
+        assert_eq!(
+            control.current(),
+            Some(Trigger::RetransDetected),
+            "a readable retrans tick carries its own breach, not the stale NoResponse",
+        );
         control.cancel();
         let outcome = copy.await;
         assert!(matches!(outcome, CopyOutcome::Stopped(_)), "cancel still reaches the loop: {outcome:?}");
@@ -4694,6 +5032,8 @@ mod tests {
         // of the flow's life. The next commit then armed its window against a
         // count from a round that reset nothing, and the first post-switch sample
         // read as growth and closed a flow the new route was serving fine.
+        let _serial = routing_serial();
+        install_row("A", "retrans-round-dead.example", sv_smart::State::Free, &["1.1.1.1"]);
         let t0 = Instant::now();
         let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
         let (mut client, _client_peer) = tokio::io::duplex(64);
@@ -4719,7 +5059,11 @@ mod tests {
             outcome.is_err(),
             "a post-switch counter that did not grow must not close the flow: {outcome:?}",
         );
-        assert_eq!(control.last_trigger(), None, "the window's verdict never fired, and the delta rule alone never blames a flow");
+        assert_eq!(
+            control.last_trigger(),
+            Some(Trigger::RetransDetected),
+            "the delta tick did blame the flow, but the window's verdict never fired",
+        );
         assert!(!control.cancel_issued(), "so nothing closed it");
         assert!(control.is_post_switch_armed(), "the later commit's window is still open");
     }
@@ -4860,6 +5204,40 @@ mod tests {
         let covering = round_slot(7, &[covered.meta.id], Some(alt()));
         assert_eq!(covered.settle_after_round(Some(&covering), t0), LatchDisposition::Covered);
         assert_eq!(covered.take_pre_probe_retrans(), Some(100), "a covered flow's round is the commit's");
+    }
+
+    #[test]
+    fn the_verified_commit_latch_keeps_the_detection_snapshot() {
+        // §3.2 step 5: the retrans pass labels the flows it waited on `Normal`
+        // **after** the round committed, and the commit point is still on its way
+        // to read their baseline. A latch that ends the round here would leave the
+        // arming with no pre-probe count and judge the new route against whatever
+        // counter the first window sample happens to carry.
+        let t0 = Instant::now();
+        let (_guard, flow) = register_flow(smart_meta("round-keep.example"));
+        assert!(flow.arm_probe(t0), "its intent opened the round");
+        flow.note_pre_probe_retrans(100);
+        let commit = round_slot(7, &[flow.meta.id], Some(alt()));
+        assert_eq!(note_round_outcome(&commit, FlowLatch::Normal, t0), 1);
+        assert_eq!(
+            flow.grace().latch,
+            FlowLatch::Normal,
+            "the flow is unlocked from the round, and stays open",
+        );
+        assert_eq!(
+            flow.take_pre_probe_retrans(),
+            Some(100),
+            "while the commit that moved its route still owns its baseline",
+        );
+
+        // The same `Normal` after a round that named no route is a round that
+        // produced nothing, and its snapshot ends with it.
+        let (_guard, refused) = register_flow(smart_meta("round-normal-end.example"));
+        assert!(refused.arm_probe(t0));
+        refused.note_pre_probe_retrans(100);
+        let nothing = round_slot(7, &[refused.meta.id], Some(crate::probe::Outcome::NoAlternative));
+        assert_eq!(note_round_outcome(&nothing, FlowLatch::NoAlternative, t0), 1);
+        assert_eq!(refused.take_pre_probe_retrans(), None, "a round that measured nothing is over");
     }
 
     #[test]
