@@ -376,7 +376,8 @@ pub struct FlowControl {
     post_switch_handoff: Mutex<Option<(Instant, Option<u64>)>>,
     /// §3.2 step 4: the retransmit count the copy loop's detection tick
     /// snapshotted ([`Self::note_pre_probe_retrans`]), kept until a verified
-    /// commit takes it into the handoff. The copy loop is the only writer, the
+    /// commit takes it into the handoff — or until the round ends without one
+    /// ([`Self::clear_pre_probe_retrans`]). The copy loop is the only writer, the
     /// commit point the only reader.
     pre_probe_retrans: Mutex<Option<u64>>,
     /// The end of that window. Its presence is what keeps the flow out of the
@@ -501,9 +502,10 @@ impl FlowControl {
     /// §3.2 step 4: the copy loop's snapshot of the counter on the tick that
     /// detected the growth — the count the flow carried when the probe round
     /// started. Only the first detection of a round records it: every later tick
-    /// of that round retransmits under the probe's own verdict, and its counts
-    /// must not raise the baseline a later window is judged against.
-    /// [`Self::take_pre_probe_retrans`] ends the round.
+    /// of that round still retransmits under the probe's own verdict, and its
+    /// counts must not raise the baseline a later window is judged against.
+    /// [`Self::take_pre_probe_retrans`] ends the round on a commit;
+    /// [`Self::clear_pre_probe_retrans`] ends it when no commit comes.
     pub fn note_pre_probe_retrans(&self, bytes_retrans: u64) {
         let mut baseline = self.pre_probe_retrans.lock().unwrap_or_else(|e| e.into_inner());
         if baseline.is_none() {
@@ -515,6 +517,20 @@ impl FlowControl {
     /// the next detection starts a fresh baseline for the next round.
     pub fn take_pre_probe_retrans(&self) -> Option<u64> {
         self.pre_probe_retrans.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Ends a detection round that produced **no** commit: the gate refused, the
+    /// round found nothing usable, the pass's budget expired, the request was
+    /// abandoned, or the publication wake sent the flow back to its pre-emit
+    /// latch. Nothing will ever carry this snapshot into a handoff, and the
+    /// counter has kept moving since it was taken — left standing, it is a stale
+    /// baseline for the life of the flow, and the next verified commit would arm
+    /// its window against a count from a round that reset nothing. The first
+    /// post-switch sample would then read as growth and close a flow the new
+    /// route is serving fine. Every path that ends a round without a commit goes
+    /// through here, so the next detection tick begins the next round's baseline.
+    pub fn clear_pre_probe_retrans(&self) {
+        *self.pre_probe_retrans.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Is a post-switch window open on this flow? The pool, the reaper and the
@@ -622,6 +638,9 @@ impl FlowControl {
     /// its first verdict — the guard is under the same lock, so the verdict and
     /// its clock cannot be split by a concurrent label.
     pub fn abandon(&self, now: Instant) -> GraceState {
+        // §3.2 step 4: no commit will come out of an abandoned pass, so the
+        // detection round that led here is over without a handoff.
+        self.clear_pre_probe_retrans();
         let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
         if !g.latch.terminal() {
             g.latch = FlowLatch::Abandoned;
@@ -654,6 +673,14 @@ impl FlowControl {
     /// Like every other label here, this writes; it never closes and never touches
     /// the gate.
     pub fn note_outcome(&self, latch: FlowLatch, now: Instant) -> GraceState {
+        if latch != FlowLatch::Committed {
+            // §3.2 step 4: this verdict ends the round the flow joined without a
+            // verified commit, so the retransmit baseline that round's detection
+            // tick snapshotted has nothing left to travel in. `Committed` is the
+            // one label that came out of a commit, and the commit point reads the
+            // snapshot itself.
+            self.clear_pre_probe_retrans();
+        }
         let mut g = self.grace.lock().unwrap_or_else(|e| e.into_inner());
         if g.latch.terminal() {
             return g.clone();
@@ -714,6 +741,17 @@ impl FlowControl {
                 g.latch = latch;
                 g.latched_at = Some(now);
             }
+        }
+        drop(g);
+        // §3.2 step 4: everything except `Covered` and `Waiting` ends the round
+        // this flow was waiting on without a commit reaching it — including
+        // `SweepEligible`, a round that never published and has been dead for the
+        // whole 90 s. The detection snapshot belongs to that round, so it ends
+        // with it; a stale one would arm a later window against a count from a
+        // round that reset nothing. A covered flow's round is the commit's own,
+        // and the commit point reads the snapshot from there.
+        if !matches!(verdict, LatchDisposition::Covered | LatchDisposition::Waiting) {
+            self.clear_pre_probe_retrans();
         }
         verdict
     }
@@ -1346,8 +1384,13 @@ pub fn arm_after_switch(
 
     let mut armed = 0;
     for c in hits {
-        c.clear_supersede_for_armed();
+        // Arm **first**: from this instant the pool, the reaper and the residency
+        // sweep all step aside for this flow. Clearing the mark and dropping the
+        // pool entry first left a window in which a scan could still see the old
+        // mark on a flow nobody had armed yet, and close it on the pool's silence
+        // clock instead of leaving the 20 s verdict to decide.
         c.arm_post_switch(now, c.take_pre_probe_retrans());
+        c.clear_supersede_for_armed();
         pool().lock().unwrap_or_else(|e| e.into_inner()).remove(&c.meta.id);
         armed += 1;
     }
@@ -4612,6 +4655,212 @@ mod tests {
         );
     }
 
+    /// A source that walks `steps` (repeating its last value for every later
+    /// tick) and runs the two halves of a probe round on exact ticks: it ends the
+    /// detection round **without** a commit on call `end_at`, and lets a later
+    /// verified commit arm a window from the flow's own snapshot on call `arm_at`.
+    /// The ticks, not wall-clock sleeps, order the scenario.
+    struct RoundSource {
+        steps: &'static [u64],
+        control: Arc<FlowControl>,
+        end_at: u64,
+        arm_at: u64,
+        calls: AtomicU64,
+    }
+
+    impl TcpInfoSource for RoundSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            if n == self.end_at {
+                // §15.4's gate refusal: this round produced no reset, so nothing
+                // will ever carry its detection snapshot into a handoff.
+                note_flow_outcome(self.control.meta.id, FlowLatch::GateRefused, Instant::now());
+            }
+            if n == self.arm_at {
+                // A later verified commit arms this flow's window from whatever
+                // snapshot the current round left, exactly as the commit point does.
+                self.control.arm_post_switch(Instant::now(), self.control.take_pre_probe_retrans());
+            }
+            let last = *self.steps.last().unwrap_or(&0);
+            Ok(rs(*self.steps.get(n as usize).unwrap_or(&last)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_without_a_commit_ends_the_detection_snapshot() {
+        // The snapshot is first-wins and only a commit used to consume it, so a
+        // round that ended with a refusal left its baseline standing for the rest
+        // of the flow's life. The next commit then armed its window against a
+        // count from a round that reset nothing, and the first post-switch sample
+        // read as growth and closed a flow the new route was serving fine.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta("retrans-round-dead.example"));
+        // Tick 0 detects at 100 and snapshots it. Tick 1's verdict ends that round
+        // with a refusal, and the same tick's growth to 150 begins the next
+        // round's baseline. Tick 2's commit must arm against 150 — so the flat
+        // 150 the window then sees says nothing.
+        let source = RoundSource {
+            steps: &[100, 150, 150],
+            control: control.clone(),
+            end_at: 1,
+            arm_at: 2,
+            calls: AtomicU64::new(0),
+        };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        let outcome = tokio::time::timeout(Duration::from_millis(5_000), copy).await;
+        assert!(
+            outcome.is_err(),
+            "a post-switch counter that did not grow must not close the flow: {outcome:?}",
+        );
+        assert_eq!(control.last_trigger(), None, "the window's verdict never fired, and the delta rule alone never blames a flow");
+        assert!(!control.cancel_issued(), "so nothing closed it");
+        assert!(control.is_post_switch_armed(), "the later commit's window is still open");
+    }
+
+    /// A source that cannot read TCP_INFO on exactly call `fail_at` and otherwise
+    /// reports `base`, so one unreadable tick sits between readable ones.
+    struct OnceUnreadableSource {
+        base: TcpSample,
+        fail_at: u64,
+        calls: AtomicU64,
+    }
+
+    impl TcpInfoSource for OnceUnreadableSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            if n == self.fail_at {
+                return Err(std::io::Error::other("simulated TCP_INFO failure"));
+            }
+            Ok(self.base)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_readable_smart_direct_flow_is_never_judged_on_b() {
+        // §3.2 step 7: B survives for a monitored domain's direct flow **only**
+        // while its retransmit counter cannot be read. So an unanswered request
+        // that is already past 60 s is no verdict at all while TCP_INFO answers,
+        // becomes `NoResponse` on the tick that cannot read it, and stops being
+        // one as soon as the counter is readable again.
+        let t0 = Instant::now();
+        let asked = t0 - Duration::from_secs(61);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        w.note_app_bytes(10, 0, Some(asked), None);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta("retrans-b-gate.example"));
+        // A flat zero counter: the delta rule blames nothing either, so the only
+        // verdict on offer is B's, and the question is only which ticks may use it.
+        let source = OnceUnreadableSource { base: rs(0), fail_at: 1, calls: AtomicU64::new(0) };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        tokio::pin!(copy);
+        macro_rules! step {
+            ($ms:expr) => {
+                tokio::select! {
+                    r = &mut copy => panic!("nothing here may end the copy: {r:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis($ms)) => {}
+                }
+            };
+        }
+        // Tick 0 read the counter: the 61 s-old request is overdue for B, and a
+        // readable counter takes B away from a smart direct flow entirely.
+        step!(500);
+        assert_eq!(control.current(), None, "a readable counter suppresses B here");
+        assert_eq!(control.last_trigger(), None, "and nothing has been blamed");
+        assert_eq!(control.grace().latch, FlowLatch::Normal, "no intent was asked either");
+        // Tick 1 cannot read TCP_INFO: B is the fallback for exactly this tick.
+        step!(1_000);
+        assert_eq!(control.last_trigger(), Some(Trigger::NoResponse), "the unreadable tick falls back to B");
+        assert_eq!(control.current(), Some(Trigger::NoResponse), "and the breach is current");
+        // Tick 2 reads the counter again: B is judged against **this** tick's
+        // readability, so the stale fallback does not stay current.
+        step!(1_000);
+        assert_eq!(control.current(), None, "readability again puts B out of play");
+        assert_eq!(control.last_trigger(), Some(Trigger::NoResponse), "the breach stays as the flow's history");
+        control.cancel();
+        let outcome = copy.await;
+        assert!(matches!(outcome, CopyOutcome::Stopped(_)), "cancel still reaches the loop: {outcome:?}");
+    }
+
+    #[test]
+    fn a_round_that_never_commits_drops_its_baseline() {
+        // The detection snapshot belongs to one round. A round that ends with a
+        // verdict, an abandonment, or a wake that sends the flow home is over, and
+        // its snapshot has to die with it; a round still running, or one whose
+        // outcome covers the flow, keeps it for the commit it may still produce.
+        let t0 = Instant::now();
+        for latch in [
+            FlowLatch::GateRefused,
+            FlowLatch::NoAlternative,
+            FlowLatch::HostsFailed,
+            FlowLatch::StaleGeneration,
+            FlowLatch::Abandoned,
+            FlowLatch::Normal,
+        ] {
+            let (_guard, control) = register_flow(smart_meta("round-end.example"));
+            control.note_pre_probe_retrans(100);
+            control.note_outcome(latch, t0);
+            assert_eq!(control.take_pre_probe_retrans(), None, "{latch:?} ends the round");
+        }
+
+        // A commit is the round's payload, not its end: the commit point reads the
+        // snapshot itself.
+        let (_guard, committed) = register_flow(smart_meta("round-commit.example"));
+        committed.note_pre_probe_retrans(100);
+        committed.note_outcome(FlowLatch::Committed, t0);
+        assert_eq!(committed.take_pre_probe_retrans(), Some(100), "a commit keeps it");
+
+        // §13: the request no longer matches the live row, so the pass gave up.
+        let (_guard, abandoned) = register_flow(smart_meta("round-abandon.example"));
+        abandoned.note_pre_probe_retrans(100);
+        abandoned.abandon(t0);
+        assert_eq!(abandoned.take_pre_probe_retrans(), None, "abandonment ends the round");
+
+        let slot = round_slot(7, &[], Some(none()));
+        // The wake of an uncovered joiner: back to the pre-emit latch, and the
+        // round's snapshot with it.
+        let (_guard, uncovered) = register_flow(smart_meta("round-wake.example"));
+        assert!(uncovered.arm_probe(t0));
+        uncovered.note_pre_probe_retrans(100);
+        assert_eq!(uncovered.settle_after_round(Some(&slot), t0), LatchDisposition::Normal);
+        assert_eq!(uncovered.take_pre_probe_retrans(), None, "an uncovered joiner's round is over");
+        // A marked joiner lands back on its mark — also a round that got nowhere.
+        let (_guard, marked) = register_flow(smart_meta("round-wake-marked.example"));
+        marked.mark_superseded(SupersedeReason::Failure, t0);
+        assert!(marked.arm_probe(t0));
+        marked.note_pre_probe_retrans(100);
+        assert_eq!(marked.settle_after_round(Some(&slot), t0), LatchDisposition::Superseded);
+        assert_eq!(marked.take_pre_probe_retrans(), None, "a marked waiter's round is over too");
+        // A round that never published and has sat for the whole 90 s is dead.
+        let (_guard, stale_round) = register_flow(smart_meta("round-wake-stale.example"));
+        assert!(stale_round.arm_probe(t0 - Duration::from_millis(PROBE_PENDING_MAX_MS)));
+        stale_round.note_pre_probe_retrans(100);
+        assert_eq!(stale_round.settle_after_round(None, t0), LatchDisposition::SweepEligible);
+        assert_eq!(stale_round.take_pre_probe_retrans(), None, "a 90 s dead round ends here too");
+        // Still running: the snapshot waits for the arm the round may still get.
+        let (_guard, waiting) = register_flow(smart_meta("round-waiting.example"));
+        assert!(waiting.arm_probe(t0));
+        waiting.note_pre_probe_retrans(100);
+        assert_eq!(waiting.settle_after_round(None, t0), LatchDisposition::Waiting);
+        assert_eq!(waiting.take_pre_probe_retrans(), Some(100), "the round is still running");
+        // Covered: this round is the commit's own, so its baseline stays.
+        let (_guard, covered) = register_flow(smart_meta("round-covered.example"));
+        assert!(covered.arm_probe(t0));
+        covered.note_pre_probe_retrans(100);
+        let covering = round_slot(7, &[covered.meta.id], Some(alt()));
+        assert_eq!(covered.settle_after_round(Some(&covering), t0), LatchDisposition::Covered);
+        assert_eq!(covered.take_pre_probe_retrans(), Some(100), "a covered flow's round is the commit's");
+    }
+
     #[test]
     fn armed_flow_skipped_by_pool_and_sweep() {
         // §2.7 + §3.2: the pool, the reaper and the residency sweep all step aside
@@ -4646,15 +4895,26 @@ mod tests {
         );
         assert!(!hold.cancel_issued());
 
-        // The same old mark on an armed flow and on an unarmed one: the residency
-        // bound has run out for both, and only the unarmed one is taken.
+        // The same old mark on two armed flows and on an unarmed one: the
+        // residency bound has run out for all three, and only the unarmed one is
+        // taken. `hold` sits in the pool, so it is spared by the pool exemption;
+        // the armed check itself is what has to spare an armed flow the pool never
+        // held, which is what `unpooled` proves.
         let mark301 = t0 - Duration::from_millis(LATCHED_FLOW_MAX_MS + 1_000);
         hold.mark_superseded(SupersedeReason::Failure, mark301);
+        let (g_unpooled, unpooled) = register_flow(pool_meta("retrans-armed-unpooled.example", "direct", 7));
+        unpooled.mark_superseded(SupersedeReason::Failure, mark301);
+        unpooled.arm_post_switch(t0, None);
+        assert!(pool_entry(unpooled.meta.id).is_none(), "nothing pooled this flow");
         let (g_due, due) = register_flow(pool_meta("retrans-armed-due.example", "direct", 7));
         due.mark_superseded(SupersedeReason::Failure, mark301);
         assert!(sweep_latched(t0, RESET_CAP) >= 1, "a 301 s mark is due for the sweep");
         assert!(due.cancel_issued(), "the unarmed flow is swept");
-        assert!(!hold.cancel_issued(), "the armed flow is skipped by the residency sweep");
+        assert!(
+            !unpooled.cancel_issued(),
+            "an armed flow the pool never held is spared by the armed check, not by pool membership",
+        );
+        assert!(!hold.cancel_issued(), "and so is the armed flow sitting in the pool");
 
         hold.clear_post_switch_window();
         assert!(!hold.is_post_switch_armed(), "the copy loop clears the window when it ends");
@@ -4664,7 +4924,7 @@ mod tests {
             "the same entry is a reaper candidate again once the window is over",
         );
         assert!(hold.cancel_issued());
-        drop((g_hold, g_due));
+        drop((g_hold, g_unpooled, g_due));
 
         // The commit point's own entry point: arm the flows the move left behind,
         // take them out of the pool, and clear the mark the pool stamped.
