@@ -1135,6 +1135,9 @@ enum ChunkState {
 struct ChunkedParser {
     state: ChunkState,
     pos: usize,
+    /// Bytes seen but not yet consumed by `state`; keeps the `pos` indices
+    /// valid across arbitrary read slices.
+    pending: std::collections::VecDeque<u8>,
 }
 
 impl ChunkedParser {
@@ -1142,10 +1145,27 @@ impl ChunkedParser {
         Self {
             state: ChunkState::SizeLine,
             pos: 0,
+            pending: std::collections::VecDeque::new(),
         }
     }
 
     fn advance(&mut self, body: &[u8]) -> io::Result<ParseOutcome> {
+        self.pending.extend(body.iter().copied());
+        let body: Vec<u8> = self.pending.drain(..).collect();
+        let outcome = self.advance_inner(&body);
+        match outcome {
+            Ok(ParseOutcome::Incomplete) => {
+                // Keep the unconsumed tail so `pos` stays valid for the next read.
+                self.pending.extend(body[self.pos..].iter().copied());
+                self.pos = 0;
+                Ok(ParseOutcome::Incomplete)
+            }
+            Ok(ParseOutcome::Complete) => Ok(ParseOutcome::Complete),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn advance_inner(&mut self, body: &[u8]) -> io::Result<ParseOutcome> {
         loop {
             match self.state {
                 ChunkState::SizeLine => {
@@ -5647,27 +5667,37 @@ mod imp {
             return Ok(());
         }
         let framing = response_framing(&buf[..head_end])?;
+        // Body bytes are counted, never retained: a large model list is read
+        // to completion for the full request time, but the probe keeps only
+        // the leftover head bytes plus a bounded parser window.
+        let mut leftover: Vec<u8> = buf[head_end..].to_vec();
+        let mut seen: u64 = 0;
         let mut chunked = match framing {
             ResponseFraming::Chunked => Some(ChunkedParser::new()),
             _ => None,
         };
-
-        loop {
-            let body = &buf[head_end..];
-            match framing {
-                ResponseFraming::Length(length) => {
-                    if body.len() as u64 >= length {
-                        return Ok(());
-                    }
+        match framing {
+            ResponseFraming::Length(length) => {
+                seen = leftover.len() as u64;
+                if seen >= length {
+                    return Ok(());
                 }
-                ResponseFraming::Chunked => {
-                    let parser = chunked.as_mut().expect("chunked framing has a parser");
-                    if parser.advance(body)? == ParseOutcome::Complete {
-                        return Ok(());
-                    }
-                }
-                ResponseFraming::UntilEof => {}
+                leftover.clear();
             }
+            ResponseFraming::Chunked => {
+                let parser = chunked.as_mut().expect("chunked framing has a parser");
+                if parser.advance(&leftover)? == ParseOutcome::Complete {
+                    return Ok(());
+                }
+                leftover.clear();
+            }
+            ResponseFraming::UntilEof => {
+                if !leftover.is_empty() {
+                    leftover.clear();
+                }
+            }
+        }
+        loop {
             let read = stream.read(&mut chunk).await?;
             if read == 0 {
                 return match framing {
@@ -5675,8 +5705,7 @@ mod imp {
                     ResponseFraming::Length(length) => Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         format!(
-                            "connection closed after {} of {length} body bytes",
-                            buf.len() - head_end
+                            "connection closed after {seen} of {length} body bytes"
                         ),
                     )),
                     ResponseFraming::Chunked => Err(io::Error::new(
@@ -5685,7 +5714,21 @@ mod imp {
                     )),
                 };
             }
-            buf.extend_from_slice(&chunk[..read]);
+            match framing {
+                ResponseFraming::Length(length) => {
+                    seen += read as u64;
+                    if seen >= length {
+                        return Ok(());
+                    }
+                }
+                ResponseFraming::Chunked => {
+                    let parser = chunked.as_mut().expect("chunked framing has a parser");
+                    if parser.advance(&chunk[..read])? == ParseOutcome::Complete {
+                        return Ok(());
+                    }
+                }
+                ResponseFraming::UntilEof => {}
+            }
         }
     }
 
