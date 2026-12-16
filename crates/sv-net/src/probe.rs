@@ -8420,7 +8420,6 @@ mod tests {
     /// A helper for the selection-identity tests: publish `row` as the live
     /// profile and hand back the round identity that names it. The row's own
     /// exit set decides what a single measurement means, so each test builds it.
-    #[cfg(windows)]
     fn rev_setup(row: Domain, families: Vec<sv_smart::Family>) -> (super::imp::ProbeSpec, u64) {
         let name = row.domain.clone();
         let mut model = Smart::default();
