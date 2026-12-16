@@ -401,6 +401,9 @@ pub struct FlowControl {
     /// It starts at 4 (`ESTABLISHED`): the copy loop only exists once a socket
     /// is connected, so a leg that cannot answer TCP_INFO still counts as live.
     tcp_state: AtomicU32,
+    /// One Node intent per breach episode for a `via == "node"` flow, reset by
+    /// the first tick that blames nothing.
+    node_intent_emitted: AtomicBool,
 }
 
 impl FlowControl {
@@ -438,6 +441,15 @@ impl FlowControl {
     /// again.
     pub fn clear_current(&self) {
         *self.current_trigger.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// `via == "node"` flows emit one Node intent per breach episode.
+    pub fn take_node_intent_slot(&self) -> bool {
+        !self.node_intent_emitted.swap(true, Ordering::Relaxed)
+    }
+
+    pub fn reset_node_intent_slot(&self) {
+        self.node_intent_emitted.store(false, Ordering::Relaxed);
     }
 
     /// One clone of the whole grace state, taken under the lock (§14.1): the
@@ -883,7 +895,7 @@ impl std::fmt::Debug for FlowControl {
 /// lets §15.2 require the satisfying publication to be newer than the intent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResetIntent {
-    Node(ResetScope, ProbeIdentity),
+    Node(ResetScope, NodeTrigger, ProbeIdentity),
     Smart(ResetScope, ProbeIdentity),
     /// B: the flow sent a request and no upstream byte came back for a whole
     /// [`NO_PROGRESS`] window. §15/§21 made this probe-first like every other
@@ -1009,6 +1021,7 @@ pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
         post_switch_until: Mutex::new(None),
         post_switch_quarantine: Mutex::new(None),
         tcp_state: AtomicU32::new(4),
+        node_intent_emitted: AtomicBool::new(false),
     });
     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
     (FlowGuard(id), c)
@@ -1733,6 +1746,23 @@ pub(crate) fn drain_superseded_pool() {
 /// working, or the route not having moved yet, says nothing about a request that
 /// went unanswered — and waiting for either keeps a flow that is already dead
 /// open for the whole confirmation budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeTrigger {
+    Retrans,
+    NoResponse,
+    Other,
+}
+
+fn node_trigger(trigger: Trigger) -> NodeTrigger {
+    match trigger {
+        Trigger::RetransStall | Trigger::RetransDetected | Trigger::RetransAfterSwitch => {
+            NodeTrigger::Retrans
+        }
+        Trigger::NoResponse => NodeTrigger::NoResponse,
+        _ => NodeTrigger::Other,
+    }
+}
+
 fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetIntent {
     // §13: the identity the flow was dialled under, stamped with the clock its
     // await orders on. The scope fields and the identity come from the same
@@ -1750,15 +1780,19 @@ fn reset_intent(meta: &FlowMeta, trigger: Trigger, intent_at: u64) -> ResetInten
             | Trigger::RetransDetected | Trigger::RetransAfterSwitch
     ) && meta.via == "node"
     {
-        return ResetIntent::Node(ResetScope::Node {
-            node: meta.node.clone().unwrap_or_default(),
-            endpoint_fp: meta.endpoint_fp,
-            peer: meta.peer.unwrap_or(meta.target),
-            // Node evidence says nothing about the other domains that share
-            // this endpoint, so the scope stays inside this flow's route.
-            domain: meta.domain.clone(),
-            state: meta.state,
-        }, identity);
+        return ResetIntent::Node(
+            ResetScope::Node {
+                node: meta.node.clone().unwrap_or_default(),
+                endpoint_fp: meta.endpoint_fp,
+                peer: meta.peer.unwrap_or(meta.target),
+                // Node evidence says nothing about the other domains that share
+                // this endpoint, so the scope stays inside this flow's route.
+                domain: meta.domain.clone(),
+                state: meta.state,
+            },
+            node_trigger(trigger),
+            identity,
+        );
     }
     let scope = match (meta.domain.clone(), meta.route) {
         (Some(domain), Some(route)) => ResetScope::Smart {
@@ -2088,7 +2122,8 @@ where
                     // round that follows, and it keeps `ProbePending` with
                     // `pending_dropped` instead of retrying on a later tick
                     // (§14.6).
-                    if control.arm_probe(now) {
+                    let node_allowed = control.meta.via != "node" || control.take_node_intent_slot();
+                    if node_allowed && control.arm_probe(now) {
                         if trigger == Trigger::RetransDetected {
                             // §3.2 step 4: this tick is the round a probe was
                             // actually asked for, so the baseline a later
@@ -2135,6 +2170,7 @@ where
                     // to `open`: a flow whose bytes are moving again is not
                     // stalled, whatever it looked like a minute ago.
                     control.clear_current();
+                    control.reset_node_intent_slot();
                 }
                 // The only producer a long-lived flow has. The relay notes the
                 // record at dial and again when the copy ends, so between those
@@ -2800,10 +2836,12 @@ mod tests {
         match reset_intent(&smart_node_meta(9010, "hk"), Trigger::NoResponse, 1_000) {
             ResetIntent::Node(
                 ResetScope::Node { node, endpoint_fp, peer, domain, state },
+                trigger,
                 identity,
             ) => {
                 assert_eq!((node.as_str(), endpoint_fp, peer), ("hk", 9010, "203.0.113.7:443".parse().unwrap()));
                 assert_eq!((domain.as_deref(), state), (Some("example.com"), Some(sv_smart::State::Free)));
+                assert_eq!(trigger, NodeTrigger::NoResponse);
                 assert_eq!(identity.intent_at, 1_000, "the stamp rides with the intent (§15.2)");
             }
             other => panic!("B on a via=node flow must name the node, got {other:?}"),
@@ -2811,7 +2849,24 @@ mod tests {
         // Unmanaged too: the node leg is still the only thing it can accuse.
         assert!(matches!(
             reset_intent(&node_meta(9011, "hk"), Trigger::NoResponse, 0),
-            ResetIntent::Node(ResetScope::Node { .. }, _),
+            ResetIntent::Node(ResetScope::Node { .. }, _, _),
+        ));
+    }
+
+    #[test]
+    fn node_intent_carries_the_trigger_that_produced_it() {
+        let meta = node_meta(9101, "hk");
+        assert!(matches!(
+            reset_intent(&meta, Trigger::RetransStall, 0),
+            ResetIntent::Node(_, NodeTrigger::Retrans, _)
+        ));
+        assert!(matches!(
+            reset_intent(&meta, Trigger::NoResponse, 0),
+            ResetIntent::Node(_, NodeTrigger::NoResponse, _)
+        ));
+        assert!(matches!(
+            reset_intent(&meta, Trigger::RttSustained, 0),
+            ResetIntent::Node(_, NodeTrigger::Other, _)
         ));
     }
 
@@ -2836,7 +2891,7 @@ mod tests {
         let node = FlowMeta { route: None, ..smart_node_meta(9014, "hk") };
         assert!(matches!(
             reset_intent(&node, Trigger::InFlightStall, 0),
-            ResetIntent::Node(ResetScope::Node { .. }, _),
+            ResetIntent::Node(ResetScope::Node { .. }, _, _),
         ));
     }
 
@@ -2844,7 +2899,7 @@ mod tests {
     fn stall_and_sustained_rtt_on_a_node_flow_name_the_node() {
         for trigger in [Trigger::InFlightStall, Trigger::RttSustained] {
             match reset_intent(&node_meta(9012, "hk"), trigger, 0) {
-                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, domain, state }, _) => {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, domain, state }, _, _) => {
                     assert_eq!((node.as_str(), endpoint_fp), ("hk", 9012));
                     assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());
                     assert_eq!((domain, state), (None, None), "an unmanaged flow narrows nothing");
@@ -2856,7 +2911,7 @@ mod tests {
         // smart-managed flow still intersects the endpoint with its own
         // domain/state so a neighbour on the same node survives.
         match reset_intent(&smart_node_meta(9013, "hk"), Trigger::InFlightStall, 0) {
-            ResetIntent::Node(ResetScope::Node { domain, state, .. }, _) => {
+            ResetIntent::Node(ResetScope::Node { domain, state, .. }, _, _) => {
                 assert_eq!(domain.as_deref(), Some("example.com"));
                 assert_eq!(state, Some(sv_smart::State::Free));
             }
@@ -3394,7 +3449,7 @@ mod tests {
 
             assert!(source.calls() >= 3, "expected a sample about every second, got {}", source.calls());
             match rx.try_recv().expect("the stall must emit an intent") {
-                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }, identity) => {
+                ResetIntent::Node(ResetScope::Node { node, endpoint_fp, peer, .. }, _, identity) => {
                     assert_eq!(node, "hk");
                     assert_eq!(endpoint_fp, 9006);
                     assert_eq!(peer, "203.0.113.7:443".parse::<SocketAddr>().unwrap());

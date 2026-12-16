@@ -4560,7 +4560,7 @@ async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog:
 #[cfg(any(windows, target_os = "macos"))]
 async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watchdog::ResetIntent) {
     match intent {
-        sv_net::watchdog::ResetIntent::Node(scope, identity) => {
+        sv_net::watchdog::ResetIntent::Node(scope, _, identity) => {
             if abandon_if_identity_moved(&identity) {
                 return;
             }
@@ -4615,7 +4615,7 @@ async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watc
 #[cfg(any(windows, target_os = "macos"))]
 fn intent_label(intent: &sv_net::watchdog::ResetIntent) -> String {
     let (arm, scope) = match intent {
-        sv_net::watchdog::ResetIntent::Node(scope, _) => ("node", scope),
+        sv_net::watchdog::ResetIntent::Node(scope, _, _) => ("node", scope),
         sv_net::watchdog::ResetIntent::Smart(scope, _) => ("smart", scope),
         sv_net::watchdog::ResetIntent::NoResponse(scope, _) => ("no-response", scope),
         sv_net::watchdog::ResetIntent::NoResponsePeer(scope, _, _) => ("no-response", scope),
@@ -9776,6 +9776,7 @@ mod tests {
                 domain: String::new(), profile: "A".into(),
                 route: sv_net::smart::RouteId { state: sv_smart::State::Free, pin_fp: 21 },
             },
+            sv_net::watchdog::NodeTrigger::Other,
             identity.clone(),
         )).await.expect("the coordinator is listening");
         tx.send(ResetIntent::Target(ResetScope::Target(addr), identity))
