@@ -117,8 +117,11 @@ pub struct Watchdog {
 }
 
 /// One post-switch observation window: when the verified commit happened, and the
-/// cumulative retransmit count the flow carried when the probe round started
-/// (`None` until the first readable sample after the arm supplied one).
+/// cumulative retransmit count the flow carried when the growth was **detected**
+/// — snapshotted on the detection tick, not at handoff pickup, because `observe`
+/// keeps overwriting the newest sample all through the probe round and the
+/// round's own retransmits must not raise the baseline the new route is judged
+/// against (`None` until the first readable sample after the arm supplied one).
 #[derive(Debug, Clone, Copy)]
 struct AfterSwitch {
     anchor: Instant,
@@ -144,9 +147,11 @@ impl Watchdog {
     }
 
     /// §3.2 step 4: a verified commit moved this flow's route, so the counter is
-    /// watched for [`RETRANS_WINDOW`] from `at` against `baseline`. `now` is the
-    /// tick that picked the handoff up: a window that has already elapsed is not
-    /// restarted from this tick.
+    /// watched for [`RETRANS_WINDOW`] from `at` against `baseline`. `baseline` is
+    /// the counter as the detection tick recorded it — the round before the probe
+    /// started — travelling with the handoff, not this tick's newest sample.
+    /// `now` is the tick that picked the handoff up: a window that has already
+    /// elapsed is not restarted from this tick.
     pub fn arm_after_switch_at(&mut self, at: Instant, now: Instant, baseline: Option<u64>) {
         if now.saturating_duration_since(at) >= RETRANS_WINDOW {
             self.after_switch = None;
@@ -365,9 +370,15 @@ pub struct FlowControl {
     /// read them through here.
     payload_at: Mutex<Option<Instant>>,
     /// §3.2 step 4: the instant the verified commit opened this flow's
-    /// post-switch window, waiting for the flow's own copy loop to pick it up.
-    /// One writer (the commit point), one reader (the copy loop).
-    post_switch_handoff: Mutex<Option<Instant>>,
+    /// post-switch window, with the detection round's retransmit baseline
+    /// travelling beside it, waiting for the flow's own copy loop to pick them
+    /// up. One writer (the commit point), one reader (the copy loop).
+    post_switch_handoff: Mutex<Option<(Instant, Option<u64>)>>,
+    /// §3.2 step 4: the retransmit count the copy loop's detection tick
+    /// snapshotted ([`Self::note_pre_probe_retrans`]), kept until a verified
+    /// commit takes it into the handoff. The copy loop is the only writer, the
+    /// commit point the only reader.
+    pre_probe_retrans: Mutex<Option<u64>>,
     /// The end of that window. Its presence is what keeps the flow out of the
     /// superseded pool, the reaper and the residency sweep: for as long as it is
     /// set, the 20 s retrans verdict is the only thing allowed to close the flow.
@@ -461,9 +472,12 @@ impl FlowControl {
 
     /// §3.2 step 4: the commit point opens this flow's post-switch window. `now`
     /// is the commit instant; the window runs for [`RETRANS_WINDOW`] from it, and
-    /// the copy loop picks the handoff up on its next tick. Arming a flow whose
-    /// window is already open neither restarts nor extends it.
-    pub fn arm_post_switch(&self, now: Instant) {
+    /// the copy loop picks the handoff up on its next tick. `baseline` is the
+    /// retransmit count the detection tick snapshotted (§3.2 step 4), and it
+    /// travels with the handoff so the probe round's own retransmits cannot raise
+    /// it. Arming a flow whose window is already open neither restarts nor
+    /// extends it.
+    pub fn arm_post_switch(&self, now: Instant, baseline: Option<u64>) {
         let mut until = self.post_switch_until.lock().unwrap_or_else(|e| e.into_inner());
         if until.is_none() {
             *until = Some(now + RETRANS_WINDOW);
@@ -471,15 +485,36 @@ impl FlowControl {
         drop(until);
         let mut handoff = self.post_switch_handoff.lock().unwrap_or_else(|e| e.into_inner());
         if handoff.is_none() {
-            *handoff = Some(now);
+            *handoff = Some((now, baseline));
         }
     }
 
-    /// The copy loop's read of the handoff: the instant the window was armed, so
-    /// the watchdog anchors its own window on the commit rather than on this
-    /// tick. It consumes the handoff and leaves the window armed.
-    pub fn take_post_switch(&self) -> Option<Instant> {
+    /// The copy loop's read of the handoff: the instant the window was armed and
+    /// the detection round's retransmit baseline, so the watchdog anchors its own
+    /// window on the commit rather than on this tick and compares against the
+    /// counter as it stood before the probe round started. It consumes the
+    /// handoff and leaves the window armed.
+    pub fn take_post_switch(&self) -> Option<(Instant, Option<u64>)> {
         self.post_switch_handoff.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// §3.2 step 4: the copy loop's snapshot of the counter on the tick that
+    /// detected the growth — the count the flow carried when the probe round
+    /// started. Only the first detection of a round records it: every later tick
+    /// of that round retransmits under the probe's own verdict, and its counts
+    /// must not raise the baseline a later window is judged against.
+    /// [`Self::take_pre_probe_retrans`] ends the round.
+    pub fn note_pre_probe_retrans(&self, bytes_retrans: u64) {
+        let mut baseline = self.pre_probe_retrans.lock().unwrap_or_else(|e| e.into_inner());
+        if baseline.is_none() {
+            *baseline = Some(bytes_retrans);
+        }
+    }
+
+    /// The commit point's read of that snapshot: it goes into the handoff, and
+    /// the next detection starts a fresh baseline for the next round.
+    pub fn take_pre_probe_retrans(&self) -> Option<u64> {
+        self.pre_probe_retrans.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Is a post-switch window open on this flow? The pool, the reaper and the
@@ -849,6 +884,7 @@ pub fn register_flow(mut meta: FlowMeta) -> (FlowGuard, Arc<FlowControl>) {
         }),
         payload_at: Mutex::new(None),
         post_switch_handoff: Mutex::new(None),
+        pre_probe_retrans: Mutex::new(None),
         post_switch_until: Mutex::new(None),
         tcp_state: AtomicU32::new(4),
     });
@@ -1311,7 +1347,7 @@ pub fn arm_after_switch(
     let mut armed = 0;
     for c in hits {
         c.clear_supersede_for_armed();
-        c.arm_post_switch(now);
+        c.arm_post_switch(now, c.take_pre_probe_retrans());
         pool().lock().unwrap_or_else(|e| e.into_inner()).remove(&c.meta.id);
         armed += 1;
     }
@@ -1669,18 +1705,18 @@ where
                 control.note_payload_at(client_at.max(upstream_at));
                 // §3.2 step 4: a verified commit may have handed this flow a
                 // post-switch window since the last tick. The handoff carries the
-                // commit instant, and the baseline is the counter the flow was
-                // carrying when the round started — what the last readable sample
-                // reported.
-                if let Some(at) = control.take_post_switch() {
-                    watchdog.arm_after_switch_at(at, now, watchdog.last_sample().map(|s| s.bytes_retrans));
+                // commit instant and the baseline the detection tick snapshotted
+                // — never this tick's newest sample, because `observe` overwrote
+                // it all through the probe round. The clear below only fires for
+                // a tick that actually carried the window, so record both facts
+                // before the sample can change them.
+                let had_window = watchdog.after_switch_open();
+                let mut consumed_handoff = false;
+                if let Some((at, baseline)) = control.take_post_switch() {
+                    consumed_handoff = true;
+                    watchdog.arm_after_switch_at(at, now, baseline);
                 }
-                // B is payload-only, not sample-based: it is checked every tick,
-                // whatever the sample says. A socket whose TCP_INFO cannot be read
-                // (or whose RttUs is 0) still owes the client an answer.
-                let b = watchdog.no_response_for(now);
-                let mut trigger = b;
-                match source.sample(socket) {
+                let mut trigger = match source.sample(socket) {
                     Ok(sample) => {
                         // The liveness mirror asks the state question and nothing
                         // else (B1): an ESTABLISHED socket that never measured a
@@ -1689,25 +1725,39 @@ where
                         // test below, because that one is blaming a route.
                         control.note_tcp_state(sample.state);
                         let t = watchdog.observe(&sample, now);
-                        if b == Trigger::None {
-                            trigger = t;
+                        if t == Trigger::RetransDetected {
+                            // §3.2 step 4: this is the round a probe may be asked
+                            // for, so the baseline a later window compares against
+                            // is snapshotted here, on the detection tick, and not
+                            // when a verified commit's handoff is picked up.
+                            control.note_pre_probe_retrans(sample.bytes_retrans);
                         }
+                        t
                     }
                     // A leg whose TCP_INFO cannot be read keeps the previous
                     // answer, and that answer starts `true`: this loop only exists
                     // once a socket is connected, so an unreadable leg still owes
                     // the client an answer and stays closable.
-                    Err(_) => {
-                        let t = watchdog.observe_unreadable(now);
-                        if b == Trigger::None {
-                            trigger = t;
-                        }
-                    }
+                    Err(_) => watchdog.observe_unreadable(now),
+                };
+                // B is payload-only, not sample-based: it is checked every tick,
+                // whatever the sample says. A socket whose TCP_INFO cannot be read
+                // (or whose RttUs is 0) still owes the client an answer. It is
+                // asked only after `observe`, so the readability it consults is
+                // **this** tick's: a stale `last_sample_ok` must never let the
+                // fallback `NoResponse` swallow a current-tick retrans verdict.
+                let b = watchdog.no_response_for(now);
+                if b != Trigger::None {
+                    trigger = b;
                 }
                 // The window's clock is the watchdog's: it ends on the sample
                 // that passes 20 s, and the flow's armed state goes with it, so
-                // the pool and the sweeps own the flow again.
-                if !watchdog.after_switch_open() {
+                // the pool and the sweeps own the flow again. Only a tick that
+                // actually carried the window — open at the tick's start, or a
+                // handoff consumed on this tick — may clear it: a commit that
+                // armed one between this tick's take and this check must keep its
+                // whole 20 s.
+                if (had_window || consumed_handoff) && !watchdog.after_switch_open() {
                     control.clear_post_switch_window();
                 }
                 if trigger == Trigger::RetransAfterSwitch {
@@ -2002,7 +2052,7 @@ mod tests {
     use crate::smart::RouteId;
     use crate::tcpinfo::TcpInfoSource;
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
@@ -4378,7 +4428,7 @@ mod tests {
         let (mut client, _client_peer) = tokio::io::duplex(64);
         let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
         let (_guard, control) = register_flow(smart_meta("retrans-after-switch.example"));
-        control.arm_post_switch(t0);
+        control.arm_post_switch(t0, None);
         let source = SteppingSource {
             base: sample(10_000, 0, 100, 100),
             after: 2,
@@ -4400,6 +4450,168 @@ mod tests {
         assert!(!control.is_post_switch_armed(), "a closed flow leaves no window behind");
     }
 
+    /// A source that fails TCP_INFO for its first `fail` calls, then reports
+    /// `base` with `bytes_retrans` stepped up by `grow` from call `grow_from`.
+    struct FlakyThenGrowthSource {
+        base: TcpSample,
+        fail: u64,
+        grow_from: u64,
+        grow: u64,
+        calls: AtomicU64,
+    }
+
+    impl FlakyThenGrowthSource {
+        fn calls(&self) -> u64 {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl TcpInfoSource for FlakyThenGrowthSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            if n < self.fail {
+                return Err(std::io::Error::other("simulated TCP_INFO failure"));
+            }
+            let mut s = self.base;
+            if n >= self.grow_from {
+                s.bytes_retrans += self.grow;
+            }
+            Ok(s)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_post_switch_baseline_is_snapshotted_at_detection() {
+        // §3.2 step 4, finding 1: the window compares against the counter the
+        // detection tick saw — not what the newest sample happened to report when
+        // the handoff was picked up. The probe round's own retransmits grew the
+        // counter from 100 to 150 before the commit; the new route is judged
+        // against 100, so the first window sample of 150 closes the flow.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta("retrans-baseline.example"));
+        // Tick 0 reads `rs(100)` — the detection, and the snapshot. Every later
+        // tick reads `rs(150)`: growth belonging to the probe round itself.
+        let source = FlakyThenGrowthSource {
+            base: rs(100),
+            fail: 0,
+            grow_from: 1,
+            grow: 50,
+            calls: AtomicU64::new(0),
+        };
+        // The verified commit lands after the detection tick and arms the window
+        // with the flow's own detection snapshot, exactly as the commit point does.
+        let armer = {
+            let control = control.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1_200)).await;
+                control.arm_post_switch(Instant::now(), control.take_pre_probe_retrans());
+            })
+        };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        let outcome = tokio::time::timeout(Duration::from_millis(4_000), copy)
+            .await
+            .expect("growth over the detection baseline must close the flow inside the window");
+        armer.await.unwrap();
+        match outcome {
+            CopyOutcome::Stopped(Trigger::RetransAfterSwitch) => {}
+            other => panic!("the stop must carry the post-switch verdict, got {other:?}"),
+        }
+        assert_eq!(control.last_trigger(), Some(Trigger::RetransAfterSwitch));
+    }
+
+    #[tokio::test]
+    async fn a_current_retrans_verdict_beats_a_stale_no_response() {
+        // Finding 2: an unreadable tick legitimately falls back to `NoResponse`;
+        // on the next tick the sample is readable again and the counter grew.
+        // The fallback must not be computed from the *previous* tick's
+        // readability and then swallow this tick's retrans verdict.
+        let t0 = Instant::now();
+        let asked = t0 - Duration::from_secs(61);
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        w.note_app_bytes(10, 0, Some(asked), None);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta("retrans-stale-b.example"));
+        let source = FlakyThenGrowthSource {
+            base: rs(0),
+            fail: 1,
+            grow_from: 1,
+            grow: 50,
+            calls: AtomicU64::new(0),
+        };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        tokio::pin!(copy);
+        tokio::select! {
+            r = &mut copy => panic!("neither tick may end the copy: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1_500)) => {}
+        }
+        // Between tick 1 (unreadable → `NoResponse`) and tick 2: tick 1 read a
+        // growing counter, and its `RetransDetected` ends the stale breach.
+        // The bug kept `NoResponse` — from a pre-sample check against the
+        // previous tick's `last_sample_ok` — current instead.
+        assert!(source.calls() >= 2, "expected the readable growth tick, got {}", source.calls());
+        assert_eq!(control.last_trigger(), Some(Trigger::NoResponse), "the unreadable tick did blame B");
+        assert_eq!(control.current(), None, "a readable retrans tick is not a NoResponse breach");
+        control.cancel();
+        let outcome = copy.await;
+        assert!(matches!(outcome, CopyOutcome::Stopped(_)), "cancel still reaches the loop: {outcome:?}");
+    }
+
+    /// A source that arms the post-switch window from **inside** the sample
+    /// call — the exact tick race: after the copy loop's take, before its clear.
+    struct ArmingSource {
+        base: TcpSample,
+        control: Arc<FlowControl>,
+        armed: AtomicBool,
+    }
+
+    impl TcpInfoSource for ArmingSource {
+        fn sample(&self, _socket: RawSocket) -> std::io::Result<TcpSample> {
+            if !self.armed.swap(true, Ordering::Relaxed) {
+                self.control.arm_post_switch(Instant::now(), None);
+            }
+            Ok(self.base)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_armed_mid_tick_keeps_its_whole_20_s() {
+        // Finding 3: the copy loop used to clear the flow's armed state whenever
+        // its own watchdog held no window, even on a tick that never had one. A
+        // commit landing between the tick's take and that clear lost the 20 s
+        // immediately. Only a tick that actually carried the window may clear it.
+        let t0 = Instant::now();
+        let mut w = Watchdog::new(Mode::SmartDirect, 500, t0);
+        let (mut client, _client_peer) = tokio::io::duplex(64);
+        let (mut upstream, _upstream_peer) = tokio::io::duplex(64);
+        let (_guard, control) = register_flow(smart_meta("retrans-arm-race.example"));
+        let source = ArmingSource {
+            base: rs(0),
+            control: control.clone(),
+            armed: AtomicBool::new(false),
+        };
+        let copy = copy_with_watchdog(
+            &mut client, &mut upstream, 0 as RawSocket, &source,
+            Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
+        );
+        let outcome = tokio::time::timeout(Duration::from_millis(2_500), copy).await;
+        assert!(outcome.is_err(), "nothing here blames the flow: the copy must stay open");
+        assert!(source.armed.load(Ordering::Relaxed), "the arming did land mid-tick");
+        assert!(
+            control.is_post_switch_armed(),
+            "a window armed between the take and the clear keeps its whole 20 s",
+        );
+    }
+
     #[test]
     fn armed_flow_skipped_by_pool_and_sweep() {
         // §2.7 + §3.2: the pool, the reaper and the residency sweep all step aside
@@ -4417,9 +4629,9 @@ mod tests {
             "before a window exists, the stale direct flow is pooled",
         );
 
-        hold.arm_post_switch(t0);
+        hold.arm_post_switch(t0, None);
         assert!(hold.is_post_switch_armed());
-        assert_eq!(hold.take_post_switch(), Some(t0), "the handoff carries the commit instant");
+        assert_eq!(hold.take_post_switch(), Some((t0, None)), "the handoff carries the commit instant");
         assert!(hold.is_post_switch_armed(), "taking the handoff does not end the window");
         assert_eq!(hold.take_post_switch(), None, "the handoff is consumed once");
         assert_eq!(
@@ -4462,6 +4674,10 @@ mod tests {
         let (g_other, other) = register_flow(pool_meta("retrans-armed-other.example", "direct", 7));
         assert_eq!(pool_superseded("A", domain, 9, published_route(), SupersedeReason::Failure, t0), 1);
         assert!(pool_entry(stale.meta.id).is_some());
+        // The copy loop's detection snapshot travels with the arming: §3.2 step 4
+        // compares the window against the count the detection tick saw, and the
+        // commit point is what hands it over.
+        stale.note_pre_probe_retrans(77);
         assert_eq!(
             arm_after_switch("A", domain, 9, published_route(), t0),
             1,
@@ -4475,7 +4691,8 @@ mod tests {
                 c.meta.via, c.meta.identity.selection_rev, c.meta.domain,
             );
         }
-        assert_eq!(stale.take_post_switch(), Some(t0));
+        assert_eq!(stale.take_post_switch(), Some((t0, Some(77))), "the handoff carries the detection snapshot");
+        assert_eq!(stale.take_pre_probe_retrans(), None, "the round's snapshot is consumed once");
         assert!(!stale.grace().marked(), "the 20 s verdict owns the flow, not the old mark");
         assert!(pool_entry(stale.meta.id).is_none(), "arming takes the flow out of the pool");
         assert_eq!(arm_after_switch("A", domain, 9, published_route(), t0), 0, "a second commit does not re-arm it twice");
