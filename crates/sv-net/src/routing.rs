@@ -129,6 +129,36 @@ pub fn install_routing(update: RoutingUpdate<'_>) -> u64 {
     epoch
 }
 
+/// Like [`update_smart`], but runs `mutate` under the slot write lock and
+/// only replaces the snapshot when `mutate` reports a change. Returns `None`
+/// when `expected` is already stale (CAS failure), `Some(result)` otherwise.
+/// Used by the quarantine path so the bad-address insertion and the pin
+/// withdrawal happen atomically against a probe commit that holds the same
+/// write lock.
+pub(crate) fn update_smart_if<R>(
+    expected: &Arc<Smart>,
+    mutate: impl FnOnce(&mut Smart) -> (bool, R),
+) -> Option<R> {
+    let mut guard = slot().write().unwrap_or_else(|e| e.into_inner());
+    if !Arc::ptr_eq(&guard.smart, expected) {
+        return None;
+    }
+    let mut next = (*guard.smart).clone();
+    let (changed, result) = mutate(&mut next);
+    if changed {
+        let epoch = guard.epoch;
+        let profile = guard.profile.clone();
+        let pipeline = Arc::clone(&guard.pipeline);
+        *guard = Arc::new(RoutingSnapshot {
+            epoch,
+            profile,
+            smart: Arc::new(next),
+            pipeline,
+        });
+    }
+    Some(result)
+}
+
 /// Invalidate probes already in flight without replacing the smart snapshot.
 /// The model is unchanged; only the routing epoch moves, so `update_live` drops
 /// a result measured against the previous configuration. A save from the

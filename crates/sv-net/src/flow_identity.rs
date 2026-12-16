@@ -202,7 +202,14 @@ impl ProbeIdentity {
     /// §14.3's coverage predicate: this flow joined this round **and** its route
     /// was published under the rev the round started against.
     pub fn covered_by(&self, slot: &crate::probe::RoundOutcome) -> bool {
-        slot.join_set.contains(&self.id) && self.selection_rev == slot.base_rev
+        slot.join_set.contains(&self.id)
+            && (self.selection_rev == slot.base_rev
+                || crate::probe::quarantine_rev_alias_covers(
+                    &self.profile,
+                    &self.domain,
+                    self.selection_rev,
+                    slot.base_rev,
+                ))
     }
 }
 

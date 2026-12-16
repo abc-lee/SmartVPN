@@ -9888,11 +9888,7 @@ mod tests {
         // post-quarantine rev.
         sv_net::probe::mark_address_bad("A", domain, peer.ip());
         let committed_route = sv_net::route_id(domain).expect("the row still has a route");
-        // The flow's identity was stamped with the live rev the round opens at;
-        // the pre-quarantine rev is what selected_route_covers uses separately.
-        let mut meta = retrans_flow_meta(domain, route, peer);
-        meta.identity.selection_rev = 10;
-        let (_guard, flow) = register_flow(meta);
+        let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
         assert!(flow.arm_probe(Instant::now()), "its intent opened the round");
         flow.note_pre_probe_retrans(100);
         // The round the flow joined: joined at the live rev, then committed.
@@ -9934,6 +9930,50 @@ mod tests {
             Some(10),
             "the fixture really was a verified commit",
         );
+        sv_net::probe::clear_bad_pin("A", domain);
+    }
+
+    /// Finding 1: quarantine withdrawal bumps `selection_rev` before the round
+    /// starts. The round opened at the new rev must still cover the joining
+    /// emitter, so a NoAlternative verdict labels it terminal and the next
+    /// growth tick cannot emit another round (no probe storm).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn retrans_pass_no_alternative_latches_the_flow_terminal_after_quarantine_rev_bump() {
+        use sv_net::probe::{Outcome, RoundOrigin};
+        use sv_net::watchdog::{register_flow, FlowLatch, ResetScope};
+        let _serial = ROUTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let domain = "retrans-pass-noalternative.example";
+        install_retrans_row(domain, sv_smart::State::Free, &["203.0.113.93"]);
+        let route = sv_net::route_id(domain).expect("the installed row has a route");
+        let peer: std::net::SocketAddr = "203.0.113.93:443".parse().unwrap();
+        let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
+        assert!(flow.arm_probe(Instant::now()));
+        flow.note_pre_probe_retrans(100);
+        let joined = sv_net::probe::join_round("A", domain, flow.meta.id)
+            .expect("the live row opens a round");
+        assert!(joined.join_set.contains(&flow.meta.id));
+
+        // The pass's first step withdraws the pin (rev 9 -> 10); the scheduler
+        // then opens the round at live rev 10, keeping the join set.
+        sv_net::probe::mark_address_bad("A", domain, peer.ip());
+        let opened = sv_net::probe::begin_round("A", domain, RoundOrigin::Retrans)
+            .expect("the live row reopens the round");
+        assert_eq!(opened.base_rev, 10, "the round starts at the post-quarantine rev");
+        let _slot = sv_net::probe::publish_round_outcome(
+            "A", domain, Outcome::NoAlternative, 0, opened.token(),
+        )
+        .expect("the verdict publishes into the join set");
+        let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
+        let pass = run_retrans_pass(&scope, &flow.meta.identity, Some(peer)).await;
+        assert!(matches!(pass, RetransPass::NoAlternative), "{pass:?}");
+        assert_eq!(
+            flow.grace().latch,
+            FlowLatch::NoAlternative,
+            "the joined emitter is covered by its own round and latches terminal",
+        );
+        assert!(!flow.arm_probe(Instant::now()), "terminal latch cannot emit another round");
+        assert_eq!(flow.take_pre_probe_retrans(), None, "the unanswered round's baseline is gone");
         sv_net::probe::clear_bad_pin("A", domain);
     }
 
@@ -10253,11 +10293,8 @@ mod tests {
         // commits; the round commits against the live post-quarantine rev.
         sv_net::probe::mark_address_bad("A", domain, peer.ip());
         let committed_route = sv_net::route_id(domain).expect("the row still has a route");
-        // Align the flow's route/rev with the post-quarantine live row so this
-        // cell exercises the close path without retiring a pooled selection.
-        let mut meta = retrans_flow_meta(domain, committed_route, peer);
-        meta.identity.selection_rev = 10;
-        let (_guard, flow) = register_flow(meta);
+        let _pool = pool_guard();
+        let (_guard, flow) = register_flow(retrans_flow_meta(domain, route, peer));
         flow.mark_breach(Trigger::NoResponse);
         assert!(flow.arm_probe(Instant::now()), "its intent opened the round");
         let opened = sv_net::probe::join_round("A", domain, flow.meta.id)
@@ -10270,11 +10307,7 @@ mod tests {
             opened.token(),
         )
         .expect("the verdict is this round's to publish");
-        let scope = ResetScope::Smart {
-            domain: domain.into(),
-            profile: "A".into(),
-            route: committed_route,
-        };
+        let scope = ResetScope::Smart { domain: domain.into(), profile: "A".into(), route };
         let gate = ResetGate::default();
         run_no_response_pass(&gate, &scope, Some(peer), &flow.meta.identity).await;
         assert!(
@@ -10285,6 +10318,8 @@ mod tests {
             !gate.ready(&reset_gate_key(&scope), Instant::now()),
             "and the close charged one ladder rung, as any other smart-scope close does",
         );
+        // The retired old-route flow was pooled before the close; clear it.
+        let _ = sv_net::watchdog::reap_superseded(Instant::now(), 32);
         sv_net::probe::clear_bad_pin("A", domain);
     }
 }
