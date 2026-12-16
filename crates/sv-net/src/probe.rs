@@ -1267,24 +1267,11 @@ fn requeue_prompt(domain: String) {
 
 /// Failure requests coalesce here, keyed `profile\0domain`. They are kept apart
 /// from [`PENDING`] and [`PROMPT`]: a flow's failure is neither a passive streak
-/// nor a user config change, and it is the only thing allowed to ask for a
-/// throttled round. `profile` belongs in the key because the same domain name can
-/// exist in two groups with different intervals and different states.
+/// nor a user config change, and it is the one channel that asks for a round
+/// immediately, with no time gate. `profile` belongs in the key because the same
+/// domain name can exist in two groups with different intervals and different
+/// states.
 static FAILURE_REQ: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-/// When the failure channel last accepted a request for one row. The row's own
-/// minimum gap is measured from this, so repeated failures on a dead route merge
-/// into one round.
-static FAILURE_LAST_MS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-/// When a round last started for one **row**, whichever channel started it. Both
-/// `request_failure` and the drain measure against this, so a prompt or timed
-/// round already under way answers a failure instead of a second round racing it.
-/// Keyed like the other two failure maps — profile and domain together: a round
-/// belongs to the profile that scheduled it, and the same domain name under a
-/// different profile is a different row with its own gap.
-static LAST_ROUND_MS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-/// Both failure maps are bounded: they only ever need the rows the live profiles
-/// manage, and a churning set of profiles must not grow them forever.
-const FAILURE_MAP_CAP: usize = 4096;
 
 /// A failure request names one row of one profile. The separator is `\u{0}`, which
 /// appears in neither a profile name nor a domain, so the split is unambiguous.
@@ -1294,14 +1281,6 @@ fn failure_key(profile: &str, domain: &str) -> String {
 
 fn failure_requests() -> &'static Mutex<HashSet<String>> {
     FAILURE_REQ.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn failure_last_ms() -> &'static Mutex<HashMap<String, u64>> {
-    FAILURE_LAST_MS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn last_round_ms() -> &'static Mutex<HashMap<String, u64>> {
-    LAST_ROUND_MS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn take_failures() -> Vec<String> {
@@ -1316,38 +1295,6 @@ fn requeue_failure(key: &str) {
         .insert(key.to_string());
 }
 
-/// The instant a round last started for the row `profile`/`domain`; `0` when none
-/// has. Written by [`note_round_start`], so it is the shared floor every channel
-/// of **that profile** measures against. It is not a floor across profiles: a
-/// switch from group A to group B leaves A's round clock where it is, and B's row
-/// has never been measured by B, so a flow that just failed there gets its round.
-fn last_round_at(profile: &str, domain: &str) -> u64 {
-    last_round_ms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&failure_key(profile, domain))
-        .copied()
-        .unwrap_or(0)
-}
-
-/// Books one round start: the clock that says when this domain was last measured,
-/// and the queued failure request that start answers. Every channel calls it, so a
-/// failure can never queue a second round behind one the prompt, passive or timed
-/// path already started for the same domain.
-fn note_round_start(profile: &str, domain: &str, now: u64) {
-    {
-        let mut rounds = last_round_ms().lock().unwrap_or_else(|e| e.into_inner());
-        if rounds.len() >= FAILURE_MAP_CAP {
-            rounds.clear();
-        }
-        rounds.insert(failure_key(profile, domain), now);
-    }
-    failure_requests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&failure_key(profile, domain));
-}
-
 /// Drains failure requests for this tick. A domain already in flight is **dropped**,
 /// not requeued: the running round is that failure's answer, and queueing another
 /// one behind it is exactly the loop that turned every failed dial into a new
@@ -1355,8 +1302,7 @@ fn note_round_start(profile: &str, domain: &str, now: u64) {
 /// has no answer.
 ///
 /// The row is revalidated here — a reload or a profile switch can move it between
-/// the request and the drain — and its gap is re-checked, since a round another
-/// channel started in the meantime answers it too.
+/// the request and the drain.
 ///
 /// Every round handed back is marked [`RoundOrigin::Retrans`]: that is the only
 /// origin whose verified commit may arm the post-switch retrans check (spec §3.2
@@ -1367,7 +1313,6 @@ fn drain_failures(
     snapshot: &Smart,
     in_flight: &HashSet<String>,
     slots: &mut usize,
-    now: u64,
 ) -> Vec<(String, RoundOrigin)> {
     let mut ready = Vec::new();
     for key in take_failures() {
@@ -1392,10 +1337,6 @@ fn drain_failures(
             continue;
         };
         if entry.state == sv_smart::State::Tunnel || !probing_enabled(entry) {
-            continue;
-        }
-        if now.saturating_sub(last_round_at(req_profile, domain)) < min_gap_ms(entry.retry_interval_s()) {
-            tracing::debug!("smart probe: failure request for {domain} inside the probe gap");
             continue;
         }
         *slots -= 1;
@@ -1530,25 +1471,18 @@ pub fn request_prompt(domain: &str) {
 /// only one the failure paths may use — [`crate::decision::note_direct_dial_failure`]
 /// and the reset pass's reprobe both go through it.
 ///
-/// It exists because the failure paths used to call [`request_prompt`], which
-/// deliberately bypasses every rate limit; with a dead route every new dial and
-/// every reset pass asked for another round, and the domain was measured over and
-/// over. What this channel does instead:
+/// Every trigger is measured immediately; there is no time gate or throttle here.
+/// What it refuses is a request that cannot be answered: a row the live snapshot
+/// does not have under `profile` (a row of another group is not this engine's to
+/// probe), a row in [`sv_smart::State::Tunnel`] — once the row is on the tunnel
+/// this rule stops, and its 60 s direct re-measurement stays the timed schedule's
+/// job — and a row that selected no address family ([`probing_enabled`], nothing
+/// to measure).
 ///
-/// - it refuses a row the live snapshot does not have under `profile` (a row of
-///   another group is not this engine's to probe), a row in
-///   [`sv_smart::State::Tunnel`] — once the row is on the tunnel this rule stops, and
-///   its 60 s direct re-measurement stays the timed schedule's job — and a row that
-///   selected no address family ([`probing_enabled`], nothing to measure);
-/// - it refuses a request inside the row's own [`min_gap_ms`] window, measured both
-///   from the last accepted failure request for that row and from the last round
-///   that started for that domain, whichever is later;
-/// - it only records and wakes, like the other two channels: it never resolves,
-///   dials or waits, and it opens no round slot.
+/// It only records and wakes, like the other two channels: it never resolves,
+/// dials or waits, and it opens no round slot.
 ///
-/// Returns whether the request was queued, so a caller can log the difference
-/// between a failure that asked for a new measurement and one the window already
-/// covers.
+/// Returns whether the request was queued.
 pub fn request_failure(profile: &str, domain: &str) -> bool {
     if profile.is_empty() || domain.is_empty() {
         return false;
@@ -1568,25 +1502,7 @@ pub fn request_failure(profile: &str, domain: &str) -> bool {
     if row.state == sv_smart::State::Tunnel || !probing_enabled(row) {
         return false;
     }
-    let gap = min_gap_ms(row.retry_interval_s());
-    let now = now_ms();
-    // The shared round clock is read before this channel's own stamp is taken:
-    // a round that started after the last failure request is what usually refuses
-    // the next one.
-    if now.saturating_sub(last_round_at(profile, domain)) < gap {
-        return false;
-    }
     let key = failure_key(profile, domain);
-    {
-        let mut last_failure = failure_last_ms().lock().unwrap_or_else(|e| e.into_inner());
-        if now.saturating_sub(*last_failure.get(&key).unwrap_or(&0)) < gap {
-            return false;
-        }
-        if last_failure.len() >= FAILURE_MAP_CAP {
-            last_failure.clear();
-        }
-        last_failure.insert(key.clone(), now);
-    }
     failure_requests()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2332,39 +2248,13 @@ pub(crate) fn failure_count(profile: &str, domain: &str) -> usize {
     )
 }
 
-/// Takes a queued failure request and both stamps it is measured against for one
-/// row, so a test starts from a clean slate rather than from whatever the previous
-/// one left inside the gap.
+/// Takes one row's queued failure request, so a test starts from a clean slate.
 #[cfg(test)]
 pub(crate) fn clear_failure(profile: &str, domain: &str) {
-    let key = failure_key(profile, domain);
     failure_requests()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-    failure_last_ms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-    last_round_ms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-}
-
-/// Moves both clocks a failure request is measured against to `at_ms`: the fake
-/// instant of a round and a failure request far enough back that the row's own
-/// gap has passed. Real time never waits for a test.
-#[cfg(test)]
-pub(crate) fn seed_failure_clocks(profile: &str, domain: &str, at_ms: u64) {
-    failure_last_ms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(failure_key(profile, domain), at_ms);
-    last_round_ms()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(failure_key(profile, domain), at_ms);
+        .remove(&failure_key(profile, domain));
 }
 
 /// Prompt-channel tests (including the ones in `smart`) share the process-wide
@@ -2713,7 +2603,7 @@ mod imp {
             // domain means the request is answered, not requeued — that merge is
             // what stops a dead route from probing in a loop.
             for (domain, origin) in
-                drain_failures(&routing.profile, snapshot, &in_flight, &mut slots, now)
+                drain_failures(&routing.profile, snapshot, &in_flight, &mut slots)
             {
                 let Some(entry) = snapshot.domains.iter().find(|entry| entry.domain == domain)
                 else {
@@ -2860,9 +2750,6 @@ mod imp {
         // before a flow can try to join it; and outside the routing write region,
         // because `begin_round` reads the published snapshot to do its stamping.
         let round = begin_round(&spec.profile, &spec.domain, origin).map(|slot| slot.token());
-        // Whichever channel asked, this is the instant the domain was last measured
-        // from, and the queued failure request this round answers.
-        note_round_start(&spec.profile, &spec.domain, now);
         (spec, jitter, round)
     }
 
@@ -6012,15 +5899,13 @@ mod tests {
     // ---- Task 3: the failure-only channel (spec §3.2 step 2) ----
     //
     // The prompt channel stays immediate because a user config change is not a
-    // failure. Every failure path moves to `request_failure`, which is bounded by
-    // the row's own [`min_gap_ms`] and merges a repeated failure into the round
-    // that is already running.
+    // failure. Every failure path moves to `request_failure`, which probes
+    // immediately with no time gate; the queued set coalesces repeats for the row.
 
-    /// One failure asks for one probe: a second failure inside the row's minimum
-    /// gap is refused, and the gap is the row's (`retry_interval_s` → `min_gap_ms`),
-    /// not a constant.
+    /// A failure asks for a probe immediately, whatever the row's configured
+    /// interval: there is no time gate between accepted failure requests.
     #[test]
-    fn request_failure_is_throttled_by_min_gap() {
+    fn request_failure_accepts_immediately_no_time_gate() {
         let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let profile = "fail-gap";
@@ -6030,7 +5915,9 @@ mod tests {
         let mut fast_row = Domain::new(fast);
         fast_row.interval_s = 60;
         model.domains.push(fast_row);
-        model.domains.push(Domain::new(slow));
+        let mut slow_row = Domain::new(slow);
+        slow_row.interval_s = 600;
+        model.domains.push(slow_row);
         install(model, profile);
         clear_failure(profile, fast);
         clear_failure(profile, slow);
@@ -6038,69 +5925,18 @@ mod tests {
         assert!(request_failure(profile, fast), "the first failure asks for a probe");
         assert_eq!(failure_count(profile, fast), 1, "the request is queued");
         assert!(
-            !request_failure(profile, fast),
-            "a second failure inside the row's 60 s gap is refused"
+            request_failure(profile, fast),
+            "a second failure is accepted immediately, with no time gate"
         );
-        assert_eq!(failure_count(profile, fast), 1, "one round per failure window");
-
-        // The row's own interval sets its gap: 90% of 600 s, so the 60 s floor
-        // that lets the other row through does not let this one.
-        seed_failure_clocks(profile, slow, now_ms().saturating_sub(60_000));
+        assert_eq!(failure_count(profile, fast), 1, "and coalesces into the queued request");
         assert!(
-            !request_failure(profile, slow),
-            "60 s is inside a 600 s row's gap"
+            request_failure(profile, slow),
+            "a 600 s row is accepted immediately too"
         );
-        seed_failure_clocks(profile, slow, now_ms().saturating_sub(min_gap_ms(600)));
-        assert!(request_failure(profile, slow), "at its own gap the row is accepted");
+        assert_eq!(failure_count(profile, slow), 1, "its request is queued");
 
         clear_failure(profile, fast);
         clear_failure(profile, slow);
-    }
-
-    /// The shared round clock belongs to one row of one profile. A round the engine
-    /// started under the group it has left says nothing about the group it switched
-    /// to: that row was never measured there, and refusing the failure of a flow
-    /// that just died on it latches the flow `GateRefused` — a label §19.3's sweep
-    /// is exempt from — with no measurement ever asked for.
-    #[test]
-    fn a_round_under_another_profile_does_not_throttle_the_same_domain() {
-        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = PROMPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let domain = "fail-gap-switch.example";
-        let (left, joined) = ("fail-gap-left", "fail-gap-joined");
-        let row = |name: &str| {
-            let mut model = Smart::default();
-            let mut entry = Domain::new(name);
-            entry.interval_s = 60;
-            model.domains.push(entry);
-            model
-        };
-
-        // The group the engine is leaving: a failure, and the round that answers it.
-        install(row(domain), left);
-        clear_failure(left, domain);
-        clear_failure(joined, domain);
-        assert!(request_failure(left, domain), "the row asked under its own profile");
-        note_round_start(left, domain, now_ms());
-        assert!(
-            !request_failure(left, domain),
-            "the same profile really is inside that round's gap"
-        );
-
-        // The group the engine owns now: same domain name, never measured there.
-        install(row(domain), joined);
-        assert!(
-            request_failure(joined, domain),
-            "a round under the old profile does not silence this row's failure"
-        );
-        assert_eq!(failure_count(joined, domain), 1, "its request is queued");
-        assert!(
-            !request_failure(joined, domain),
-            "and its own gap still bounds the next one"
-        );
-
-        clear_failure(left, domain);
-        clear_failure(joined, domain);
     }
 
     /// A row already on the tunnel is outside the retrans rule: its direct
@@ -6163,7 +5999,7 @@ mod tests {
         let in_flight: HashSet<String> = [name.to_string()].into_iter().collect();
         let mut slots = CONCURRENCY;
         assert!(
-            drain_failures(profile, &crate::routing_snapshot().smart, &in_flight, &mut slots, now_ms())
+            drain_failures(profile, &crate::routing_snapshot().smart, &in_flight, &mut slots)
                 .is_empty(),
             "the running round is this failure's answer"
         );
@@ -6175,14 +6011,14 @@ mod tests {
         requeue_failure(&failure_key(profile, name));
         let mut no_slots = 0usize;
         assert!(
-            drain_failures(profile, &crate::routing_snapshot().smart, &HashSet::new(), &mut no_slots, now_ms())
+            drain_failures(profile, &crate::routing_snapshot().smart, &HashSet::new(), &mut no_slots)
                 .is_empty()
         );
         assert_eq!(failure_count(profile, name), 1, "a full tick keeps it");
 
         let mut slots = CONCURRENCY;
         assert_eq!(
-            drain_failures(profile, &crate::routing_snapshot().smart, &HashSet::new(), &mut slots, now_ms()),
+            drain_failures(profile, &crate::routing_snapshot().smart, &HashSet::new(), &mut slots),
             vec![(name.to_string(), RoundOrigin::Retrans)],
             "the next free tick takes it"
         );
@@ -6207,7 +6043,7 @@ mod tests {
 
         let routing = crate::routing_snapshot();
         let mut slots = CONCURRENCY;
-        let drained = drain_failures(profile, &routing.smart, &HashSet::new(), &mut slots, now_ms());
+        let drained = drain_failures(profile, &routing.smart, &HashSet::new(), &mut slots);
         assert_eq!(
             drained,
             vec![(name.to_string(), RoundOrigin::Retrans)],
@@ -6231,16 +6067,10 @@ mod tests {
             "and the slot names the same round"
         );
 
-        // The control: the prompt, passive and timed channels carry Normal. A round
-        // any channel starts is also the answer to a failure that was waiting, so
-        // its queued request goes with it — one failure can never queue a second
-        // round behind a round that is already running.
-        requeue_failure(&failure_key(profile, name));
-        assert_eq!(failure_count(profile, name), 1, "a fresh failure waits for a round");
+        // The control: the prompt, passive and timed channels carry Normal.
         let (_spec, _jitter, normal) =
             imp::start_round(entry, &routing.smart, &routing, 2, now, RoundOrigin::Normal);
         assert_eq!(normal.expect("reopened round").origin, RoundOrigin::Normal);
-        assert_eq!(failure_count(profile, name), 0, "a round start clears the queued failure");
 
         round_outcomes()
             .lock()

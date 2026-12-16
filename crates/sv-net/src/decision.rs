@@ -427,12 +427,10 @@ pub(crate) fn note_passive(
 
 /// A live direct dial failed before any socket existed. This is stronger than a
 /// passive sample: the address the flow actually used is bad now. Quarantine that
-/// exact peer and ask for another round on the **failure** channel, so a burst of
-/// failed dials to a dead route cannot each start a probe: the request obeys the
-/// row's own minimum gap and merges with the round already running. The prompt
-/// channel stays reserved for a user config change, which has to be measured
-/// immediately. The failure round still has to verify a replacement before it
-/// commits, so a transient failure cannot silently move a row.
+/// exact peer and ask for another round on the **failure** channel. The prompt
+/// channel stays reserved for a user config change. The failure round still has
+/// to verify a replacement before it commits, so a transient failure cannot
+/// silently move a row.
 pub(crate) fn note_direct_dial_failure(
     passive_domain: Option<&str>,
     profile: &str,
@@ -1487,7 +1485,7 @@ mod tests {
     /// A dead direct dial is a failure, so it asks for a probe through the
     /// throttled failure channel and never through the prompt channel: the prompt
     /// channel exists for a user config change and must stay immediate. Two dials
-    /// to the same row inside its minimum gap still start only one round.
+    /// to the same row coalesce into one queued request, with no time gate.
     #[test]
     fn dial_failure_uses_failure_channel_not_prompt() {
         // The routing snapshot is process-wide and both probe channels are read
@@ -1526,7 +1524,7 @@ mod tests {
         assert_eq!(
             crate::probe::failure_count(profile, name),
             1,
-            "the second dial inside the row's gap is refused, so one failure still means one round"
+            "the second dial coalesces into the same queued request, so one failure still means one round"
         );
         assert_eq!(crate::probe::prompt_count(name), 0);
 
