@@ -4294,158 +4294,31 @@ async fn run_smart_pass(
     .await
 }
 
-/// What one §17 node pass decided.
+/// §17: a node breach only writes a 4 s ranking penalty. Retrans/other triggers
+/// close nothing and probe nothing; `NoResponse` closes the unhealthy flows in
+/// the node's scope directly, with no candidate measurement. Either way the
+/// flows waiting on the scope are released so the 90 s residency sweep cannot
+/// cancel them for a pending intent that is now answered.
 #[cfg(any(windows, target_os = "macos"))]
-#[derive(Debug)]
-enum NodePass {
-    /// A candidate answered the stalled flow's **own request**, the blamed node is
-    /// parked out of the order and the candidate is the head of it: `closed` of the
-    /// flows the scope names closed, on the `node:{node}` ladder.
-    Closed { candidate: String, closed: usize },
-    /// Entitled to close, inside the cooldown.
-    Cooldown { candidate: String },
-    /// No candidate validated, or the order check failed: nothing closed, and the
-    /// flows resting on the scope latch `NoAlternative`.
-    Unconfirmed { candidates: usize },
-}
-
-/// §17: the node pass, owned by the coordinator because the coordinator is the only
-/// place that holds the flow's identity. It validates **its own path**: it measures
-/// the candidates behind the blamed node with the stalled request, and it never
-/// consults the domain's round outcome — the round measures the head of the order,
-/// and the whole point of this pass is that the head is the node that stalled.
-///
-/// The coordinator is a serial consumer, so the pass is bounded rather than
-/// opportunistic: at most [`sv_net::probe::MAX_NODE_CANDIDATES`] candidates, each
-/// inside [`sv_net::probe::TUNNEL_PROBE_CAP_MS`], and a candidate is only started if
-/// the whole-pass budget [`sv_net::probe::NODE_PROBE_TOTAL_BUDGET_MS`] still has
-/// room for a full one — the second candidate of a failing pass therefore costs
-/// nothing instead of pushing the pass past its ceiling.
-///
-/// `park` penalises the blamed endpoint (`health::park`) and `order_ok` is the
-/// stale-order re-read; both are arguments so the pass can be decided without a live
-/// node or a TUN. The scheduled round never grows a forced-node parameter: this is
-/// the only place that names a candidate, and it does not touch the round's outcome
-/// or the selection rev.
-///
-/// It pools nothing, bumps no `selection_rev` and returns no §7 receipt. The flows
-/// it closes are the unhealthy ones inside its own `node:{node}` scope, and it
-/// remains the only closer of a stale **tunnel** flow (§10.2, owner rule 6).
-#[cfg(any(windows, target_os = "macos"))]
-async fn node_reset_pass<F>(
-    gate: &sv_net::watchdog::ResetGate,
+fn handle_node_intent(
     scope: &sv_net::watchdog::ResetScope,
-    blamed: &str,
-    candidates: Vec<String>,
-    total: Duration,
-    mut probe: impl FnMut(String) -> F,
-    order_ok: impl Fn(&str) -> bool,
-    park: impl Fn(&str),
-) -> NodePass
-where
-    F: std::future::Future<Output = sv_net::probe::TunnelVerdict>,
-{
-    use sv_net::watchdog::FlowLatch;
-    let started = Instant::now();
-    let mut tried = 0usize;
-    let mut validated: Option<String> = None;
-    for candidate in candidates.into_iter().take(sv_net::probe::MAX_NODE_CANDIDATES) {
-        // A candidate only starts if there is room to finish one: the ceiling is on
-        // the whole pass, not on the average candidate.
-        if total.saturating_sub(started.elapsed())
-            < Duration::from_millis(sv_net::probe::TUNNEL_PROBE_CAP_MS)
-        {
-            tracing::info!(
-                "watchdog: node {blamed}: no measurement budget left for {candidate}; pass stops"
-            );
-            break;
-        }
-        tried += 1;
-        let verdict = probe(candidate.clone()).await;
-        if verdict.validated() {
-            validated = Some(candidate);
-            break;
-        }
-    }
-    let Some(candidate) = validated else {
-        let latched = sv_net::watchdog::note_scope_outcome(scope, FlowLatch::NoAlternative, Instant::now());
-        tracing::info!(
-            "watchdog: node {blamed} stalled and {tried} candidate(s) proved nothing; no reset ({latched} flow(s) latched)"
-        );
-        return NodePass::Unconfirmed { candidates: tried };
+    trigger: sv_net::watchdog::NodeTrigger,
+) -> usize {
+    let sv_net::watchdog::ResetScope::Node { ref node, endpoint_fp, .. } = *scope else {
+        return 0;
     };
-    // The witness is believed only when the fix is observable: park the blamed
-    // endpoint, then require it **gone** from the order and the witness at its head.
-    // "Validated somewhere ahead" is not enough — the next flow dials the head.
-    park(blamed);
-    if !order_ok(&candidate) {
-        let latched = sv_net::watchdog::note_scope_outcome(scope, FlowLatch::NoAlternative, Instant::now());
-        tracing::info!(
-            "watchdog: node {candidate} answered, but the order did not move to it; no reset ({latched} flow(s) latched)"
-        );
-        return NodePass::Unconfirmed { candidates: tried };
-    }
-    match close_after_gate(gate, &reset_gate_key(scope), scope) {
-        None => {
-            sv_net::watchdog::note_scope_outcome(scope, FlowLatch::GateRefused, Instant::now());
-            NodePass::Cooldown { candidate }
-        }
-        Some(closed) => {
-            let latch = if closed > 0 { FlowLatch::Committed } else { FlowLatch::Normal };
-            sv_net::watchdog::note_scope_outcome(scope, latch, Instant::now());
-            NodePass::Closed { candidate, closed }
-        }
-    }
-}
-
-/// The node pass wired to the live process: the candidates are the group's own dial
-/// order behind the blamed node, and each measurement is the stalled identity's
-/// request through that node (§16's probe, forced).
-#[cfg(any(windows, target_os = "macos"))]
-async fn run_node_pass(
-    gate: &sv_net::watchdog::ResetGate,
-    scope: &sv_net::watchdog::ResetScope,
-    identity: &sv_net::watchdog::ProbeIdentity,
-) -> NodePass {
-    let sv_net::watchdog::ResetScope::Node { ref node, .. } = *scope else {
-        unreachable!("only a node intent reaches the node pass");
+    sv_net::health::apply_penalty(node, endpoint_fp, sv_net::health::PENALTY_MS);
+    let closed = if trigger == sv_net::watchdog::NodeTrigger::NoResponse {
+        sv_net::watchdog::cancel_unhealthy_scope(scope, sv_net::watchdog::RESET_CAP)
+    } else {
+        0
     };
-    let Some(group) = identity.group else {
-        // §17's candidates come from the flow's own group, so a flow registered with
-        // no group has no order to look behind and nothing to measure. That is a
-        // verdict, not a skipped pass: the flow that asked has to be told, or it
-        // would sit `ProbePending` for the full 90 s and then be swept as though a
-        // round had simply been slow.
-        //
-        // It is a verdict for **that flow alone**. A node scope with no domain of
-        // its own wildcard-matches every flow on the endpoint, and a neighbour that
-        // does carry a group has its own pass and its own candidates to measure;
-        // labelling the scope here would answer their intent with this flow's dead
-        // end and take their measurement away. `identity.id` is the flow that
-        // emitted this intent (§13), so the latch goes to it and nobody else.
-        let latched = sv_net::watchdog::note_flow_outcome(
-            identity.id,
-            sv_net::watchdog::FlowLatch::NoAlternative,
-            Instant::now(),
-        );
-        tracing::info!(
-            "watchdog: node {node} stalled, but the flow carries no group; no node pass ({})",
-            if latched { "flow latched no-alternative" } else { "its flow is already gone" }
-        );
-        return NodePass::Unconfirmed { candidates: 0 };
-    };
-    let candidates = sv_net::probe::node_candidates(group, node);
-    node_reset_pass(
-        gate,
-        scope,
-        node,
-        candidates,
-        Duration::from_millis(sv_net::probe::NODE_PROBE_TOTAL_BUDGET_MS),
-        |candidate| sv_net::probe::node_probe(identity.clone(), candidate),
-        |candidate| sv_net::probe::node_order_fixed(group, candidate, node),
-        |blamed| sv_net::health::park(blamed),
-    )
-    .await
+    sv_net::watchdog::note_scope_outcome(scope, sv_net::watchdog::FlowLatch::Normal, Instant::now());
+    tracing::info!(
+        "watchdog: node {node} {trigger:?}: penalised {} ms; closed {closed} flow(s); no probe",
+        sv_net::health::PENALTY_MS
+    );
+    closed
 }
 
 /// §18: a target-only stall is reported and latched, never probed and never closed.
@@ -4544,8 +4417,8 @@ async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog:
 /// cancel → `commit`, inside [`close_after_gate`]. The verification is never "the
 /// situation started looking different": a smart scope requires the round's published
 /// commit to still be the live selection ([`smart_reset_pass`], §15.4); a node scope
-/// requires a candidate that answered *this* flow's request and ended up at the head
-/// of the re-read order ([`node_reset_pass`], §17). A pass that finds nothing closes
+/// only penalises the node and, on `NoResponse`, closes its unhealthy flows
+/// ([`handle_node_intent`], §17). A pass that finds nothing closes
 /// nothing, spends no cooldown, leaves the pin and hosts record untouched, and labels
 /// the flows it waited on — which is what stops the same flow probing again (§14.5).
 ///
@@ -4560,14 +4433,11 @@ async fn reset_coordinator(mut rx: tokio::sync::mpsc::Receiver<sv_net::watchdog:
 #[cfg(any(windows, target_os = "macos"))]
 async fn run_reset_pass(gate: &sv_net::watchdog::ResetGate, intent: sv_net::watchdog::ResetIntent) {
     match intent {
-        sv_net::watchdog::ResetIntent::Node(scope, _, identity) => {
+        sv_net::watchdog::ResetIntent::Node(scope, trigger, identity) => {
             if abandon_if_identity_moved(&identity) {
                 return;
             }
-            // The node name, not its fingerprint: the fingerprint moves when
-            // the node's address does, and the cooldown exists to bound how
-            // often one node may be reset.
-            log_node_pass(&scope, run_node_pass(gate, &scope, &identity).await);
+            handle_node_intent(&scope, trigger);
         }
         sv_net::watchdog::ResetIntent::Smart(scope, identity) => {
             if abandon_if_identity_moved(&identity) {
@@ -4722,7 +4592,7 @@ async fn run_no_response_pass(
 ) {
     match scope {
         sv_net::watchdog::ResetScope::Node { .. } => {
-            log_node_pass(scope, run_node_pass(gate, scope, identity).await)
+            handle_node_intent(scope, sv_net::watchdog::NodeTrigger::NoResponse);
         }
         sv_net::watchdog::ResetScope::Smart { .. } => {
             let pass = run_smart_pass(gate, scope, identity, || reprobe_scope(scope, peer)).await;
@@ -4952,24 +4822,6 @@ fn log_smart_pass(scope: &sv_net::watchdog::ResetScope, pass: SmartPass) {
         ),
         SmartPass::Stale => tracing::info!(
             "watchdog: smart {domain}: the round's commit is no longer the live selection; nothing closed"
-        ),
-    }
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-fn log_node_pass(scope: &sv_net::watchdog::ResetScope, pass: NodePass) {
-    let sv_net::watchdog::ResetScope::Node { node, .. } = scope else {
-        return;
-    };
-    match pass {
-        NodePass::Closed { candidate, closed } => tracing::info!(
-            "watchdog: node {node}: closed {closed} stalled flow(s); {candidate} answers this flow's request and heads the order"
-        ),
-        NodePass::Cooldown { candidate } => tracing::info!(
-            "watchdog: node {node} confirmed by {candidate}, but its reset is still inside the cooldown"
-        ),
-        NodePass::Unconfirmed { candidates } => tracing::info!(
-            "watchdog: node {node}: {candidates} candidate(s) measured, nothing confirmed; the stalled flows stay open to their own timeout"
         ),
     }
 }
@@ -9586,65 +9438,40 @@ mod tests {
         assert!(gate.ready(&key, Instant::now() + Duration::from_secs(60)), "and it is the normal ladder");
     }
 
-    /// §17: the candidates come from the flow's **own** group. A flow registered with
-    /// no group has no order to look behind, and that is a verdict, not a skipped
-    /// pass — leaving its flow `ProbePending` would cost the full 90 s before §19.3
-    /// could sweep a flow that will never be answered. The verdict belongs to that
-    /// flow alone: a node scope with no domain names every flow on the endpoint, and
-    /// a neighbour that does have a group still has its own measurement to run.
-    #[cfg(windows)]
+    /// §17: a retrans/other node breach only writes the 4 s ranking penalty — it
+    /// does not park the node, probe a candidate, or close the stalled flow.
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
-    async fn a_node_flow_with_no_group_latches_itself_instead_of_resting() {
-        use sv_net::watchdog::{register_flow, FlowLatch, FlowMeta, ResetGate, ResetScope, Trigger};
-        let peer: std::net::SocketAddr = "203.0.113.41:443".parse().unwrap();
-        let scope = ResetScope::Node {
-            node: "nogroup.example".into(), endpoint_fp: 4_401, peer, domain: None, state: None,
+    async fn node_retrans_intent_penalises_without_probing_or_closing() {
+        sv_net::health::reset("np-retrans");
+        let scope = sv_net::watchdog::ResetScope::Node {
+            node: "np-retrans".into(),
+            endpoint_fp: 0,
+            peer: "203.0.113.1:443".parse().unwrap(),
+            domain: None,
+            state: None,
         };
-        let meta = |fp: u64, domain: Option<&str>, group: Option<u32>| FlowMeta {
-            id: 0, key: format!("{fp}"), domain: domain.map(str::to_string), state: None,
-            profile: "A".into(), route: None,
-            node: Some("nogroup.example".into()), endpoint_fp: fp, peer: Some(peer),
-            target: peer, via: "node",
-            identity: sv_net::watchdog::ProbeIdentity {
-                group,
-                ..sv_net::watchdog::ProbeIdentity::unmanaged(
-                    "A",
-                    peer,
-                    Some("nogroup.example".into()),
-                    fp,
-                )
-            },
-        };
-        let (_guard_stalled, stalled) = register_flow(meta(4_401, None, None));
-        let (_guard_other, elsewhere) = register_flow(meta(4_402, None, None));
-        // The neighbour shares the node, the endpoint fingerprint and the peer, so
-        // this scope wildcard-matches it — but its identity carries a group, so a
-        // node pass of its own can measure the candidates behind the blamed node.
-        let (_guard_neighbour, neighbour) =
-            register_flow(meta(4_401, Some("nogroup-neighbour.example"), Some(3)));
-        for ctl in [&stalled, &elsewhere, &neighbour] {
-            ctl.mark_breach(Trigger::NoResponse);
-            assert!(ctl.arm_probe(Instant::now()), "all three reported the stall and are waiting on it");
-        }
+        handle_node_intent(&scope, sv_net::watchdog::NodeTrigger::Retrans);
+        let h = sv_net::health::get("np-retrans").expect("penalty written");
+        assert_eq!(h.penalty_ms, Some(4000));
+        assert!(h.parked_at.is_none());
+    }
 
-        let identity = stalled.meta.identity.clone();
-        assert_eq!(identity.group, None, "the flow carries no policy group");
-        let gate = ResetGate::default();
-        let pass = run_node_pass(&gate, &scope, &identity).await;
-        assert!(matches!(pass, NodePass::Unconfirmed { candidates: 0 }), "{pass:?}");
-        assert_eq!(stalled.grace().latch, FlowLatch::NoAlternative, "no order exists for this flow, so the refusal is its verdict");
-        assert!(!stalled.arm_probe(Instant::now()), "and it never asks again");
-        assert_eq!(elsewhere.grace().latch, FlowLatch::ProbePending, "another endpoint is another scope");
-        assert_eq!(
-            neighbour.grace().latch,
-            FlowLatch::ProbePending,
-            "a flow that does have a group is not this flow's verdict: its own pass measures its own candidates"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), stalled.cancelled()).await.is_err(),
-            "the flow is labelled, not closed: nothing was measured"
-        );
-        assert!(gate.ready(&reset_gate_key(&scope), Instant::now()), "and no ladder step is spent");
+    /// §17: a `NoResponse` node breach writes the same penalty and closes the
+    /// unhealthy flows in the node's scope directly, with no probe.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn node_no_response_penalises_and_closes_without_probe() {
+        sv_net::health::reset("np-noresp");
+        let scope = sv_net::watchdog::ResetScope::Node {
+            node: "np-noresp".into(),
+            endpoint_fp: 0,
+            peer: "203.0.113.2:443".parse().unwrap(),
+            domain: None,
+            state: None,
+        };
+        handle_node_intent(&scope, sv_net::watchdog::NodeTrigger::NoResponse);
+        assert_eq!(sv_net::health::get("np-noresp").unwrap().penalty_ms, Some(4000));
     }
 
     /// The target arm runs no probe and verifies nothing, so the cooldown is the only
