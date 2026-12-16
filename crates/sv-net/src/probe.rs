@@ -1974,7 +1974,9 @@ pub enum TunnelVerdict {
     /// for the probe that measured that route (§16). A §17 candidate is measured
     /// behind the blamed head and is validated here on its own answer — the pass's
     /// post-park [`node_order_fixed`] is what has to make it the head before the
-    /// switch. The only verdict that may move a row to stage three.
+    /// switch. The only verdict that validates the tunnel leg and names the
+    /// group and node; a direct failure with a tunnel exit commits stage three
+    /// without waiting for it (§3.3).
     Validated {
         group: u32,
         node: String,
@@ -3509,9 +3511,9 @@ mod imp {
     /// §16: measure the tunnel this round could switch the row to, **on the
     /// target's own request** — the same HTTP/TLS method the direct families were
     /// measured with, not a bare connect. The verdict is what §15's pass acts on
-    /// and what [`sv_smart::classify`] votes from (§3.3), so the switch to stage
-    /// three is a measured alternative rather than the place a direct failure
-    /// falls to.
+    /// and what [`sv_smart::classify`] votes from (§3.3); a direct failure with a
+    /// tunnel exit commits stage three without waiting for this measurement
+    /// (§3.3).
     ///
     /// The legs, each inside the one above it (§25, §3.1): the exempt-address
     /// check off the runtime ([`NODE_ADDR_CHECK_MS`] outer, with a smaller inner
@@ -10542,12 +10544,13 @@ mod tests {
         identity
     }
 
-    /// §3.3's narrowing: only a validated verdict is a vote. "Nothing to measure"
-    /// and "could not be trusted" both reach the model as no vote, and a measured
-    /// failure as a failure — never as the silent `Tunnel` a direct failure used to
-    /// fall through to.
+    /// §3.3's narrowing at the model boundary: a `Validated` verdict is a
+    /// validated vote, a measured failure is a failure, and "nothing to measure"
+    /// / "could not be trusted" are both no vote. The direct-failure fallback no
+    /// longer gates the switch to `Tunnel` on this sample (§3.3), but the
+    /// four-value shadow still reaches the probe display.
     #[test]
-    fn only_a_validated_tunnel_verdict_votes() {
+    fn tunnel_verdict_narrows_to_the_model_sample() {
         assert_eq!(
             TunnelVerdict::Validated {
                 group: 3,

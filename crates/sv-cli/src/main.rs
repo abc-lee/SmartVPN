@@ -9320,28 +9320,12 @@ mod tests {
         assert!(!tunnel_outcome_ok(None, None), "no outcome is never a Tunnel answer");
         assert!(!tunnel_outcome_ok(Some("blamed"), Some(&Outcome::Alternative { route: tunnel })));
 
-        // A node-origin flow still goes through §17's order check: the validated
-        // node must be the head and the blamed node gone from the order.
-        let prev = sv_net::live_nodes();
-        let head = sv_model::Node::new(
-            0,
-            "t3-order-head".into(),
-            "203.0.113.201".into(),
-            443,
-            "p".into(),
-            "s".into(),
-            true,
-        );
-        sv_net::set_live_nodes(vec![head]);
-        let fixed = Outcome::Tunnel { group: 0, node: "t3-order-head".into(), route: tunnel };
-        let not_head = Outcome::Tunnel { group: 0, node: "t3-order-other".into(), route: tunnel };
-        let order_fixed = tunnel_outcome_ok(Some("t3-order-blamed"), Some(&fixed));
-        let order_not_fixed = tunnel_outcome_ok(Some("t3-order-blamed"), Some(&not_head));
-        let blamed_still_head = tunnel_outcome_ok(Some("t3-order-head"), Some(&fixed));
-        sv_net::set_live_nodes(prev);
-        assert!(order_fixed, "the witness at the head accepts the Tunnel answer");
-        assert!(!order_not_fixed, "a node that is not the validated head fails the order check");
-        assert!(!blamed_still_head, "the blamed node must be gone from the order entirely");
+        // The node-origin `Tunnel` path goes through §17's order check against
+        // the process-global live node list; its order rule is covered by the
+        // pure `node_order_fixed_from` tests in `sv-net` (`the_node_pass_needs_
+        // the_witness_at_the_head_and_the_blamed_node_gone` and
+        // `the_head_rule_gates_the_scheduled_probe_and_not_the_pass_candidate`).
+        // Mutating the global live list here would race the node-health tests.
     }
 
     #[cfg(windows)]
