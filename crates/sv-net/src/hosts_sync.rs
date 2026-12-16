@@ -1656,6 +1656,11 @@ mod tests {
     #[cfg(all(debug_assertions, windows))]
     #[test]
     fn a_held_gate_returns_busy_instead_of_parking_forever() {
+        // `sync_now` is not a pure read: the busy return still goes through the
+        // retry scheduler and the call counters the serialized tests assert on,
+        // so this one runs alone, on the same lock order they use.
+        let _state = crate::TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = Serial::new("held-gate", "127.0.0.1 localhost\n");
         let guard = gate().lock().unwrap_or_else(|e| e.into_inner());
         let outcome = sync_now();
         assert!(!outcome.applied);

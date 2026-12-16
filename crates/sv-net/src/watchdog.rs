@@ -5292,23 +5292,37 @@ mod tests {
             Arc::new(LiveBytes::default()), &mut w, control.clone(), None,
         );
         tokio::pin!(copy);
-        macro_rules! step {
-            ($ms:expr) => {
-                tokio::select! {
-                    r = &mut copy => panic!("neither tick may end the copy: {r:?}"),
-                    _ = tokio::time::sleep(Duration::from_millis($ms)) => {}
+        // The copy's tick is a wall-clock 1 s interval, so the waits are closed
+        // on the sample count rather than on a fixed sleep with a few hundred ms
+        // of margin against it: under a loaded test box that margin is what makes
+        // the assertion flaky, not the verdict.
+        let deadline = tokio::time::sleep(Duration::from_secs(20));
+        tokio::pin!(deadline);
+        macro_rules! await_sample {
+            ($want:expr) => {
+                while source.calls() < $want {
+                    tokio::select! {
+                        r = &mut copy => panic!("neither tick may end the copy: {r:?}"),
+                        _ = &mut deadline => panic!(
+                            "sample #{} never arrived, got {}",
+                            $want,
+                            source.calls(),
+                        ),
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
                 }
             };
         }
         // Tick 0 cannot read TCP_INFO: B's byte-only fallback is the verdict there.
-        step!(600);
+        await_sample!(1);
         assert_eq!(control.last_trigger(), Some(Trigger::NoResponse), "the unreadable tick did blame B");
         assert_eq!(control.current(), Some(Trigger::NoResponse), "and it is the breach of that tick");
         // Tick 1 read a growing counter, and its `RetransDetected` ends the stale
         // breach. The bug kept `NoResponse` — from a pre-sample check against the
-        // previous tick's `last_sample_ok` — current instead.
-        step!(1_000);
-        assert!(source.calls() >= 2, "expected the readable growth tick, got {}", source.calls());
+        // previous tick's `last_sample_ok` — current instead. The sample that
+        // raised it is what the wait returns on, and the breach is recorded in
+        // the same tick body before the loop yields again.
+        await_sample!(2);
         assert_eq!(
             control.current(),
             Some(Trigger::RetransDetected),
