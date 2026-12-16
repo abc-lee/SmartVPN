@@ -87,12 +87,10 @@ fn classify_uses_only_selected_families() {
 
 // ---- §3.3: the tunnel is evidence, not the default fallback (Task 13) ----
 
-/// §3.3 with §16 and §24 test 10: every selected direct family failed **and** the
-/// same round measured the tunnel and got an answer. That pair, and nothing
-/// shorter, is what commits `Tunnel`: the switch is a validated alternative, not
-/// the place a direct failure falls to.
+/// §3.3 with §16 and §24 test 10: every selected direct family failed and the
+/// same round validated the tunnel. That pair still commits `Tunnel`.
 #[test]
-fn a_direct_failure_reaches_the_tunnel_only_through_a_validated_tunnel() {
+fn a_direct_failure_with_a_validated_tunnel_reaches_the_tunnel() {
     let exits = Exits::new(vec![Family::V4, Family::V6], true);
     assert_eq!(
         classify(&exits, Sample::Failed, Sample::Failed, TunnelSample::Validated),
@@ -110,12 +108,11 @@ fn a_direct_failure_reaches_the_tunnel_only_through_a_validated_tunnel() {
     );
 }
 
-/// §3.3 with §16 and §24 tests 8 and 36: a direct failure on its own is not a
-/// reason to move to stage three. No measurement, a measured failure, and an
-/// untrustworthy measurement all keep the row where it is — state, pin, and the
-/// hosts record derived from the pin.
+/// A direct failure with a tunnel exit moves to stage three even when the
+/// tunnel leg was not validated: the leg no longer vetoes the switch. The row
+/// still keeps its direct route when the tunnel exit is not allowed.
 #[test]
-fn an_unvalidated_tunnel_never_votes_for_stage_three() {
+fn an_unvalidated_tunnel_leg_does_not_block_stage_three() {
     let exits = Exits::new(vec![Family::V4, Family::V6], true);
     for tunnel in [
         TunnelSample::NotMeasured,
@@ -124,14 +121,13 @@ fn an_unvalidated_tunnel_never_votes_for_stage_three() {
     ] {
         assert_eq!(
             classify(&exits, Sample::Failed, Sample::Failed, tunnel),
-            None,
-            "{tunnel:?} is not evidence that the tunnel works"
+            Some(State::Tunnel),
+            "{tunnel:?} must not veto the switch when the tunnel exit is allowed"
         );
     }
 
     // A row with no tunnel exit still answers the direct failure with "direct, no
-    // family choice" (§24 test 8): there is nothing to switch to, so the absence
-    // of a tunnel vote is not a reason to say nothing either.
+    // family choice" (§24 test 8): there is nothing to switch to.
     assert_eq!(
         classify(
             &Exits::new(vec![Family::V4], false),
@@ -156,11 +152,38 @@ fn an_unvalidated_tunnel_never_votes_for_stage_three() {
     });
     assert_eq!(
         row.apply(Sample::Failed, Sample::Failed, TunnelSample::Failed, 0),
-        None,
-        "test 36: the round must not commit a Tunnel it never validated"
+        Some(State::Tunnel),
+        "a direct failure with an allowed tunnel commits Tunnel regardless of the leg"
     );
-    assert_eq!(row.state, State::ForceV4, "the row keeps the route it has");
-    assert!(row.pin.is_some(), "and the address behind that route survives");
+    assert_eq!(row.state, State::Tunnel);
+    assert!(row.pin.is_none(), "the stale direct pin is dropped on the switch");
+}
+
+#[test]
+fn direct_failure_with_tunnel_exit_switches_to_tunnel_without_validated_leg() {
+    let exits = Exits::new(vec![Family::V4], true);
+    for leg in [
+        TunnelSample::NotMeasured,
+        TunnelSample::Failed,
+        TunnelSample::Inconclusive,
+        TunnelSample::Validated,
+    ] {
+        assert_eq!(
+            classify(&exits, Sample::Failed, Sample::NotMeasured, leg),
+            Some(State::Tunnel),
+            "direct failure + tunnel exit must switch regardless of tunnel leg: {leg:?}"
+        );
+    }
+    let no_tunnel = Exits::new(vec![Family::V4], false);
+    assert_eq!(
+        classify(&no_tunnel, Sample::Failed, Sample::NotMeasured, TunnelSample::NotMeasured),
+        Some(State::Free)
+    );
+    // Inconclusive from a non-resolution source still casts no vote.
+    assert_eq!(
+        classify(&exits, Sample::Inconclusive, Sample::NotMeasured, TunnelSample::Validated),
+        None
+    );
 }
 
 #[test]
