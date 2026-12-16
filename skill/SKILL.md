@@ -2,7 +2,7 @@
 name: smartvpn
 description: Use when the SmartVPN engine is running and (a) the user asks why a site/app is slow or blocked, which node is in use, what connections exist, which policy group is active, wants per-app/per-domain routing changes, or needs temporary access for one domain (开启临时访问权限（Agent Tick）), or (b) the agent's own network operation fails (git push/fetch, curl, package install, browser/API timeout, TLS reset) — inspect the engine before blaming the upstream network.
 metadata:
-  version: "0.6.26"
+  version: "0.6.28"
   draft: true
 ---
 
@@ -30,8 +30,8 @@ A flow is decided when it starts and keeps that path until it ends or is
 reaped. The engine does **not** rewrite packets mid-flow and is not a
 millisecond packet-level router. Recovery is deliberate and takes time:
 
-- a probe method has a 4 s budget; a failed live flow quarantines its address
-  and opens a prompt round;
+- a probe method has a 4 s budget; a failed live flow quarantines its address;
+  a retransmit on a monitored-domain direct flow triggers one path probe;
 - the recovery pass waits up to `PROBE_PASS_BUDGET_MS` = 19.25 s for that
   round's verified answer before moving anything;
 - a superseded direct flow is closed only after **20 s of silence** by the 1 s
@@ -244,13 +244,16 @@ Facts that explain most user questions:
   checks the live node list before dialling: no subscription nodes, a group index
   that does not exist, or an empty dial order for that group (every node parked,
   or its `members`/`only` match no subscription node — parked is the only state
-  the order drops) sends the flow out **directly**. The trace gains
+  the order drops, so slow/dead/unverified/penalized are still dialable, with
+  penalized last) sends the flow out **directly**. The trace gains
   `选定的组没有可拨节点 → 直连` and the flow is counted as direct, not tunnel
   (`crates/sv-net/src/relay.rs:4098-4141`, `crates/sv-net/src/select.rs:410-423`).
 - **Selection ranks by the full request time.** One round runs the row's
   configured TLS/HTTP method on **every** address the resolvers returned, for
   every selected family, concurrently, and waits for all of them before it
-  chooses: the lowest `method_ms` wins, the TCP connect time (`tcp_ms`) breaks a
+  chooses: the HTTP method reads the **complete response body** (Content-Length,
+  chunked terminator or EOF; 5xx fails) so `method_ms` is the full request
+  time; the lowest `method_ms` wins, the TCP connect time (`tcp_ms`) breaks a
   tie, then the stable family order decides (`free_pick`,
   `crates/sv-net/src/probe.rs`; the hosts block sorts by the same two numbers).
   `tcp_ms` is a tie-break and a diagnostic — it never gates a candidate and
@@ -280,7 +283,8 @@ Facts that explain most user questions:
   (`diagnostics.superseded_pool` / `diagnostics.reaper`).
 - **A recovery pass probes first, then commits, then closes.** A live flow's
   failure quarantines the address it used and opens a round on the prompt
-  channel; the pass then waits for **that round's published answer**
+  channel (the retransmit rule requests its probe through the failure channel,
+  with no time throttle); the pass then waits for **that round's published answer**
   (`PROBE_PASS_BUDGET_MS` = 19.25 s, `crates/sv-net/src/probe.rs`) and confirms
   it against the installed row before acting (`probe::round_commit` — the
   answer's rev, the route it named and the live row have to agree). Only then
@@ -303,18 +307,34 @@ Facts that explain most user questions:
   nothing and charges nothing — the flows waiting on it go back to their
   pre-emit latch. A new direct choice updates new connections while existing
   tunnel connections continue for as long as their tunnel keeps working.
-- **A real flow's failure quarantines the address it used.** The next round
-  excludes that address and measures the rest of the resolved set; publishing an
-  alternative address clears the verdict, and the quarantine lifts on its own
-  after `QUARANTINE_TTL_MS` = 10 minutes so an address is never banned for a bad
-  moment (`crates/sv-net/src/probe.rs`). Quarantine records the row's pin and
-  the actual peer of the failed flow, so a healthy IPv4 pin cannot mask a broken
-  IPv6 connection.
+- **A real flow's failure quarantines the address it used.** The quarantine
+  lasts `QUARANTINE_TTL_MS` = 15 minutes and is FIFO: a quarantined address is
+  never a probe candidate. When every resolved address is quarantined, only the
+  earliest-quarantined one is released as the single candidate (success clears
+  it, failure restamps it to the back); a row with the tunnel selected goes to
+  the tunnel instead of dialing a quarantined address. A quarantined address is
+  never published as the row's pin/hosts entry, and a success on another address
+  does not clear other addresses' quarantine. Quarantine records the row's pin
+  and the actual peer of the failed flow, so a healthy IPv4 pin cannot mask a
+  broken IPv6 connection. When a post-switch 20 s window ends with no new
+  retransmit, the episode's quarantined address is released again.
+- **Retransmit rule (monitored-domain direct flows).** `TcpSample.bytes_retrans`
+  is cumulative per socket; when it grows over the previous 1 s sample, the flow
+  is judged faulty immediately (no time gate) and a path probe is requested
+  (`request_failure`; no interval throttle). Before probing, the flow's IP is
+  checked against the row's selected pin: an address that is not selected and
+  not in the tunnel is closed immediately. After a verified switch the affected
+  old-route direct flows are observed for 20 s; if `bytes_retrans` grows past
+  the pre-probe baseline the flow is cancelled immediately (`retrans-loss`), if
+  not the flow is kept. No new path → the flow keeps its route. A row in
+  `tunnel` state stops this rule; its 60 s direct re-test is unchanged. Node /
+  `IpDirect` / target-only flows keep the previous criteria. `NoResponse` 60 s
+  stays only as the unreadable-TCP_INFO fallback for smart-direct flows.
 - **The half-dead detector closes a stuck direct flow.** Cumulative retransmitted
   bytes ≥ `RETRANS_STALL_BYTES` (1024) while no upstream application payload
-  arrives for `NO_PROGRESS` (60 s) closes the flow, quarantines its pin and
-  prompts a fresh round; the retransmit total may already be flat, the missing
-  upstream payload is what makes it a stall. The RTT line a smart-direct flow is
+  arrives for `NO_PROGRESS` (60 s) closes the flow and quarantines its pin; the
+  retransmit total may already be flat, the missing upstream payload is what
+  makes it a stall. The RTT line a smart-direct flow is
   judged against is that row's own `thresholds.slow_ms`, floored at
   `IP_ONLY_RTT_MS` (300 ms) — the same configured number that labels a probe
   sample `Slow`, so a flow is never suspect by one rule and acceptable by
@@ -331,11 +351,32 @@ Facts that explain most user questions:
   fixes the **application's** lookup; the engine probes with the configured
   resolvers, so a polluted resolver can still pin a bad IP.
 - A pinned address has no port: the URL port only affects probing, not routing.
-- Node selection is derived, never remembered: `selected` = first usable row
-  (state `alive`, latency ≤ the group's `max_ms`). A node slower than `max_ms`
-  is `slow`: never selected, but it sorts **right after the alive block** —
-  ahead of unverified/dead/parked — and is the dial fallback (`next_to_try`)
-  when nothing is selected (`crates/sv-net/src/select.rs:68-76,283-315`).
+- Node selection is derived, never remembered: `rank()` orders nodes by tier
+  `Alive < Slow < Unverified < Dead < Penalized < Parked` (the Alive and
+  Penalized tiers use the group's Cost/Latency/Config order; the lower tiers
+  keep prefer/config order), and `selected` is the **first non-Parked row** —
+  whatever its color (Alive/Slow/Unverified/Dead/Penalized). `RankRow.usable`
+  still means Alive only (the panel's red/green dot); `flow_order` drops only
+  Parked and keeps that same order; `next_to_try` is unused (always `null`)
+  (`crates/sv-net/src/select.rs`, `crates/sv-net/src/health.rs`).
+- **Node health: one 10-minute automatic probe; a failure writes a 4 s penalty.**
+  The only automatic node-side probe is a full round every
+  `NODE_PROBE_INTERVAL_S` = 600 s with `force=true` over every node name, so
+  Parked and Penalized nodes are measured too. A node's tunnel flow that stalls
+  on retransmission (`RetransStall`) or gets no reply for 60 s (`NoResponse`)
+  never triggers a probe: it writes a persistent 4 s latency penalty
+  (`PENALTY_MS` = 4000, state `Penalized`, sorted last before Parked) so new
+  flows take the next row. `NoResponse` also closes the affected old flows
+  immediately; `InFlightStall`/`RttSustained` write nothing and close nothing.
+  Only a probe result clears the penalty: success clears it and `parked_at`
+  (out of the Parked pool); failure clears it, records the failure and writes
+  `parked_at` (the node enters Parked and new flows skip it until the next
+  10-minute probe succeeds). A real-traffic success (`note_ok` /
+  `Health::succeed`) never clears a penalty or `parked_at`. There is no cooldown
+  204 re-probe loop, no trouble watcher, and no failure-triggered candidate/node
+  probe; explicit probe triggers (the startup/refresh full round, the panel's
+  probe window, and `POST /api/probe`) still exist, and `names` in
+  `POST /api/probe` forces a measurement including Parked nodes.
 - **Rounds are driven by the row's own clock and by real failures.** Each row is
   re-measured on its `interval_s` (≥ 60 s, default 600). A row parked in
   `tunnel` that still has probeable families re-tests the direct path every
@@ -528,11 +569,16 @@ processes, not rows.
 — **`phase` is at the root, not per group** (`crates/sv-net/src/select.rs:487-494`).
 Each group: `{id, index, order, max_ms, basis(none|partial|measured), selected,
 next_to_try, reason, rows[]}`; each row
-`{name, state, usable, latency_ms, multiplier, rank, reason}`. `selected` is a name or
-`null`. Order is the group's mode key: `cost` = (multiplier, latency), so a
+`{name, state, usable, latency_ms, multiplier, rank, reason}`. `state` is one of
+`alive`/`slow`/`unverified`/`dead`/`penalized`/`parked`; `usable` is still true
+only for `alive` (the panel's red/green dot). `selected` is the name of the first
+non-`parked` row, or `null` only when the group has no rows or every row is
+parked; `next_to_try` is always `null`. Order is tier first
+(`Alive < Slow < Unverified < Dead < Penalized < Parked`); inside the Alive and
+Penalized tiers it is the group's mode key: `cost` = (multiplier, latency), so a
 3x node with lower latency still ranks behind a 2x node. A group's `reason` is
 non-null **only when it has no rows at all** (`select.rs:327-335`); otherwise
-explain a null `selected` from root `phase`, `basis`, and `next_to_try`.
+explain a null `selected` from root `phase` and `basis` (all rows parked).
 
 `/api/nodes` (GET, array): `{name, server, port, multiplier, state, latency_ms,
 groups:[{id,state,usable}]}` (`select.rs:425-446`, route `crates/sv-control/src/lib.rs:183`).
@@ -577,13 +623,13 @@ themselves.
 | Symptom | First call | What to look for |
 | --- | --- | --- |
 | "VPN not working" | `/api/state` | `tun=false` + `tun_note` says why; `ipv6.up`; `next_refresh_s` |
-| "Wrong/current node" | `/api/selection` | `selected`; compare with `rows[0]`; `state`, `usable`, `reason` |
+| "Wrong/current node" | `/api/selection` | `selected` (first non-`parked` row, normally `rows[0]`); `state` (incl. `penalized`/`parked`), `usable`, `reason` |
 | "Slow site" | `/api/smart` + `/api/connections` | entry `exits`/`state`, the probe **method** actually configured (`tls` vs a `http` request), `probe.v4/v6` (`sample`, `method_ms`, `tcp_ms`, `addr` — the cache can predate the current exits or profile, so check `probe.at_ms` first), `thresholds.slow_ms`, `next_check_at`; the user's real path from `connections.dial_ms`/`ttfb_ms`/`rtt_ms`/`retrans` and the traces; `hosts.error/pending`. A `slow` sample with `ok:true` is a working path that still carries the traffic — say the request time, then name the alternative the next round published |
 | "I configured that domain, why is nothing pinned" | `GET /api/smart` | `group`/`live`: the domain may live in another group's profile — `GET /api/smart?group=X` for that inactive group answers `live:false` with no probes. A tunnel-only row, or a row currently in `tunnel` state, also never writes a pin: stage 3 owns its exit |
-| "Domain is `tunnel` but flows still go direct" | `/api/runtime` + `/api/selection` | the trace's stage-3 line and `选定的组没有可拨节点 → 直连`: no subscription nodes, a `tunnel N` index with no such group, every node in that group parked, or its `members`/`only` match no subscription node — the dial order drops only parked nodes, so slow/dead/unverified are still dialable; `selected`/`phase`/`basis` say why |
+| "Domain is `tunnel` but flows still go direct" | `/api/runtime` + `/api/selection` | the trace's stage-3 line and `选定的组没有可拨节点 → 直连`: no subscription nodes, a `tunnel N` index with no such group, every node in that group parked, or its `members`/`only` match no subscription node — the dial order drops only parked nodes, so slow/dead/unverified/penalized are still dialable (penalized last); `selected` is the first non-parked row; `phase`/`basis` say why |
 | "Where is traffic going" | `/api/connections` | `process`, `name`, `via` (`direct`/`node`/`reject` **or absent = unknown**), `io` |
 | "Which rule caught it" | `/api/runtime` | `traces[].steps`, `decision`, `refs` |
-| "A flow looks dead and nothing closes it" | `/api/connections` | `state` (`open`/`stalled`/`stopped`/`closed`) and, for a closed flow, `reset_reason` (`no-response`, `in-flight-stall`, `rtt-sustained`, `retrans-stall`, `reset-requested`); `rtt_ms`/`retrans`/`in_flight` are absent until the watchdog has read a sample. A direct flow the row replaced keeps running while it carries data and is closed once it has been silent for 20 s |
+| "A flow looks dead and nothing closes it" | `/api/connections` | `state` (`open`/`stalled`/`stopped`/`closed`) and, for a closed flow, `reset_reason` (`no-response`, `in-flight-stall`, `rtt-sustained`, `retrans-stall`, `retrans-loss`, `reset-requested`); `rtt_ms`/`retrans`/`in_flight` are absent until the watchdog has read a sample. A direct flow the row replaced keeps running while it carries data and is closed once it has been silent for 20 s |
 | "Only some connections moved to the new address" | `/api/smart` + `/api/connections` | expected behavior: each round republishes `pin`/`hosts.written_pins` and new connections dial it, existing ones keep their path. Check `probe.at_ms`, `hosts.written_pins`, then the flow's `age` and `io` |
 | "Probe ran and nothing moved" | `/api/smart` row `receipt` + `round` | `running` (still measuring), `no-alternative` (finished, nothing usable — no pin, no hosts change, nothing closed, correct outcome), `inconclusive` (finished with nothing confirmable), or the row's `selection_rev` having moved past `round.base_rev` (another selection is live, so this answer changes nothing). See “Reading one selection round” before touching config |
 | "Old connections still on the retired address" | `/api/smart` root `diagnostics` | `superseded_pool.entries` / `oldest_silence_ms` plus `reaper.closed` / `deferred_by_cap`: a superseded direct flow carrying data is never closed, one silent for ≥ 20 s is closed by the next 1 s scan |
@@ -654,9 +700,10 @@ $s.groups[0].selected
 $s.groups[0].rows | Select-Object -First 5 name,state,usable,latency_ms,multiplier,reason
 ```
 
-If `selected` is `null`, say why from the root `phase`, the group's `basis`/
-`reason`, and the rows (`no alive node`, `all above max_ms`, `probing`); name
-`next_to_try` as the fallback the relay would dial. Never invent a node.
+If `selected` is `null`, the group has no rows or every row is `parked` — say
+so from the root `phase`/the group's `basis` and `reason`; a null does not mean
+"no alive node" (a first non-parked Slow/Dead/Unverified/Penalized row is still
+selected). `next_to_try` is always null now. Never invent a node.
 
 ## Configuration reference (everything the panel can change)
 
@@ -835,8 +882,9 @@ creates both; `copy_from` omitted (or blank) builds an empty group.
 - `only` is a **case-sensitive substring** filter on node names (`groups.rs:168-170`).
 - `order`: `[]` (config order), `["cost"]`, `["latency"]`; unknown keys are dropped
   with a warning, `cost` wins if both are present (`groups.rs:85-107`).
-- `max_ms` is an availability gate (above it ⇒ `slow`, never selected); `0` means
-  500, the floor is 50 (`groups.rs:114-118`). `on_fail` only `next`.
+- `max_ms` separates `alive` from `slow` (above it ⇒ `slow`); a `slow` node is
+  still selectable as the first non-parked row, it just sorts after the Alive
+  tier; `0` means 500, the floor is 50 (`groups.rs:114-118`). `on_fail` only `next`.
 - Response also carries `resolved_members`/`warnings`.
 
 ### Smart routing (`GET`/`PUT /api/smart`, `?group=`)
@@ -1012,8 +1060,9 @@ the superseded path are closed once they have been silent for 20 s, while any
 flow still carrying data keeps running.
 
 An address a live flow proved bad is quarantined and excluded from the next
-round; publishing an alternative clears that verdict, and the quarantine lifts on
-its own after 10 minutes, so the address is measured again. A long-lived flow
+round for 15 minutes (FIFO); when all resolved addresses are quarantined only the
+earliest is released (tunnel-selected rows go to the tunnel instead), and a
+success on one address does not clear another's quarantine. A long-lived flow
 with cumulative retransmits ≥ 1024 bytes while no upstream application payload
 arrives for 60 s is half-dead: it is closed, its pin quarantined, and a fresh
 round prompted — the cumulative count may already be flat, the missing upstream
@@ -1128,11 +1177,18 @@ The engine does **not** measure sustained throughput and does not fix gateway fi
 `select.rs:393-401`), `{"only":["IEPL"]}`, or `{"names":["…"]}`. Returns
 `{rows,stale,revision,selection}`; it never changes config.
 
-`{}`, `group` and `only` **skip parked (cooling-down) nodes**; only `names` forces
-a measurement of them, so re-testing a node that just failed needs `names`
-(`select.rs:700-727`, `main.rs:1047-1053`). An unknown `group` is a 400 whose
-message says there is no such node group; a group that resolves to no nodes
-returns empty rows, not a full round (`crates/sv-control/src/lib.rs:988-1008`).
+`{}`, `group` and `only` **skip `parked` nodes**; `names` forces a measurement
+of them (an explicit user action, so a named parked node is probed and a success
+clears `parked_at`, out of the pool). The only automatic node-side probe is a
+full round every 10 minutes (`NODE_PROBE_INTERVAL_S` = 600, `force=true`, all
+nodes including Parked/Penalized); a node problem never triggers a probe —
+retransmission (`RetransStall`) or `NoResponse` writes only the 4 s persistent
+penalty and `NoResponse` closes the affected flows directly. Probe success
+clears penalty and `parked_at`; probe failure clears penalty, records failure
+and writes `parked_at` (Parked, skipped by new flows until the next 10-minute
+probe succeeds). An unknown `group` is a 400 whose message says there is no such
+node group; a group that resolves to no nodes returns empty rows, not a full
+round (`crates/sv-control/src/lib.rs:988-1008`).
 
 ### Agent Tick (temporary access: `POST`/`GET`/`DELETE /api/tick`)
 
@@ -1277,8 +1333,8 @@ Do not try to script these; they are view state.
   log-only (`log.cfg` = `info`), and `stalled`/`open` says what the watchdog saw
   this second, not what a pass decided.
 - Treating `process=null` rows as broken.
-- Changing `max_ms` expecting a re-sort only: it changes availability, so the
-  selected node can move.
+- Changing `max_ms` expecting a re-sort only: it flips Alive/Slow state, so the
+  order and the selected node can move.
 - Calling `/api/quit`, `POST /api/activate`, or `DELETE /api/groups` without
   confirmation — activation interrupts live connections, and a delete removes a
   group's rules **and** its smart profile.
